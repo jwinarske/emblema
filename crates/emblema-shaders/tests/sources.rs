@@ -224,6 +224,37 @@ fn the_shader_answers_for_every_material_kind_and_no_others() {
     );
 }
 
+// A member is `name: vec4<f32>,` or `name: array<vec4<f32>, N>,`. Both are
+// four floats a slot, which is the arrangement the block is built on and
+// the reason it can be copied in without writing padding.
+fn members(block: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for line in block.lines() {
+        let line = line.trim();
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let floats = if rest.contains("array<vec4<f32>") {
+            let count: usize = rest
+                .rsplit(',')
+                .nth(1)
+                .and_then(|n| n.trim().trim_end_matches('>').trim().parse().ok())
+                .unwrap_or_else(|| panic!("cannot read the length of `{line}`"));
+            4 * count
+        } else if rest.contains("vec4<f32>") {
+            4
+        } else {
+            panic!("`{line}` is not a four-component slot, which this block is made of");
+        };
+        out.push((name.to_string(), floats));
+    }
+    out
+}
+
 /// The paint block, as four shaders declare it and as the renderer packs it.
 ///
 /// This is the most consequential pair of lists in the tree and had nothing
@@ -245,37 +276,6 @@ fn the_shader_answers_for_every_material_kind_and_no_others() {
 #[test]
 fn every_shader_declares_the_paint_block_the_renderer_packs() {
     use emblema_hal::material::{layout, MATERIAL_FLOATS};
-
-    // A member is `name: vec4<f32>,` or `name: array<vec4<f32>, N>,`. Both are
-    // four floats a slot, which is the arrangement the block is built on and
-    // the reason it can be copied in without writing padding.
-    fn members(block: &str) -> Vec<(String, usize)> {
-        let mut out = Vec::new();
-        for line in block.lines() {
-            let line = line.trim();
-            let Some((name, rest)) = line.split_once(':') else {
-                continue;
-            };
-            let name = name.trim();
-            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                continue;
-            }
-            let floats = if rest.contains("array<vec4<f32>") {
-                let count: usize = rest
-                    .rsplit(',')
-                    .nth(1)
-                    .and_then(|n| n.trim().trim_end_matches('>').trim().parse().ok())
-                    .unwrap_or_else(|| panic!("cannot read the length of `{line}`"));
-                4 * count
-            } else if rest.contains("vec4<f32>") {
-                4
-            } else {
-                panic!("`{line}` is not a four-component slot, which this block is made of");
-            };
-            out.push((name.to_string(), floats));
-        }
-        out
-    }
 
     let mut declarations: Vec<(String, Vec<(String, usize)>)> = Vec::new();
     for (name, source) in sources() {
@@ -382,12 +382,57 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
         if name == "DITHER" || name == "OPACITY" {
             continue;
         }
+        // Not the paint's either: the vertex stage's view of the same buffer,
+        // checked against `EffectMapping` below.
+        if name == "RUNTIME_TO_LOCAL" {
+            continue;
+        }
         assert!(
             expected.iter().any(|(_, constant, _)| *constant == name),
             "`layout::{name}` is not matched to a member of the paint block here, \
              so nothing asks whether the shader reads it where the renderer wrote it"
         );
     }
+}
+
+/// The vertex stage's view of the paint buffer puts a runtime effect's mapping
+/// where the renderer packs it.
+///
+/// `EffectMapping` is the same buffer as `Paint`, declared apart so that the
+/// vertex stage names none of the fragment stage's helpers. Nothing else would
+/// notice the two disagreeing: the vertex stage would map by whatever floats
+/// sat where it looked, and an effect would be handed a position that was
+/// wrong by exactly the difference.
+#[test]
+fn the_vertex_stage_reads_the_mapping_where_the_renderer_packs_it() {
+    use emblema_hal::material::{layout, MATERIAL_FLOATS};
+    let solid = sources()
+        .into_iter()
+        .find(|(name, _)| name == "solid.wgsl")
+        .expect("solid.wgsl")
+        .1;
+    let body = without_comments(&solid);
+    let block = body
+        .split_once("struct EffectMapping {")
+        .expect("solid.wgsl declares the vertex stage's view")
+        .1
+        .split_once('}')
+        .expect("the end of it")
+        .0;
+    let declared = members(block);
+    assert_eq!(
+        declared,
+        vec![
+            ("skipped".to_string(), layout::RUNTIME_TO_LOCAL),
+            (
+                "to_local".to_string(),
+                MATERIAL_FLOATS - layout::RUNTIME_TO_LOCAL
+            ),
+        ],
+        "`EffectMapping` skips {:?} floats and `layout::RUNTIME_TO_LOCAL` is {}",
+        declared.first().map(|(_, floats)| floats),
+        layout::RUNTIME_TO_LOCAL
+    );
 }
 
 /// Every color-filter code the renderer can write is one the shader tells

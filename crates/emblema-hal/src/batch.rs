@@ -607,6 +607,14 @@ impl BatchDraw {
     /// the dither, and nothing else here.
     pub fn to_uniform(&self, target: crate::PixelFormat) -> [f32; crate::MATERIAL_FLOATS] {
         let mut out = self.material.to_uniform();
+        // A caller's program owns the block up to its mapping, and the mapping
+        // is the material's: nothing below is read by a fragment stage that is
+        // not this renderer's. Written anyway, as it was until 0.4.4, they put
+        // a filter code, a tint blend, a dither and an opacity over the
+        // effect's last floats, and on a mesh a flag over its twenty-first.
+        if self.material.variant() == crate::MaterialVariant::Runtime {
+            return out;
+        }
         self.filter.pack_into(&mut out);
         // The tint blend's code, and above it the draw's own mode where the
         // shader blends with the destination: the slot is full, a code is
@@ -1225,6 +1233,37 @@ mod tests {
         let dither = crate::material::layout::DITHER;
         let packed = draw_of(wash()).to_uniform(crate::PixelFormat::Rgba16Float);
         assert_eq!(packed[dither], 0.0, "a float target was dithered");
+    }
+
+    /// A runtime effect's block is the caller's floats and its mapping, and
+    /// nothing a draw writes after the material reaches it.
+    ///
+    /// Until 0.4.4 every draw had its filter code, tint blend, dither and
+    /// opacity written over the block's last floats, and a mesh a flag over its
+    /// twenty-first, effects included: a program reading those read this
+    /// renderer's numbers. Faded, on a mesh, and under a tint blend here, so
+    /// each of those writes would show if it came back.
+    #[test]
+    fn a_runtime_effect_keeps_the_whole_block_it_packed() {
+        let uniforms: Vec<f32> = (0..crate::RUNTIME_FLOATS).map(|i| i as f32 + 0.5).collect();
+        let to_local = [
+            2.0, 0.0, 0.0, 0.0, //
+            0.0, 3.0, 0.0, 0.0, //
+            4.0, 5.0, 1.0, 0.0,
+        ];
+        let mut draw = draw_of(Material::Runtime {
+            program: 0,
+            uniforms: uniforms.clone(),
+            to_local,
+            textures: [None; crate::MAX_EFFECT_TEXTURES],
+        });
+        draw.opacity = 0.5;
+        draw.paint_at_texture_coords = true;
+        draw.tint_blend = BlendMode::Multiply;
+        let packed = draw.to_uniform(crate::PixelFormat::Rgba8Unorm);
+        let at = crate::material::layout::RUNTIME_TO_LOCAL;
+        assert_eq!(&packed[..at], &uniforms[..], "the caller's floats");
+        assert_eq!(&packed[at..], &to_local[..], "the mapping");
     }
 
     /// Every draw packs its opacity, one unless it asked: the shader scales

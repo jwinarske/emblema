@@ -2797,6 +2797,11 @@ impl Canvas {
             } => Material::Runtime {
                 program: *program,
                 uniforms: uniforms.clone(),
+                // The one thing resolved for it, and by the vertex stage rather
+                // than the program: clip space back to the space the geometry
+                // was placed from, which is the position upstream's
+                // `FlutterFragCoord()` returns.
+                to_local: invert_to_local(to_clip),
                 // Through this pass's own table, like every other texture: a
                 // layer occupies a slot too, so a caller's index and the
                 // pass's are not the same number once one is opened.
@@ -4765,7 +4770,12 @@ impl Canvas {
         };
         let material = match (&paint.shader, textured) {
             (Shader::Image { .. }, true) => self.mesh_material(paint)?,
-            _ if at_coords => self.material_at_texture_coords(paint),
+            // Not for a caller's program, which is handed the vertices'
+            // own positions as upstream's is, whatever they sample: the
+            // mapping is from the geometry's placement, as for any draw.
+            _ if at_coords && !matches!(paint.shader, Shader::RuntimeEffect { .. }) => {
+                self.material_at_texture_coords(paint)
+            }
             _ => self.material_for(paint),
         };
 
@@ -6067,12 +6077,22 @@ impl Canvas {
     ) -> usize {
         let mut textures = [None; emblema_hal::MAX_EFFECT_TEXTURES];
         textures[0] = Some(0);
+        // The pass's own pixels, from its top-left corner: the mapping
+        // `recolor_pass` gives a texture's unit square, scaled to the pass's
+        // size. A filter's program is handed where it is on the layer it reads,
+        // and the layer is what this pass covers.
+        let (width, height) = (target.extent.width as f32, target.extent.height as f32);
+        let to_local = to_local_columns(Transform2D::from(
+            Affine2::from_mat2(Mat2::from_diagonal(Vec2::new(0.5 * width, -0.5 * height)))
+                * Affine2::from_translation(Vec2::new(1.0, -1.0)),
+        ));
         self.filter_pass(
             source,
             target,
             Material::Runtime {
                 program,
                 uniforms: uniforms.to_vec(),
+                to_local,
                 textures,
             },
         )

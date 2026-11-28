@@ -47,7 +47,9 @@ pub fn create_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout> {
         .binding(0)
         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
         .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        // The vertex stage too, for a runtime effect's mapping: it hands the
+        // program its position in the draw's own space.
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     unsafe { device.create_descriptor_set_layout(&info, None) }
         .map_err(|e| backend_err("create_descriptor_set_layout", e))

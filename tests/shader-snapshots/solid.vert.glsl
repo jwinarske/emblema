@@ -18,6 +18,11 @@ struct VertexOutput {
     vec3 clip;
     vec2 uv;
     vec4 tint;
+    vec2 local;
+};
+struct EffectMapping {
+    vec4 skipped[13];
+    vec4 to_local[3];
 };
 const bool IMAGES = true;
 const bool MESHES = true;
@@ -27,12 +32,26 @@ const bool FILTERS = true;
 const bool TINT_BLENDS = true;
 const bool DST_READ = true;
 
+layout(std140) uniform EffectMapping_block_0Vertex { EffectMapping _group_1_binding_0_vs; };
+
 layout(location = 0) in vec3 _p2vs_location0;
 layout(location = 1) in vec2 _p2vs_location1;
 layout(location = 2) in vec4 _p2vs_location2;
 smooth out vec3 _vs2fs_location0;
 smooth out vec2 _vs2fs_location1;
 smooth out vec4 _vs2fs_location2;
+smooth out vec2 _vs2fs_location3;
+
+vec2 runtime_to_local(vec3 clip) {
+    vec4 _e4 = _group_1_binding_0_vs.to_local[0];
+    vec4 _e11 = _group_1_binding_0_vs.to_local[1];
+    vec4 _e19 = _group_1_binding_0_vs.to_local[2];
+    vec3 mapped = (((_e4.xyz * clip.x) + (_e11.xyz * clip.y)) + (_e19.xyz * clip.z));
+    if ((abs(mapped.z) < 1e-20)) {
+        return vec2(0.0);
+    }
+    return (mapped.xy / vec2(mapped.z));
+}
 
 vec2 tile_gradient(float t_1, float tile) {
     if (((tile > 0.5) && (tile < 1.5))) {
@@ -368,16 +387,19 @@ void main() {
     vec3 position = _p2vs_location0;
     vec2 uv = _p2vs_location1;
     vec4 tint = _p2vs_location2;
-    VertexOutput out_ = VertexOutput(vec4(0.0), vec3(0.0), vec2(0.0), vec4(0.0));
+    VertexOutput out_ = VertexOutput(vec4(0.0), vec3(0.0), vec2(0.0), vec4(0.0), vec2(0.0));
     out_.position = vec4(position.xy, 0.0, position.z);
     out_.clip = position;
     out_.uv = uv;
     out_.tint = tint;
-    VertexOutput _e12 = out_;
-    gl_Position = _e12.position;
-    _vs2fs_location0 = _e12.clip;
-    _vs2fs_location1 = _e12.uv;
-    _vs2fs_location2 = _e12.tint;
+    vec2 _e13 = runtime_to_local(position);
+    out_.local = _e13;
+    VertexOutput _e14 = out_;
+    gl_Position = _e14.position;
+    _vs2fs_location0 = _e14.clip;
+    _vs2fs_location1 = _e14.uv;
+    _vs2fs_location2 = _e14.tint;
+    _vs2fs_location3 = _e14.local;
     gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);
     return;
 }

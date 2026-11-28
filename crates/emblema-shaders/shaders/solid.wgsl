@@ -126,7 +126,46 @@ struct VertexOutput {
     // Opaque white for everything a caller did not color per vertex, and white
     // is the identity.
     @location(2) tint: vec4<f32>,
+    // For a caller's program only: this point in the space the draw's geometry
+    // was placed from, before the transform -- what upstream's
+    // `FlutterFragCoord()` returns. This shader's own fragment stage never
+    // reads it, and it is meaningless for a built-in material, whose block
+    // holds a color filter where an effect's holds the mapping.
+    @location(3) local: vec2<f32>,
 };
+
+// The same buffer as `paint`, as the vertex stage reads it: only the last
+// three vectors, where `layout::RUNTIME_TO_LOCAL` puts a runtime effect's
+// mapping from clip space to the draw's own space. The thirteen before them
+// are the caller's floats and are skipped.
+//
+// A view of its own rather than `paint` because a global is translated into
+// every function that names it: the vertex stage naming `paint` brought every
+// helper reading the paint into the vertex shader's GLSL, which a board
+// compiles for nothing. WGSL lets two globals share a binding so long as no one
+// entry point uses both, and the fragment stage never names this one.
+struct EffectMapping {
+    skipped: array<vec4<f32>, 13>,
+    to_local: array<vec4<f32>, 3>,
+};
+
+@group(1) @binding(0) var<uniform> effect_mapping: EffectMapping;
+
+fn runtime_to_local(clip: vec3<f32>) -> vec2<f32> {
+    let mapped = effect_mapping.to_local[0].xyz * clip.x
+        + effect_mapping.to_local[1].xyz * clip.y
+        + effect_mapping.to_local[2].xyz * clip.z;
+    // Divided per vertex, and exact for it: a point's own coordinates are
+    // linear across the triangle before projection, which is what
+    // perspective-correct interpolation reproduces. The guard is for a built-in
+    // material, whose color filter sits in these floats and is no mapping at
+    // all: zero is a harmless value for a varying nothing reads, and an
+    // infinity is not.
+    if abs(mapped.z) < 1e-20 {
+        return vec2<f32>(0.0);
+    }
+    return mapped.xy / mapped.z;
+}
 
 @vertex
 fn vs_main(
@@ -149,6 +188,7 @@ fn vs_main(
     out.clip = position;
     out.uv = uv;
     out.tint = tint;
+    out.local = runtime_to_local(position);
     return out;
 }
 

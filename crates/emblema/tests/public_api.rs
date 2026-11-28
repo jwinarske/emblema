@@ -18756,3 +18756,128 @@ fn a_bounded_backdrop_filters_what_is_behind_it() {
         }
     }
 }
+
+/// Where [`local_effect`] colors by: one channel per axis of the draw's own
+/// space, reaching full at this many units.
+const LOCAL_RAMP: f32 = 64.0;
+
+fn local_effect(ctx: &mut Context) -> u32 {
+    ctx.register_program(&emblema::RuntimeProgram {
+        spirv: emblema_shaders::EFFECT_LOCAL_SPV.to_vec(),
+        glsl_es: emblema_shaders::EFFECT_LOCAL_FS_GLSL.to_string(),
+    })
+    .expect("register")
+}
+
+fn local_uniforms() -> Vec<f32> {
+    let mut out = vec![0.0; RUNTIME_FLOATS];
+    // `geometry.x`, where the fixture reads its ramp's length.
+    out[20] = LOCAL_RAMP;
+    out
+}
+
+/// A runtime effect is handed its position in the draw's own space, under
+/// whatever transform placed the draw.
+///
+/// What upstream's `FlutterFragCoord()` returns and what a Flutter shader is
+/// written against: Impeller's vertex stage for effects passes the geometry's
+/// positions before `mvp`. The fixture colors by that position, so every pixel
+/// is checked against the inverse of the transform, computed here rather than
+/// by the renderer. A translation and a scale, a rotation, and a perspective
+/// that varies `w` across the shape; on each backend there is, since the GLES
+/// vertex stage reads the mapping through a block of its own.
+#[test]
+fn a_runtime_effect_reads_its_own_position_under_a_transform() {
+    // Column-major, as `dart:ui` states one: x and y columns carrying a little
+    // perspective each, then the translation.
+    #[rustfmt::skip]
+    let perspective: [f32; 16] = [
+        1.2, 0.0, 0.0, 0.004,
+        0.1, 1.0, 0.0, 0.002,
+        0.0, 0.0, 1.0, 0.0,
+        20.0, 24.0, 0.0, 1.0,
+    ];
+    // Each transform, and the device-to-local inverse the expectation uses.
+    type Inverse = fn(f32, f32) -> (f32, f32);
+    type Place<'a> = &'a dyn Fn(&mut Canvas);
+    let cases: [(&str, Place, Inverse); 4] = [
+        ("identity", &|_| {}, |x, y| (x, y)),
+        (
+            "translated and scaled",
+            &|c| {
+                c.translate(32.0, 16.0).scale(1.5, 1.5);
+            },
+            |x, y| ((x - 32.0) / 1.5, (y - 16.0) / 1.5),
+        ),
+        (
+            "rotated a quarter turn",
+            &|c| {
+                c.translate(100.0, 10.0).rotate(PI / 2.0);
+            },
+            // (x, y) lands at (100 - y, 10 + x).
+            |x, y| (y - 10.0, 100.0 - x),
+        ),
+        (
+            "in perspective",
+            &move |c| {
+                c.concat_4x4(&perspective);
+            },
+            |x, y| {
+                // X (p x + q y + 1) = a x + c y + tx, and so for Y: two
+                // equations linear in the local point.
+                let (a, b, c, d, tx, ty, p, q) = (1.2, 0.0, 0.1, 1.0, 20.0, 24.0, 0.004, 0.002);
+                let (m00, m01, r0) = (a - p * x, c - q * x, x - tx);
+                let (m10, m11, r1) = (b - p * y, d - q * y, y - ty);
+                let det = m00 * m11 - m01 * m10;
+                ((r0 * m11 - m01 * r1) / det, (m00 * r1 - m10 * r0) / det)
+            },
+        ),
+    ];
+
+    let mut ran = 0;
+    for preference in [BackendPreference::Vulkan, BackendPreference::Gles] {
+        let Ok(mut ctx) = Context::new(preference) else {
+            eprintln!("skipping {preference:?}: not available");
+            continue;
+        };
+        ran += 1;
+        let program = local_effect(&mut ctx);
+        for (name, place, inverse) in &cases {
+            let mut canvas = Canvas::new(SIZE);
+            canvas.clear(Color::BLACK);
+            place(&mut canvas);
+            canvas
+                .draw_rect(
+                    Rect::new(0.0, 0.0, LOCAL_RAMP, LOCAL_RAMP),
+                    &Paint::runtime_effect(program, local_uniforms()).with_anti_alias(false),
+                )
+                .expect("effect");
+            let pixels = render(&mut ctx, canvas);
+
+            let mut checked = 0;
+            for y in (0..SIZE.height).step_by(3) {
+                for x in (0..SIZE.width).step_by(3) {
+                    let (lx, ly) = inverse(x as f32 + 0.5, y as f32 + 0.5);
+                    // Well inside, so a pixel on the edge is not asked which
+                    // side of it the rasterizer put it.
+                    let inside = 2.0..LOCAL_RAMP - 2.0;
+                    if !inside.contains(&lx) || !inside.contains(&ly) {
+                        continue;
+                    }
+                    let level = |v: f32| (v / LOCAL_RAMP * 255.0).round() as u8;
+                    close_enough(
+                        pixel(&pixels, x, y),
+                        [level(lx), level(ly), 0, 255],
+                        2,
+                        &format!("{preference:?}, {name}, at ({x}, {y})"),
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 50, "{name}: only {checked} pixels fell inside");
+        }
+    }
+    if ran == 0 {
+        eprintln!("skipping: no backend available");
+    }
+}
