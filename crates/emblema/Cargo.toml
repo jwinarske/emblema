@@ -44,6 +44,13 @@ drm = ["dep:emblema-present-drm"]
 # which is a property of those window systems rather than of this arrangement.
 present-wsi = ["vulkan", "dep:emblema-present-vk"]
 present-egl = ["gles", "dep:emblema-present-egl"]
+# Scanout from buffers GBM allocates on the display's own device, which Vulkan
+# imports and draws into: `drm::DrmScanoutTarget::with_gbm`, for a display that
+# cannot take what the renderer allocates itself. Off by default for the reason
+# `emblema-present-drm` gives -- drmkit-gbm needs Rust 1.94.1, above this
+# crate's 1.85 -- and forwarded so that a caller of this crate can reach it
+# without depending on that one directly.
+gbm = ["drm", "emblema-present-drm/gbm"]
 
 [dev-dependencies]
 half.workspace = true

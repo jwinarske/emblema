@@ -96,6 +96,9 @@ const FEATURES: &[&str] = &[
     "present-wsi",
     "gles,present-egl",
     "vulkan,gles,drm,present-wsi,present-egl",
+    // Above the published MSRV, which is why it is a feature at all; the gate's
+    // toolchain is pinned at 1.94.1, which is what it needs.
+    "vulkan,gbm",
 ];
 
 /// Run the gate. Returns whether everything passed.
