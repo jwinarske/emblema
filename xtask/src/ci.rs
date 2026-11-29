@@ -1,6 +1,6 @@
 //! What the remote said about a commit, for the gate to say out loud.
 //!
-//! A green gate is not a green CI, and `README.md` sets out why: CI runs the
+//! A green gate is not a green CI, and `CONTRIBUTING.md` sets out why: CI runs the
 //! same suite against Mesa's software drivers with the Vulkan validation layer
 //! installed, so it sees a device this machine does not have and reports object
 //! lifetimes nothing here reports. That is written down, and writing it down
@@ -91,7 +91,7 @@ pub fn line() -> String {
 fn describe(run: Option<&Run>, behind: Option<usize>) -> String {
     let Some(run) = run else {
         return "CI was not asked -- no `gh`, no network, or no run to report. \
-                A green gate is not a green CI; see README.md.\n"
+                A green gate is not a green CI; see CONTRIBUTING.md.\n"
             .to_string();
     };
     let short = run.sha.get(..7).unwrap_or(&run.sha);
