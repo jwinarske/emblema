@@ -46,6 +46,14 @@ ash = { workspace = true }
 # itself, which is the shape a generator explores better than a table.
 proptest = { workspace = true }
 
+# docs.rs builds the default features unless told otherwise, which would leave
+# the `gbm` module and `DrmScanoutTarget::with_gbm` out of the documentation
+# entirely. The feature is off by default for a toolchain floor, and docs.rs
+# builds on nightly, so that reason does not reach it.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 # GBM-allocated scanout. Off by default because `drmkit-gbm` declares a
 # higher `rust-version` than this workspace does, and the MSRV this crate

@@ -1,6 +1,23 @@
 //! emblema: a 2D vector renderer that tessellates paths on the CPU and needs
 //! no compute shaders.
 //!
+//! ![Frosted glass panels with a progress ring, a line chart, bars, a donut chart and toggles, drawn by emblema](https://raw.githubusercontent.com/jwinarske/emblema/main/docs/images/showcase.webp)
+//!
+//! Draw into a [`Canvas`] with a [`Paint`], finish it into a [`Recording`],
+//! and hand that to a [`Context`], which owns the device and the backend it
+//! picked. The `showcase` example draws the frame above; the repository's
+//! README has the rest.
+//!
+//! | Feature | Default | What it adds |
+//! |---|---|---|
+//! | `vulkan` | yes | The Vulkan 1.1 backend. |
+//! | `present-wsi` | yes | Presenting into a Vulkan swapchain. Implies `vulkan`. |
+//! | `gles` | | The GLES 3.0 backend. |
+//! | `present-egl` | | Presenting into an EGL window surface. Implies `gles`. |
+//! | `drm` | | Direct scanout to a KMS plane. Vulkan draws into it today; GLES does not yet. |
+//!
+//! The whole of it, from a device to pixels in memory:
+//!
 //! ```no_run
 //! use emblema::{BackendPreference, Canvas, Color, Context, Extent2D, Paint, PixelFormat, Rect};
 //!
@@ -38,6 +55,11 @@
 //! which backend it got. A device that cannot export a fence is the same
 //! problem whichever API it speaks, and asking which backend it is gets both
 //! cases wrong.
+
+// docs.rs builds with every feature, so without this nothing on the page
+// says which feature an item needs. `doc_cfg` labels each one from its own
+// `#[cfg]`, and only on docs.rs, which sets `docsrs` and builds on nightly.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod backend;
 pub mod context;

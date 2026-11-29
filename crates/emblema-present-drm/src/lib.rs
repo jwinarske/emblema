@@ -118,6 +118,11 @@
 //! one display controller otherwise gets whichever `/dev/dri` lists first,
 //! which on a Pi 5 is the one that works.
 
+// docs.rs builds with every feature, so without this nothing on the page
+// says which feature an item needs. `doc_cfg` labels each one from its own
+// `#[cfg]`, and only on docs.rs, which sets `docsrs` and builds on nightly.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod device;
 #[cfg(feature = "gbm")]
 pub mod gbm;

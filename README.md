@@ -177,11 +177,13 @@ alongside windowed surfaces, not a third rendering backend.
 
 |            | WSI (windowed)      | DRM (direct scanout)                          |
 |------------|---------------------|-----------------------------------------------|
-| **Vulkan** | ✅ `VkSwapchainKHR`    | 🟡 VkImage → dma-buf export → drm-rs FB → commit |
-| **GLES**   | ✅ EGL window surface  | ⏳ *planned* — EGL on GBM → gbm_surface → drm-rs FB → commit |
+| **Vulkan** | ✅ `VkSwapchainKHR`    | 🟡 VkImage → dma-buf export → drm-rs FB → commit, or a GBM buffer the display allocated, imported |
+| **GLES**   | ✅ EGL window surface  | ⏳ *planned* |
 
-**Three of the four are built.** GLES to direct scanout is not: there is no `gbm`
-anywhere in the tree, no dependency and no code.
+**Three of the four are built.** GLES to direct scanout is not. GLES already
+runs with no window system -- EGL on the GBM platform, rendering offscreen -- but
+it cannot yet draw into a buffer a display scans out: it imports no dma-buf, and
+there is no `gbm_surface` route.
 
 <details>
 <summary><b>Where direct scanout stands</b></summary>
@@ -211,14 +213,17 @@ what neither lane reaches — writeback and CRC readback, resize storms, hotplug
 and the quirks only a rack of boards finds: IOMMU faults, compressed-format corner
 cases, scaler limits.
 
-And one structural limit, which is the same one the GLES cell runs into:
-**this renderer allocates the scanout buffer and asks the display to accept it.**
-Where a display controller cannot import what the GPU chose, there is no fallback
-and the target refuses. That is measured on two boards — a Pi 4, whose display
-controller will not import render-node memory without an IOMMU, and an i.MX8M
-Plus, whose Vulkan export is scatter-gather where the controller needs it
-contiguous. [`docs/architecture.md`](https://github.com/jwinarske/emblema/blob/main/docs/architecture.md)
-has the comparison that named it.
+And one structural choice. **By default this renderer allocates the scanout
+buffer and asks the display to accept it**, and some display controllers cannot:
+a Pi 4's will not import render-node memory without an IOMMU, and an i.MX8M
+Plus's Vulkan export is scatter-gather where its controller needs contiguous
+memory. `DrmScanoutTarget::with_gbm`, behind `emblema-present-drm`'s `gbm`
+feature, turns the arrangement around: GBM allocates on the display's own device,
+in a layout the display accepts, and Vulkan imports it and draws. On a Pi 5 both
+paths present to the panel. The GBM path is also how a Pi 4 drives its DSI panel,
+which is where 0.4.0's fix to it was found. It is a choice the caller makes, not a
+fallback taken automatically, and it is untried on the i.MX8M Plus.
+[`docs/on-a-board.md`](https://github.com/jwinarske/emblema/blob/main/docs/on-a-board.md) has the board results.
 
 `cargo xtask drm` says whether a given machine could run that lane.
 
@@ -235,7 +240,7 @@ that floor relates to the pinned toolchain and to Yocto's releases.
 ```sh
 cargo build                                   # default: vulkan + WSI
 cargo build --features gles,present-egl       # GLES into an EGL window
-cargo build --features gles,drm               # the classic embedded GBM path
+cargo build --features vulkan,drm             # Vulkan rendering, KMS scanout
 cargo build --features vulkan,gles,drm        # one binary that picks at runtime
 cargo test
 ```

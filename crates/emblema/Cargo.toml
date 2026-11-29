@@ -19,7 +19,7 @@ name = "emblema"
 
 # `drm` is presentation-only and composes with either rendering backend:
 #   --features vulkan,drm       Vulkan rendering with KMS scanout
-#   --features gles,drm         the classic embedded GBM path
+#   --features gles,drm         builds; GLES scanout itself is not written yet
 #   --features vulkan,gles,drm  one binary that picks at runtime
 # docs.rs builds with default features, which here are Vulkan and its swapchain
 # -- so the GLES backend, the DRM presentation path and the EGL one would be
@@ -29,6 +29,8 @@ name = "emblema"
 # own: that walks combinations one at a time.
 [package.metadata.docs.rs]
 all-features = true
+# Sets `docsrs`, which turns on the feature labels in `src/lib.rs`.
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["vulkan", "present-wsi"]
