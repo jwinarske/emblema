@@ -10,11 +10,11 @@
 [![MSRV 1.85](https://img.shields.io/badge/MSRV-1.85-blue.svg)](https://github.com/jwinarske/emblema/blob/main/Cargo.toml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](https://github.com/jwinarske/emblema/blob/main/LICENSE)
 
-![Frosted glass panels with a progress ring, a line chart, bars, a donut chart and toggles, drawn by emblema](https://raw.githubusercontent.com/jwinarske/emblema/main/docs/images/showcase.png)
+![Frosted glass panels with a progress ring, a line chart, bars, a donut chart and toggles, drawn by emblema](https://raw.githubusercontent.com/jwinarske/emblema/main/docs/images/showcase.webp)
 
-<sub>One frame from <a href="https://github.com/jwinarske/emblema/blob/main/crates/emblema/examples/showcase.rs"><code>examples/showcase.rs</code></a>:
-gradients, blurred layers, backdrop blur, shadows, arcs, dashes and clips.
-Rendered by this crate, unretouched.</sub>
+<sub>Ninety frames from <a href="https://github.com/jwinarske/emblema/blob/main/crates/emblema/examples/showcase.rs"><code>examples/showcase.rs</code></a>:
+gradients, blurred layers, backdrop blur, shadows, arcs, dashes and clips,
+redrawn from scratch every frame. Rendered by this crate, unretouched.</sub>
 
 </div>
 
@@ -95,8 +95,24 @@ Two examples draw a whole frame through the public API and write a binary PPM,
 which needs no encoder (`magick out.ppm out.png` converts it):
 
 ```sh
-cargo run -p emblema --example showcase -- showcase.ppm   # the picture above
+cargo run -p emblema --example showcase -- showcase.ppm   # the picture above, still
 cargo run -p emblema --example frame -- frame.ppm         # a light-theme interface with glyphs and an image
+```
+
+Give `showcase` a frame count as well and it draws that many frames of the loop
+above through one context and one surface -- `showcase-000.ppm` onward, ready
+for `magick -delay 5 -loop 0 frames/*.ppm showcase.webp`:
+
+```sh
+mkdir -p frames && cargo run --release -p emblema --example showcase -- frames/showcase.ppm 90
+```
+
+And one draws a moving scene straight to a panel, with no compositor. It takes
+DRM master, so nothing else may be driving the display; `cargo xtask drm` says
+whether this machine can:
+
+```sh
+cargo run --release -p emblema-present-drm --example panel
 ```
 
 ## What it draws

@@ -1,0 +1,77 @@
+name: Something draws wrong, or not at all
+description: A picture that differs from what it should be, a crash, an error, or a failing test.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Most of what goes wrong in a renderer is one device disagreeing with another, so the
+        device is the most useful thing a report can carry. `cargo xtask report` prints it.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you drew, what you expected, and what you got instead. A picture of each helps more than a description of either.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The smallest recording that shows it, or the test or example that fails and the command that ran it.
+      render: rust
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of `cargo xtask report`
+      description: Run from a checkout of this repository on the machine where it happened.
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Rendering backend
+      options:
+        - Vulkan
+        - GLES
+        - Both
+        - Not sure
+    validations:
+      required: true
+
+  - type: dropdown
+    id: presentation
+    attributes:
+      label: Presentation
+      options:
+        - Offscreen (draw and read back)
+        - Vulkan swapchain (present-wsi)
+        - EGL window surface (present-egl)
+        - DRM/KMS direct scanout (drm)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: software
+    attributes:
+      label: Does `cargo xtask verify --software` show it too?
+      description: That runs against Mesa's CPU drivers, which is what CI uses. A defect only one device shows is still a defect, but it narrows where to look.
+      options:
+        - "Yes"
+        - "No"
+        - Did not try
+
+  - type: input
+    id: version
+    attributes:
+      label: emblema version or commit
+      placeholder: 0.4.4, or a commit hash
+    validations:
+      required: true

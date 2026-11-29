@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/jwinarske/emblema/discussions
+    about: How to use it, whether it fits a project, or a design to talk through before it becomes an issue.
+  - name: API documentation
+    url: https://docs.rs/emblema
+    about: Every crate, built with every feature.
