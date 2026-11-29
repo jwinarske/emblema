@@ -84,16 +84,17 @@ fn capability_flags_match_the_extensions_actually_present() {
     let Some(ctx) = context() else { return };
     let caps = ctx.capabilities();
 
-    // Import and export are separate extensions here, unlike Vulkan where one
-    // handle type covers both. A flag that did not match its extension would be
-    // a promise the driver cannot keep.
+    // None of the dma-buf flags follows its extension, because none of the
+    // operations is implemented: `GlesContext` leaves `import_texture`,
+    // `export_texture` and `create_exportable_texture` to the HAL's refusing
+    // defaults. They did follow the extensions, and `with_gbm` believed the
+    // import flag, allocated a ring and failed at the import. Each assertion
+    // should become its extension check when its operation exists, as
+    // `export_sync_file`'s did below.
     assert_eq!(
-        caps.dma_buf.import,
-        ctx.has_egl_extension("EGL_EXT_image_dma_buf_import")
-    );
-    assert_eq!(
-        caps.dma_buf.export,
-        ctx.has_egl_extension("EGL_MESA_image_dma_buf_export")
+        caps.dma_buf,
+        emblema_hal::DmaBufSupport::default(),
+        "dma-buf support is advertised while this backend can neither import nor export one"
     );
     // Export follows its extension, now that there is a fence to export. It
     // did not for a while: `Hal::Fence` was `std::convert::Infallible`, so the
@@ -293,10 +294,7 @@ fn a_restricted_context_reports_flags_that_match_its_extensions() {
     };
     let caps = ctx.capabilities();
 
-    assert_eq!(
-        caps.dma_buf.export,
-        ctx.has_egl_extension("EGL_MESA_image_dma_buf_export")
-    );
+    assert_eq!(caps.dma_buf, emblema_hal::DmaBufSupport::default());
     assert_eq!(
         caps.sync.export_sync_file,
         ctx.has_egl_extension("EGL_ANDROID_native_fence_sync")

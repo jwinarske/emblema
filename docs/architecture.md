@@ -225,6 +225,13 @@ returns as a hardcoded empty vector, with no comment, in a struct literal where
 every neighboring field carries one. The caller sees "no shared format and
 modifier, render side: nothing", which says nothing about GLES.
 
+That was the mechanism until the GLES backend stopped reporting operations it
+does not perform. It overrides none of the HAL's dma-buf import, export or
+exportable-allocation calls, so it now reports none of the three, `new` refuses
+at `can_allocate_scanout()`, and `with_gbm` refuses at its import check rather
+than after allocating a ring. The flags should follow their extensions again
+when the operations exist.
+
 That much is a correction to the mechanism. It is *not* a reprieve for the
 route, and the paragraph that first replaced this one said it might be — that
 the blocker was an unfilled list and the GBM dependency might not be on the
