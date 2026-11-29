@@ -83,7 +83,7 @@ do — a backend and a presentation path are orthogonal, and a combination that
 only builds because another feature happened to be on is a coupling:
 
 ```sh
-for f in vulkan gles vulkan,gles,drm present-wsi gles,present-egl vulkan,gles,drm,present-wsi,present-egl; do
+for f in vulkan gles vulkan,gles,drm present-wsi gles,present-egl vulkan,gles,drm,present-wsi,present-egl vulkan,gbm; do
   cargo check -p emblema --no-default-features --features "$f" || break
 done
 ```

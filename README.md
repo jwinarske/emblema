@@ -217,8 +217,7 @@ And one structural choice. **By default this renderer allocates the scanout
 buffer and asks the display to accept it**, and some display controllers cannot:
 a Pi 4's will not import render-node memory without an IOMMU, and an i.MX8M
 Plus's Vulkan export is scatter-gather where its controller needs contiguous
-memory. `DrmScanoutTarget::with_gbm`, behind `emblema-present-drm`'s `gbm`
-feature, turns the arrangement around: GBM allocates on the display's own device,
+memory. `DrmScanoutTarget::with_gbm`, behind the `gbm` feature, turns the arrangement around: GBM allocates on the display's own device,
 in a layout the display accepts, and Vulkan imports it and draws. On a Pi 5 both
 paths present to the panel. The GBM path is also how a Pi 4 drives its DSI panel,
 which is where 0.4.0's fix to it was found. It is a choice the caller makes, not a
@@ -241,6 +240,7 @@ that floor relates to the pinned toolchain and to Yocto's releases.
 cargo build                                   # default: vulkan + WSI
 cargo build --features gles,present-egl       # GLES into an EGL window
 cargo build --features vulkan,drm             # Vulkan rendering, KMS scanout
+cargo build --features gbm                    # ...into buffers GBM allocates (Rust 1.94.1+)
 cargo build --features vulkan,gles,drm        # one binary that picks at runtime
 cargo test
 ```

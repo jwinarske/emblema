@@ -105,14 +105,15 @@
 //! first -- and the fix is not expected to change it: that failure is at the
 //! import, which happens after a plane is chosen and does not depend on which.
 //!
-//! Where the buffer comes from is the part worth reconsidering, and it is a
+//! Where the buffer comes from was the part worth reconsidering, and it was a
 //! design question rather than a defect to patch. A board with no IOMMU wants
 //! the buffer allocated on the *display* side, where it will be contiguous, and
 //! imported into the renderer -- the opposite direction to this, and a
 //! different shape for [`target::DrmScanoutTarget`] rather than a fix to its
-//! import call. Whether that is worth building depends on whether boards
-//! without an IOMMU are a target, which is a question for whoever is shipping
-//! rather than for this file.
+//! import call. That shape exists now: `DrmScanoutTarget::with_gbm`, behind the
+//! `gbm` feature, has GBM allocate on the display's device and the renderer
+//! import it. It is how a Pi 4 drives its DSI panel, which is where 0.4.0's fix
+//! to it was found. It is the caller's choice; `new` does not fall back to it.
 //!
 //! The tests take `EMBLEMA_DRM_CARD` for this reason: a board with more than
 //! one display controller otherwise gets whichever `/dev/dri` lists first,

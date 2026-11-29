@@ -116,8 +116,8 @@ the mechanism that keeps this file true; the state markers are.
 │   ┌──────────────┬──────────────┬───────────────────────┐     │
 │   ▼              ▼              ▼                       ▼     │
 │ vk-swapchain   egl-window    drm-scanout (Vulkan)  drm-scanout│
-│ (WSI)          (WSI)         dma-buf export    (planned:      │
-│                                                 GLES/GBM)     │
+│ (WSI)          (WSI)         dma-buf export,   (planned:      │
+│                              or GBM import      GLES)         │
 │                              └───────── drm-rs ─────────┘     │
 └───────────────────────────────────────────────────────────────┘
 ```
@@ -205,13 +205,16 @@ its primary plane would accept.
 
 |            | WSI (windowed)      | DRM (direct scanout)                          |
 |------------|---------------------|-----------------------------------------------|
-| **Vulkan** | `VkSwapchainKHR`    | VkImage → dma-buf export → drm-rs FB → commit |
+| **Vulkan** | `VkSwapchainKHR`    | VkImage → dma-buf export → drm-rs FB → commit, or a GBM buffer imported |
 | **GLES**   | EGL window surface  | *planned* — EGL on GBM → gbm_surface → drm-rs FB → commit |
 
 Three of the four cells are built. **GLES to direct scanout is not**, and the
-document claimed all four were Tier 1 until the code was read against it. There
-is no `gbm` anywhere in the tree — no dependency, no code — so the GBM route
-that cell describes does not exist.
+document claimed all four were Tier 1 until the code was read against it. This
+paragraph then said there was no `gbm` anywhere in the tree. There is now --
+`drmkit-gbm`, behind the `gbm` feature, and `DrmScanoutTarget::with_gbm` -- but
+it serves the Vulkan row and not this one. A GBM buffer reaches the renderer by
+import, and the GLES backend imports no dma-buf, so the route this cell
+describes is as absent as it was.
 
 What is *not* established is that the route Vulkan uses is closed to GLES. This
 paragraph used to say it was, and that `DrmScanoutTarget::new` refuses with "use
@@ -281,7 +284,8 @@ the same problem on overlapping hardware — that framing is too narrow.
 The difference is one decision. `DrmScanoutTarget` has the **renderer** allocate: a
 Vulkan image, exported as a dma-buf, imported by KMS. `can_allocate_scanout()` is
 `export && modifiers`, and a device failing it is refused outright with "use the GBM
-path" — a path this tree does not have. `drm-cxx` allocates on the **display** side
+path" — a path this tree did not have when this was written. It has one now; see the
+end of this section. `drm-cxx` allocates on the **display** side
 first, GBM falling back to a dumb buffer, and has Vulkan import that. Its reason, in its
 own comment: on a stack whose GBM backend allocates through the GPU driver, as i.MX and
 Vivante do, that memory is both scannable and native to the GPU, so the import aliases it.
@@ -304,6 +308,17 @@ link-time native dependency for the target, which the `drmkit` survey priced. Wh
 changes is the scope: GBM is not a GLES feature, it is the allocator the Vulkan path needs
 on two of the four boards here — and the table's Vulkan row is "built" only for displays
 that can import what the GPU chose.
+
+**Since built, and cheaper than priced.** `drmkit-gbm` opens libgbm at run time rather
+than linking it, so the build stays pure Rust, and it sits behind the `gbm` feature
+because its toolchain floor is above this workspace's. `DrmScanoutTarget::with_gbm` is
+the display-side allocation argued for above: GBM allocates on the display's own device,
+in a layout the display accepts, and Vulkan imports it and draws. On a Pi 5 it presents
+alongside the direct path, and it is how a Pi 4 drives its DSI panel, which is where
+0.4.0's fix to it was found. Two things this section asked for it is not. It is a choice
+the caller makes, not a tier the target falls back to: `new` still refuses a device
+that cannot allocate, naming `with_gbm`, and nothing retries through it. And it is
+untried on the i.MX8M Plus, so the scatter-gather case is argued rather than measured.
 
 What this project has that the comparison does not: `pacing.rs` counts missed flips from
 the kernel's vblank sequence, and `cpu_waits` records every commit that went without a
@@ -2385,13 +2400,14 @@ exported once at startup as dma-bufs, which drm-rs imports into framebuffers.
 All of that is setup, not per-frame. Each frame then acquires a ring slot whose
 previous flip has completed and whose GPU fence has retired, renders, exports
 the signal semaphore as a sync_file, and issues a nonblocking commit. Where
-`VK_EXT_image_drm_format_modifier` is absent there is *no* fallback: the GBM
-allocation path this used to claim as "supported and tested" alongside the
-other does not exist, here or anywhere else in the tree. A device without the
-modifier extension is refused.
+`VK_EXT_image_drm_format_modifier` is absent, `DrmScanoutTarget::new` refuses
+and names the other path: `with_gbm`, behind the `gbm` feature, where GBM
+allocates on the display's device and the renderer imports. This said that path
+did not exist, here or anywhere in the tree, and it did not until 0.3.0. It is
+the caller's choice rather than an automatic fallback.
 
-**GLES path — planned, not built.** There is no `gbm` dependency and no code
-for it.
+**GLES path — planned, not built.** The `gbm` dependency exists now, for the
+Vulkan path above; what this path needs from the GLES backend does not.
 
 **Two routes, chosen by probe.** Buffer objects imported as `EGLImage`s and
 rendered into through an FBO is the one that fits: it is the shape
@@ -3145,13 +3161,14 @@ its reasons.
 | `emblema-testkit` | Shared test harness |
 | `xtask` | Capability and scanout reporting, the skip census, the contact sheet; device runs against real boards and golden management planned |
 
-Feature flags live on the `impeller` facade because a virtual workspace root
+Feature flags live on the `emblema` facade because a virtual workspace root
 cannot declare them. `drm` is presentation-only and composes with either
 backend:
 
 ```
 --features vulkan,drm        Vulkan rendering with KMS scanout
---features gles,drm          builds, but the GBM scanout path is not written yet
+--features gbm               ...into buffers GBM allocates; needs Rust 1.94.1
+--features gles,drm          builds, but GLES scanout is not written yet
 --features vulkan,gles,drm   one binary that picks at runtime
 ```
 
@@ -3226,6 +3243,7 @@ project ships and what the OS provides:
 | Vulkan + WSI | Vulkan loader and driver | OS / GPU vendor |
 | Vulkan + WSI (Apple) | MoltenVK | **Bundled by us** |
 | **Vulkan + DRM** | Vulkan driver only — no userspace display library at all | OS / GPU vendor |
+| Vulkan + DRM, `gbm` | Vulkan driver, libgbm (dlopen'd) | OS / Mesa / vendor |
 | GLES + WSI | libEGL, libGLESv2 (dlopen'd) | OS / Mesa / vendor |
 | GLES + DRM *(planned)* | libEGL, libGLESv2, libgbm (dlopen'd) | OS / Mesa / vendor |
 
@@ -3235,10 +3253,14 @@ there is no GBM. Kernel, Vulkan driver, and pure Rust the whole way up. For
 embedded products wanting the smallest auditable userspace, this is the
 flagship configuration.
 
-GBM is required only by the GLES + DRM cell. A pure-Rust GBM is not realistic —
+GBM is never required by Vulkan + DRM; `with_gbm` uses it, behind the `gbm`
+feature, for a display that cannot take what Vulkan allocates. The GLES backend
+also opens it for `DisplayTarget::Gbm`, an EGL display on a render node for
+stacks with no surfaceless platform, which renders offscreen and scans nothing
+out. And the GLES + DRM cell would need it. A pure-Rust GBM is not realistic —
 Mesa's embeds per-driver allocation heuristics that would have to be
 reimplemented and kept in sync — so `libgbm.so.1` is dlopen'd, loaded only when
-that cell is instantiated. MoltenVK remains the only non-Rust component the
+one of those is instantiated. MoltenVK remains the only non-Rust component the
 project itself ships, on Apple platforms only.
 
 ## Testing model
@@ -3714,7 +3736,7 @@ be looked at, since the incorrect ones look exactly the same from there.
      would answer "does this match Skia", which is not the same question as
      "does this match Impeller". -->
 | L3 | Conformance: same corpus, cross-backend and cross-presentation diffs | Every merge (software) | runs, cross-backend and cross-device; cross-presentation reaches the scanout target too, for one scene at one mode on one driver, through the writeback connector L4 describes. **A known driver defect sits inside this rung, and the comparison now says so.** On lavapipe a group composited under an advanced mode writes nothing: the advanced blend samples the source once for the whole primitive rather than per fragment, which `docs/on-a-board.md` diagnoses from a bare-`ash` reproduction and which is filed as mesa/mesa work item 16243. Twenty catalog plates are skipped where a probe finds the device dropping the composite, named in the gaps census, and a device whose advanced blending is sound compares all four hundred and thirty-eight. GLES reaches the modes through its own extension and matches `blend::blend_advanced` to a level. **And over generated scenes as well as the corpus**: `cross_backend_generated.rs` builds overlapping rectangles, rounded rectangles and meshes -- varying the fill, the blend, the tint, the indexing and the sample count -- and holds the two backends to `Scene::tolerance()`, the corpus comparison's own figure. Swapping a GLES alpha blend factor fails it in 64 cases. Coordinates are integers, and that is a measured boundary rather than a precaution: a shape's edge between pixels is free to differ on either backend, aliased because a pixel is in or out by where its center falls and an edge two thousandths of a pixel from one turns on the last bit of the vertex transform, and multisampled because sample positions are implementation-defined. `integer_edges_agree_and_fractional_ones_need_not` asserts the integer case and *reports* the other two, because a permitted difference is not a required one -- the first version asserted that they do differ and failed in CI, where lavapipe and llvmpipe agree on both. What the corpus holds at its multisampled tolerance is exactly what this gives up |
-| L4 | Presentation: resize storms, flip pacing, fence ordering, hotplug | VKMS and headless WSI in CI | partial — headless WSI runs on both backends, fence ordering is checked under the validation layer, and twelve tests drive a real display controller through VKMS wherever a card is present. Not in CI, which loads no such module; no CRC and no hotplug. **Resize is stormed now, and writing the storm is what found that resize did not work at all.** A scanout buffer's size is the mode's, because the plane is told to read a rectangle that big -- and `reconfigure` used to accept any extent, rebuild the ring at it and leave the mode alone, so the call succeeded and the *next* `present` came back `ENOSPC` naming nothing. `ScanoutOutput` now offers `modes()` and `set_mode()`, both defaulted so the published trait stays additive, `KmsOutput` swaps the mode blob and moves the plane rectangles with it, and `reconfigure` resolves a mode or refuses at the call that asked -- before releasing anything, so a refusal leaves a target that still presents. The storm runs twice over. Against the stand-in it cycles three sizes six times, holding the ring depth, the extent, the framebuffers the display still has, and the rule that the commit after a resize modesets once and the ones after it do not. Against a card it cycles the connector's own sizes four times, holding the framebuffer count, this process's open descriptors, and a CPU wait per modeset and no more. Both were checked against mutations, and one of those is the measure of what a storm is for: a leak of one framebuffer on the *sixth* rebuild fails the storm and no other test in the file. **Writeback runs now, and it is the first thing here that reads a pixel the controller produced.** `writeback.rs` draws a frame, exports it, hands it to the CRTC and asks for the composition back through the writeback connector, then requires it to match an ordinary offscreen render of the same batch to within `Tolerance::ROUNDING`. Three assertions rather than one, because a comparison alone cannot see what it applies to both sides: the capture has to hold more than one color, and a quadrant has to read back as the bytes it was drawn -- the colors are chosen so that no two are channel permutations of each other, which is what makes a swap visible. Each was checked against its own mutation. What it does *not* cover is a non-linear modifier, because nothing in this fleet scans one out: vkms accepts only linear, and so does the vc4 controller a Pi offers. A Radxa Zero 3's Rockchip controller may be the exception and has not been tried. It also renders through the software device by default, for the reason the row below gives -- and `EMBLEMA_WRITEBACK_DEVICE=auto` asks for the machine's own instead, which is what a board session sets. On a Raspberry Pi 5 that is `vc4` compositing a frame V3D allocated and exported, at 1280x1440, and all three pass. Flip pacing is partly asserted and partly only measured: the ledger's arithmetic has eight unit tests, and `a_long_run_neither_leaks_nor_loses_blanks` asserts that flips were counted at all and that the blanks counted account for the span the flips arrived over. What no test asserts is a **miss budget** — `missed()` is printed and never bounded, because the figure worth having comes from a release build on a board and a test cannot assume one. **There is a figure now, from one**: `cargo xtask soak --scanout`, release, on a Pi 5 driving `card0` for five minutes, missed nothing over 16,500 flips at a ring depth of three. That is evidence rather than a bound — the reason above for not asserting one stands, and a command is not a test — but a reader of this row had nowhere to get even that. **And the GBM path works end to end now**, which this row has described as absent since it was written. `drmkit-gbm` allocates on the display's own descriptor, `HalContext::import_texture` makes the result a render target, and the display takes the same allocation as a framebuffer from a second descriptor -- measured on `card0` at 1024x768 `AR24`, linear. What is still absent is the *ring*: `DrmScanoutTarget` refuses where the renderer cannot allocate, because a GBM ring's slots must own the buffer as well as the texture and the framebuffer. See the pacing section below |
+| L4 | Presentation: resize storms, flip pacing, fence ordering, hotplug | VKMS and headless WSI in CI | partial — headless WSI runs on both backends, fence ordering is checked under the validation layer, and twelve tests drive a real display controller through VKMS wherever a card is present. Not in CI, which loads no such module; no CRC and no hotplug. **Resize is stormed now, and writing the storm is what found that resize did not work at all.** A scanout buffer's size is the mode's, because the plane is told to read a rectangle that big -- and `reconfigure` used to accept any extent, rebuild the ring at it and leave the mode alone, so the call succeeded and the *next* `present` came back `ENOSPC` naming nothing. `ScanoutOutput` now offers `modes()` and `set_mode()`, both defaulted so the published trait stays additive, `KmsOutput` swaps the mode blob and moves the plane rectangles with it, and `reconfigure` resolves a mode or refuses at the call that asked -- before releasing anything, so a refusal leaves a target that still presents. The storm runs twice over. Against the stand-in it cycles three sizes six times, holding the ring depth, the extent, the framebuffers the display still has, and the rule that the commit after a resize modesets once and the ones after it do not. Against a card it cycles the connector's own sizes four times, holding the framebuffer count, this process's open descriptors, and a CPU wait per modeset and no more. Both were checked against mutations, and one of those is the measure of what a storm is for: a leak of one framebuffer on the *sixth* rebuild fails the storm and no other test in the file. **Writeback runs now, and it is the first thing here that reads a pixel the controller produced.** `writeback.rs` draws a frame, exports it, hands it to the CRTC and asks for the composition back through the writeback connector, then requires it to match an ordinary offscreen render of the same batch to within `Tolerance::ROUNDING`. Three assertions rather than one, because a comparison alone cannot see what it applies to both sides: the capture has to hold more than one color, and a quadrant has to read back as the bytes it was drawn -- the colors are chosen so that no two are channel permutations of each other, which is what makes a swap visible. Each was checked against its own mutation. What it does *not* cover is a non-linear modifier, because nothing in this fleet scans one out: vkms accepts only linear, and so does the vc4 controller a Pi offers. A Radxa Zero 3's Rockchip controller may be the exception and has not been tried. It also renders through the software device by default, for the reason the row below gives -- and `EMBLEMA_WRITEBACK_DEVICE=auto` asks for the machine's own instead, which is what a board session sets. On a Raspberry Pi 5 that is `vc4` compositing a frame V3D allocated and exported, at 1280x1440, and all three pass. Flip pacing is partly asserted and partly only measured: the ledger's arithmetic has eight unit tests, and `a_long_run_neither_leaks_nor_loses_blanks` asserts that flips were counted at all and that the blanks counted account for the span the flips arrived over. What no test asserts is a **miss budget** — `missed()` is printed and never bounded, because the figure worth having comes from a release build on a board and a test cannot assume one. **There is a figure now, from one**: `cargo xtask soak --scanout`, release, on a Pi 5 driving `card0` for five minutes, missed nothing over 16,500 flips at a ring depth of three. That is evidence rather than a bound — the reason above for not asserting one stands, and a command is not a test — but a reader of this row had nowhere to get even that. **And the GBM path works end to end now**, which this row has described as absent since it was written. `drmkit-gbm` allocates on the display's own descriptor, `HalContext::import_texture` makes the result a render target, and the display takes the same allocation as a framebuffer from a second descriptor -- measured on `card0` at 1024x768 `AR24`, linear. The *ring* followed: `DrmScanoutTarget::with_gbm` builds one whose slots own the buffer as well as the texture and the framebuffer, and `a_gbm_allocated_ring_presents_and_survives_a_resize` presents through it -- on a Pi 5, a ring of three at 800x1280, the display taking the allocation. See the pacing section below |
 | L5 | Stress and soak: atlas thrash, layer-depth bombs, leak detection | On request, hardware | partial — `a_long_run_neither_leaks_nor_loses_blanks` drives sixty frames through the scanout ring and holds the framebuffers the output keeps, the descriptors the process keeps, the ring's depth and the CPU-wait count constant across the run. That covers the resources the DRM path exchanges every frame, which is where a leak here would show. Layer-depth bombs are covered: `a_stack_of_layers_deeper_than_anything_needs_is_still_a_recording` nests a thousand layers and still draws and finishes. Atlas thrash is covered as state transitions rather than as churn — twenty-five unit tests in `emblema-text`'s atlas drive fullness, compaction, eviction, growth and the growth limit. **A frame loop is generated now**: `frame_loop.rs` renders a generated scene, then one to three others, then the first again, and requires the two renders to match to the byte on both backends -- which is state carried between frames, the hazard a per-scene test cannot see because it renders into a fresh context. Removing both of the GLES backend's scissor resets fails it at 255 levels over 16,128 pixels; removing either alone does not, the tree being doubly defended there. What it cannot catch is a frame that corrupts itself, since the subject is compared with itself and a deterministic corruption cancels. **It found a real GLES defect at 512 cases, and that one is open**: a multisampled layer composited with an advanced blend, holding a mask-blurred advanced-blend draw over a second draw, renders differently depending on what was rendered into the context before it -- three levels over about a hundred pixels of the blur's halo in the reduced case, five on a generated one. Every ingredient is required, the software Vulkan device reports the same `advanced_blend` capability and is stable, and both GLES renders sit inside `Scene::tolerance()` of the Vulkan one, which is why no cross-backend comparison has shown it. `a_blurred_advanced_blend_layer_is_unstable_on_gles` holds the reproduction; no mechanism is written down, because the one the shape suggests does not yet predict a measurement taken before it. One candidate is ruled out and recorded there: it is not the backend's uninitialized offscreen texture storage, which fits the shape exactly and which zeroing at creation does not change. Settling it needs a reproduction in bare GLES, which is what this document's own rule asks for before a driver is named and which has not been written. The property skips that combination on GLES -- 47 scenes in 512 -- rather than allowing a number, since the first attempt allowed the reduced case's three and the generator found five. **The soak exists now**: `cargo xtask soak` cycles the corpus on every device present, twelve time-sliced buckets a device, sampling resident size and frame time. It reports rather than gates, like `bench` and for the reason `bench`'s own note gives, and fails only on the one signature that is not a judgment call -- resident size rising in *every* bucket after the warm-up, which a leak does and noise does not. Measured on a Pi 5 at five minutes a device, about 920,000 frames each: V3D under Vulkan steps 18152 KiB to 18432 at the third bucket and holds 18432 for the ten after it, frame median 0.249 ms with a spread of zero across the back half; GLES holds 24848 KiB flat and 0.256 ms. Nothing throttled, 56 to 65 degrees. The fixtures are uploaded and released per frame on purpose, since hoisting them would stop exercising the path a texture leaked once a frame would come from. **And the scanout half**: `cargo xtask soak --scanout` drives the DRM ring for as long as it is given, sampling the four resources `a_long_run_neither_leaks_nor_loses_blanks` holds constant over sixty frames -- the framebuffers the output keeps, the descriptors the process keeps, the ring's depth and the CPU-wait count -- and failing where any of them moves. Measured on a Pi 5 at five minutes, `card0` being the vc4 controller with HDMI-A-1 connected: **18,000 frames, nothing missed over 16,500 flips**, resident size flat at 17612 KiB across all twelve buckets with no step at all, framebuffers 3, descriptors 8 and CPU waits 1 throughout, frame median 16.739 ms stable to a thousandth -- the panel's own period, so the loop is blank-bound as it should be. Nothing throttled, 56 to 59 degrees. What is still missing is duration past a few minutes, which is a scheduling question rather than a code one.
 
 **That is a decision rather than an omission, as of 2026-10-04.** A soak means a board running unattended for hours, and the boards here are driven by hand on purpose -- asked for, watched, and reported. So this rung stays partial until somebody runs a soak deliberately, and the cadence column says "on request" because that is the only cadence available. The column used to say nightly and weekly, which nobody had agreed to |

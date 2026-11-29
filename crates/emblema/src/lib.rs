@@ -15,6 +15,7 @@
 //! | `gles` | | The GLES 3.0 backend. |
 //! | `present-egl` | | Presenting into an EGL window surface. Implies `gles`. |
 //! | `drm` | | Direct scanout to a KMS plane. Vulkan draws into it today; GLES does not yet. |
+//! | `gbm` | | Scanout from buffers GBM allocates on the display's side, for a display that cannot take what the renderer allocates. Implies `drm`; needs Rust 1.94.1. |
 //!
 //! The whole of it, from a device to pixels in memory:
 //!
