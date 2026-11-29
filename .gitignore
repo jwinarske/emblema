@@ -26,3 +26,6 @@ target/
 .vscode/
 *.swp
 .DS_Store
+
+# What `cargo xtask gallery` writes by default.
+/corpus.ppm

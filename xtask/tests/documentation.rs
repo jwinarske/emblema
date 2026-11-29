@@ -650,7 +650,13 @@ fn the_tree_is_written_in_american_english() {
     // The walk starts below the repository root, so nothing at the root was
     // read. Named rather than reached by walking the root, which would descend
     // into `.git`.
-    let root_files = ["README.md", "CHANGELOG.md", "Cargo.toml", "clippy.toml"];
+    let root_files = [
+        "README.md",
+        "CONTRIBUTING.md",
+        "CHANGELOG.md",
+        "Cargo.toml",
+        "clippy.toml",
+    ];
     let mut found = Vec::new();
     for name in root_files {
         let path = repo_root().join(name);
@@ -1510,6 +1516,7 @@ fn every_test_the_documents_name_exists() {
     let mut checked = 0usize;
     let mut documents = vec![
         ("README.md", doc("../README.md")),
+        ("CONTRIBUTING.md", doc("../CONTRIBUTING.md")),
         ("CHANGELOG.md", doc("../CHANGELOG.md")),
     ];
     for name in [
@@ -1585,6 +1592,7 @@ fn every_path_the_documents_name_is_there() {
     let mut checked = 0usize;
     let mut documents = vec![
         ("README.md", doc("../README.md")),
+        ("CONTRIBUTING.md", doc("../CONTRIBUTING.md")),
         ("CHANGELOG.md", doc("../CHANGELOG.md")),
     ];
     for name in [
