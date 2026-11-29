@@ -1974,7 +1974,12 @@ fn an_analytic_shape_lands_the_same_in_a_bounded_layer() {
     // the right shape, which no comparison against a tessellated version at
     // the frame's origin would notice.
     let extent = Extent2D::new(160, 120);
-    let region = Rect::new(40.0, 30.0, 120.0, 90.0);
+    // The shapes' own bounds: the rounded rectangle's sides and top, and the
+    // circle's bottom. A target derived from the content also holds the ring
+    // of nothing each distance field is outset by, a pixel either side, so the
+    // two come out different sizes at different origins while every pixel with
+    // any coverage lies in both.
+    let region = Rect::new(48.0, 38.0, 112.0, 89.0);
     let mut render_layered = |bounded: bool| {
         let mut canvas = Canvas::new(extent);
         canvas.clear(Color::BLACK);
