@@ -3978,6 +3978,57 @@ fn a_group_can_be_filtered_by_a_composition_in_either_order() {
 }
 
 #[test]
+fn a_clipped_backdrop_a_matrix_moves_fills_from_outside_the_clip() {
+    // A matrix moves the whole backdrop, and the clip is a window onto the
+    // result: upstream wraps the whole flipped parent as the filter's input.
+    // So a region fills from wherever the matrix brings it, outside the clip
+    // as readily as inside. The capture used to be cropped to the region
+    // first, which left what came from outside it transparent, showing the
+    // ground unmoved.
+    let Some(mut ctx) = context() else { return };
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::WHITE);
+    // A black stripe left of the clip, and nothing black inside it.
+    canvas
+        .draw_rect(
+            Rect::new(0.0, 0.0, 16.0, 128.0),
+            &Paint::fill(Color::BLACK).with_anti_alias(false),
+        )
+        .expect("stripe");
+    canvas.save();
+    canvas
+        .clip_rect(Rect::new(32.0, 32.0, 96.0, 96.0))
+        .expect("the clip");
+    canvas
+        .save_layer_backdrop(
+            Layer::opacity(1.0),
+            None,
+            &ImageFilter::Matrix {
+                transform: Transform2D::from(Affine2::from_translation(Vec2::new(40.0, 0.0))),
+            },
+        )
+        .expect("moved backdrop");
+    canvas.restore();
+    canvas.restore();
+    let moved = render(&mut ctx, canvas);
+    assert_eq!(
+        pixel(&moved, 48, 64),
+        [0, 0, 0, 255],
+        "the stripe, moved forty pixels right from outside the clip"
+    );
+    assert_eq!(
+        pixel(&moved, 64, 64),
+        [255, 255, 255, 255],
+        "and white past it"
+    );
+    assert_eq!(
+        pixel(&moved, 8, 64),
+        [0, 0, 0, 255],
+        "outside the clip the stripe is where it was"
+    );
+}
+
+#[test]
 fn a_backdrop_takes_any_image_filter_including_the_one_that_moves_it() {
     // `Layer::backdrop_blur` is a sigma, because a layer is `Copy` and a filter
     // is not. That made a blur the only backdrop this renderer could apply,

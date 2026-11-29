@@ -1858,8 +1858,13 @@ impl Canvas {
             // drew a different picture into every clip. Such a filter runs over
             // the whole capture, as a shared backdrop's does, and the seed
             // reads the region out of that.
+            //
+            // And for a matrix, for the same reason in another form: it moves
+            // the image, so the region fills from wherever the matrix brings
+            // it -- from outside the region as readily as inside, which a crop
+            // would have left transparent and showing what was there before.
             let cut = self.cut_pass();
-            let over = if filter.is_sized_by_its_input() {
+            let over = if filter.is_sized_by_its_input() || moved_by.is_some() {
                 parent
             } else {
                 region
