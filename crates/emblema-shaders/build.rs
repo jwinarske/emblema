@@ -497,7 +497,7 @@ fn drop_unreached_functions(module: &mut naga::Module) {
     }
 }
 
-/// Give the paint's uniform block an explicit `std140` layout.
+/// Give the paint's uniform blocks an explicit `std140` layout.
 ///
 /// A uniform block with no layout qualifier is `shared`, which means the
 /// driver chooses where each member sits and a caller is expected to ask.
@@ -516,21 +516,35 @@ fn drop_unreached_functions(module: &mut naga::Module) {
 /// whose members are read from wherever the driver put them. The snapshot test
 /// pins the same output from the other side.
 fn force_std140(glsl: String, path: &Path, stage: naga::ShaderStage) -> String {
-    const DECLARATION: &str = "\nuniform Paint_block_";
-    // Only the fragment stage reads the paint, and a translator emits a global
-    // only into the stages that use it -- so the vertex stage having one would
-    // mean the shader changed, not the translation.
-    let want = usize::from(stage == naga::ShaderStage::Fragment);
-    let found = glsl.matches(DECLARATION).count();
-    assert_eq!(
-        found,
-        want,
-        "{} {stage:?}: expected {want} unqualified paint block(s) to qualify, found {found}. \
-         Either the translator's output changed shape or a stage started reading the paint; \
-         qualify what is actually there rather than dropping this.",
-        path.display()
-    );
-    glsl.replace(DECLARATION, "\nlayout(std140) uniform Paint_block_")
+    // Every fragment stage reads the paint and no vertex stage does. The
+    // renderer's own vertex stage reads its view of the same buffer instead, for
+    // a runtime effect's mapping; the effects here are fragment programs whose
+    // vertex stage is never used. A translator emits a global only into the
+    // stages that use it, so any other count would mean the shader changed, not
+    // the translation.
+    let fragment = stage == naga::ShaderStage::Fragment;
+    let shared_vertex = !fragment && path.file_stem().is_some_and(|stem| stem == "solid");
+    let mut glsl = glsl;
+    for (block, want) in [
+        ("Paint", usize::from(fragment)),
+        ("EffectMapping", usize::from(shared_vertex)),
+    ] {
+        let declaration = format!("\nuniform {block}_block_");
+        let found = glsl.matches(&declaration).count();
+        assert_eq!(
+            found,
+            want,
+            "{} {stage:?}: expected {want} unqualified {block} block(s) to qualify, found {found}. \
+             Either the translator's output changed shape or a stage started reading the paint; \
+             qualify what is actually there rather than dropping this.",
+            path.display()
+        );
+        glsl = glsl.replace(
+            &declaration,
+            &format!("\nlayout(std140) uniform {block}_block_"),
+        );
+    }
+    glsl
 }
 
 /// Translate one entry point to GLSL ES 300.

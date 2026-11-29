@@ -17,6 +17,14 @@ use emblema_hal_gles::{DisplayTarget, GlesHal};
 use emblema_hal_vulkan::Validated;
 use emblema_hal_vulkan::{DevicePreference, VulkanHal};
 
+/// The identity, as a runtime effect's mapping is packed: for a draw whose
+/// program does not read its position, which is every one here.
+const NO_MAPPING: [f32; 12] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0,
+];
+
 const SIZE: Extent2D = Extent2D {
     width: 32,
     height: 32,
@@ -51,6 +59,7 @@ where
             Material::Runtime {
                 program: id,
                 uniforms: uniforms(0.25),
+                to_local: NO_MAPPING,
                 textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
             },
             BlendMode::Src,

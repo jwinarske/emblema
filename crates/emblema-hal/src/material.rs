@@ -108,6 +108,21 @@ pub mod layout {
     /// one fades. One for every other draw. See `BatchDraw::opacity`.
     pub const OPACITY: usize = 63;
 
+    /// For a runtime effect only: clip space to the draw's own space, packed as
+    /// [`TO_LOCAL`] is, in the last three vectors of the block.
+    ///
+    /// The shared vertex stage reads it, not the caller's program: it maps each
+    /// vertex's clip position back to where the draw placed it and hands that
+    /// on as the fourth varying, `local`, which is what upstream's
+    /// `FlutterFragCoord()` returns -- the geometry's own coordinates, before
+    /// the transform. A built-in material uses these floats for its color
+    /// filter, and its fragment stage ignores the varying, so one vertex stage
+    /// still serves both.
+    ///
+    /// At the end rather than the start because the caller's block begins at
+    /// offset zero, as the program declared it.
+    pub const RUNTIME_TO_LOCAL: usize = 52;
+
     // Neither names a member of the block: the shader reads them as
     // `filter_params.z` and `.w`, and these are where those land.
     const _: () = assert!(DITHER == FILTER_PARAMS + 2 && OPACITY == FILTER_PARAMS + 3);
@@ -183,10 +198,23 @@ pub const MORPHOLOGY_TAPS: u32 = 32;
 
 /// How many floats a runtime effect may take.
 ///
-/// The whole material block, because an effect replaces the shader that would
-/// have read it as a material. A caller writing an effect declares the same
-/// std140 block and reads these as their own.
-pub const RUNTIME_FLOATS: usize = MATERIAL_FLOATS;
+/// The material block less its last three vectors, because an effect replaces
+/// the shader that would have read it as a material but not the vertex stage.
+/// A caller writing an effect declares the same std140 block and reads these
+/// as their own; the twelve after them are [`layout::RUNTIME_TO_LOCAL`], which
+/// the shared vertex stage reads to hand the program its position in the
+/// draw's own space.
+///
+/// It was the whole block, sixty-four, and never quite was: every draw had its
+/// opacity, dither and tint blend written into the last four floats after the
+/// material packed them, effects included, so a program reading those read
+/// this renderer's numbers rather than its caller's.
+pub const RUNTIME_FLOATS: usize = layout::RUNTIME_TO_LOCAL;
+
+const _: () = assert!(
+    RUNTIME_FLOATS + 12 == MATERIAL_FLOATS,
+    "an effect's floats and its mapping fill the block exactly"
+);
 
 /// How a texture is read between its texels.
 ///
@@ -737,7 +765,13 @@ pub enum Material {
     /// without a second descriptor set.
     Runtime {
         program: u32,
+        /// At most [`RUNTIME_FLOATS`]; any past that are dropped.
         uniforms: Vec<f32>,
+        /// Clip space to the space the draw's geometry was placed from, as
+        /// `emblema_geometry::invert_to_local` packs it: what the vertex stage
+        /// maps each vertex by to give the program its own position. See
+        /// [`layout::RUNTIME_TO_LOCAL`].
+        to_local: ToLocal,
         /// The textures the program may sample, in the order it declares them.
         ///
         /// `None` in a position means the program does not read that binding,
@@ -1554,12 +1588,16 @@ impl Material {
             return out;
         }
 
-        if let Self::Runtime { uniforms, .. } = self {
+        if let Self::Runtime {
+            uniforms, to_local, ..
+        } = self
+        {
             // Straight into the block, in the order the caller wrote them. No
-            // kind is set: nothing in the shared shader will read this, and a
-            // caller's program does not branch on one.
+            // kind is set: nothing in the shared fragment stage will read this,
+            // and a caller's program does not branch on one.
             let count = uniforms.len().min(RUNTIME_FLOATS);
             out[..count].copy_from_slice(&uniforms[..count]);
+            out[layout::RUNTIME_TO_LOCAL..].copy_from_slice(to_local);
             return out;
         }
 

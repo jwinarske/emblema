@@ -2172,9 +2172,43 @@ and what this project's own build does.
 
 **The interface is the paint's own uniform block.** A runtime effect declares
 the same std140 block every material uses and reads the floats a caller packed
-into it. That is sixty-four floats, which is what a material already costs, and
-it buys a version with no new descriptor set, no new binding, and no change to
-how a draw's uniforms reach the shader.
+into it. That is fifty-two floats of the sixty-four a material already costs,
+and it buys a version with no new descriptor set, no new binding, and no change
+to how a draw's uniforms reach the shader.
+
+**The last twelve are the program's position, and the vertex stage's.** An
+effect is handed where each fragment is in the space the draw's geometry was
+placed from -- the fourth varying, `local`, at location 3 -- because that is
+what upstream's `FlutterFragCoord()` returns: Impeller's `runtime_effect.vert`
+passes the geometry's positions before `mvp`, and a Flutter shader is written
+against them. Nothing else here carries it. Vertices arrive in clip space,
+already placed, and a built-in material maps back with the `to_local` in its
+block, which an effect's floats take over.
+
+So the mapping moved to the end of the block, `layout::RUNTIME_TO_LOCAL`, and
+the shared vertex stage applies it: `local = to_local * clip` at each vertex,
+divided there, which is exact because a point's own coordinates are linear
+across a triangle before projection and perspective-correct interpolation
+reproduces exactly that. Two other ways were weighed. A position per vertex
+would have cost every vertex of every draw eight bytes for the one kind of
+draw that reads it. A per-draw constant outside the block, a push constant on
+Vulkan and a uniform on GLES, would have been a second mechanism in both
+backends to carry twelve floats the block already had room for.
+
+The vertex stage reads the buffer through a view of its own, `EffectMapping`,
+rather than through `paint`. A global is translated into every function that
+names it, so a vertex stage naming `paint` took every fragment helper reading
+the paint into its GLSL, for a board to compile and discard. WGSL lets two
+globals share a binding when no one entry point uses both.
+
+For a built-in material those floats are its color filter, so the varying is
+nonsense there, and nothing reads it. For a filter pass the mapping is to the
+pass's own pixels, from its top-left corner.
+
+The floats were never all sixty-four, which the move uncovered. Every draw had
+its filter code, tint blend, dither and opacity written over the block's last
+four after the material packed them, and a mesh a flag over its twenty-first,
+effects included. An effect's block is now exactly what its material packed.
 
 **A texture came the same way, and for a reason worth noticing.** The obvious
 reading of "an effect needs to sample an image" is that it needs a descriptor

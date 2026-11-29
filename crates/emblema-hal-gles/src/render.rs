@@ -63,6 +63,15 @@ impl GlesTexture {
 /// pins the generated source this reads from.
 const PAINT_BLOCK: &str = "Paint_block_0Fragment";
 
+/// The same buffer, as the vertex stage reads it.
+///
+/// `solid.wgsl` gives the vertex stage a view of its own, `EffectMapping`, so
+/// that none of the fragment stage's helpers are translated into it; the one
+/// buffer is then two blocks to GLES, both pointed at [`PAINT_BINDING`]. The
+/// vertex stage reads it for a runtime effect's mapping; see
+/// `layout::RUNTIME_TO_LOCAL`.
+const PAINT_BLOCK_VERTEX: &str = "EffectMapping_block_0Vertex";
+
 /// The binding point the paint's block is assigned to.
 ///
 /// Assigned here rather than declared in the shader because GLSL ES 3.00 has
@@ -1391,6 +1400,16 @@ fn link(
             return Err(Error::Backend {
                 backend: "gles",
                 detail: format!("{what} has no {PAINT_BLOCK} uniform block"),
+            });
+        };
+        gl.uniform_block_binding(program, block, PAINT_BINDING);
+        // The vertex stage's, and just as required: every vertex stage maps
+        // its position back for a runtime effect, so it reads the block too.
+        let Some(block) = gl.get_uniform_block_index(program, PAINT_BLOCK_VERTEX) else {
+            gl.delete_program(program);
+            return Err(Error::Backend {
+                backend: "gles",
+                detail: format!("{what} has no {PAINT_BLOCK_VERTEX} uniform block"),
             });
         };
         gl.uniform_block_binding(program, block, PAINT_BINDING);

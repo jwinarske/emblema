@@ -41,6 +41,7 @@ fn modules() -> Vec<(&'static str, &'static [u32])> {
         ("effect-image", emblema_shaders::EFFECT_IMAGE_SPV),
         ("effect-mesh-uv", emblema_shaders::EFFECT_MESH_UV_SPV),
         ("effect-two-images", emblema_shaders::EFFECT_TWO_IMAGES_SPV),
+        ("effect-local", emblema_shaders::EFFECT_LOCAL_SPV),
     ]
 }
 

@@ -18,6 +18,11 @@ struct VertexOutput {
     vec3 clip;
     vec2 uv;
     vec4 tint;
+    vec2 local;
+};
+struct EffectMapping {
+    vec4 skipped[13];
+    vec4 to_local[3];
 };
 const bool IMAGES = true;
 const bool MESHES = true;
@@ -38,6 +43,7 @@ float coverage_after_filter = 1.0;
 smooth in vec3 _vs2fs_location0;
 smooth in vec2 _vs2fs_location1;
 smooth in vec4 _vs2fs_location2;
+smooth in vec2 _vs2fs_location3;
 layout(location = 0) out vec4 _fs2p_location0;
 
 vec4 sample_stops(float t, int count) {
@@ -111,11 +117,11 @@ vec3 rounded_rect_space(VertexOutput in_1) {
     return ((_e10 > 0.5) ? vec3(_e4, 1.0) : in_1.clip);
 }
 
-vec2 to_gradient_space(vec3 clip) {
+vec2 to_gradient_space(vec3 clip_1) {
     vec4 _e4 = _group_1_binding_0_fs.to_local[0];
     vec4 _e11 = _group_1_binding_0_fs.to_local[1];
     vec4 _e19 = _group_1_binding_0_fs.to_local[2];
-    vec3 mapped = (((_e4.xyz * clip.x) + (_e11.xyz * clip.y)) + (_e19.xyz * clip.z));
+    vec3 mapped = (((_e4.xyz * clip_1.x) + (_e11.xyz * clip_1.y)) + (_e19.xyz * clip_1.z));
     return (mapped.xy / vec2(max(mapped.z, 1e-6)));
 }
 
@@ -270,10 +276,10 @@ vec4 sample_mesh(vec2 uv_5) {
     return ((_e28 * premultiplied_1) * _e33);
 }
 
-vec4 sample_image(vec3 clip_1) {
+vec4 sample_image(vec3 clip_2) {
     vec2 coord_3 = vec2(0.0);
     vec4 texel_1 = vec4(0.0);
-    vec2 _e1 = to_gradient_space(clip_1);
+    vec2 _e1 = to_gradient_space(clip_2);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 tile_5 = _e4.wy;
     vec2 _e6 = tile_uv(_e1, tile_5);
@@ -339,8 +345,8 @@ vec4 covered(float coverage) {
     return vec4((tint_3.xyz * tint_3.w), tint_3.w);
 }
 
-vec4 rrect_blur_coverage(vec3 clip_2) {
-    vec2 _e1 = to_gradient_space(clip_2);
+vec4 rrect_blur_coverage(vec3 clip_3) {
+    vec2 _e1 = to_gradient_space(clip_3);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 adjust = _e4.xy;
     float s_inv = _group_1_binding_0_fs.geometry.z;
@@ -360,9 +366,9 @@ vec4 rrect_blur_coverage(vec3 clip_2) {
     return _e51;
 }
 
-vec4 rounded_rect_coverage(vec3 clip_3) {
+vec4 rounded_rect_coverage(vec3 clip_4) {
     float coverage_1 = 0.0;
-    vec2 _e1 = to_gradient_space(clip_3);
+    vec2 _e1 = to_gradient_space(clip_4);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 half_size_1 = _e4.zw;
     float _e9 = _group_1_binding_0_fs.params.z;
@@ -411,8 +417,8 @@ vec4 disc_coverage(vec2 point_2, vec2 axes) {
     return _e32;
 }
 
-vec4 ellipse_coverage(vec3 clip_4) {
-    vec2 _e1 = to_gradient_space(clip_4);
+vec4 ellipse_coverage(vec3 clip_5) {
+    vec2 _e1 = to_gradient_space(clip_5);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec4 _e9 = disc_coverage(_e1, max(_e4.zw, vec2(1e-6)));
     return _e9;
@@ -432,11 +438,11 @@ vec4 shadow_mesh_color(vec2 uv_7) {
     return _e31;
 }
 
-vec4 blur_along_axis(vec3 clip_5) {
+vec4 blur_along_axis(vec3 clip_6) {
     vec4 total_1 = vec4(0.0);
     float weight_sum = 0.0;
     float i_2 = 0.0;
-    vec2 _e1 = to_gradient_space(clip_5);
+    vec2 _e1 = to_gradient_space(clip_6);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 step_ = _e4.zw;
     float _e9 = _group_1_binding_0_fs.params.z;
@@ -476,10 +482,10 @@ vec4 sample_or_nothing(vec2 uv_8) {
     return _e15;
 }
 
-vec4 morphology_along_axis(vec3 clip_6) {
+vec4 morphology_along_axis(vec3 clip_7) {
     vec4 best = vec4(0.0);
     float i_3 = 1.0;
-    vec2 _e1 = to_gradient_space(clip_6);
+    vec2 _e1 = to_gradient_space(clip_7);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 step_1 = _e4.zw;
     float taps_1 = _group_1_binding_0_fs.params.z;
@@ -1003,7 +1009,7 @@ vec4 shade(VertexOutput in_3) {
 }
 
 void main() {
-    VertexOutput in_ = VertexOutput(gl_FragCoord, _vs2fs_location0, _vs2fs_location1, _vs2fs_location2);
+    VertexOutput in_ = VertexOutput(gl_FragCoord, _vs2fs_location0, _vs2fs_location1, _vs2fs_location2, _vs2fs_location3);
     int tint_mode = 0;
     vec4 tinted = vec4(0.0);
     vec4 _e1 = shade(in_);
