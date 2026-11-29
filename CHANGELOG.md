@@ -52,8 +52,8 @@ and `emblema-present-drm`, and the DRM crate's page now builds with
 `gbm` on, so the `gbm` module and `with_gbm` appear there at all.
 `docs/architecture.md` describes GBM as it has been since 0.3.0. The
 README gains an animated showcase, a quick start and a feature table;
-`crates/emblema/examples/showcase.rs` renders it. How to build, check and release
-moved to `CONTRIBUTING.md`.
+`crates/emblema/examples/showcase.rs` renders it. How to build, check
+and release moved to `CONTRIBUTING.md`.
 
 ## 0.4.4 — 2026-11-28
 
