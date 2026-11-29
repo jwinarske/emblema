@@ -7,6 +7,54 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.4.5 — 2026-11-29
+
+Seven merges past 0.4.4. Two change what a caller sees: #301, a layer's
+hidden draws culled in the space their geometry is in, and #302, the
+GLES backend reporting the dma-buf support it has, which is none. #303
+adds a `gbm` feature to the facade. The rest is documentation and an
+example. Nothing is removed, so a patch release.
+
+### Layers
+
+**A narrowed layer no longer loses pixels to the cull.** A layer that
+narrows to its content is drawn through a viewport into a smaller
+target, and its draws' hidden parts were culled after the narrowing,
+against the narrowed extent, so what an opaque draw covers was measured
+in a space its geometry was not in and the cull took away pixels nothing
+covered. fl-engine found it as a rectangle missing from stripes under an
+opaque circle, in an `Opacity` layer and an `ImageFiltered` one alike.
+The cull now runs first, and the narrowing moves the scissors it wrote.
+
+### GLES
+
+**`Capabilities::dma_buf` is all false on GLES.** The three flags
+followed the EGL extensions, and the backend implements none of the
+operations they promise, so a caller that believed them found out late:
+`DrmScanoutTarget::with_gbm` allocated a ring and failed at the first
+import, and `new` failed negotiating against an empty format list with
+an error that said nothing about GLES. Both now refuse at the check.
+`supports_scanout` is false for GLES, which is the truth.
+
+### Features
+
+**`emblema` has a `gbm` feature.** It forwards to
+`emblema-present-drm/gbm` and implies `drm`, so a caller of the facade
+reaches `DrmScanoutTarget::with_gbm` without depending on the DRM crate
+directly. Off by default, because `drmkit-gbm` needs Rust 1.94.1 and
+the workspace's floor is 1.85. Vulkan only: a GBM buffer reaches the
+renderer by import.
+
+### Documentation
+
+**docs.rs labels each item with the feature it needs**, on `emblema`
+and `emblema-present-drm`, and the DRM crate's page now builds with
+`gbm` on, so the `gbm` module and `with_gbm` appear there at all.
+`docs/architecture.md` describes GBM as it has been since 0.3.0. The
+README gains an animated showcase, a quick start and a feature table;
+`crates/emblema/examples/showcase.rs` renders it. How to build, check
+and release moved to `CONTRIBUTING.md`.
+
 ## 0.4.4 — 2026-11-28
 
 One merge past 0.4.3: #294, a runtime effect handed its own position.
