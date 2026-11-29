@@ -97,6 +97,14 @@ restate what moved, in prose paragraphs rather than bullet lists; the diff
 already says what changed, and the reasoning is the part that is expensive to
 recover later.
 
+## Sign-off
+
+Every commit carries a `Signed-off-by:` line in the name and email it is
+authored under, certifying the
+[Developer Certificate of Origin](https://developercertificate.org/): that you
+wrote the change, or otherwise have the right to submit it under this
+project's license. `git commit -s` adds the line.
+
 ## Development tasks
 
 Development tasks run through `cargo xtask`. `report` says what this machine's

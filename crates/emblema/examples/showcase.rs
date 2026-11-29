@@ -10,6 +10,17 @@
 //! cargo run -p emblema --example showcase -- showcase.ppm
 //! magick showcase.ppm docs/images/showcase.png
 //! ```
+//!
+//! Given a frame count as well, it draws that many frames of one seamless loop
+//! instead, numbered after the path -- `showcase-000.ppm` onward -- through one
+//! context and one surface, which is how an application's frame loop would use
+//! them:
+//!
+//! ```sh
+//! cargo run --release -p emblema --example showcase -- frames/showcase.ppm 60
+//! ```
+//!
+//! Frame zero is the still picture.
 
 use std::error::Error;
 use std::f32::consts::{PI, TAU};
@@ -17,7 +28,7 @@ use std::f32::consts::{PI, TAU};
 use emblema::{
     BackendPreference, BlendMode, Canvas, Color, Context, Dash, Extent2D, GradientStop, Layer,
     LineCap, LineJoin, Paint, Path, PathBuilder, PixelFormat, PointMode, Rect, StrokeStyle, Style,
-    Vec2,
+    Surface, Vec2,
 };
 
 const WIDTH: u32 = 1280;
@@ -29,37 +40,73 @@ const SIZE: Extent2D = Extent2D {
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
+/// More frames than a loop needs, and few enough that a mistyped count does not
+/// fill a disk with uncompressed images.
+const MAX_FRAMES: u32 = 1000;
+
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "showcase.ppm".into());
-    if let Err(e) = run(&path) {
+    let mut args = std::env::args().skip(1);
+    let path = args.next().unwrap_or_else(|| "showcase.ppm".into());
+    let frames = match args.next().map(|n| n.parse::<u32>()) {
+        None => None,
+        Some(Ok(n)) if (1..=MAX_FRAMES).contains(&n) => Some(n),
+        Some(_) => {
+            eprintln!("showcase: the frame count must be a whole number from 1 to {MAX_FRAMES}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(&path, frames) {
         eprintln!("showcase: {e}");
         std::process::exit(1);
     }
-    eprintln!("wrote {path}");
 }
 
-fn run(path: &str) -> Outcome {
+fn run(path: &str, frames: Option<u32>) -> Outcome {
     let mut ctx = Context::new(BackendPreference::Auto)
         .map_err(|e| format!("no usable rendering backend: {e}"))?;
     eprintln!("{:?} on {}", ctx.backend(), ctx.capabilities().device_name);
 
-    // Recorded before the surface exists, so a recording that fails leaves
-    // nothing on the device to clean up.
-    let recording = compose()?;
-
     let mut surface = ctx.create_surface(SIZE, PixelFormat::Rgba8Unorm)?;
     // Nothing here frees a GPU object on drop, so the surface is destroyed on
-    // the way out whether or not drawing it worked.
-    let pixels = ctx
-        .draw(&mut surface, &recording)
-        .and_then(|()| ctx.read(&mut surface));
+    // the way out whether or not drawing into it worked.
+    let drawn = render_all(&mut ctx, &mut surface, path, frames);
     ctx.destroy_surface(surface);
-    let pixels = pixels?;
+    drawn
+}
 
-    write_ppm(path, SIZE, &pixels).map_err(|e| format!("writing {path}: {e}"))?;
+fn render_all(
+    ctx: &mut Context,
+    surface: &mut Surface,
+    path: &str,
+    frames: Option<u32>,
+) -> Outcome {
+    let Some(count) = frames else {
+        return render(ctx, surface, 0.0, path);
+    };
+    let stem = path.strip_suffix(".ppm").unwrap_or(path);
+    for frame in 0..count {
+        let phase = frame as f32 / count as f32;
+        render(ctx, surface, phase, &format!("{stem}-{frame:03}.ppm"))?;
+    }
     Ok(())
+}
+
+fn render(ctx: &mut Context, surface: &mut Surface, phase: f32, path: &str) -> Outcome {
+    let recording = compose(phase)?;
+    ctx.draw(surface, &recording)?;
+    let pixels = ctx.read(surface)?;
+    write_ppm(path, SIZE, &pixels).map_err(|e| format!("writing {path}: {e}"))?;
+    eprintln!("wrote {path}");
+    Ok(())
+}
+
+/// A displacement that loops once over a phase from zero to one.
+///
+/// Measured from where the wave stands at phase zero rather than from its
+/// center, so every value it moves is exactly its still-picture value on frame
+/// zero, and the still and the loop are the same picture at rest.
+fn wobble(phase: f32, offset: f32, amplitude: f32) -> f32 {
+    amplitude * ((TAU * phase + offset).sin() - offset.sin())
 }
 
 fn rgb(hex: u32) -> Color {
@@ -86,7 +133,7 @@ fn stroke(paint: Paint, width: f32) -> Paint {
     ))
 }
 
-fn compose() -> Outcome<emblema::Recording> {
+fn compose(phase: f32) -> Outcome<emblema::Recording> {
     let mut canvas = Canvas::new(SIZE);
     let (w, h) = (WIDTH as f32, HEIGHT as f32);
 
@@ -105,13 +152,21 @@ fn compose() -> Outcome<emblema::Recording> {
     // Glowing blobs, blurred as one layer. They are what the glass panels
     // frost, so they have to be behind them.
     canvas.save_layer(Layer::opacity(0.85).with_blur(60.0));
-    for (center, radius, hex) in [
+    for (i, (center, radius, hex)) in [
         (Vec2::new(250.0, 170.0), 170.0, 0xff3d8b),
         (Vec2::new(620.0, 520.0), 200.0, 0x3d7bff),
         (Vec2::new(1010.0, 140.0), 180.0, 0x19d3c5),
         (Vec2::new(1150.0, 560.0), 120.0, 0xffa53d),
-    ] {
-        canvas.draw_circle(center, radius, &Paint::fill(rgb(hex)))?;
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let k = i as f32 * 1.7;
+        let drift = Vec2::new(
+            center.x + wobble(phase, k, 40.0),
+            center.y + wobble(phase, k + 1.3, 30.0),
+        );
+        canvas.draw_circle(drift, radius, &Paint::fill(rgb(hex)))?;
     }
     canvas.restore();
 
@@ -136,10 +191,10 @@ fn compose() -> Outcome<emblema::Recording> {
         glass(&mut canvas, panel)?;
     }
 
-    progress_ring(&mut canvas, ring)?;
-    line_chart(&mut canvas, chart)?;
-    bars(&mut canvas, tiles)?;
-    controls(&mut canvas, side)?;
+    progress_ring(&mut canvas, ring, phase)?;
+    line_chart(&mut canvas, chart, phase)?;
+    bars(&mut canvas, tiles, phase)?;
+    controls(&mut canvas, side, phase)?;
 
     Ok(canvas.finish())
 }
@@ -188,11 +243,11 @@ fn arc_path(center: Vec2, radius: f32, start: f32, sweep: f32) -> Path {
 
 /// A progress ring: a track, an arc swept through a sweep gradient, and a
 /// glowing knob at its end.
-fn progress_ring(canvas: &mut Canvas, panel: Rect) -> Outcome {
+fn progress_ring(canvas: &mut Canvas, panel: Rect, phase: f32) -> Outcome {
     let center = Vec2::new((panel.left + panel.right) / 2.0, panel.top + 190.0);
     let radius = 110.0;
     let start = -PI / 2.0;
-    let sweep = TAU * 0.72;
+    let sweep = TAU * (0.72 + wobble(phase, 0.0, 0.16));
 
     canvas.draw_circle(
         center,
@@ -270,7 +325,7 @@ fn progress_ring(canvas: &mut Canvas, panel: Rect) -> Outcome {
 
 /// A smooth line over dashed gridlines, with the area under it filled by a
 /// gradient that fades out toward the axis.
-fn line_chart(canvas: &mut Canvas, panel: Rect) -> Outcome {
+fn line_chart(canvas: &mut Canvas, panel: Rect, phase: f32) -> Outcome {
     let inner = Rect::new(
         panel.left + 36.0,
         panel.top + 40.0,
@@ -294,6 +349,7 @@ fn line_chart(canvas: &mut Canvas, panel: Rect) -> Outcome {
         .iter()
         .enumerate()
         .map(|(i, v)| {
+            let v = (v + wobble(phase, i as f32 * 0.9, 0.08)).clamp(0.05, 0.98);
             Vec2::new(
                 inner.left + i as f32 * inner.width() / (values.len() - 1) as f32,
                 inner.bottom - v * inner.height(),
@@ -351,7 +407,7 @@ fn line_chart(canvas: &mut Canvas, panel: Rect) -> Outcome {
 }
 
 /// A row of rounded bars, each its own gradient.
-fn bars(canvas: &mut Canvas, panel: Rect) -> Outcome {
+fn bars(canvas: &mut Canvas, panel: Rect, phase: f32) -> Outcome {
     let heights = [0.45f32, 0.7, 0.55, 0.9, 0.6, 0.8, 0.4, 0.65, 0.75, 0.5];
     let gap = 14.0;
     let left = panel.left + 32.0;
@@ -361,6 +417,7 @@ fn bars(canvas: &mut Canvas, panel: Rect) -> Outcome {
     let tall = panel.height() - 48.0;
     for (i, v) in heights.iter().enumerate() {
         let x = left + i as f32 * (width + gap);
+        let v = (v + wobble(phase, i as f32 * 0.7, 0.15)).clamp(0.15, 1.0);
         let bar = Rect::new(x, bottom - v * tall, x + width, bottom);
         let (from, to) = if i % 2 == 0 {
             (0xb54dff, 0x3d7bff)
@@ -381,7 +438,7 @@ fn bars(canvas: &mut Canvas, panel: Rect) -> Outcome {
 }
 
 /// A donut chart, toggles and a slider: the shapes a settings panel is made of.
-fn controls(canvas: &mut Canvas, panel: Rect) -> Outcome {
+fn controls(canvas: &mut Canvas, panel: Rect, phase: f32) -> Outcome {
     let center = Vec2::new((panel.left + panel.right) / 2.0, panel.top + 120.0);
     let radius = 72.0;
     let segments = [
@@ -390,7 +447,8 @@ fn controls(canvas: &mut Canvas, panel: Rect) -> Outcome {
         (0.21, 0x19d3c5),
         (0.14, 0x3d7bff),
     ];
-    let mut at = -PI / 2.0;
+    // One full turn per loop, which is what keeps the loop seamless.
+    let mut at = -PI / 2.0 + TAU * phase;
     for (share, hex) in segments {
         let sweep = share * TAU - 0.12;
         canvas.draw_path(
@@ -441,7 +499,7 @@ fn controls(canvas: &mut Canvas, panel: Rect) -> Outcome {
     let y = panel.bottom - 56.0;
     let track = Rect::new(panel.left + 40.0, y - 4.0, panel.right - 40.0, y + 4.0);
     canvas.draw_rrect(track, 4.0, &Paint::fill(rgba(0xffffff, 0.15)))?;
-    let knob = track.left + track.width() * 0.62;
+    let knob = track.left + track.width() * (0.62 + wobble(phase, 0.0, 0.2));
     canvas.draw_rrect(
         Rect::new(track.left, track.top, knob, track.bottom),
         4.0,
