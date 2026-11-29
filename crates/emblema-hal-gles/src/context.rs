@@ -27,12 +27,6 @@ const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
 
 /// Extensions that decide which DRM presentation path is available.
 mod ext {
-    /// Import a dma-buf as an EGLImage, then bind it as a texture.
-    pub const DMA_BUF_IMPORT: &str = "EGL_EXT_image_dma_buf_import";
-    /// Export an EGLImage back out as a dma-buf.
-    pub const DMA_BUF_EXPORT: &str = "EGL_MESA_image_dma_buf_export";
-    /// Query the modifiers a driver accepts, rather than assuming linear.
-    pub const DMA_BUF_MODIFIERS: &str = "EGL_EXT_image_dma_buf_import_modifiers";
     /// Turn a GL fence into a sync_file fd, which is what keeps the DRM frame
     /// loop explicit rather than falling back to a CPU wait.
     pub const NATIVE_FENCE_SYNC: &str = "EGL_ANDROID_native_fence_sync";
@@ -983,14 +977,23 @@ fn detect_capabilities(
 
     let mask = multisample_mask(egl, max_samples);
 
-    // Import and export are separate extensions here, unlike Vulkan where one
-    // handle type covers both. A driver offering only import still supports the
-    // GBM path, where GBM allocates and GLES renders into what it made.
-    let dma_buf = DmaBufSupport {
-        import: egl_extensions.contains(ext::DMA_BUF_IMPORT),
-        export: egl_extensions.contains(ext::DMA_BUF_EXPORT),
-        modifiers: egl_extensions.contains(ext::DMA_BUF_MODIFIERS),
-    };
+    // None of the three, whatever the driver offers, because this backend
+    // performs none of them: `GlesContext` overrides neither `import_texture`,
+    // `export_texture` nor `create_exportable_texture`, so each falls to the
+    // HAL's default, which refuses. These followed the EGL extensions once,
+    // which promised what the backend could not do, and a caller that believed
+    // it paid late: `DrmScanoutTarget::with_gbm` passed its capability check,
+    // allocated a ring through GBM and then failed at the import, and `new`
+    // passed `can_allocate_scanout()` and failed negotiating against an empty
+    // format list with an error that said nothing about GLES. Both now refuse
+    // at the check, which is where the answer is.
+    //
+    // The same shape as `sync.import_sync_file` below. Each should become its
+    // extension check when the operation it names exists here:
+    // `EGL_EXT_image_dma_buf_import` for import (an EGLImage bound as a
+    // texture), `EGL_MESA_image_dma_buf_export` for export, and
+    // `EGL_EXT_image_dma_buf_import_modifiers` for modifiers.
+    let dma_buf = DmaBufSupport::default();
 
     // Follows the extension again, which it did not for a while and should
     // not have: there was no fence to export, `Hal::Fence` being
@@ -1034,19 +1037,14 @@ fn detect_capabilities(
         // half-float one is the weaker of the two and is enough for this.
         float_render_targets: gl_extensions.contains(ext::COLOR_BUFFER_FLOAT)
             || gl_extensions.contains(ext::COLOR_BUFFER_HALF_FLOAT),
-        // Empty, and the only field here that is empty without a reason
-        // beside it. It is not a statement that this backend cannot export a
-        // scanout buffer -- `dma_buf` above says it can, wherever the three
-        // EGL extensions are present, and on a Raspberry Pi's V3D all three
-        // are. It is a list nobody has filled in.
+        // Empty, because this backend exports nothing for it to describe:
+        // `dma_buf` above is all false, so `DrmScanoutTarget::new` refuses at
+        // `can_allocate_scanout()` before it reaches this list. It used to get
+        // here, when `dma_buf` followed the EGL extensions, and fail with "no
+        // shared format and modifier, render side: <nothing>", which said
+        // nothing about GLES.
         //
-        // What that costs is a misleading failure. `DrmScanoutTarget::new`
-        // checks `can_allocate_scanout()` first, which passes here, and then
-        // negotiates against this list -- so the error a caller sees is "no
-        // shared format and modifier, render side: <nothing>" rather than
-        // anything about GLES.
-        //
-        // Filling it in honestly is not the fix, though, and that was measured
+        // Filling it in honestly, once export exists, is not the fix, though, and that was measured
         // rather than argued. Exporting a plain renderable texture on a Pi 5
         // gives `AB24` with `BROADCOM_UIF`, while the board's two display
         // controllers take `LINEAR` only (rp1-dsi) and `VC4_T_TILED` or
