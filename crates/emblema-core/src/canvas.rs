@@ -1848,21 +1848,40 @@ impl Canvas {
             // backdrop held the entire capture shrunk into the region rather
             // than the part of it behind the layer. The region already reaches
             // as far as the filter does, so the crop cuts nothing it reads.
+            //
+            // Except for a filter whose result depends on how large its input
+            // is: a caller's program is handed its input's size and reads its
+            // position against it, and upstream hands it the whole backdrop
+            // (`Canvas::SaveLayer` wraps the flipped parent texture as the
+            // filter's input), so a ripple's period is a fraction of the
+            // parent and the clip a window onto it. Cropped, the same program
+            // drew a different picture into every clip. Such a filter runs over
+            // the whole capture, as a shared backdrop's does, and the seed
+            // reads the region out of that.
+            //
+            // And for a matrix, for the same reason in another form: it moves
+            // the image, so the region fills from wherever the matrix brings
+            // it -- from outside the region as readily as inside, which a crop
+            // would have left transparent and showing what was there before.
             let cut = self.cut_pass();
-            let cropped = if region == parent {
+            let over = if filter.is_sized_by_its_input() || moved_by.is_some() {
+                parent
+            } else {
+                region
+            };
+            let input = if over == parent {
                 cut
             } else {
-                self.crop_pass(cut, parent, region)
+                self.crop_pass(cut, parent, over)
             };
-            let pass =
-                self.filter_passes(cropped, region, filter, BlurBasis::of(self.transform))?;
+            let pass = self.filter_passes(input, over, filter, BlurBasis::of(self.transform))?;
             return Ok(Backdrop {
                 pass,
                 // Unless the filter had nothing to do -- a matrix backdrop
                 // moves the capture rather than recomputing it, and hands the
                 // cut straight back, which is the parent's region and not this
                 // one.
-                of: if pass == cut { parent } else { region },
+                of: if pass == cut { parent } else { over },
                 moved_by,
             });
         };
@@ -7380,6 +7399,57 @@ mod tests {
         assert!(
             extents.contains(&Extent2D::new(360, 360)),
             "content from 20 to 380 by 220 to 580 is 360 by 360, in {extents:?}"
+        );
+    }
+
+    /// A caller's program filtering a backdrop is handed the whole parent, not
+    /// the part of it under the clip.
+    ///
+    /// Upstream wraps the flipped parent texture as the filter's input, so the
+    /// program is told the parent's size and a ripple's period is a fraction of
+    /// it; the clip is a window onto that. Cropped first, as every other filter
+    /// is, the same program drew a different picture in every clip.
+    #[test]
+    fn a_program_filtering_a_backdrop_reads_the_whole_parent() {
+        let program_pass = |filter: ImageFilter| {
+            let mut canvas = canvas();
+            canvas.clear(Color::srgb(0.2, 0.3, 0.4, 1.0));
+            canvas.save();
+            canvas
+                .clip_rect(Rect::new(32.0, 32.0, 96.0, 96.0))
+                .expect("the clip");
+            canvas
+                .save_layer_backdrop(Layer::opacity(1.0), None, &filter)
+                .expect("the backdrop");
+            canvas.restore();
+            canvas.restore();
+            let recording = canvas.finish();
+            recording
+                .passes
+                .iter()
+                .filter(|pass| {
+                    pass.batch
+                        .draws()
+                        .iter()
+                        .any(|d| matches!(d.material, Material::Runtime { .. }))
+                })
+                .map(|pass| pass.extent)
+                .collect::<Vec<_>>()
+        };
+        let program = ImageFilter::Runtime {
+            program: 0,
+            uniforms: vec![0.0; 4],
+        };
+        assert_eq!(
+            program_pass(program.clone()),
+            [Extent2D::new(128, 128)],
+            "the program runs once, over the frame the clip sits in"
+        );
+        // And inside a composition, where the blur ahead of it is what it reads.
+        assert_eq!(
+            program_pass(ImageFilter::compose(program, ImageFilter::blur(2.0))),
+            [Extent2D::new(128, 128)],
+            "a composition holding a program runs it over the frame too"
         );
     }
 

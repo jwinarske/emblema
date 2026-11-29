@@ -503,6 +503,23 @@ impl ImageFilter {
         }
     }
 
+    /// Whether what this draws depends on how large its input is, and not
+    /// only on what is in it.
+    ///
+    /// A caller's program is told its input's size and places what it reads
+    /// against it, so the same program over a larger input is a different
+    /// picture. Every other filter here reads a fixed distance around each
+    /// texel, which a larger input does not move.
+    pub(crate) fn is_sized_by_its_input(&self) -> bool {
+        match self {
+            Self::Runtime { .. } => true,
+            Self::Compose { outer, inner } => {
+                outer.is_sized_by_its_input() || inner.is_sized_by_its_input()
+            }
+            _ => false,
+        }
+    }
+
     /// Filter with `inner` first and then with `outer`.
     ///
     /// The order `dart:ui` states, which is the order the names suggest once
