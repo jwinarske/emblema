@@ -7,6 +7,41 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.4.6 — 2026-11-29
+
+Two merges past 0.4.5, both found against Impeller through fl-engine's
+`ImageFilter.shader` and `ImageFilter.matrix` goldens, and both change
+what a caller sees: #306 narrows a layer to exactly the pixels its content
+touches, and #307 hands a clipped backdrop's filter the whole parent where
+upstream does. Nothing is removed, so a patch release.
+
+### Layers
+
+**A layer narrowed to its content is that content's size.** The bound is
+read back from the draws' clip-space vertices, and the round trip lands a
+few ulps off the pixel edge a vertex was placed on: under a scale of two in
+a frame 1600 wide, a rectangle from 10 came back from 19.99998, and rounding
+out from there took a whole column the draw never touched. An image filter
+over the layer was handed an input a pixel wider than upstream's, its edge
+texels transparent. A coordinate within 1/256 of a pixel edge is now taken
+as on it; no sample lies between.
+
+### Backdrops
+
+**A program filtering a backdrop reads the whole parent.** A backdrop's
+capture is cropped to the layer's region before it is filtered, which a
+blur or a morphology does not notice. A caller's program does: it is told
+its input's size, and upstream's `Canvas::SaveLayer` hands it the whole
+flipped parent, so the clip is a window onto a picture of the parent.
+Cropped, the same program drew a different picture in every clip. A filter
+holding a program, alone or anywhere in a composition, now runs over the
+whole capture, as a shared backdrop's filter already did.
+
+**A matrix moving a clipped backdrop fills it from outside the clip.** The
+matrix moves the image, so the region fills from wherever the matrix brings
+it, and upstream reads the whole parent for it too. Cropped, what came from
+outside the clip was transparent and the ground showed through unmoved.
+
 ## 0.4.5 — 2026-11-29
 
 Seven merges past 0.4.4. Two change what a caller sees: #301, a layer's
