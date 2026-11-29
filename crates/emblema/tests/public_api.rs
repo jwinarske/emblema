@@ -17765,7 +17765,7 @@ fn culling_hidden_pixels_changes_no_pixel() {
     /// A scene, whether culling should bite on it, and how to draw it.
     type Scene = (&'static str, bool, fn(&mut Canvas));
 
-    let scenes: [Scene; 8] = [
+    let scenes: [Scene; 9] = [
         ("a bar over a wash", true, |canvas| {
             canvas
                 .draw_rect(
@@ -17900,6 +17900,33 @@ fn culling_hidden_pixels_changes_no_pixel() {
                 .expect("in the layer");
             canvas.restore();
         }),
+        // A bar over a wash, inside a layer that narrows to the two of them.
+        // The narrowed pass draws its clip-space geometry through a viewport
+        // into the smaller target, so what a draw covers has to be measured
+        // in the space the layer was opened with, before the narrowing moves
+        // the scissors. Measured against the narrowed target instead, the
+        // bar's coverage landed scaled and shifted, and the wash went missing
+        // where nothing covered it.
+        (
+            "a bar over a wash, in a layer narrowed to them",
+            true,
+            |canvas| {
+                canvas.save_layer(Layer::opacity(0.5));
+                canvas
+                    .draw_rect(
+                        Rect::new(24.0, 40.0, 104.0, 120.0),
+                        &Paint::fill(Color::linear(0.1, 0.6, 0.2, 1.0)),
+                    )
+                    .expect("wash");
+                canvas
+                    .draw_rect(
+                        Rect::new(56.0, 48.0, 96.0, 88.0),
+                        &Paint::fill(Color::linear(0.9, 0.3, 0.1, 1.0)),
+                    )
+                    .expect("bar");
+                canvas.restore();
+            },
+        ),
         // A mesh whose vertex colors are translucent, over a wash it covers
         // exactly. The paint is opaque white and the tint is `Modulate`, so
         // the material alone reads as an occluder -- and the vertex colors,
