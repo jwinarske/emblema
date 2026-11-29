@@ -7,6 +7,36 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.4.4 — 2026-11-28
+
+One merge past 0.4.3: #294, a runtime effect handed its own position.
+Two changes break a caller who builds `Material::Runtime` directly or
+packs more than 52 floats; nothing published depends on either, so it is
+a patch release.
+
+### Runtime effects
+
+**A runtime effect is handed its position in the draw's own space.** The
+shared vertex stage writes a fourth varying, `local` at location 3: where
+the fragment is in the space the draw's geometry was placed from, before
+the transform. That is what Flutter's `FlutterFragCoord()` returns, so a
+Flutter shader can run as an effect, which fl-engine's `FragmentProgram`
+needs. It is exact under perspective. A filter pass is handed the pass's
+own pixels, from its top-left corner.
+
+**`RUNTIME_FLOATS` is 52, and `Material::Runtime` has a `to_local`
+field.** The varying is computed from the inverse of the draw's
+placement, which takes the block's last twelve floats,
+`layout::RUNTIME_TO_LOCAL`; the canvas fills it. A caller building
+`Material::Runtime` directly supplies the mapping, and one packing more
+than 52 floats has the rest dropped.
+
+**An effect's floats are its own.** Until now every draw had its filter
+code, tint blend, dither and opacity written over the block's last four
+floats after the material packed them, and a mesh a flag over float 20,
+effects included: an effect never had all 64. An effect's block is now
+exactly what its material packed.
+
 ## 0.4.3 — 2026-11-25
 
 Two merges past 0.4.2: #290, the test kit's catalog drawn with the
