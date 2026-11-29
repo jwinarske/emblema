@@ -5676,8 +5676,8 @@ impl Canvas {
             if !w_clip.is_finite() || w_clip.abs() <= 1e-6 || !x.is_finite() || !y.is_finite() {
                 return None;
             }
-            let dx = (x / w_clip + 1.0) * 0.5 * w;
-            let dy = (1.0 - y / w_clip) * 0.5 * h;
+            let dx = on_pixel_edge((x / w_clip + 1.0) * 0.5 * w);
+            let dy = on_pixel_edge((1.0 - y / w_clip) * 0.5 * h);
             left = left.min(dx);
             right = right.max(dx);
             top = top.min(dy);
@@ -6682,6 +6682,27 @@ fn point_radius(transform: Transform2D, width: f32) -> f32 {
 /// vertical moves nothing a reader could see.
 const CLOSE_ENOUGH: f32 = 1e-3;
 
+/// How near a device coordinate read back from clip space has to be to a
+/// pixel edge to be taken as on it.
+///
+/// A vertex placed on an edge comes back a few ulps either side of it, and
+/// rounding the bound out from there takes a whole pixel the draw does not
+/// touch. Far below any sample: a pass samples at least a sixteenth of a pixel
+/// in from an edge, even at sixteen samples, and a single-sampled pass at the
+/// center, so nothing lies between a coordinate this close and the edge it is
+/// moved to.
+const PIXEL_EDGE_TOLERANCE: f32 = 1.0 / 256.0;
+
+/// `value`, or the pixel edge it lies within [`PIXEL_EDGE_TOLERANCE`] of.
+fn on_pixel_edge(value: f32) -> f32 {
+    let edge = value.round();
+    if (value - edge).abs() <= PIXEL_EDGE_TOLERANCE {
+        edge
+    } else {
+        value
+    }
+}
+
 /// Half a device pixel, so the smallest point drawn covers one.
 ///
 /// Upstream's `min_size` in `PointFieldGeometry::GetPositionBuffer`, which is
@@ -7327,6 +7348,38 @@ mod tests {
             6,
             "a cut, two blur passes, a target each, and the frame's own, in \
              {extents:?}"
+        );
+    }
+
+    /// A layer narrowed to content that lies on pixel edges is exactly that
+    /// content's size.
+    ///
+    /// The bound is read back from clip space, and the round trip lands a few
+    /// ulps off the edge the draw was placed on: under a scale of two in a frame
+    /// 1600 wide, a rectangle from 10 comes back from 19.99998. Rounded out as
+    /// it stood, that took a whole column of nothing on the left, so an image
+    /// filter's input was a pixel wider than upstream's and its edge texels
+    /// transparent.
+    #[test]
+    fn a_layer_narrowed_to_content_on_pixel_edges_is_that_content_s_size() {
+        let mut canvas = Canvas::new(Extent2D::new(1600, 1200));
+        canvas.scale(2.0, 2.0);
+        canvas.save_layer(Layer::opacity(0.5));
+        for (i, color) in [0.2, 0.8].into_iter().enumerate() {
+            let left = 10.0 + 90.0 * i as f32;
+            canvas
+                .draw_rect(
+                    Rect::new(left, 110.0, left + 90.0, 290.0),
+                    &Paint::fill(Color::srgb(color, 0.4, 0.6, 1.0)),
+                )
+                .expect("a stripe");
+        }
+        canvas.restore();
+        let recording = canvas.finish();
+        let extents: Vec<_> = recording.passes.iter().map(|pass| pass.extent).collect();
+        assert!(
+            extents.contains(&Extent2D::new(360, 360)),
+            "content from 20 to 380 by 220 to 580 is 360 by 360, in {extents:?}"
         );
     }
 
