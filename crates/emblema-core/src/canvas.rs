@@ -5789,6 +5789,18 @@ impl Canvas {
         // center among them. The pass keeps the space it was recorded against
         // and carries a viewport that lands it on the narrowed target, which
         // crops instead of scaling. See `PassViewport`.
+        //
+        // Culled first, for the same reason: what a draw covers is measured
+        // from its clip-space geometry, which maps onto the target the layer
+        // was opened with, and the scissors culling writes are in that
+        // target's pixels until the narrowing below moves them with the
+        // rest. Measured against the narrowed target, an occluder's coverage
+        // came out scaled and shifted and culled what it did not cover.
+        // Culling removes only what another draw covers, so the bound the
+        // narrowing derives is the same either way.
+        if !self.keep_hidden_draws {
+            batch.cull_occluded(opened.extent);
+        }
         let layer = match self.narrowed(&batch, filter.as_ref(), paint, frame.blur_basis, opened) {
             Some(narrowed) => {
                 let (dx, dy) = (
@@ -5812,9 +5824,6 @@ impl Canvas {
         });
         self.aim_at(frame.parent);
 
-        if !self.keep_hidden_draws {
-            batch.cull_occluded(layer.extent);
-        }
         self.finished.push(Pass {
             batch,
             descriptor: PassDescriptor {
