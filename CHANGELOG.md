@@ -7,7 +7,14 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.4.7 — 2026-11-30
+
+Two merges past 0.4.6. #311 lets a runtime effect take the 1,552 floats
+Flutter allows a fragment program, from a block of its own, which three
+shaders written for Flutter apps needed and fl-engine could not draw; and
+#310 carries the upstream notices of the code ported from Impeller and Skia,
+and packages the license with every crate. Nothing is removed: an effect
+declared as before reads what it did, so a patch release.
 
 ### Runtime effects
 
@@ -21,6 +28,19 @@ that is not an effect uploads nothing more. The first 52 floats stay in the
 material block, so an effect declared at binding 0 reads what it did: nothing
 is removed. On GLES the block is the one named `Effect_block_<N>Fragment`.
 `Batch::effect_block` is what both backends pack from.
+
+### Licensing
+
+**Every published crate carries the license, and ported code its upstream
+notice.** A packaged crate held its README and its sources and no LICENSE,
+though BSD-3-Clause's first condition is that a copy of the source keeps it;
+each crate now packages the root LICENSE. The shadow tessellator, the
+rounded superellipse, the canvas's blurred rounded rectangle and shadow
+color, and `solid.wgsl`'s dither matrix are ported from Impeller and Skia,
+and each now says so with the upstream notice; `LICENSE-THIRD-PARTY`
+reproduces the Flutter Engine's and Skia's licenses and lists the files
+under each, and the three crates holding such code package it. `gbm.rs` no
+longer declares a license of its own.
 
 ## 0.4.6 — 2026-11-29
 
