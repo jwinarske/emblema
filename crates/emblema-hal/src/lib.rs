@@ -45,7 +45,7 @@ pub mod resource;
 pub mod scissor;
 pub mod sync;
 
-pub use batch::{Batch, BatchDraw, ClipRole, ClipState, Vertex};
+pub use batch::{Batch, BatchDraw, ClipRole, ClipState, EffectBlock, Vertex};
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{
     Capabilities, Capability, DmaBufSupport, SampleCounts, SyncSupport, Withheld,
@@ -70,7 +70,8 @@ pub struct RuntimeProgram {
 
 pub use material::{
     ColorFilter, ColorForm, Gamma, Material, MaterialVariant, Sampling, ShaderVariant, Stop,
-    TileMode, MATERIAL_FLOATS, MAX_EFFECT_TEXTURES, MAX_STOPS, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
+    TileMode, EFFECT_BYTES, MATERIAL_FLOATS, MAX_EFFECT_TEXTURES, MAX_STOPS, MORPHOLOGY_TAPS,
+    RUNTIME_FLOATS,
 };
 pub use resource::{
     mip_levels_for, BufferDescriptor, BufferUsage, MemoryBlocks, MemoryUse, TextureDescriptor,

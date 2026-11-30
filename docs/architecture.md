@@ -2192,11 +2192,33 @@ see until run time. A caller who wants one source can run the same translation
 in their own build, which is what the reference implementation's toolchain does
 and what this project's own build does.
 
-**The interface is the paint's own uniform block.** A runtime effect declares
-the same std140 block every material uses and reads the floats a caller packed
-into it. That is fifty-two floats of the sixty-four a material already costs,
-and it buys a version with no new descriptor set, no new binding, and no change
-to how a draw's uniforms reach the shader.
+**The interface is the effect block, and the paint's block before it.** The
+first version had an effect declare the same std140 block every material uses
+and read the floats a caller packed into it: fifty-two of the sixty-four a
+material already costs, which bought no new descriptor set, no new binding,
+and no change to how a draw's uniforms reach the shader.
+
+Fifty-two was not enough. Flutter lets a fragment program declare 6,208
+bytes of uniforms (`impellerc`'s limit), and of 205 shaders written for
+Flutter apps and found on GitHub, three took sixty-eight or seventy-two floats
+beside an image: Flutter draws them, and this renderer refused them. So an
+effect's floats now travel in a block of their own, the effect block, at
+group 1, binding 1 of the material set: one more binding, not another set.
+Each effect's floats are packed at their own length, after every draw's
+material in the same buffer, at the device's offset alignment, and bound with
+a range of the whole 6,208 bytes, the end padded so the last effect's range
+stays inside the buffer. A draw that is not an effect carries nothing there,
+and a batch with no effect binds sixteen bytes nobody reads.
+
+Growing the material block instead would have had every draw upload six
+kilobytes for the few that are effects. Packing materials at varying lengths
+in the one block would have moved the mapping below to the front of an
+effect's floats, and every offset in its declaration with it.
+
+An effect's first fifty-two floats are still in the material block, so an
+effect declared there reads what it always did. On GLES, where a block has
+no binding in GLSL ES 3.00, the effect block is found by its translated name,
+`Effect_block_<N>Fragment`: an effect's struct is named `Effect`.
 
 **The last twelve are the program's position, and the vertex stage's.** An
 effect is handed where each fragment is in the space the draw's geometry was
@@ -2205,7 +2227,7 @@ what upstream's `FlutterFragCoord()` returns: Impeller's `runtime_effect.vert`
 passes the geometry's positions before `mvp`, and a Flutter shader is written
 against them. Nothing else here carries it. Vertices arrive in clip space,
 already placed, and a built-in material maps back with the `to_local` in its
-block, which an effect's floats take over.
+block, which an effect's floats took over.
 
 So the mapping moved to the end of the block, `layout::RUNTIME_TO_LOCAL`, and
 the shared vertex stage applies it: `local = to_local * clip` at each vertex,

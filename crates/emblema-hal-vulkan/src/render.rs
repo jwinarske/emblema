@@ -1768,7 +1768,7 @@ unsafe fn record_draw(
             layout,
             1,
             &[materials.set()],
-            &[materials.offset(index)],
+            &materials.offsets(index),
         );
         device.cmd_draw_indexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
     }

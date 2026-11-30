@@ -79,7 +79,7 @@ pub use emblema_core::{
 pub use emblema_hal::{
     mip_levels_for, BlendFactor, Capabilities, Error, Hal, MaterialVariant, MemoryBlocks,
     MemoryUse, Result, RuntimeProgram, ShaderVariant, TextureDescriptor, TextureUsage,
-    MORPHOLOGY_TAPS, RUNTIME_FLOATS,
+    EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
 };
 
 #[cfg(unix)]

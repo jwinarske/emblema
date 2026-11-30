@@ -43,13 +43,22 @@ pub const MATERIAL_BYTES: u64 = (MATERIAL_FLOATS * 4) as u64;
 
 /// The layout for the set holding the paint.
 pub fn create_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout> {
-    let bindings = [vk::DescriptorSetLayoutBinding::default()
-        .binding(0)
-        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-        .descriptor_count(1)
-        // The vertex stage too, for a runtime effect's mapping: it hands the
-        // program its position in the draw's own space.
-        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(1)
+            // The vertex stage too, for a runtime effect's mapping: it hands
+            // the program its position in the draw's own space.
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        // The effect block: a runtime effect's floats, which only its own
+        // fragment stage reads.
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    ];
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     unsafe { device.create_descriptor_set_layout(&info, None) }
         .map_err(|e| backend_err("create_descriptor_set_layout", e))
@@ -61,6 +70,10 @@ pub struct Materials {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     stride: u64,
+    /// Where the effect block starts in the buffer, after every material.
+    effects_at: u64,
+    /// Each draw's offset into the effect block.
+    effect_offsets: Vec<usize>,
 }
 
 impl Materials {
@@ -68,10 +81,14 @@ impl Materials {
         self.set
     }
 
-    /// The dynamic offset for the `index`th draw of the batch this was built
-    /// from.
-    pub fn offset(&self, index: usize) -> u32 {
-        (index as u64 * self.stride) as u32
+    /// The dynamic offsets for the `index`th draw of the batch this was built
+    /// from, in binding order: its material, then its effect floats.
+    pub fn offsets(&self, index: usize) -> [u32; 2] {
+        let effect = self.effect_offsets.get(index).copied().unwrap_or(0) as u64;
+        [
+            (index as u64 * self.stride) as u32,
+            (self.effects_at + effect) as u32,
+        ]
     }
 
     pub fn destroy(self, device: &ash::Device) {
@@ -105,6 +122,12 @@ pub fn build(
         let words = cast_bytes(&packed);
         bytes[at..at + words.len()].copy_from_slice(words);
     }
+    // The effect block after the materials, in the same buffer: one upload
+    // and one buffer to release, with the second binding pointed into it.
+    // The materials' end is a multiple of the stride, so of the alignment.
+    let effects = batch.effect_block(ctx.uniform_alignment() as usize);
+    let effects_at = bytes.len() as u64;
+    bytes.extend_from_slice(&effects.bytes);
 
     let buffer = ctx.upload(&bytes, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
 
@@ -112,7 +135,7 @@ pub fn build(
     let layout = ctx.material_layout()?;
     let sizes = [vk::DescriptorPoolSize::default()
         .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-        .descriptor_count(1)];
+        .descriptor_count(2)];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(1)
         .pool_sizes(&sizes);
@@ -145,15 +168,37 @@ pub fn build(
         .buffer(buffer.buffer)
         .offset(0)
         .range(MATERIAL_BYTES)];
-    let writes = [vk::WriteDescriptorSet::default()
-        .dst_set(set)
-        .dst_binding(0)
-        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-        .buffer_info(&info)];
+    // The effect block's range is the same for every draw, the end padded
+    // for the last one (`Batch::effect_block`).
+    let effect_info = [vk::DescriptorBufferInfo::default()
+        .buffer(buffer.buffer)
+        .offset(0)
+        .range(effects.range as u64)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .buffer_info(&info),
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .buffer_info(&effect_info),
+    ];
     // SAFETY: the set comes from the pool above and nothing reads it yet.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
 
-    Ok((buffer, Materials { pool, set, stride }))
+    Ok((
+        buffer,
+        Materials {
+            pool,
+            set,
+            stride,
+            effects_at,
+            effect_offsets: effects.offsets,
+        },
+    ))
 }
 
 /// Distance between one draw's material and the next.

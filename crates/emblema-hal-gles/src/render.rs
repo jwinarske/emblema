@@ -79,6 +79,14 @@ const PAINT_BLOCK_VERTEX: &str = "EffectMapping_block_0Vertex";
 /// this backend's floor.
 const PAINT_BINDING: u32 = 0;
 
+/// The binding point a runtime effect's own block, the effect block, is
+/// assigned to: binding 1 of the material set, as Vulkan has it.
+const EFFECT_BINDING: u32 = 1;
+
+/// The effect block's name, up to the index the translator numbers blocks
+/// by: an effect whose struct is `Effect` declares it.
+const EFFECT_BLOCK_PREFIX: &str = "Effect_block_";
+
 /// Bytes one draw's paint occupies, before the padding alignment adds.
 const MATERIAL_BYTES: usize = emblema_hal::MATERIAL_FLOATS * 4;
 
@@ -108,6 +116,9 @@ pub(crate) struct SolidProgram {
     /// Distance between one draw's paint and the next, which the
     /// implementation's minimum offset alignment decides.
     pub(crate) paint_stride: usize,
+    /// The implementation's minimum offset alignment, which each effect's
+    /// floats in the effect block are placed at a multiple of.
+    pub(crate) paint_alignment: usize,
 }
 
 impl GlesContext {
@@ -420,6 +431,12 @@ impl GlesContext {
                 let at = index * program.paint_stride;
                 paints[at..at + MATERIAL_BYTES].copy_from_slice(cast_bytes(&packed));
             }
+            // The effect block after the paints, in the same buffer, which an
+            // effect's draw binds a second range of. The paints end at a
+            // multiple of the stride, so of the alignment.
+            let effects = batch.effect_block(program.paint_alignment);
+            let effects_at = paints.len();
+            paints.extend_from_slice(&effects.bytes);
             gl.bind_buffer(glow::UNIFORM_BUFFER, Some(program.paints));
             gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, &paints, glow::STREAM_DRAW);
 
@@ -585,6 +602,15 @@ impl GlesContext {
                     (index * program.paint_stride) as i32,
                     MATERIAL_BYTES as i32,
                 );
+                if draw.material.program().is_some() {
+                    gl.bind_buffer_range(
+                        glow::UNIFORM_BUFFER,
+                        EFFECT_BINDING,
+                        Some(program.paints),
+                        (effects_at + effects.offsets[index]) as i32,
+                        effects.range as i32,
+                    );
+                }
                 gl.draw_elements(
                     glow::TRIANGLES,
                     draw.index_count as i32,
@@ -1265,7 +1291,7 @@ pub(crate) fn build_runtime_program(
 ) -> Result<glow::Program> {
     // A caller's source rather than this project's, so the log is the whole of
     // what they have to go on.
-    let program = link(gl, fragment, advanced_blend, "a runtime program")?;
+    let program = link(gl, fragment, advanced_blend, "a runtime program", true)?;
     // Each sampler the program declares, pointed at the texture unit this
     // backend binds that image to. Set once here rather than per draw because
     // a sampler's value is program state and survives being unbound -- and
@@ -1300,6 +1326,7 @@ fn build_solid_program(
         variant.fragment_glsl(),
         advanced_blend,
         "the built-in shader",
+        false,
     )?;
     // The sampler the image paint reads, on unit zero. The translator combines
     // WGSL's separate texture and sampler into one GLSL sampler, named for the
@@ -1332,6 +1359,7 @@ fn link(
     fragment: &str,
     advanced_blend: bool,
     what: &str,
+    runtime: bool,
 ) -> Result<glow::Program> {
     let qualified;
     let fragment = if advanced_blend {
@@ -1395,14 +1423,33 @@ fn link(
         // A missing block is an error rather than an optional location: every
         // draw reads a paint, so a program without one would draw whatever
         // uninitialized memory happened to be bound.
-        let Some(block) = gl.get_uniform_block_index(program, PAINT_BLOCK) else {
+        //
+        // A runtime program may read its floats from the effect block instead,
+        // or from both; it has to read one of them.
+        let paint = gl.get_uniform_block_index(program, PAINT_BLOCK);
+        let effect = if runtime {
+            effect_block(gl, program)
+        } else {
+            None
+        };
+        if paint.is_none() && effect.is_none() {
             gl.delete_program(program);
+            let wanted = if runtime {
+                format!("{PAINT_BLOCK} or {EFFECT_BLOCK_PREFIX}N{{stage}}")
+            } else {
+                PAINT_BLOCK.to_owned()
+            };
             return Err(Error::Backend {
                 backend: "gles",
-                detail: format!("{what} has no {PAINT_BLOCK} uniform block"),
+                detail: format!("{what} has no {wanted} uniform block"),
             });
-        };
-        gl.uniform_block_binding(program, block, PAINT_BINDING);
+        }
+        if let Some(block) = paint {
+            gl.uniform_block_binding(program, block, PAINT_BINDING);
+        }
+        if let Some(block) = effect {
+            gl.uniform_block_binding(program, block, EFFECT_BINDING);
+        }
         // The vertex stage's, and just as required: every vertex stage maps
         // its position back for a runtime effect, so it reads the block too.
         let Some(block) = gl.get_uniform_block_index(program, PAINT_BLOCK_VERTEX) else {
@@ -1458,8 +1505,27 @@ fn build_solid_state(gl: &glow::Context) -> Result<SolidProgram> {
             indices,
             paints,
             paint_stride,
+            paint_alignment: alignment,
         })
     }
+}
+
+/// The fragment stage's effect block in a linked program, if it reads one:
+/// the active block named `Effect_block_<N>Fragment`. The translator numbers
+/// a stage's blocks in the order it writes them, so the number is whatever
+/// the effect's other blocks make it; glow has no query for a program's
+/// block count, and a program has at most a handful, so each number is
+/// asked for by name.
+///
+/// # Safety
+///
+/// A context is current, and `program` was linked by it.
+unsafe fn effect_block(gl: &glow::Context, program: glow::Program) -> Option<u32> {
+    (0..8).find_map(|n| {
+        let name = format!("{EFFECT_BLOCK_PREFIX}{n}Fragment");
+        // SAFETY: as this function's.
+        unsafe { gl.get_uniform_block_index(program, &name) }
+    })
 }
 
 /// Delete a partially built program.
