@@ -42,6 +42,13 @@ reason = "pure-Rust build requirement: build must compile from pure Rust source"
 name = "cc"
 reason = "pure-Rust build requirement: build must not require a C/C++ compiler"
 
+[graph]
+# Every feature, because the checks are only as wide as the graph they are
+# handed. Without this, `gbm` is off and `drmkit-gbm` -- a registry crate
+# that publishes with the DRM crate -- is never looked at: not its license,
+# not its advisories, and not whether it starts building C.
+all-features = true
+
 [advisories]
 version = 2
 yanked = "deny"

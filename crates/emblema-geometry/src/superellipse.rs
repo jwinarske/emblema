@@ -1,3 +1,10 @@
+// The degree table, the joint geometry and the `*Contains` functions are
+// ported from Impeller's rounded superellipse, part of the Flutter Engine:
+//
+//   Copyright 2013 The Flutter Authors. All rights reserved.
+//
+// Under the BSD 3-Clause License, reproduced in LICENSE-THIRD-PARTY.
+
 //! Flutter's rounded superellipse -- the iOS-style squircle.
 //!
 //! A corner here is not one curve. It is a superellipse arc that leaves the
