@@ -110,8 +110,9 @@ pub enum Shader {
     /// between the caller's shader and the caller's code and not something
     /// this renderer can check.
     ///
-    /// At most [`RUNTIME_FLOATS`] of them; the rest are dropped rather than
-    /// overflowing into a block that has no room for them.
+    /// At most [`RUNTIME_FLOATS`] of them, which the program reads from the
+    /// effect block at group 1, binding 1, and its first 52 also from the
+    /// material block at binding 0; the rest are dropped.
     ///
     /// [`RUNTIME_FLOATS`]: emblema_hal::RUNTIME_FLOATS
     RuntimeEffect {
@@ -327,10 +328,10 @@ pub enum ImageFilter {
     /// quad, so a fragment's clip position *is* its texture coordinate. A
     /// program written for this samples exactly as the fixture programs do.
     ///
-    /// The uniforms are the whole material block, because a program replaces
-    /// the shader that would have read it. `RUNTIME_FLOATS` is the bound and
-    /// anything past it is dropped, as it is for a runtime effect used as a
-    /// paint.
+    /// The uniforms are the program's own, as for a runtime effect used as a
+    /// paint: in the effect block, the first 52 also in the material block,
+    /// which a program replaces the shader of. `RUNTIME_FLOATS` is the bound
+    /// and anything past it is dropped.
     Runtime { program: u32, uniforms: Vec<f32> },
     /// Filter with `inner`, then filter that result with `outer`.
     ///

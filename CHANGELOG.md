@@ -7,6 +7,21 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+### Runtime effects
+
+**An effect may take 1,552 floats, Flutter's limit, from a block of its
+own.** `RUNTIME_FLOATS` was 52, the material block less the mapping the
+vertex stage reads, and three of 205 shaders written for Flutter apps take
+68 or 72. An effect's floats now also travel in the effect block, group 1,
+binding 1 of the material set, packed at each effect's own length after the
+draws' materials and bound with a range of `EFFECT_BYTES` (6,208). A draw
+that is not an effect uploads nothing more. The first 52 floats stay in the
+material block, so an effect declared at binding 0 reads what it did: nothing
+is removed. On GLES the block is the one named `Effect_block_<N>Fragment`.
+`Batch::effect_block` is what both backends pack from.
+
 ## 0.4.6 — 2026-11-29
 
 Two merges past 0.4.5, both found against Impeller through fl-engine's

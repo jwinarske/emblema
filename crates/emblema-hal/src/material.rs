@@ -196,23 +196,32 @@ pub const MAX_EFFECT_TEXTURES: usize = 4;
 /// enough bandwidth that splitting is the cheaper answer anyway.
 pub const MORPHOLOGY_TAPS: u32 = 32;
 
-/// How many floats a runtime effect may take.
+/// How many floats a runtime effect may take: 6,208 bytes, the most
+/// Flutter's shader compiler (`impellerc`) lets a fragment program declare.
 ///
-/// The material block less its last three vectors, because an effect replaces
-/// the shader that would have read it as a material but not the vertex stage.
-/// A caller writing an effect declares the same std140 block and reads these
-/// as their own; the twelve after them are [`layout::RUNTIME_TO_LOCAL`], which
-/// the shared vertex stage reads to hand the program its position in the
-/// draw's own space.
+/// They travel in a block of their own, the effect block, at group 1,
+/// binding 1 ([`EFFECT_BYTES`]), packed per draw at the effect's own length,
+/// so a draw that is not an effect carries none of them.
 ///
-/// It was the whole block, sixty-four, and never quite was: every draw had its
-/// opacity, dither and tint blend written into the last four floats after the
-/// material packed them, effects included, so a program reading those read
-/// this renderer's numbers rather than its caller's.
-pub const RUNTIME_FLOATS: usize = layout::RUNTIME_TO_LOCAL;
+/// The first [`layout::RUNTIME_TO_LOCAL`] of them are also in the material
+/// block at binding 0, where an effect read them before the effect block
+/// existed, so an effect declaring its block there still reads what it did.
+/// The twelve floats after those are the mapping the shared vertex stage
+/// reads to hand the program its position in the draw's own space.
+pub const RUNTIME_FLOATS: usize = 1552;
+
+/// Bytes of the effect block a draw binds: [`RUNTIME_FLOATS`] of them.
+///
+/// The range every effect is bound with, whatever its own length: a program's
+/// declared block is the caller's, and a range shorter than it would leave the
+/// rest of the declaration reading outside what was bound.
+pub const EFFECT_BYTES: usize = RUNTIME_FLOATS * 4;
+
+/// The floats of an effect the material block also carries, at binding 0.
+const MATERIAL_EFFECT_FLOATS: usize = layout::RUNTIME_TO_LOCAL;
 
 const _: () = assert!(
-    RUNTIME_FLOATS + 12 == MATERIAL_FLOATS,
+    MATERIAL_EFFECT_FLOATS + 12 == MATERIAL_FLOATS,
     "an effect's floats and its mapping fill the block exactly"
 );
 
@@ -760,9 +769,10 @@ pub enum Material {
     ///
     /// The program is named rather than carried: registering one builds a
     /// pipeline, which is expensive and outlives any draw, so a context holds
-    /// them and a material names which. The floats travel in the same uniform
-    /// block every other material uses, which is what lets an effect exist
-    /// without a second descriptor set.
+    /// them and a material names which. The floats travel in the effect block
+    /// at binding 1 of the material set, the first of them also in the
+    /// material block at binding 0 (see [`RUNTIME_FLOATS`]): two bindings of
+    /// one set, not a second set.
     Runtime {
         program: u32,
         /// At most [`RUNTIME_FLOATS`]; any past that are dropped.
@@ -1595,7 +1605,7 @@ impl Material {
             // Straight into the block, in the order the caller wrote them. No
             // kind is set: nothing in the shared fragment stage will read this,
             // and a caller's program does not branch on one.
-            let count = uniforms.len().min(RUNTIME_FLOATS);
+            let count = uniforms.len().min(MATERIAL_EFFECT_FLOATS);
             out[..count].copy_from_slice(&uniforms[..count]);
             out[layout::RUNTIME_TO_LOCAL..].copy_from_slice(to_local);
             return out;
@@ -1743,6 +1753,14 @@ impl Material {
     ///
     /// `None` is every material the built-in shader draws, which is all of
     /// them but one.
+    /// A runtime effect's floats, as the caller gave them.
+    pub fn effect_uniforms(&self) -> Option<&[f32]> {
+        match self {
+            Self::Runtime { uniforms, .. } => Some(uniforms),
+            _ => None,
+        }
+    }
+
     pub fn program(&self) -> Option<u32> {
         match self {
             Self::Runtime { program, .. } => Some(*program),

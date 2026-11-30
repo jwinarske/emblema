@@ -675,6 +675,19 @@ pub struct Batch {
     destination_taken: bool,
 }
 
+/// A batch's effect block, from [`Batch::effect_block`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectBlock {
+    /// What the buffer holds, native-endian floats.
+    pub bytes: Vec<u8>,
+    /// Each draw's offset into [`Self::bytes`], by draw index; zero for a draw
+    /// that is not an effect.
+    pub offsets: Vec<usize>,
+    /// The range to bind at every offset: [`crate::EFFECT_BYTES`] when the
+    /// batch has an effect, a vector otherwise.
+    pub range: usize,
+}
+
 impl Batch {
     pub fn new() -> Self {
         Self::default()
@@ -1044,6 +1057,47 @@ impl Batch {
         &self.draws
     }
 
+    /// The effect block's contents for this batch: every runtime effect's
+    /// floats, each at an offset that is a multiple of `alignment` (the
+    /// device's minimum uniform buffer offset alignment), to be bound at
+    /// group 1, binding 1 with a range of [`crate::EFFECT_BYTES`].
+    ///
+    /// Each effect takes its own length rounded up to a vector, not the whole
+    /// range, and the end is padded so the last offset plus the range stays
+    /// inside the bytes, which a binding's range has to. A batch with no
+    /// effect gets one vector of zeros, enough for a binding no shader reads.
+    pub fn effect_block(&self, alignment: usize) -> EffectBlock {
+        let alignment = alignment.max(16);
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0; self.draws.len()];
+        let mut last = None;
+        for (index, draw) in self.draws.iter().enumerate() {
+            let Some(uniforms) = draw.material.effect_uniforms() else {
+                continue;
+            };
+            let at = bytes.len().div_ceil(alignment) * alignment;
+            let floats = &uniforms[..uniforms.len().min(crate::RUNTIME_FLOATS)];
+            bytes.resize(at, 0);
+            for f in floats {
+                bytes.extend_from_slice(&f.to_ne_bytes());
+            }
+            bytes.resize(at + (floats.len() * 4).div_ceil(16) * 16, 0);
+            offsets[index] = at;
+            last = Some(at);
+        }
+        let range = if last.is_some() {
+            crate::EFFECT_BYTES
+        } else {
+            16
+        };
+        bytes.resize(last.unwrap_or(0) + range, 0);
+        EffectBlock {
+            bytes,
+            offsets,
+            range,
+        }
+    }
+
     /// Stop each draw writing pixels a later opaque draw will overwrite.
     ///
     /// Returns how many draws were narrowed or dropped, which is what a test asserts
@@ -1245,7 +1299,9 @@ mod tests {
     /// each of those writes would show if it came back.
     #[test]
     fn a_runtime_effect_keeps_the_whole_block_it_packed() {
-        let uniforms: Vec<f32> = (0..crate::RUNTIME_FLOATS).map(|i| i as f32 + 0.5).collect();
+        let uniforms: Vec<f32> = (0..crate::material::layout::RUNTIME_TO_LOCAL)
+            .map(|i| i as f32 + 0.5)
+            .collect();
         let to_local = [
             2.0, 0.0, 0.0, 0.0, //
             0.0, 3.0, 0.0, 0.0, //
@@ -1264,6 +1320,68 @@ mod tests {
         let at = crate::material::layout::RUNTIME_TO_LOCAL;
         assert_eq!(&packed[..at], &uniforms[..], "the caller's floats");
         assert_eq!(&packed[at..], &to_local[..], "the mapping");
+    }
+
+    fn effect(uniforms: Vec<f32>) -> BatchDraw {
+        draw_of(Material::Runtime {
+            program: 0,
+            uniforms,
+            to_local: [0.0; 12],
+            textures: [None; crate::MAX_EFFECT_TEXTURES],
+        })
+    }
+
+    /// The material block keeps an effect's first floats where an effect
+    /// declared at binding 0 reads them, and no more: the rest are the effect
+    /// block's alone.
+    #[test]
+    fn the_material_block_keeps_an_effect_s_first_floats() {
+        let uniforms: Vec<f32> = (0..crate::RUNTIME_FLOATS).map(|i| i as f32).collect();
+        let packed = effect(uniforms.clone()).to_uniform(crate::PixelFormat::Rgba8Unorm);
+        let at = crate::material::layout::RUNTIME_TO_LOCAL;
+        assert_eq!(&packed[..at], &uniforms[..at]);
+        assert_eq!(&packed[at..], &[0.0; 12]);
+    }
+
+    /// Each effect's floats at an aligned offset of their own length, a draw
+    /// that is not one taking none, and the end padded so the last offset
+    /// plus the range is inside the bytes; anything past `RUNTIME_FLOATS`
+    /// dropped.
+    #[test]
+    fn the_effect_block_packs_each_effect_at_its_own_length() {
+        let wide: Vec<f32> = (0..crate::RUNTIME_FLOATS + 8).map(|i| i as f32).collect();
+        let mut batch = Batch::new();
+        batch.draws = vec![
+            effect(vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+            draw_of(Material::Solid([1.0; 4])),
+            effect(wide.clone()),
+        ];
+        let block = batch.effect_block(256);
+        assert_eq!(block.range, crate::EFFECT_BYTES);
+        assert_eq!(block.offsets, [0, 0, 256]);
+        let floats: Vec<f32> = block
+            .bytes
+            .chunks(4)
+            .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(&floats[..8], &[1.0, 2.0, 3.0, 4.0, 5.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            &floats[64..64 + crate::RUNTIME_FLOATS],
+            &wide[..crate::RUNTIME_FLOATS]
+        );
+        assert_eq!(block.bytes.len(), 256 + crate::EFFECT_BYTES);
+    }
+
+    /// A batch with no effect still has bytes to bind, and only a vector.
+    #[test]
+    fn a_batch_without_effects_has_a_vector_to_bind() {
+        let mut batch = Batch::new();
+        batch.draws = vec![draw_of(Material::Solid([1.0; 4]))];
+        let block = batch.effect_block(64);
+        assert_eq!(
+            (block.bytes.len(), block.range, block.offsets),
+            (16, 16, vec![0])
+        );
     }
 
     /// Every draw packs its opacity, one unless it asked: the shader scales

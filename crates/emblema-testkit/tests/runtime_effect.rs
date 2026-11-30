@@ -124,3 +124,92 @@ fn the_same_effect_draws_the_same_picture_on_both_backends() {
         assert_eq!(a, b, "the two backends drew the same effect differently");
     }
 }
+
+/// An effect reading 1,552 floats from the effect block, its colors at the
+/// block's two ends, at the threshold in its first float.
+fn wide(threshold: f32, far: [f32; 4], near: [f32; 4]) -> Vec<f32> {
+    let mut out = vec![0.0; emblema_hal::RUNTIME_FLOATS];
+    out[0] = threshold;
+    out[4..8].copy_from_slice(&near);
+    out[emblema_hal::RUNTIME_FLOATS - 4..].copy_from_slice(&far);
+    out
+}
+
+fn render_wide<H: Hal>(ctx: &mut H::Context, id: u32) -> Vec<u8>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    // Two draws of the one program in one batch, each over half the target
+    // and wholly left of its threshold, so each shows its own far end: what
+    // each draw's own offset into the effect block reads.
+    let left = [[-1.0, -1.0], [0.0, -1.0], [0.0, 1.0], [-1.0, 1.0]];
+    let right = [[0.0, -1.0], [1.0, -1.0], [1.0, 1.0], [0.0, 1.0]];
+    let mut batch = Batch::new();
+    for (quad, far) in [(left, [0.0, 1.0, 0.0, 1.0]), (right, [1.0, 1.0, 0.0, 1.0])] {
+        batch
+            .push(
+                &quad,
+                &QUAD,
+                Material::Runtime {
+                    program: id,
+                    uniforms: wide(2.0, far, [1.0, 0.0, 0.0, 1.0]),
+                    to_local: NO_MAPPING,
+                    textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                },
+                BlendMode::Src,
+            )
+            .expect("push");
+    }
+    let mut target = ctx
+        .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
+        .expect("target");
+    ctx.submit_batch(
+        &mut target,
+        &batch,
+        PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]),
+    )
+    .expect("submit");
+    let pixels = ctx.read_texture(&mut target).expect("readback");
+    ctx.destroy_texture(target);
+    pixels
+}
+
+fn wide_program() -> RuntimeProgram {
+    RuntimeProgram {
+        spirv: emblema_shaders::EFFECT_WIDE_SPV.to_vec(),
+        glsl_es: emblema_shaders::EFFECT_WIDE_FS_GLSL.to_string(),
+    }
+}
+
+#[test]
+fn an_effect_reads_every_float_of_the_effect_block_on_both_backends() {
+    let mut pictures: Vec<(&str, Vec<u8>)> = Vec::new();
+    if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
+        let id = ctx
+            .register_program(&wide_program())
+            .expect("register on vulkan");
+        pictures.push(("vulkan", render_wide::<VulkanHal>(&mut ctx, id)));
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        let id = ctx
+            .register_program(&wide_program())
+            .expect("register on gles");
+        pictures.push(("gles", render_wide::<GlesHal>(&mut ctx, id)));
+    }
+    if pictures.is_empty() {
+        eprintln!("skipping: no backend available");
+        return;
+    }
+    for (backend, pixels) in &pictures {
+        assert_eq!(
+            pixel(pixels, 8, 16),
+            [0, 255, 0, 255],
+            "{backend}: the first draw's last floats"
+        );
+        assert_eq!(
+            pixel(pixels, 24, 16),
+            [255, 255, 0, 255],
+            "{backend}: the second draw's"
+        );
+    }
+}

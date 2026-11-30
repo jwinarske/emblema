@@ -522,11 +522,16 @@ fn force_std140(glsl: String, path: &Path, stage: naga::ShaderStage) -> String {
     // vertex stage is never used. A translator emits a global only into the
     // stages that use it, so any other count would mean the shader changed, not
     // the translation.
+    //
+    // `effect_wide` is the one fragment stage that reads the effect block, a
+    // runtime effect's own floats at binding 1, in place of the paint.
     let fragment = stage == naga::ShaderStage::Fragment;
     let shared_vertex = !fragment && path.file_stem().is_some_and(|stem| stem == "solid");
+    let wide = path.file_stem().is_some_and(|stem| stem == "effect_wide");
     let mut glsl = glsl;
     for (block, want) in [
-        ("Paint", usize::from(fragment)),
+        ("Paint", usize::from(fragment && !wide)),
+        ("Effect", usize::from(fragment && wide)),
         ("EffectMapping", usize::from(shared_vertex)),
     ] {
         let declaration = format!("\nuniform {block}_block_");

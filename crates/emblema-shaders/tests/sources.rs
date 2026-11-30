@@ -268,7 +268,9 @@ fn members(block: &str) -> Vec<(String, usize)> {
 /// Every source declares it, not two. A caller's fragment program replaces this
 /// renderer's shader outright and reads the same uniform block, so the fixture
 /// effects declare it too and say in their own comments that they are declaring
-/// the same one. Nothing was checking that they still were.
+/// the same one. Nothing was checking that they still were. The exception is
+/// `effect_wide.wgsl`, the one effect reading the effect block at binding 1
+/// instead, which `the_wide_effect_reads_the_effect_block` holds to it.
 ///
 /// What is compared is the members and their widths rather than the prose
 /// around them, since the comments differ between the four on purpose -- the
@@ -278,13 +280,17 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
     use emblema_hal::material::{layout, MATERIAL_FLOATS};
 
     let mut declarations: Vec<(String, Vec<(String, usize)>)> = Vec::new();
-    for (name, source) in sources() {
-        let body = without_comments(&source);
+    let sources: Vec<_> = sources()
+        .into_iter()
+        .filter(|(name, _)| name != "effect_wide.wgsl")
+        .collect();
+    for (name, source) in &sources {
+        let body = without_comments(source);
         let Some((_, rest)) = body.split_once("struct Paint {") else {
             continue;
         };
         let block = rest.split_once('}').expect("the end of the block").0;
-        declarations.push((name, members(block)));
+        declarations.push((name.clone(), members(block)));
     }
     // Every source declares it, which is the count that matters rather than a
     // number: the renderer's own shader and every stand-in for a caller's,
@@ -292,9 +298,9 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
     // renderer packs.
     assert_eq!(
         declarations.len(),
-        sources().len(),
+        sources.len(),
         "every shader declares the paint block; these do not: {:?}",
-        sources()
+        sources
             .iter()
             .map(|(name, _)| name.clone())
             .filter(|name| !declarations.iter().any(|(n, _)| n == name))
@@ -691,5 +697,28 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         declared,
         "`emblema_hal::material::kind` declares {declared} kinds and this test draws {}",
         seen.len()
+    );
+}
+
+/// The wide effect declares its block where the renderer binds the effect
+/// block, group 1, binding 1, at the whole of `RUNTIME_FLOATS`: what its test
+/// reads the two ends of.
+#[test]
+fn the_wide_effect_reads_the_effect_block() {
+    let (_, source) = sources()
+        .into_iter()
+        .find(|(name, _)| name == "effect_wide.wgsl")
+        .expect("effect_wide.wgsl");
+    let body = without_comments(&source);
+    assert!(
+        body.contains("@group(1) @binding(1) var<uniform> effect: Effect;"),
+        "effect_wide.wgsl does not declare the effect block at group 1, binding 1"
+    );
+    assert!(
+        body.contains(&format!(
+            "array<vec4<f32>, {}>",
+            emblema_hal::RUNTIME_FLOATS / 4
+        )),
+        "effect_wide.wgsl's block is not RUNTIME_FLOATS long"
     );
 }
