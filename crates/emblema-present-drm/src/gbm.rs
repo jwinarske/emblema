@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
 //! Allocating scanout buffers through GBM.
 //!
 //! The path this crate has named since it was written. [`DrmScanoutTarget`]

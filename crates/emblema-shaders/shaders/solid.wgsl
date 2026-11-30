@@ -1,3 +1,11 @@
+// The ordered-dither matrix in this file is ported from Impeller, part of the
+// Flutter Engine, which took it from Skia:
+//
+//   Copyright 2013 The Flutter Authors. All rights reserved.
+//   Copyright (c) 2011 Google Inc. All rights reserved.
+//
+// Both are under the BSD 3-Clause License, reproduced in LICENSE-THIRD-PARTY.
+
 // Solid color and gradients.
 //
 // Positions arrive in normalized device coordinates, in the WGSL convention:

@@ -1,3 +1,11 @@
+// Ported from Impeller's `ShadowPathGeometry`, part of the Flutter Engine,
+// which adapted it from Skia's `SkShadowTessellator`:
+//
+//   Copyright 2013 The Flutter Authors. All rights reserved.
+//   Copyright (c) 2011 Google Inc. All rights reserved.
+//
+// Both are under the BSD 3-Clause License, reproduced in LICENSE-THIRD-PARTY.
+
 //! The shadow of a blurred convex path, as a mesh rather than a blur pass.
 //!
 //! Upstream draws a mask-blurred fill it cannot express analytically -- an

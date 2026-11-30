@@ -358,4 +358,14 @@ BSD 3-Clause. See [`LICENSE`](https://github.com/jwinarske/emblema/blob/main/LIC
 
 This matches the Flutter Engine, home of the C++ Impeller whose architecture
 this project takes as its reference. Any code ported from there retains its
-original copyright notice alongside this project's.
+original copyright notice alongside this project's: each such file says so at
+its top, and
+[`LICENSE-THIRD-PARTY`](https://github.com/jwinarske/emblema/blob/main/LICENSE-THIRD-PARTY)
+reproduces the Flutter Engine's and Skia's licenses in full. Every crate
+packages the licenses that cover it.
+
+A product that ships a binary built on this also ships its dependencies, and
+most of their licenses -- MIT, Apache-2.0, Unicode-3.0 -- ask for their notices
+to go with it. `cargo deny list` names each one, and
+[`cargo-about`](https://github.com/EmbarkStudios/cargo-about) gathers their
+texts into one file to put beside the binary.

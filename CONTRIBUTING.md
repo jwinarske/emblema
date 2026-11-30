@@ -105,6 +105,17 @@ authored under, certifying the
 wrote the change, or otherwise have the right to submit it under this
 project's license. `git commit -s` adds the line.
 
+## Porting from upstream
+
+Code ported from Impeller, or from Skia by way of it, keeps its copyright.
+Say so at the top of the file, with the upstream notice and the name of what
+was ported, and list the file under its project in
+[`LICENSE-THIRD-PARTY`](https://github.com/jwinarske/emblema/blob/main/LICENSE-THIRD-PARTY).
+A crate holding such a file links `LICENSE-THIRD-PARTY` beside its `LICENSE`
+so the notice publishes with it; `xtask/tests/licensing.rs` fails until it
+does. Reimplementing a published algorithm from its description is not a
+port; copying its code or its fitted constants is.
+
 ## Development tasks
 
 Development tasks run through `cargo xtask`. `report` says what this machine's

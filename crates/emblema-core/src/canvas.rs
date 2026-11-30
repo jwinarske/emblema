@@ -1,3 +1,12 @@
+// Portions of this file -- the blurred rounded rectangle's material and a
+// shadow's tonal color -- are ported from Impeller, part of the Flutter
+// Engine, and through it from Skia:
+//
+//   Copyright 2013 The Flutter Authors. All rights reserved.
+//   Copyright (c) 2011 Google Inc. All rights reserved.
+//
+// Both are under the BSD 3-Clause License, reproduced in LICENSE-THIRD-PARTY.
+
 //! The recording surface.
 //!
 //! A canvas is where drawing is expressed. It holds a transform stack and
