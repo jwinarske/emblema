@@ -1,8 +1,10 @@
 //! Programs: a vertex and fragment pair with the layout of what they read,
 //! and the pipelines built from one as draws ask for them.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use emblema_hal::{Error, Result};
@@ -166,6 +168,8 @@ pub struct Binding {
 #[derive(Debug)]
 pub struct Program {
     pub(crate) id: u64,
+    /// The recordings that drew with it and are not over.
+    pub(crate) users: Users,
     vertex: (vk::ShaderModule, CString),
     fragment: (vk::ShaderModule, CString),
     pub(crate) layout: VertexLayout,
@@ -231,9 +235,194 @@ pub(crate) struct State {
     pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
     pub(crate) pipelines: HashMap<PipelineKey, vk::Pipeline>,
     samplers: HashMap<SamplerDescriptor, vk::Sampler>,
+    /// The last serial given to a recording.
+    last_serial: u64,
+    /// The recording begun and not yet submitted or given up. One at a
+    /// time: a texture's layout is tracked as commands are recorded, so
+    /// recordings have to reach the queue in the order they were made, and
+    /// with one open at a time there is no other order.
+    recording: Option<u64>,
+    /// Submissions made and not yet retired.
+    submitted: BTreeSet<u64>,
+    /// What was destroyed while recordings or submissions still used it,
+    /// with every one that did: released when the last of them is over.
+    graveyard: Vec<(Vec<u64>, Dead)>,
+    /// Recordings and submissions whose owner dropped them, put here by
+    /// their `Drop` for the context to clean up after.
+    pub(crate) dropped: Arc<Mutex<Vec<super::pass::Work>>>,
+    /// Submissions the context has taken over: dropped ones, and ones a
+    /// retire gave up waiting for. Released when their fences signal.
+    pub(crate) adopted: Vec<super::pass::Work>,
+}
+
+/// The recordings and submissions using a texture or a program that are
+/// not over.
+///
+/// Every one, and not only the last. A recording that is given up is over
+/// at once, and if only it were remembered, an earlier submission the
+/// device is still running would be forgotten with it.
+#[derive(Debug, Default)]
+pub(crate) struct Users(RefCell<Vec<u64>>);
+
+impl Users {
+    /// `serial` uses this.
+    pub(crate) fn mark(&self, serial: u64) {
+        let mut users = self.0.borrow_mut();
+        if !users.contains(&serial) {
+            users.push(serial);
+        }
+    }
+
+    /// The users that are not over, forgetting the ones that are.
+    pub(crate) fn live(&self, state: &State) -> Vec<u64> {
+        let mut users = self.0.borrow_mut();
+        users.retain(|serial| state.is_live(*serial));
+        users.clone()
+    }
+
+    /// Whether the open recording uses this.
+    pub(crate) fn recording(&self, state: &State) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .any(|serial| state.is_recording(*serial))
+    }
+}
+
+/// The byte ranges of a buffer that recordings and submissions not yet over
+/// read: for each, one range covering everything it reads.
+///
+/// By range and not by buffer, because of how buffers are written. An
+/// application keeps one large buffer for a frame's uniforms and writes each
+/// draw's block at the next free offset, just before the draw. Every write
+/// after the first lands in a buffer the recording is already reading, and
+/// never in bytes it reads; tracked by buffer, each of those writes would
+/// copy the whole buffer.
+#[derive(Debug, Default)]
+pub(crate) struct Ranges(RefCell<Vec<(u64, u64, u64)>>);
+
+impl Ranges {
+    /// `serial` reads `[start, end)`.
+    pub(crate) fn mark(&self, serial: u64, start: u64, end: u64) {
+        let mut ranges = self.0.borrow_mut();
+        match ranges.iter_mut().find(|(user, _, _)| *user == serial) {
+            Some((_, low, high)) => {
+                *low = (*low).min(start);
+                *high = (*high).max(end);
+            }
+            None => ranges.push((serial, start, end)),
+        }
+    }
+
+    /// The users that are not over, forgetting the ones that are.
+    pub(crate) fn live(&self, state: &State) -> Vec<u64> {
+        let mut ranges = self.0.borrow_mut();
+        ranges.retain(|(serial, _, _)| state.is_live(*serial));
+        ranges.iter().map(|(serial, _, _)| *serial).collect()
+    }
+
+    /// Whether anything not yet over reads any byte of `[start, end)`.
+    pub(crate) fn overlaps(&self, state: &State, start: u64, end: u64) -> bool {
+        let mut ranges = self.0.borrow_mut();
+        ranges.retain(|(serial, _, _)| state.is_live(*serial));
+        ranges
+            .iter()
+            .any(|(_, low, high)| start < *high && *low < end)
+    }
+}
+
+/// A resource whose owner has destroyed it and whose last user has not
+/// finished. Everything needed to release it, and nothing else.
+pub(crate) enum Dead {
+    Buffer {
+        buffer: vk::Buffer,
+        allocation: gpu_allocator::vulkan::Allocation,
+        location: gpu_allocator::MemoryLocation,
+    },
+    Texture {
+        image: vk::Image,
+        memory: super::texture::Memory,
+    },
+    Program {
+        pipelines: Vec<vk::Pipeline>,
+        pipeline_layout: vk::PipelineLayout,
+        set_layout: vk::DescriptorSetLayout,
+    },
 }
 
 impl State {
+    /// A serial for a recording that is beginning, or `None` while another
+    /// is open.
+    pub(crate) fn begin(&mut self) -> Option<u64> {
+        if self.recording.is_some() {
+            return None;
+        }
+        self.last_serial += 1;
+        self.recording = Some(self.last_serial);
+        self.recording
+    }
+
+    /// The recording `serial` has been submitted.
+    pub(crate) fn submit(&mut self, serial: u64) {
+        if self.recording == Some(serial) {
+            self.recording = None;
+        }
+        self.submitted.insert(serial);
+    }
+
+    /// Whether the recording or submission `serial` is not over.
+    pub(crate) fn is_live(&self, serial: u64) -> bool {
+        self.recording == Some(serial) || self.submitted.contains(&serial)
+    }
+
+    /// Whether `serial` is the recording that is open: what it recorded
+    /// about a texture's layout is not yet on the queue.
+    pub(crate) fn is_recording(&self, serial: u64) -> bool {
+        self.recording == Some(serial)
+    }
+
+    /// Whether any submission has not been retired or taken over and
+    /// finished.
+    pub(crate) fn any_submitted(&self) -> bool {
+        !self.submitted.is_empty()
+    }
+
+    /// Keep `dead` until every one of `users` is over.
+    pub(crate) fn bury(&mut self, users: Vec<u64>, dead: Dead) {
+        self.graveyard.push((users, dead));
+    }
+
+    /// The recording or submission `serial` is over: what was kept only
+    /// for it and for others already over.
+    pub(crate) fn finish(&mut self, serial: u64) -> Vec<Dead> {
+        if self.recording == Some(serial) {
+            self.recording = None;
+        }
+        self.submitted.remove(&serial);
+        let (kept, released): (Vec<_>, Vec<_>) = std::mem::take(&mut self.graveyard)
+            .into_iter()
+            .partition(|(users, _)| users.iter().any(|user| self.is_live(*user)));
+        self.graveyard = kept;
+        released.into_iter().map(|(_, dead)| dead).collect()
+    }
+
+    /// Everything still kept, whatever it waits for. The context's
+    /// teardown, once the device is idle.
+    pub(crate) fn exhume(&mut self) -> Vec<Dead> {
+        self.recording = None;
+        self.submitted.clear();
+        std::mem::take(&mut self.graveyard)
+            .into_iter()
+            .map(|(_, dead)| dead)
+            .collect()
+    }
+
+    /// How many destroyed resources are being kept for something
+    /// unfinished.
+    pub(crate) fn kept(&self) -> usize {
+        self.graveyard.len()
+    }
+
     /// Destroy everything kept. The context's teardown, before the device.
     pub(crate) fn destroy(&mut self, device: &ash::Device) {
         // SAFETY: nothing is in flight when the context goes, and each of
@@ -346,6 +535,7 @@ impl VulkanContext {
         self.gpu.next_program += 1;
         Ok(Program {
             id,
+            users: Users::default(),
             vertex: (vertex.module, vertex.entry.clone()),
             fragment: (fragment.module, fragment.entry.clone()),
             layout,
@@ -357,23 +547,94 @@ impl VulkanContext {
 
     /// Release a program, and every pipeline built from it.
     ///
-    /// The caller has waited on every submission that drew with it.
+    /// At once where nothing unfinished drew with it, and when the last
+    /// recording or submission that did is over otherwise. Either way no
+    /// later draw can use it.
     pub fn gpu_destroy_program(&mut self, program: Program) {
-        let device = self.raw_device().clone();
+        let mut pipelines = Vec::new();
         self.gpu.pipelines.retain(|key, pipeline| {
             if key.program == program.id {
-                // SAFETY: nothing submitted still draws with it.
-                unsafe { device.destroy_pipeline(*pipeline, None) };
+                pipelines.push(*pipeline);
                 false
             } else {
                 true
             }
         });
-        // SAFETY: the pipelines that used them are gone.
-        unsafe {
-            device.destroy_pipeline_layout(program.pipeline_layout, None);
-            device.destroy_descriptor_set_layout(program.set_layout, None);
+        let dead = Dead::Program {
+            pipelines,
+            pipeline_layout: program.pipeline_layout,
+            set_layout: program.set_layout,
+        };
+        self.gpu_bury_or_release(program.users.live(&self.gpu), dead);
+    }
+
+    /// Release `dead` now if nothing in `users` is left, and when the last
+    /// of them is over otherwise.
+    pub(crate) fn gpu_bury_or_release(&mut self, users: Vec<u64>, dead: Dead) {
+        if users.is_empty() {
+            self.gpu_release(dead);
+        } else {
+            self.gpu.bury(users, dead);
         }
+    }
+
+    /// Release what a destroyed resource held. Nothing unfinished uses it.
+    pub(crate) fn gpu_release(&mut self, dead: Dead) {
+        let device = self.raw_device().clone();
+        match dead {
+            Dead::Buffer {
+                buffer,
+                allocation,
+                location,
+            } => {
+                let _ = self.free(allocation, location);
+                // SAFETY: nothing unfinished reads it.
+                unsafe { device.destroy_buffer(buffer, None) };
+            }
+            Dead::Texture { image, memory } => {
+                // SAFETY: nothing unfinished uses it. The image goes before
+                // its memory.
+                unsafe { device.destroy_image(image, None) };
+                match memory {
+                    super::texture::Memory::Pooled(allocation) => {
+                        let _ = self.free(allocation, gpu_allocator::MemoryLocation::GpuOnly);
+                    }
+                    // SAFETY: the image bound to it is gone.
+                    super::texture::Memory::Lazy(memory) => unsafe {
+                        device.free_memory(memory, None)
+                    },
+                }
+            }
+            Dead::Program {
+                pipelines,
+                pipeline_layout,
+                set_layout,
+            } => {
+                // SAFETY: nothing unfinished draws with them, and the
+                // layouts go after the pipelines made with them.
+                unsafe {
+                    for pipeline in pipelines {
+                        device.destroy_pipeline(pipeline, None);
+                    }
+                    device.destroy_pipeline_layout(pipeline_layout, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+            }
+        }
+    }
+
+    /// The recording or submission `serial` is over: release what was kept
+    /// for it.
+    pub(crate) fn gpu_finish(&mut self, serial: u64) {
+        for dead in self.gpu.finish(serial) {
+            self.gpu_release(dead);
+        }
+    }
+
+    /// How many destroyed buffers, textures and programs are being kept
+    /// until the recording or submission that last used them is over.
+    pub fn gpu_kept_count(&self) -> usize {
+        self.gpu.kept()
     }
 
     /// How many pipelines have been built for programs still alive: one per

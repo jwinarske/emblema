@@ -72,8 +72,34 @@ buffer, each binding the program has is given once, a sampled texture has been
 written and is not the pass's own target. A pass whose attachments differ in
 size, repeat a texture, load what was never written or store what is
 transient is refused. Each refusal names what was wrong, and the recording
-goes on. `gpu_submit` waits for the device; submission behind a fence, and a
-buffer rewritten while one is still reading it, come next.
+goes on.
+
+**Submissions that are not waited for.** `gpu_submit_deferred` gives back a
+`Submission` at once; `gpu_wait` asks whether the device has finished it, with
+a timeout, and `gpu_retire` releases what it held. `gpu_submit` is the two
+together, as before. Each buffer, texture and program remembers every
+recording and submission that uses it and is not over, and until the last of
+them is:
+
+- one destroyed is kept, and released then. `gpu_kept_count` says how many
+  are;
+- bytes of a buffer that one of them reads are not written under it: the
+  buffer is given new memory holding what it held and the write. Use is
+  tracked by byte range, so a buffer filled from front to back as draws are
+  recorded, which is how an application keeps a frame's uniforms, is written
+  in place every time;
+- a texture is not copied to or from while the recording is still being made,
+  since the recording has its layout in its commands already; once submitted,
+  the queue orders the copy behind it.
+
+One recording is open at a time, so recordings reach the queue in the order
+they were made, which the tracking of layouts depends on. A recording that is
+given up did nothing: each texture it moved is tracked where it was before,
+which `gpu_discard` did not do when it arrived. `gpu_retire` waits ten seconds
+and no longer; a submission the device has not finished by then is a timeout
+and is taken over by the context, which releases it when the device does
+finish. A recording or a submission that is dropped is cleaned up after the
+same way, and a context that goes gives the device those ten seconds first.
 
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
