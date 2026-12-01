@@ -126,7 +126,12 @@ pub fn run_with_env(extra: &[String], env: &[(&str, String)]) -> Outcome {
     // already gives about its own matrix: a run that never turns a feature on
     // cannot notice that turning it on does nothing. Without this the GBM
     // scanout path compiles nowhere and its test runs nowhere.
-    command.arg("--features").arg("emblema-present-drm/gbm");
+    //
+    // `gpu` is off by default for a different reason, that its API is new, and
+    // is turned on here for the same one: its tests run nowhere otherwise.
+    command
+        .arg("--features")
+        .arg("emblema-present-drm/gbm,emblema-hal-vulkan/gpu");
     // Every target runs even after one fails, because this is a census: a run
     // that stops at the first failing binary reports the skips of the targets
     // it reached and says nothing about the rest, which is the same partial

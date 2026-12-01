@@ -14,6 +14,11 @@ categories = ["graphics", "rendering::graphics-api"]
 [lints]
 workspace = true
 
+[features]
+# Buffers and textures for a caller that builds its own pipelines, as Flutter
+# GPU does. New, and expected to move while the layer above it is written.
+gpu = []
+
 [dependencies]
 ash = { workspace = true }
 gpu-allocator = { workspace = true }

@@ -99,6 +99,8 @@ const FEATURES: &[&str] = &[
     // Above the published MSRV, which is why it is a feature at all; the gate's
     // toolchain is pinned at 1.94.1, which is what it needs.
     "vulkan,gbm",
+    // Off by default while its API is new.
+    "gpu",
 ];
 
 /// Run the gate. Returns whether everything passed.

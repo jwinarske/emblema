@@ -240,7 +240,7 @@ jobs:
       - name: Check
         run: |
           cargo check -p emblema --no-default-features \
-            --features vulkan,gles,drm,present-wsi,present-egl \
+            --features vulkan,gles,drm,present-wsi,present-egl,gpu \
             --target ${{ matrix.target }} --locked
 
   supply-chain:

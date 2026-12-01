@@ -38,6 +38,20 @@ measures this on any device.
 on image views, with no render pass or framebuffer objects, from core 1.3 or
 from `VK_KHR_dynamic_rendering` below it.
 
+**Buffers and textures an application describes.** `vulkan::gpu`, behind the
+new `gpu` feature, makes them on the context's own device, so a texture made
+there is one the 2D renderer can sample without a copy. Its `PixelFormat`,
+`StorageMode` and `TextureType` list what `flutter_gpu`'s do, in the same
+order. A `Buffer` is written and read through its mapping. A `Texture` has mip
+levels, array layers or a cube's six faces, depth and stencil formats, four
+samples, and a transient mode that takes lazily allocated memory where the
+device has it. `gpu_write_texture` and `gpu_read_texture` replace and read one
+level of one slice. Every range and every combination is checked first, and
+a wrong one is an error that names it: nothing reaches the driver on a
+caller's arithmetic. `gpu_format_support` says what the device can do with a
+format. The feature is off by default while the API is new; pipelines and
+passes come next.
+
 ### The highest Vulkan version, with a path for each
 
 **A context runs at the highest version it can.** The instance used to ask for

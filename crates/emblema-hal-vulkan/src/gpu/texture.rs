@@ -1,0 +1,755 @@
+//! Textures an application describes: mip chains, cube maps, array layers,
+//! depth and stencil, and attachments that live only for a pass.
+
+use std::cell::Cell;
+
+use ash::vk;
+use emblema_hal::{Error, Result};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::MemoryLocation;
+
+use super::{PixelFormat, StorageMode};
+use crate::resource::{backend_err, WithDetail};
+use crate::VulkanContext;
+
+/// A texture's shape, as `flutter_gpu`'s `TextureType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureType {
+    /// Two dimensions, one sample, one or more array layers.
+    Texture2D,
+    /// Two dimensions, more than one sample: an attachment to resolve.
+    Texture2DMultisample,
+    /// Six square faces, in the order +X, -X, +Y, -Y, +Z, -Z.
+    Cube,
+}
+
+impl TextureType {
+    /// The type at `flutter_gpu`'s index for it, or `None` past the end.
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Texture2D),
+            1 => Some(Self::Texture2DMultisample),
+            2 => Some(Self::Cube),
+            _ => None,
+        }
+    }
+}
+
+/// What a texture is to be, as the arguments `flutter_gpu` makes one with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureDescriptor {
+    pub storage: StorageMode,
+    pub format: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    /// 1, or 4 for a [`TextureType::Texture2DMultisample`].
+    pub sample_count: u32,
+    pub ty: TextureType,
+    /// Drawn into: a color attachment, or depth/stencil by its format.
+    pub render_target: bool,
+    /// Sampled by a shader.
+    pub shader_read: bool,
+    /// Written by a shader as a storage image.
+    pub shader_write: bool,
+    /// Levels, the base included; at least 1.
+    pub mip_levels: u32,
+    /// Array layers of a [`TextureType::Texture2D`]; 1 for the others.
+    pub layers: u32,
+}
+
+impl TextureDescriptor {
+    /// A sampled 2D texture of one level and one layer.
+    pub const fn sampled(format: PixelFormat, width: u32, height: u32) -> Self {
+        Self {
+            storage: StorageMode::DevicePrivate,
+            format,
+            width,
+            height,
+            sample_count: 1,
+            ty: TextureType::Texture2D,
+            render_target: false,
+            shader_read: true,
+            shader_write: false,
+            mip_levels: 1,
+            layers: 1,
+        }
+    }
+
+    /// The most levels a texture this size can have: down to one texel on
+    /// its longer side.
+    pub const fn full_mip_count(width: u32, height: u32) -> u32 {
+        let longest = if width > height { width } else { height };
+        if longest == 0 {
+            1
+        } else {
+            u32::BITS - longest.leading_zeros()
+        }
+    }
+
+    /// The slices a write or a read addresses: a cube's six faces, or the
+    /// array layers.
+    pub const fn slice_count(&self) -> u32 {
+        match self.ty {
+            TextureType::Cube => 6,
+            _ => self.layers,
+        }
+    }
+
+    /// The size of `level`, each side halved per level and never below 1.
+    pub const fn level_extent(&self, level: u32) -> (u32, u32) {
+        let shift = if level < u32::BITS {
+            level
+        } else {
+            u32::BITS - 1
+        };
+        let width = self.width >> shift;
+        let height = self.height >> shift;
+        (
+            if width == 0 { 1 } else { width },
+            if height == 0 { 1 } else { height },
+        )
+    }
+
+    /// What is wrong with the descriptor on any device, if anything: the
+    /// rules that are about the numbers and not about a driver.
+    pub fn check_shape(&self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::Unsupported("a zero-sized texture"));
+        }
+        if self.mip_levels == 0 || self.layers == 0 {
+            return Err(Error::Unsupported(
+                "a texture with no mip levels or no layers",
+            ));
+        }
+        let full = Self::full_mip_count(self.width, self.height);
+        if self.mip_levels > full {
+            return Err(Error::LimitExceeded {
+                what: "texture mip levels",
+                requested: u64::from(self.mip_levels),
+                limit: u64::from(full),
+            });
+        }
+        match (self.ty, self.sample_count) {
+            (TextureType::Texture2DMultisample, 4) => {
+                if self.mip_levels != 1 || self.layers != 1 {
+                    return Err(Error::Unsupported(
+                        "a multisampled texture with mip levels or layers",
+                    ));
+                }
+                if !self.render_target || self.format.is_compressed() {
+                    return Err(Error::Unsupported(
+                        "a multisampled texture that is not a render target",
+                    ));
+                }
+            }
+            (TextureType::Texture2DMultisample, _) | (_, 4) => {
+                return Err(Error::Unsupported(
+                    "a sample count of 4 on anything but a multisampled texture, \
+                     or a multisampled texture without it",
+                ));
+            }
+            (_, 1) => {}
+            _ => {
+                return Err(Error::Unsupported("a sample count other than 1 or 4"));
+            }
+        }
+        if self.ty == TextureType::Cube {
+            if self.width != self.height {
+                return Err(Error::Unsupported("a cube texture that is not square"));
+            }
+            if self.layers != 1 {
+                return Err(Error::Unsupported("an array of cube textures"));
+            }
+        }
+        if self.format.is_compressed() && (self.render_target || self.shader_write) {
+            return Err(Error::Unsupported(
+                "drawing into or writing a compressed texture from a shader",
+            ));
+        }
+        if self.storage == StorageMode::DeviceTransient && (!self.render_target || self.shader_read)
+        {
+            return Err(Error::Unsupported(
+                "a transient texture that is not only a render target; \
+                 its contents do not outlive its pass",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this is an attachment given memory that may never be backed.
+    const fn is_transient(&self) -> bool {
+        matches!(self.storage, StorageMode::DeviceTransient)
+    }
+}
+
+/// Where a texture's memory came from.
+#[derive(Debug)]
+enum Memory {
+    /// From the context's blocks.
+    Pooled(Allocation),
+    /// Its own, lazily allocated: a transient attachment's, which a tiling
+    /// GPU never backs. Not counted in the context's memory use, since
+    /// nothing may ever be committed to it.
+    Lazy(vk::DeviceMemory),
+}
+
+/// A texture on the device, as `flutter_gpu`'s `Texture`.
+///
+/// Released with [`VulkanContext::gpu_destroy_texture`].
+#[derive(Debug)]
+pub struct Texture {
+    pub(crate) image: vk::Image,
+    /// `None` only once destroyed.
+    memory: Option<Memory>,
+    desc: TextureDescriptor,
+    /// The layout the whole image is in. One layout for every level and
+    /// layer: nothing here needs two at once, and one is what a later
+    /// transition can be told to come from.
+    layout: Cell<vk::ImageLayout>,
+}
+
+impl Texture {
+    /// What it was made as.
+    pub fn descriptor(&self) -> &TextureDescriptor {
+        &self.desc
+    }
+
+    /// The Vulkan handle, for a caller recording its own commands.
+    pub fn raw(&self) -> vk::Image {
+        self.image
+    }
+
+    /// Whether its memory is lazily allocated, and so may be unbacked.
+    pub fn is_lazily_allocated(&self) -> bool {
+        matches!(self.memory, Some(Memory::Lazy(_)))
+    }
+
+    /// The level and slice as an error when the texture has no such one,
+    /// and otherwise the level's extent and its size in bytes.
+    fn check_slice(&self, level: u32, slice: u32) -> Result<((u32, u32), u64)> {
+        if level >= self.desc.mip_levels {
+            return Err(Error::LimitExceeded {
+                what: "texture mip level",
+                requested: u64::from(level),
+                limit: u64::from(self.desc.mip_levels - 1),
+            });
+        }
+        if slice >= self.desc.slice_count() {
+            return Err(Error::LimitExceeded {
+                what: "texture slice",
+                requested: u64::from(slice),
+                limit: u64::from(self.desc.slice_count() - 1),
+            });
+        }
+        if self.desc.sample_count != 1 || self.desc.is_transient() {
+            return Err(Error::Unsupported(
+                "copying to or from a multisampled or transient texture",
+            ));
+        }
+        let (width, height) = self.desc.level_extent(level);
+        let size = self
+            .desc
+            .format
+            .level_size(width, height)
+            .ok_or(Error::Unsupported(
+                "copying a combined depth and stencil texture as bytes",
+            ))?;
+        Ok(((width, height), size))
+    }
+}
+
+/// The accesses a layout stands for, as either side of a transition.
+fn access(layout: vk::ImageLayout) -> vk::AccessFlags {
+    match layout {
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL => vk::AccessFlags::TRANSFER_WRITE,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags::TRANSFER_READ,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => vk::AccessFlags::SHADER_READ,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+        }
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+        }
+        _ => vk::AccessFlags::empty(),
+    }
+}
+
+impl VulkanContext {
+    /// Make a texture.
+    ///
+    /// Refused, with what was wrong, when the descriptor contradicts itself
+    /// ([`TextureDescriptor::check_shape`]), is larger than the device
+    /// allows, or asks for a use the device does not offer for the format
+    /// ([`Self::gpu_format_support`]). Its contents are undefined until
+    /// written or drawn.
+    pub fn gpu_create_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture> {
+        desc.check_shape()?;
+        let limits = unsafe {
+            self.raw_instance()
+                .get_physical_device_properties(self.raw_physical_device())
+        }
+        .limits;
+        let max_side = match desc.ty {
+            TextureType::Cube => limits.max_image_dimension_cube,
+            _ => limits.max_image_dimension2_d,
+        };
+        let longest = desc.width.max(desc.height);
+        if longest > max_side {
+            return Err(Error::LimitExceeded {
+                what: "texture dimension",
+                requested: u64::from(longest),
+                limit: u64::from(max_side),
+            });
+        }
+        if desc.layers > limits.max_image_array_layers {
+            return Err(Error::LimitExceeded {
+                what: "texture layers",
+                requested: u64::from(desc.layers),
+                limit: u64::from(limits.max_image_array_layers),
+            });
+        }
+        if !self
+            .capabilities()
+            .sample_counts
+            .supports(desc.sample_count)
+        {
+            return Err(Error::Unsupported(
+                "this sample count; the device has no such attachment",
+            ));
+        }
+
+        let support = self.gpu_format_support(desc.format);
+        let depth_stencil = desc.format.is_depth_stencil();
+        if desc.shader_read && !support.sampled {
+            return Err(Error::Unsupported(
+                "sampling this format; the device cannot",
+            ));
+        }
+        if desc.render_target
+            && !(if depth_stencil {
+                support.depth_stencil_target
+            } else {
+                support.color_target
+            })
+        {
+            return Err(Error::Unsupported(
+                "drawing into this format; the device cannot",
+            ));
+        }
+        if !(desc.shader_read || desc.render_target || desc.shader_write || support.transfer) {
+            return Err(Error::Unsupported(
+                "this format; the device has no use for it",
+            ));
+        }
+
+        let mut usage = vk::ImageUsageFlags::empty();
+        if desc.is_transient() {
+            usage |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+        } else {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        if desc.shader_read {
+            usage |= vk::ImageUsageFlags::SAMPLED;
+        }
+        if desc.shader_write {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
+        if desc.render_target {
+            usage |= if depth_stencil {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            };
+        }
+        let (flags, layers) = match desc.ty {
+            TextureType::Cube => (vk::ImageCreateFlags::CUBE_COMPATIBLE, 6),
+            _ => (vk::ImageCreateFlags::empty(), desc.layers),
+        };
+
+        // Asked of the device as a whole: a format can list a use and still
+        // not allow it at this size, sample count or with a storage bit.
+        let allowed = unsafe {
+            self.raw_instance()
+                .get_physical_device_image_format_properties(
+                    self.raw_physical_device(),
+                    desc.format.vk(),
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    usage,
+                    flags,
+                )
+        }
+        .map_err(|_| {
+            Error::Unsupported("this combination of format and uses; the device refuses it")
+        })?;
+        if desc.mip_levels > allowed.max_mip_levels
+            || layers > allowed.max_array_layers
+            || !allowed
+                .sample_counts
+                .contains(vk::SampleCountFlags::from_raw(desc.sample_count))
+        {
+            return Err(Error::Unsupported(
+                "this many levels, layers or samples of this format; the device refuses it",
+            ));
+        }
+
+        let info = vk::ImageCreateInfo::default()
+            .flags(flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(desc.format.vk())
+            .extent(vk::Extent3D {
+                width: desc.width,
+                height: desc.height,
+                depth: 1,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::from_raw(desc.sample_count))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let device = self.raw_device().clone();
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|e| backend_err("create_image", e))?;
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+
+        let memory = match self.bind_texture_memory(image, requirements, desc.is_transient()) {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: made above and bound to nothing that survived.
+                unsafe { device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        Ok(Texture {
+            image,
+            memory: Some(memory),
+            desc: *desc,
+            layout: Cell::new(vk::ImageLayout::UNDEFINED),
+        })
+    }
+
+    /// Give `image` memory: lazily allocated for a transient attachment
+    /// where a type that fits it is, from the blocks otherwise.
+    fn bind_texture_memory(
+        &mut self,
+        image: vk::Image,
+        requirements: vk::MemoryRequirements,
+        transient: bool,
+    ) -> Result<Memory> {
+        let device = self.raw_device().clone();
+        if transient {
+            let types = unsafe {
+                self.raw_instance()
+                    .get_physical_device_memory_properties(self.raw_physical_device())
+            };
+            let lazy = types
+                .memory_types_as_slice()
+                .iter()
+                .enumerate()
+                .find(|(index, ty)| {
+                    requirements.memory_type_bits & (1 << index) != 0
+                        && ty
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                })
+                .map(|(index, _)| index as u32);
+            if let Some(index) = lazy {
+                let info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(index);
+                let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|e| {
+                    Error::OutOfMemory {
+                        what: "transient texture memory",
+                    }
+                    .with_detail(e)
+                })?;
+                if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
+                    // SAFETY: bound to nothing.
+                    unsafe { device.free_memory(memory, None) };
+                    return Err(backend_err("bind_image_memory", e));
+                }
+                return Ok(Memory::Lazy(memory));
+            }
+        }
+        let allocation = self
+            .allocate(&AllocationCreateDesc {
+                name: "gpu texture",
+                requirements,
+                location: MemoryLocation::GpuOnly,
+                linear: false,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|e| {
+                Error::OutOfMemory {
+                    what: "gpu texture memory",
+                }
+                .with_detail(e)
+            })?;
+        if let Err(e) =
+            unsafe { device.bind_image_memory(image, allocation.memory(), allocation.offset()) }
+        {
+            let _ = self.free(allocation, MemoryLocation::GpuOnly);
+            return Err(backend_err("bind_image_memory", e));
+        }
+        Ok(Memory::Pooled(allocation))
+    }
+
+    /// Record a transition of the whole image to `layout`, and track it.
+    fn gpu_transition(&self, cmd: vk::CommandBuffer, texture: &Texture, layout: vk::ImageLayout) {
+        let old = texture.layout.get();
+        if old == layout {
+            return;
+        }
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(old)
+            .new_layout(layout)
+            .src_access_mask(access(old))
+            .dst_access_mask(access(layout))
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(texture.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: texture.desc.format.aspects(),
+                base_mip_level: 0,
+                level_count: vk::REMAINING_MIP_LEVELS,
+                base_array_layer: 0,
+                layer_count: vk::REMAINING_ARRAY_LAYERS,
+            });
+        // Every stage on both sides: these are setup copies that wait for
+        // the device, not a frame's, so nothing is gained by naming fewer.
+        unsafe {
+            self.raw_device().cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+        texture.layout.set(layout);
+    }
+
+    /// The one subresource a copy addresses.
+    fn copy_region(
+        texture: &Texture,
+        level: u32,
+        slice: u32,
+        extent: (u32, u32),
+    ) -> vk::BufferImageCopy {
+        vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: texture.desc.format.aspects(),
+                mip_level: level,
+                base_array_layer: slice,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: extent.0,
+                height: extent.1,
+                depth: 1,
+            })
+    }
+
+    /// Replace one level of one slice with `bytes`.
+    ///
+    /// `bytes` is exactly that level's size
+    /// ([`PixelFormat::level_size`] of [`TextureDescriptor::level_extent`]),
+    /// rows from the top, and anything else is refused. Waits for the
+    /// device: this is setup, as `flutter_gpu`'s `Texture.overwrite` is.
+    /// The other levels and slices keep what they held.
+    pub fn gpu_write_texture(
+        &mut self,
+        texture: &Texture,
+        level: u32,
+        slice: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let (extent, size) = texture.check_slice(level, slice)?;
+        if bytes.len() as u64 != size {
+            return Err(Error::LimitExceeded {
+                what: "bytes for a texture level, which takes exactly its size",
+                requested: bytes.len() as u64,
+                limit: size,
+            });
+        }
+        let mut staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
+        let copied = self
+            .gpu_write_buffer(&mut staging, 0, bytes)
+            .and_then(|()| self.begin_one_shot())
+            .and_then(|cmd| {
+                self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                // SAFETY: the buffer holds `size` bytes, the region is one
+                // level of one layer the texture has, and the image is in
+                // the layout named.
+                unsafe {
+                    self.raw_device().cmd_copy_buffer_to_image(
+                        cmd,
+                        staging.buffer,
+                        texture.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[Self::copy_region(texture, level, slice, extent)],
+                    );
+                }
+                if texture.desc.shader_read {
+                    self.gpu_transition(cmd, texture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                }
+                self.submit_one_shot(cmd)
+            });
+        self.gpu_destroy_buffer(staging);
+        copied
+    }
+
+    /// Read one level of one slice back, rows from the top.
+    ///
+    /// Waits for the device.
+    pub fn gpu_read_texture(
+        &mut self,
+        texture: &Texture,
+        level: u32,
+        slice: u32,
+    ) -> Result<Vec<u8>> {
+        let (extent, size) = texture.check_slice(level, slice)?;
+        if texture.layout.get() == vk::ImageLayout::UNDEFINED {
+            return Err(Error::Unsupported(
+                "reading a texture nothing has written; its contents are undefined",
+            ));
+        }
+        let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
+        let read = self
+            .begin_one_shot()
+            .and_then(|cmd| {
+                let before = texture.layout.get();
+                self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                // SAFETY: as for the write, with the roles reversed.
+                unsafe {
+                    self.raw_device().cmd_copy_image_to_buffer(
+                        cmd,
+                        texture.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        staging.buffer,
+                        &[Self::copy_region(texture, level, slice, extent)],
+                    );
+                }
+                self.gpu_transition(cmd, texture, before);
+                self.submit_one_shot(cmd)
+            })
+            .and_then(|()| self.gpu_read_buffer(&staging, 0, size));
+        self.gpu_destroy_buffer(staging);
+        read
+    }
+
+    /// Release a texture and its memory.
+    ///
+    /// The caller has waited on every submission that used it.
+    pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
+        // SAFETY: the caller has given up the texture, and nothing
+        // submitted still uses it. The image goes before its memory.
+        unsafe { self.raw_device().destroy_image(texture.image, None) };
+        match texture.memory.take() {
+            Some(Memory::Pooled(allocation)) => {
+                let _ = self.free(allocation, MemoryLocation::GpuOnly);
+            }
+            // SAFETY: the image bound to it is gone.
+            Some(Memory::Lazy(memory)) => unsafe { self.raw_device().free_memory(memory, None) },
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> TextureDescriptor {
+        TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 64, 32)
+    }
+
+    /// A chain runs down to one texel on the longer side, and a level never
+    /// has a side of zero.
+    #[test]
+    fn a_mip_chain_ends_at_one_texel() {
+        assert_eq!(TextureDescriptor::full_mip_count(64, 32), 7);
+        assert_eq!(TextureDescriptor::full_mip_count(1, 1), 1);
+        assert_eq!(TextureDescriptor::full_mip_count(5, 3), 3);
+        let desc = base();
+        assert_eq!(desc.level_extent(0), (64, 32));
+        assert_eq!(desc.level_extent(5), (2, 1));
+        assert_eq!(desc.level_extent(6), (1, 1));
+        assert_eq!(desc.level_extent(40), (1, 1));
+    }
+
+    /// Each rule about a descriptor's own numbers refuses the descriptor
+    /// that breaks it, and passes the one that keeps it.
+    #[test]
+    fn a_descriptor_that_contradicts_itself_is_refused() {
+        assert!(base().check_shape().is_ok());
+        let refused = |change: fn(&mut TextureDescriptor)| {
+            let mut desc = base();
+            change(&mut desc);
+            desc.check_shape().is_err()
+        };
+        assert!(refused(|d| d.width = 0));
+        assert!(refused(|d| d.mip_levels = 0));
+        assert!(refused(|d| d.layers = 0));
+        assert!(refused(|d| d.mip_levels = 8));
+        assert!(!refused(|d| d.mip_levels = 7));
+        assert!(refused(|d| d.sample_count = 2));
+        // Four samples only as a multisampled render target of one level.
+        assert!(refused(|d| d.sample_count = 4));
+        assert!(refused(|d| d.ty = TextureType::Texture2DMultisample));
+        assert!(refused(|d| {
+            d.ty = TextureType::Texture2DMultisample;
+            d.sample_count = 4;
+        }));
+        assert!(!refused(|d| {
+            d.ty = TextureType::Texture2DMultisample;
+            d.sample_count = 4;
+            d.render_target = true;
+        }));
+        assert!(refused(|d| {
+            d.ty = TextureType::Texture2DMultisample;
+            d.sample_count = 4;
+            d.render_target = true;
+            d.mip_levels = 2;
+        }));
+        // A cube is square and is not an array.
+        assert!(refused(|d| d.ty = TextureType::Cube));
+        assert!(!refused(|d| {
+            d.ty = TextureType::Cube;
+            d.height = 64;
+        }));
+        assert!(refused(|d| {
+            d.ty = TextureType::Cube;
+            d.height = 64;
+            d.layers = 2;
+        }));
+        assert!(refused(|d| {
+            d.format = PixelFormat::Bc1RgbaUnorm;
+            d.render_target = true;
+        }));
+        // Transient is a render target nothing samples.
+        assert!(refused(|d| d.storage = StorageMode::DeviceTransient));
+        assert!(!refused(|d| {
+            d.storage = StorageMode::DeviceTransient;
+            d.render_target = true;
+            d.shader_read = false;
+        }));
+    }
+
+    /// A cube addresses six slices and an array its layers.
+    #[test]
+    fn slices_are_faces_or_layers() {
+        let mut desc = base();
+        assert_eq!(desc.slice_count(), 1);
+        desc.layers = 5;
+        assert_eq!(desc.slice_count(), 5);
+        desc.layers = 1;
+        desc.ty = TextureType::Cube;
+        assert_eq!(desc.slice_count(), 6);
+    }
+}

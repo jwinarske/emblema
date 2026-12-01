@@ -51,6 +51,10 @@ present-egl = ["gles", "dep:emblema-present-egl"]
 # crate's 1.85 -- and forwarded so that a caller of this crate can reach it
 # without depending on that one directly.
 gbm = ["drm", "emblema-present-drm/gbm"]
+# Buffers and textures for a caller that builds its own pipelines, as Flutter
+# GPU does: `vulkan::gpu`. Off by default while the API is new and moving, and
+# forwarded for the reason `gbm` is.
+gpu = ["vulkan", "emblema-hal-vulkan/gpu"]
 
 [dev-dependencies]
 half.workspace = true
