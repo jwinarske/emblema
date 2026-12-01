@@ -101,6 +101,13 @@ and is taken over by the context, which releases it when the device does
 finish. A recording or a submission that is dropped is cleaned up after the
 same way, and a context that goes gives the device those ten seconds first.
 
+**The HDR ASTC formats are unsupported.** `gpu_format_support` asked every
+device about all thirty formats. The two HDR ASTC ones need an extension below
+1.3, or a feature from it, and neither is enabled: asking was invalid on a 1.2
+driver, and Adreno 640 at 1.1 answered that it samples them, so a texture was
+made in a format the device was never set up for. They are reported as
+unsupported everywhere and the device is not asked.
+
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
 texture's base level and first slice, whichever level, cube face or array

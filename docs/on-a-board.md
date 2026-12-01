@@ -5720,7 +5720,7 @@ highest version the device and this build allow:
 | VisionFive 2 | 1.3 | yes / yes | yes | yes | **no** | yes | 4 |
 | i.MX 8M Plus | 1.3 | yes / yes | yes | **no** | **no** | no | 256 |
 | BeaglePlay | 1.2 | yes / yes | yes | **no** | **no** | no | 4 |
-| SA8155P | not read | **no / no** | not read | yes | yes | yes | 64 |
+| SA8155P | 1.1 | **no / no** | **no** | yes | yes | yes | 64 |
 | RK3566 | 1.0 | none of these | | | | | 16 |
 
 No one path covers them. The Pis, the BeaglePlay and the i.MX 8M Plus need
@@ -5737,6 +5737,31 @@ Mali-G52, with Mesa 24.2, it is a 1.0 driver whose draws fail; on the
 RK3588's Mali-G610, with Mesa 26.0, it is a 1.4 driver that passes every
 device test and has every feature here but two. What a board offers is its
 GPU generation and its Mesa, not the name of its driver.
+
+### What the validation layer said on the boards that have one
+
+The layer was on four devices by the end of 2026-12-01: the two Radeons, the
+Pi 5, and then the BeaglePlay (Debian's `vulkan-validationlayers`, 1.4.309)
+and the SA8155P, which has a 1.4.328 build of it and a loader to match under
+`/home/root/mbv/vvl`, found with `VK_LAYER_PATH` and `LD_LIBRARY_PATH` and
+not where the loader looks. The last two are the only ones below 1.3, and
+each found what the 1.3 devices could not.
+
+Both found the same fault here. The two HDR ASTC formats need an extension
+below 1.3 and were asked about and used without it: on the BeaglePlay the
+layer reported the question, and on the SA8155P, whose driver answered that
+it samples them, the texture that was then made. They are unsupported
+everywhere now, and the device is not asked.
+
+The BeaglePlay's layer also reports six errors for every pipeline layout that
+has a binding, each that a count of one "exceeds device
+maxPerStageDescriptorUpdateAfterBind... limit (0)", for samplers, uniform
+buffers and sampled images, per stage and per set. Those limits are the
+driver's to report, and are required to be no smaller than the ordinary
+limits beside them; Mesa 26.0.8's `pvr` reports zero. So a draw that reads a
+uniform or a texture cannot pass a validated run on that board, for a reason
+that is not in the draw. Its device tests, and the buffer and texture tests,
+are clean under the layer.
 
 The BeaglePlay's driver also gets one thing wrong, which the draw tests
 found on 2026-12-01 and nothing else here does. A pass that loads an
@@ -5771,8 +5796,9 @@ driver's own report (1.3.305 on the Pi 4, 1.3.225 on the VisionFive 2,
 1.0.289 on the RK3566) and dynamic rendering is what a 1.3 driver must have.
 The Pi 5's version was not read; it is listed beside the Pi 4 on the
 strength of the same driver, which is an assumption until it is back.
-The SA8155P's version was not read at all; its row is from the build before
-the tiers, which reported no dynamic state from the extension.
+The SA8155P's row was filled in later the same day: its driver reports
+1.1.128, the one driver here that is 1.1 by its own report, and at 1.1 it
+offers neither part of dynamic state and no dynamic rendering.
 
 [`GpuSupport::pipeline_robustness`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html
 [`GpuSupport::subresource_load`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html

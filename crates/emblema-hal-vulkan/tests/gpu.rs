@@ -295,3 +295,30 @@ fn attachments_are_made_and_transient_ones_are_lazy_where_they_can_be() {
         assert_eq!(ctx.memory_used(), before, "{name}");
     }
 }
+
+/// The two HDR ASTC formats are unsupported on every device, whatever its
+/// driver says of them, and a texture in one is refused: they need an
+/// extension or a feature that is not enabled. Adreno 640 at 1.1 says it
+/// samples them, and the layer reported the texture that was then made;
+/// Mesa's `pvr` at 1.2 had the layer report the question itself.
+#[test]
+fn the_hdr_astc_formats_are_unsupported_everywhere() {
+    for mut ctx in contexts() {
+        for format in [PixelFormat::Astc4x4Hdr, PixelFormat::Astc8x8Hdr] {
+            assert_eq!(
+                ctx.gpu_format_support(format),
+                emblema_hal_vulkan::gpu::FormatSupport::default(),
+                "{format:?}"
+            );
+            assert!(
+                matches!(
+                    ctx.gpu_create_texture(&TextureDescriptor::sampled(format, 8, 8)),
+                    Err(Error::Unsupported(_))
+                ),
+                "{format:?} was made"
+            );
+        }
+        // The LDR ones are the device's to answer for.
+        let _ = ctx.gpu_format_support(PixelFormat::Astc4x4Ldr);
+    }
+}

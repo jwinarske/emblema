@@ -241,10 +241,21 @@ pub struct FormatSupport {
 impl VulkanContext {
     /// What this device can do with `format`.
     ///
-    /// The 1.0 query, which every device has. A format the driver does not
-    /// know -- the HDR ASTC ones, without their extension -- answers with
-    /// no features, so it reads as unsupported and nothing more is needed.
+    /// The 1.0 query, which every device has.
+    ///
+    /// The two HDR ASTC formats are reported as unsupported everywhere, and
+    /// the device is not asked. Below 1.3 they exist only with
+    /// `VK_EXT_texture_compression_astc_hdr`, which this does not enable,
+    /// and even naming one in a query is then invalid; a driver asked
+    /// anyway may say yes, as Adreno 640's does at 1.1, and a texture made
+    /// on the strength of that is one the device was never set up for.
+    /// From 1.3 they are core, behind a feature this does not enable
+    /// either. Enabling the one or the other is what would make them
+    /// usable; until something needs them, neither is.
     pub fn gpu_format_support(&self, format: PixelFormat) -> FormatSupport {
+        if matches!(format, PixelFormat::Astc4x4Hdr | PixelFormat::Astc8x8Hdr) {
+            return FormatSupport::default();
+        }
         let features = unsafe {
             self.raw_instance()
                 .get_physical_device_format_properties(self.raw_physical_device(), format.vk())
