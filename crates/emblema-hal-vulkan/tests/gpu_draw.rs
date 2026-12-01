@@ -1,0 +1,1821 @@
+//! Passes and draws of the `gpu` module, drawn into a texture and read
+//! back: what a draw covers, what depth, stencil, blending, culling and a
+//! scissor do to it, what a shader reads from a uniform and a texture, and
+//! every draw that names something it should not, refused. Each context is
+//! validated, so a call the layer objects to fails the test that made it.
+//!
+//! The shaders are the GLSL in `gpu_shaders`, compiled to the SPIR-V beside
+//! it by `gpu_shaders/build.sh`.
+
+#![cfg(feature = "gpu")]
+
+use emblema_hal::Error;
+use emblema_hal_vulkan::gpu::{
+    Binding, BindingKind, Buffer, ColorAttachment, ColorBlend, CompareFunction, CullMode,
+    DepthStencilAttachment, Draw, DrawState, IndexBinding, IndexType, LoadAction, PassTarget,
+    PixelFormat, PolygonMode, Program, SamplerDescriptor, Scissor, Shader, ShaderStage,
+    StencilOperation, StorageMode, StoreAction, Texture, TextureBinding, TextureDescriptor,
+    TextureType, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayout,
+    VertexFormat, VertexLayout, WindingOrder,
+};
+use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
+
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+const SIZE: u32 = 16;
+
+/// A validated context on each device here, at its own version and capped
+/// at 1.0, where the context is made by a different path.
+fn contexts() -> Vec<Validated> {
+    let mut all = Vec::new();
+    for device in [DevicePreference::Auto, DevicePreference::Software] {
+        for cap in [None, Some(ApiVersion::V1_0)] {
+            match Validated::with_config(ContextConfig {
+                device,
+                max_api_version: cap,
+                ..Default::default()
+            }) {
+                Ok(ctx) => all.push(ctx),
+                Err(e) => eprintln!("skipping {device:?}: {e}"),
+            }
+        }
+    }
+    all
+}
+
+fn words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A program and the shaders it was made from, which must outlive it.
+struct Made {
+    program: Program,
+    shaders: [Shader; 2],
+}
+
+impl Made {
+    fn destroy(self, ctx: &mut Validated) {
+        ctx.gpu_destroy_program(self.program);
+        for shader in self.shaders {
+            ctx.gpu_destroy_shader(shader);
+        }
+    }
+}
+
+fn make(
+    ctx: &mut Validated,
+    vertex: &[u8],
+    fragment: &[u8],
+    layout: VertexLayout,
+    bindings: Vec<Binding>,
+) -> Made {
+    let vs = ctx
+        .gpu_create_shader(ShaderStage::Vertex, &words(vertex), "main")
+        .expect("a vertex shader");
+    let fs = ctx
+        .gpu_create_shader(ShaderStage::Fragment, &words(fragment), "main")
+        .expect("a fragment shader");
+    let program = ctx
+        .gpu_create_program(&vs, &fs, layout, bindings)
+        .expect("a program");
+    Made {
+        program,
+        shaders: [vs, fs],
+    }
+}
+
+/// Position and color per vertex: seven floats.
+fn flat(ctx: &mut Validated) -> Made {
+    make(
+        ctx,
+        include_bytes!("gpu_shaders/flat.vert.spv"),
+        include_bytes!("gpu_shaders/flat.frag.spv"),
+        VertexLayout {
+            buffers: vec![VertexBufferLayout {
+                binding: 0,
+                stride: 28,
+            }],
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: VertexFormat::Float3,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 1,
+                    binding: 0,
+                    format: VertexFormat::Float4,
+                    offset: 12,
+                },
+            ],
+        },
+        Vec::new(),
+    )
+}
+
+/// A uniform block both stages read at binding 0, a texture at binding 1.
+fn textured(ctx: &mut Validated) -> Made {
+    make(
+        ctx,
+        include_bytes!("gpu_shaders/textured.vert.spv"),
+        include_bytes!("gpu_shaders/textured.frag.spv"),
+        VertexLayout {
+            buffers: vec![VertexBufferLayout {
+                binding: 0,
+                stride: 16,
+            }],
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: VertexFormat::Float2,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 1,
+                    binding: 0,
+                    format: VertexFormat::Float2,
+                    offset: 8,
+                },
+            ],
+        },
+        vec![
+            Binding {
+                binding: 0,
+                kind: BindingKind::UniformBuffer,
+                vertex: true,
+                fragment: true,
+            },
+            Binding {
+                binding: 1,
+                kind: BindingKind::SampledTexture,
+                vertex: false,
+                fragment: true,
+            },
+        ],
+    )
+}
+
+fn buffer_of(ctx: &mut Validated, bytes: &[u8]) -> Buffer {
+    let mut buffer = ctx
+        .gpu_create_buffer(StorageMode::HostVisible, bytes.len() as u64)
+        .expect("a buffer");
+    ctx.gpu_write_buffer(&mut buffer, 0, bytes)
+        .expect("its bytes");
+    buffer
+}
+
+/// Two triangles covering `x0..x1` by `y0..y1` at depth `z`, wound
+/// clockwise as the target is seen, in one color: six vertices of
+/// [`flat`]'s layout.
+fn rect(x0: f32, y0: f32, x1: f32, y1: f32, z: f32, color: [f32; 4]) -> Vec<u8> {
+    let corner = |x: f32, y: f32| [x, y, z, color[0], color[1], color[2], color[3]];
+    let corners = [
+        corner(x0, y0),
+        corner(x1, y0),
+        corner(x1, y1),
+        corner(x0, y0),
+        corner(x1, y1),
+        corner(x0, y1),
+    ];
+    floats(&corners.concat())
+}
+
+fn full(z: f32, color: [f32; 4]) -> Vec<u8> {
+    rect(-1.0, -1.0, 1.0, 1.0, z, color)
+}
+
+/// A color target that is also sampled, so that it can be read back and
+/// drawn with.
+fn target(ctx: &mut Validated, width: u32, height: u32) -> Texture {
+    ctx.gpu_create_texture(&TextureDescriptor {
+        render_target: true,
+        ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, width, height)
+    })
+    .expect("a color target")
+}
+
+/// The depth and stencil format this device draws into.
+fn depth_format(ctx: &Validated) -> PixelFormat {
+    [PixelFormat::D24UnormS8Uint, PixelFormat::D32FloatS8Uint]
+        .into_iter()
+        .find(|f| ctx.gpu_format_support(*f).depth_stencil_target)
+        .expect("one of the two combined depth and stencil formats")
+}
+
+fn depth_target(ctx: &mut Validated, width: u32, height: u32, samples: u32) -> Texture {
+    let format = depth_format(ctx);
+    ctx.gpu_create_texture(&TextureDescriptor {
+        storage: StorageMode::DeviceTransient,
+        sample_count: samples,
+        ty: if samples == 4 {
+            TextureType::Texture2DMultisample
+        } else {
+            TextureType::Texture2D
+        },
+        render_target: true,
+        shader_read: false,
+        ..TextureDescriptor::sampled(format, width, height)
+    })
+    .expect("a depth target")
+}
+
+/// The texel at `x`, `y` of a level read back as RGBA8.
+fn texel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+}
+
+fn bytes_of(color: [f32; 4]) -> [u8; 4] {
+    color.map(|c| (c * 255.0).round() as u8)
+}
+
+fn close(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
+    a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= by)
+}
+
+/// Draws of [`flat`]'s vertices into a pass over `colors`, cleared to blue,
+/// in order, each with its own state; then the first color read back.
+struct FlatDraw<'a> {
+    vertices: &'a [u8],
+    state: DrawState,
+    scissor: Option<Scissor>,
+    stencil_reference: u32,
+}
+
+impl<'a> FlatDraw<'a> {
+    fn of(vertices: &'a [u8]) -> Self {
+        Self {
+            vertices,
+            state: DrawState::default(),
+            scissor: None,
+            stencil_reference: 0,
+        }
+    }
+}
+
+fn draw_flat(ctx: &mut Validated, depth: bool, draws: &[FlatDraw<'_>]) -> Vec<u8> {
+    let made = flat(ctx);
+    let color = target(ctx, SIZE, SIZE);
+    let depth_texture = depth.then(|| depth_target(ctx, SIZE, SIZE, 1));
+    let buffers: Vec<Buffer> = draws.iter().map(|d| buffer_of(ctx, d.vertices)).collect();
+
+    let mut encoder = ctx.gpu_begin().expect("an encoder");
+    ctx.gpu_begin_pass(
+        &mut encoder,
+        &PassTarget {
+            colors: vec![ColorAttachment::cleared(&color, BLUE)],
+            depth_stencil: depth_texture
+                .as_ref()
+                .map(DepthStencilAttachment::transient),
+        },
+    )
+    .expect("a pass");
+    for (draw, buffer) in draws.iter().zip(&buffers) {
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &made.program,
+                state: &draw.state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms: &[],
+                textures: &[],
+                viewport: None,
+                scissor: draw.scissor,
+                stencil_reference: draw.stencil_reference,
+                first: 0,
+                count: (draw.vertices.len() / 28) as u32,
+                instance_count: 1,
+            },
+        )
+        .expect("a draw");
+    }
+    ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+    ctx.gpu_submit(encoder).expect("submitted");
+
+    let pixels = ctx.gpu_read_texture(&color, 0, 0).expect("read back");
+    for buffer in buffers {
+        ctx.gpu_destroy_buffer(buffer);
+    }
+    if let Some(depth_texture) = depth_texture {
+        ctx.gpu_destroy_texture(depth_texture);
+    }
+    ctx.gpu_destroy_texture(color);
+    made.destroy(ctx);
+    pixels
+}
+
+#[test]
+fn a_draw_colors_what_it_covers_and_the_clear_shows_elsewhere() {
+    for mut ctx in contexts() {
+        let before = ctx.memory_used();
+        let left = rect(-1.0, -1.0, 0.0, 1.0, 0.5, RED);
+        let pixels = draw_flat(&mut ctx, false, &[FlatDraw::of(&left)]);
+        for y in [0, 7, 15] {
+            assert_eq!(texel(&pixels, SIZE, 3, y), bytes_of(RED), "left, row {y}");
+            assert_eq!(
+                texel(&pixels, SIZE, 12, y),
+                bytes_of(BLUE),
+                "right, row {y}"
+            );
+        }
+        // Up to the middle and not past it: the edge is on a texel boundary.
+        assert_eq!(texel(&pixels, SIZE, 7, 8), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(BLUE));
+        assert_eq!(
+            ctx.gpu_pipeline_count(),
+            0,
+            "a destroyed program left a pipeline"
+        );
+        assert_eq!(ctx.memory_used(), before);
+    }
+}
+
+/// With a depth test, the nearer of two draws shows whichever was drawn
+/// first; without one, the later does.
+#[test]
+fn depth_decides_which_draw_shows() {
+    for mut ctx in contexts() {
+        let near = full(0.25, GREEN);
+        let far = full(0.75, RED);
+        let tested = || DrawState {
+            depth_write: true,
+            depth_compare: CompareFunction::Less,
+            ..DrawState::default()
+        };
+        let with = |v| FlatDraw {
+            state: tested(),
+            ..FlatDraw::of(v)
+        };
+        let pixels = draw_flat(&mut ctx, true, &[with(&near), with(&far)]);
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(GREEN), "near first");
+        let pixels = draw_flat(&mut ctx, true, &[with(&far), with(&near)]);
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(GREEN), "near last");
+
+        let pixels = draw_flat(&mut ctx, true, &[FlatDraw::of(&near), FlatDraw::of(&far)]);
+        assert_eq!(
+            texel(&pixels, SIZE, 8, 8),
+            bytes_of(RED),
+            "untested, later wins"
+        );
+        // And asking for a depth test in a pass with no depth attachment is
+        // a pass with no depth test, as it is upstream.
+        let pixels = draw_flat(&mut ctx, false, &[with(&near), with(&far)]);
+        assert_eq!(
+            texel(&pixels, SIZE, 8, 8),
+            bytes_of(RED),
+            "no depth attachment"
+        );
+    }
+}
+
+/// A face is discarded by its winding, and which winding is the front is
+/// the state's to say.
+#[test]
+fn culling_discards_faces_by_their_winding() {
+    for mut ctx in contexts() {
+        let quad = full(0.5, RED);
+        let culled = |cull_mode, winding| FlatDraw {
+            state: DrawState {
+                cull_mode,
+                winding,
+                ..DrawState::default()
+            },
+            ..FlatDraw::of(&quad)
+        };
+        // `rect` winds clockwise as seen, so with clockwise fronts these
+        // are front faces.
+        for (cull, winding, shows) in [
+            (CullMode::None, WindingOrder::Clockwise, true),
+            (CullMode::BackFace, WindingOrder::Clockwise, true),
+            (CullMode::FrontFace, WindingOrder::Clockwise, false),
+            (CullMode::BackFace, WindingOrder::CounterClockwise, false),
+            (CullMode::FrontFace, WindingOrder::CounterClockwise, true),
+        ] {
+            let pixels = draw_flat(&mut ctx, false, &[culled(cull, winding)]);
+            assert_eq!(
+                texel(&pixels, SIZE, 8, 8),
+                bytes_of(if shows { RED } else { BLUE }),
+                "{cull:?} with {winding:?} fronts"
+            );
+        }
+    }
+}
+
+/// Blending combines a draw with what is under it by the state's equation,
+/// and a draw with blending off replaces it.
+#[test]
+fn blending_combines_a_draw_with_what_is_under_it() {
+    for mut ctx in contexts() {
+        // Premultiplied half red over opaque blue, source over.
+        let half = full(0.5, [0.5, 0.0, 0.0, 0.5]);
+        let blended = FlatDraw {
+            state: DrawState {
+                blend: vec![ColorBlend {
+                    enabled: true,
+                    ..ColorBlend::default()
+                }],
+                ..DrawState::default()
+            },
+            ..FlatDraw::of(&half)
+        };
+        let pixels = draw_flat(&mut ctx, false, &[blended]);
+        assert!(
+            close(texel(&pixels, SIZE, 8, 8), [128, 0, 128, 255], 1),
+            "{:?}",
+            texel(&pixels, SIZE, 8, 8)
+        );
+        let pixels = draw_flat(&mut ctx, false, &[FlatDraw::of(&half)]);
+        assert!(
+            close(texel(&pixels, SIZE, 8, 8), [128, 0, 0, 128], 1),
+            "{:?}",
+            texel(&pixels, SIZE, 8, 8)
+        );
+    }
+}
+
+/// One draw writes a stencil value where it lands and a second is kept to
+/// where that value is, by the reference each is given.
+#[test]
+fn stencil_keeps_a_draw_to_where_another_marked() {
+    for mut ctx in contexts() {
+        let left = rect(-1.0, -1.0, 0.0, 1.0, 0.5, GREEN);
+        let everywhere = full(0.5, RED);
+        let mut mark = DrawState::default();
+        mark.stencil_front.depth_stencil_pass = StencilOperation::SetToReferenceValue;
+        mark.stencil_back = mark.stencil_front;
+        let mut only_marked = DrawState::default();
+        only_marked.stencil_front.compare = CompareFunction::Equal;
+        only_marked.stencil_back = only_marked.stencil_front;
+
+        let pixels = draw_flat(
+            &mut ctx,
+            true,
+            &[
+                FlatDraw {
+                    state: mark.clone(),
+                    stencil_reference: 5,
+                    ..FlatDraw::of(&left)
+                },
+                FlatDraw {
+                    state: only_marked.clone(),
+                    stencil_reference: 5,
+                    ..FlatDraw::of(&everywhere)
+                },
+            ],
+        );
+        assert_eq!(texel(&pixels, SIZE, 3, 8), bytes_of(RED), "marked");
+        assert_eq!(texel(&pixels, SIZE, 12, 8), bytes_of(BLUE), "not marked");
+
+        // Another reference matches nowhere the first wrote, and matches
+        // the cleared zero everywhere else.
+        let pixels = draw_flat(
+            &mut ctx,
+            true,
+            &[
+                FlatDraw {
+                    state: mark,
+                    stencil_reference: 5,
+                    ..FlatDraw::of(&left)
+                },
+                FlatDraw {
+                    state: only_marked,
+                    stencil_reference: 0,
+                    ..FlatDraw::of(&everywhere)
+                },
+            ],
+        );
+        assert_eq!(
+            texel(&pixels, SIZE, 3, 8),
+            bytes_of(GREEN),
+            "marked 5, asked 0"
+        );
+        assert_eq!(
+            texel(&pixels, SIZE, 12, 8),
+            bytes_of(RED),
+            "cleared 0, asked 0"
+        );
+    }
+}
+
+/// A scissor keeps a draw inside it, and one reaching past the target is
+/// clipped to the target and not refused.
+#[test]
+fn a_scissor_keeps_a_draw_inside_it() {
+    for mut ctx in contexts() {
+        let quad = full(0.5, RED);
+        let inside = |scissor| FlatDraw {
+            scissor: Some(scissor),
+            ..FlatDraw::of(&quad)
+        };
+        let pixels = draw_flat(
+            &mut ctx,
+            false,
+            &[inside(Scissor {
+                x: 4,
+                y: 2,
+                width: 6,
+                height: 3,
+            })],
+        );
+        assert_eq!(texel(&pixels, SIZE, 4, 2), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 9, 4), bytes_of(RED));
+        for (x, y) in [(3, 2), (10, 4), (4, 1), (9, 5)] {
+            assert_eq!(texel(&pixels, SIZE, x, y), bytes_of(BLUE), "{x},{y}");
+        }
+        let pixels = draw_flat(
+            &mut ctx,
+            false,
+            &[inside(Scissor {
+                x: 12,
+                y: 12,
+                width: u32::MAX,
+                height: 1000,
+            })],
+        );
+        assert_eq!(texel(&pixels, SIZE, 15, 15), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 11, 15), bytes_of(BLUE));
+        let pixels = draw_flat(
+            &mut ctx,
+            false,
+            &[inside(Scissor {
+                x: 400,
+                y: 0,
+                width: 4,
+                height: 4,
+            })],
+        );
+        assert_eq!(
+            texel(&pixels, SIZE, 15, 0),
+            bytes_of(BLUE),
+            "wholly outside"
+        );
+    }
+}
+
+/// The corners of a quad of [`textured`]'s layout, with a texture
+/// coordinate at each: position and uv, four vertices for an indexed draw.
+fn uv_quad() -> Vec<u8> {
+    floats(&[
+        -1.0, -1.0, 0.0, 0.0, //
+        1.0, -1.0, 1.0, 0.0, //
+        1.0, 1.0, 1.0, 1.0, //
+        -1.0, 1.0, 0.0, 1.0,
+    ])
+}
+
+/// The uniform block of [`textured`]: a tint, then an offset and a scale.
+fn info(tint: [f32; 4], offset: [f32; 2], scale: [f32; 2]) -> Vec<u8> {
+    floats(&[
+        tint[0], tint[1], tint[2], tint[3], offset[0], offset[1], scale[0], scale[1],
+    ])
+}
+
+/// A two by two texture: red, green on top; blue, white below.
+fn four_colors(ctx: &mut Validated) -> Texture {
+    let texture = ctx
+        .gpu_create_texture(&TextureDescriptor::sampled(
+            PixelFormat::R8G8B8A8Unorm,
+            2,
+            2,
+        ))
+        .expect("a texture");
+    #[rustfmt::skip]
+    let texels = [
+        255, 0, 0, 255,   0, 255, 0, 255,
+        0, 0, 255, 255,   255, 255, 255, 255,
+    ];
+    ctx.gpu_write_texture(&texture, 0, 0, &texels)
+        .expect("its texels");
+    texture
+}
+
+/// An indexed draw reads its vertices through its indices, its placement
+/// and tint from a range of a uniform buffer that is not at the buffer's
+/// start, and its color from a texture.
+#[test]
+fn a_draw_reads_its_indices_its_uniforms_and_its_texture() {
+    for mut ctx in contexts() {
+        let made = textured(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let texture = four_colors(&mut ctx);
+        let vertices = buffer_of(&mut ctx, &uv_quad());
+        // Sixteen-bit indices after two the draw skips, and thirty-two-bit.
+        let short: Vec<u8> = [9u16, 9, 0, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let long: Vec<u8> = [0u32, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let short = buffer_of(&mut ctx, &short);
+        let long = buffer_of(&mut ctx, &long);
+
+        // Two blocks in one buffer, the second at the first offset past the
+        // first that the device allows a uniform range to start at.
+        let alignment =
+            u64::from(ctx.capabilities().gpu.min_uniform_buffer_offset_alignment).max(1);
+        let second = 32u64.div_ceil(alignment) * alignment;
+        let mut blocks = vec![0u8; second as usize + 32];
+        blocks[..32].copy_from_slice(&info([1.0; 4], [0.0, 0.0], [1.0, 1.0]));
+        // Half the brightness, in the right half of the target.
+        blocks[second as usize..].copy_from_slice(&info(
+            [0.5, 0.5, 0.5, 1.0],
+            [0.5, 0.0],
+            [0.5, 1.0],
+        ));
+        let uniforms = buffer_of(&mut ctx, &blocks);
+
+        let state = DrawState::default();
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        for (indices, first, offset) in [
+            (
+                IndexBinding {
+                    buffer: &short,
+                    offset: 0,
+                    ty: IndexType::Int16,
+                },
+                2,
+                0,
+            ),
+            (
+                IndexBinding {
+                    buffer: &long,
+                    offset: 0,
+                    ty: IndexType::Int32,
+                },
+                0,
+                second,
+            ),
+        ] {
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: Some(indices),
+                    uniforms: &[UniformBinding {
+                        binding: 0,
+                        buffer: &uniforms,
+                        offset,
+                        length: 32,
+                    }],
+                    textures: &[TextureBinding {
+                        binding: 1,
+                        texture: &texture,
+                        sampler: SamplerDescriptor::default(),
+                    }],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .expect("an indexed draw");
+        }
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 1, "one state, one pipeline");
+
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        // The first draw: the texture's four texels, a quadrant each.
+        assert_eq!(texel(&pixels, SIZE, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(texel(&pixels, SIZE, 2, 13), [0, 0, 255, 255]);
+        // The second, over the right half: the same four, squeezed into it
+        // and at half the brightness.
+        for (x, y, want) in [
+            (9, 2, [128, 0, 0, 255]),
+            (14, 2, [0, 128, 0, 255]),
+            (9, 13, [0, 0, 128, 255]),
+            (14, 13, [128, 128, 128, 255]),
+        ] {
+            assert!(
+                close(texel(&pixels, SIZE, x, y), want, 1),
+                "{x},{y}: {:?}",
+                texel(&pixels, SIZE, x, y)
+            );
+        }
+
+        for buffer in [vertices, short, long, uniforms] {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        ctx.gpu_destroy_texture(texture);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// What one pass draws, the next samples, in one submission; and a pass
+/// draws into a level and a cube face without disturbing the others.
+#[test]
+fn a_pass_draws_into_one_level_or_face_and_the_next_pass_samples_it() {
+    for mut ctx in contexts() {
+        let flat = flat(&mut ctx);
+        let textured = textured(&mut ctx);
+        let cube = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                ty: TextureType::Cube,
+                render_target: true,
+                mip_levels: 2,
+                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8)
+            })
+            .unwrap();
+        // Every face of both levels holds something before the pass, so a
+        // pass that touched more than its own would show.
+        for level in 0..2 {
+            let size = cube.descriptor().level_extent(level);
+            for face in 0..6 {
+                let gray = vec![40 + face as u8; (size.0 * size.1 * 4) as usize];
+                ctx.gpu_write_texture(&cube, level, face, &gray).unwrap();
+            }
+        }
+        let first = target(&mut ctx, SIZE, SIZE);
+        let second = target(&mut ctx, SIZE, SIZE);
+        let green = buffer_of(&mut ctx, &full(0.5, GREEN));
+        let quad = buffer_of(&mut ctx, &uv_quad());
+        let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let indices = buffer_of(&mut ctx, &indices);
+        let block = buffer_of(
+            &mut ctx,
+            &info([1.0, 1.0, 1.0, 1.0], [0.0, 0.0], [1.0, 1.0]),
+        );
+        let state = DrawState::default();
+        let draw_green = |buffer| Draw {
+            program: &flat.program,
+            state: &state,
+            vertex_buffers: buffer,
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 6,
+            instance_count: 1,
+        };
+        let green_buffer = [VertexBufferBinding {
+            binding: 0,
+            buffer: &green,
+            offset: 0,
+        }];
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        // Level 1 of face 3 of the cube, loading what it held.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment {
+                    level: 1,
+                    slice: 3,
+                    load: LoadAction::Load,
+                    ..ColorAttachment::cleared(&cube, BLUE)
+                }],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                scissor: Some(Scissor {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 4,
+                }),
+                ..draw_green(&green_buffer)
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        // Green into the first target, which the next pass samples.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&first, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(&mut encoder, &draw_green(&green_buffer))
+            .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&second, RED)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &textured.program,
+                state: &state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &quad,
+                    offset: 0,
+                }],
+                indices: Some(IndexBinding {
+                    buffer: &indices,
+                    offset: 0,
+                    ty: IndexType::Int16,
+                }),
+                uniforms: &[UniformBinding {
+                    binding: 0,
+                    buffer: &block,
+                    offset: 0,
+                    length: 32,
+                }],
+                textures: &[TextureBinding {
+                    binding: 1,
+                    texture: &first,
+                    sampler: SamplerDescriptor::default(),
+                }],
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                first: 0,
+                count: 6,
+                instance_count: 1,
+            },
+        )
+        .expect("a draw sampling the target of the pass before");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+
+        let sampled = ctx.gpu_read_texture(&second, 0, 0).unwrap();
+        assert_eq!(texel(&sampled, SIZE, 8, 8), bytes_of(GREEN));
+
+        let face = ctx.gpu_read_texture(&cube, 1, 3).unwrap();
+        assert_eq!(texel(&face, 4, 0, 0), bytes_of(GREEN), "drawn");
+        assert_eq!(
+            texel(&face, 4, 3, 3),
+            [43; 4],
+            "loaded, outside the scissor"
+        );
+        for (level, slice) in [(0, 3), (1, 2), (1, 4), (0, 0)] {
+            let other = ctx.gpu_read_texture(&cube, level, slice).unwrap();
+            assert!(
+                other.iter().all(|b| *b == 40 + slice as u8),
+                "level {level} face {slice} was disturbed"
+            );
+        }
+
+        for buffer in [green, quad, indices, block] {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        for texture in [cube, first, second] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        flat.destroy(&mut ctx);
+        textured.destroy(&mut ctx);
+    }
+}
+
+/// Four samples resolve to one: a texel an edge crosses is between the two
+/// colors, and one inside either is exactly its color.
+#[test]
+fn a_multisampled_pass_resolves_its_edges() {
+    for mut ctx in contexts() {
+        if !ctx.capabilities().sample_counts.supports(4) {
+            eprintln!("skipping: no four-sample attachments");
+            continue;
+        }
+        let made = flat(&mut ctx);
+        let samples = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                storage: StorageMode::DeviceTransient,
+                sample_count: 4,
+                ty: TextureType::Texture2DMultisample,
+                render_target: true,
+                shader_read: false,
+                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+            })
+            .expect("a multisampled target");
+        let resolved = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 4);
+        // One triangle whose long edge runs corner to corner.
+        let triangle = floats(
+            &[
+                [-1.0, -1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+                [1.0, -1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+            ]
+            .concat(),
+        );
+        let vertices = buffer_of(&mut ctx, &triangle);
+        let state = DrawState::default();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment {
+                    resolve: Some(&resolved),
+                    store: StoreAction::MultisampleResolve,
+                    ..ColorAttachment::cleared(&samples, BLUE)
+                }],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .expect("a multisampled pass");
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &made.program,
+                state: &state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &vertices,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms: &[],
+                textures: &[],
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                first: 0,
+                count: 3,
+                instance_count: 1,
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+
+        let pixels = ctx.gpu_read_texture(&resolved, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 2, 2), bytes_of(RED), "inside");
+        assert_eq!(texel(&pixels, SIZE, 13, 13), bytes_of(BLUE), "outside");
+        // On the diagonal: some of its samples each side.
+        let edge = texel(&pixels, SIZE, 8, 7);
+        assert!(
+            edge[0] > 0 && edge[0] < 255 && edge[2] > 0 && edge[2] < 255,
+            "the edge texel is {edge:?}, not a mix"
+        );
+
+        ctx.gpu_destroy_buffer(vertices);
+        for texture in [samples, resolved, depth] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A unit cube's 36 vertices, a position and a normal each, faces in the
+/// order -Z, +Z, -X, +X, -Y, +Y.
+fn cube() -> Vec<u8> {
+    let mut vertices = Vec::new();
+    for (axis, sign) in [
+        (2, -1.0f32),
+        (2, 1.0),
+        (0, -1.0),
+        (0, 1.0),
+        (1, -1.0),
+        (1, 1.0),
+    ] {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+        let corner = |a: f32, b: f32| {
+            let mut p = [0.0f32; 3];
+            p[axis] = 0.5 * sign;
+            p[u] = a;
+            p[v] = b;
+            p
+        };
+        let mut normal = [0.0f32; 3];
+        normal[axis] = sign;
+        for (a, b) in [
+            (-0.5, -0.5),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+        ] {
+            vertices.extend(corner(a, b));
+            vertices.extend(normal);
+        }
+    }
+    floats(&vertices)
+}
+
+/// A lit cube, drawn with depth into a texture and read back: the milestone
+/// the plan for this module names. The face nearest the eye is drawn first
+/// and the ones behind it after, so that only the depth test puts the right
+/// one in the middle of the picture, and its brightness is the one its
+/// normal and the light give.
+#[test]
+fn a_lit_cube_shows_its_nearest_face() {
+    for mut ctx in contexts() {
+        let made = make(
+            &mut ctx,
+            include_bytes!("gpu_shaders/lit.vert.spv"),
+            include_bytes!("gpu_shaders/lit.frag.spv"),
+            VertexLayout {
+                buffers: vec![VertexBufferLayout {
+                    binding: 0,
+                    stride: 24,
+                }],
+                attributes: vec![
+                    VertexAttribute {
+                        location: 0,
+                        binding: 0,
+                        format: VertexFormat::Float3,
+                        offset: 0,
+                    },
+                    VertexAttribute {
+                        location: 1,
+                        binding: 0,
+                        format: VertexFormat::Float3,
+                        offset: 12,
+                    },
+                ],
+            },
+            vec![Binding {
+                binding: 0,
+                kind: BindingKind::UniformBuffer,
+                vertex: true,
+                fragment: true,
+            }],
+        );
+        // Turned about Y, then about X, halved, and moved to the middle of
+        // the depth range. Column-major, as GLSL reads it.
+        let (sy, cy) = 30f32.to_radians().sin_cos();
+        let (sx, cx) = 20f32.to_radians().sin_cos();
+        let rotation = [
+            [cy, sx * sy, -cx * sy],
+            [0.0, cx, sx],
+            [sy, -sx * cy, cx * cy],
+        ];
+        let mut scene = Vec::new();
+        for column in rotation {
+            scene.extend(column.map(|v| v * 0.5));
+            scene.push(0.0);
+        }
+        scene.extend([0.0, 0.0, 0.5, 1.0]);
+        // Toward the eye, which looks along +Z.
+        scene.extend([0.0, 0.0, -1.0, 0.0]);
+
+        // The face the middle of the picture shows is the one whose normal,
+        // turned, points most at the eye; and its brightness is how much.
+        let turned_z =
+            |n: [f32; 3]| n[0] * rotation[0][2] + n[1] * rotation[1][2] + n[2] * rotation[2][2];
+        let nearest = [
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ]
+        .map(turned_z)
+        .into_iter()
+        .fold(f32::MAX, f32::min);
+        let lit = (-nearest * 255.0).round() as u8;
+        assert!(lit > 150, "the test's own arithmetic: {lit}");
+
+        let color = target(&mut ctx, 64, 64);
+        let depth = depth_target(&mut ctx, 64, 64, 1);
+        let vertices = buffer_of(&mut ctx, &cube());
+        let uniforms = buffer_of(&mut ctx, &floats(&scene));
+        let vertex_buffers = [VertexBufferBinding {
+            binding: 0,
+            buffer: &vertices,
+            offset: 0,
+        }];
+        let uniform_ranges = [UniformBinding {
+            binding: 0,
+            buffer: &uniforms,
+            offset: 0,
+            length: 80,
+        }];
+        let mut middle = |state: &DrawState| {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                    depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+                },
+            )
+            .unwrap();
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state,
+                    vertex_buffers: &vertex_buffers,
+                    indices: None,
+                    uniforms: &uniform_ranges,
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 36,
+                    instance_count: 1,
+                },
+            )
+            .expect("the cube");
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+            ctx.gpu_submit(encoder).unwrap();
+            let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+            (texel(&pixels, 64, 32, 32), texel(&pixels, 64, 2, 2))
+        };
+
+        let (center, corner) = middle(&DrawState {
+            depth_write: true,
+            depth_compare: CompareFunction::Less,
+            ..DrawState::default()
+        });
+        assert!(
+            close(center, [lit, lit, lit, 255], 2),
+            "the middle is {center:?}, and the nearest face is {lit}"
+        );
+        assert_eq!(corner, bytes_of(BLUE), "the cube does not reach the corner");
+
+        // Without the test the last face drawn over the middle shows, and
+        // that one faces away: unlit.
+        let (center, _) = middle(&DrawState::default());
+        assert!(
+            close(center, [0, 0, 0, 255], 2),
+            "untested, the middle is {center:?}"
+        );
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_buffer(uniforms);
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_texture(depth);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A pipeline is built for each state a program is drawn with and kept:
+/// the same state again builds nothing, and the program's end takes them.
+#[test]
+fn a_pipeline_is_built_once_for_each_state() {
+    for mut ctx in contexts() {
+        let quad = full(0.5, RED);
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &quad);
+        let states = [
+            DrawState::default(),
+            DrawState::default(),
+            DrawState {
+                cull_mode: CullMode::BackFace,
+                ..DrawState::default()
+            },
+            // One blend entry, at its default, is the state with none: the
+            // pass has one color attachment either way.
+            DrawState {
+                blend: vec![ColorBlend::default()],
+                ..DrawState::default()
+            },
+        ];
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        for state in &states {
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .unwrap();
+        }
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_pipeline_count(), 0);
+    }
+}
+
+/// Every draw that names something it should not is refused before the
+/// driver sees it, the recording goes on, and what was recorded still
+/// submits.
+#[test]
+fn a_draw_that_names_what_it_should_not_is_refused() {
+    for mut ctx in contexts() {
+        let flat = flat(&mut ctx);
+        let textured = textured(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let unwritten = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                2,
+                2,
+            ))
+            .unwrap();
+        let written = four_colors(&mut ctx);
+        let six = buffer_of(&mut ctx, &full(0.5, RED));
+        let quad = buffer_of(&mut ctx, &uv_quad());
+        let indices = buffer_of(&mut ctx, &[0, 0, 1, 0, 2, 0]);
+        let block = buffer_of(&mut ctx, &[0u8; 64]);
+        let state = DrawState::default();
+
+        let flat_draw = Draw {
+            program: &flat.program,
+            state: &state,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: &six,
+                offset: 0,
+            }],
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 6,
+            instance_count: 1,
+        };
+        let uniform = UniformBinding {
+            binding: 0,
+            buffer: &block,
+            offset: 0,
+            length: 32,
+        };
+        let sampled = TextureBinding {
+            binding: 1,
+            texture: &written,
+            sampler: SamplerDescriptor::default(),
+        };
+        let textured_draw = Draw {
+            program: &textured.program,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: &quad,
+                offset: 0,
+            }],
+            indices: Some(IndexBinding {
+                buffer: &indices,
+                offset: 0,
+                ty: IndexType::Int16,
+            }),
+            uniforms: &[uniform],
+            textures: &[sampled],
+            count: 3,
+            ..flat_draw
+        };
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        assert!(
+            matches!(
+                ctx.gpu_draw(&mut encoder, &flat_draw),
+                Err(Error::Unsupported(_))
+            ),
+            "a draw outside a pass"
+        );
+        assert!(ctx.gpu_end_pass(&mut encoder).is_err(), "no pass to end");
+        let pass = PassTarget {
+            colors: vec![ColorAttachment::cleared(&color, BLUE)],
+            depth_stencil: None,
+        };
+        ctx.gpu_begin_pass(&mut encoder, &pass).unwrap();
+        assert!(
+            ctx.gpu_begin_pass(&mut encoder, &pass).is_err(),
+            "a pass in a pass"
+        );
+
+        let aligned = ctx.capabilities().gpu.min_uniform_buffer_offset_alignment > 1;
+        let fills_only = !ctx.capabilities().gpu.fill_mode_non_solid;
+        let mut refused = |what: &str, draw: Draw<'_>| {
+            assert!(
+                ctx.gpu_draw(&mut encoder, &draw).is_err(),
+                "{what} was accepted"
+            );
+        };
+        // Vertices: one past the six the buffer holds, by count, by first,
+        // by offset, and with numbers that overflow.
+        refused(
+            "a seventh vertex",
+            Draw {
+                count: 7,
+                ..flat_draw
+            },
+        );
+        refused(
+            "a first past the end",
+            Draw {
+                first: 1,
+                ..flat_draw
+            },
+        );
+        refused(
+            "an offset past the end",
+            Draw {
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &six,
+                    offset: 1,
+                }],
+                ..flat_draw
+            },
+        );
+        refused(
+            "an overflowing range",
+            Draw {
+                first: u32::MAX,
+                count: u32::MAX,
+                ..flat_draw
+            },
+        );
+        refused(
+            "no vertex buffer",
+            Draw {
+                vertex_buffers: &[],
+                ..flat_draw
+            },
+        );
+        refused(
+            "a vertex buffer for a slot the program lacks",
+            Draw {
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 3,
+                    buffer: &six,
+                    offset: 0,
+                }],
+                ..flat_draw
+            },
+        );
+        refused(
+            "no instances",
+            Draw {
+                instance_count: 0,
+                ..flat_draw
+            },
+        );
+
+        // Indices: a fourth of the three the buffer holds, and an offset
+        // that splits one.
+        refused(
+            "a fourth index",
+            Draw {
+                count: 4,
+                ..textured_draw
+            },
+        );
+        refused(
+            "an index offset that splits an index",
+            Draw {
+                indices: Some(IndexBinding {
+                    buffer: &indices,
+                    offset: 1,
+                    ty: IndexType::Int16,
+                }),
+                count: 2,
+                ..textured_draw
+            },
+        );
+        // Thirty-two-bit indices are four bytes each: one, of the six bytes.
+        refused(
+            "wide indices past the end",
+            Draw {
+                indices: Some(IndexBinding {
+                    buffer: &indices,
+                    offset: 0,
+                    ty: IndexType::Int32,
+                }),
+                count: 2,
+                ..textured_draw
+            },
+        );
+
+        // Bindings: each one the program has, once, and nothing else.
+        refused(
+            "no uniform",
+            Draw {
+                uniforms: &[],
+                ..textured_draw
+            },
+        );
+        refused(
+            "no texture",
+            Draw {
+                textures: &[],
+                ..textured_draw
+            },
+        );
+        refused(
+            "a uniform at a binding that is the texture's",
+            Draw {
+                uniforms: &[UniformBinding {
+                    binding: 1,
+                    ..uniform
+                }],
+                ..textured_draw
+            },
+        );
+        refused(
+            "a uniform range past its buffer",
+            Draw {
+                uniforms: &[UniformBinding {
+                    length: 65,
+                    ..uniform
+                }],
+                ..textured_draw
+            },
+        );
+        refused(
+            "an empty uniform range",
+            Draw {
+                uniforms: &[UniformBinding {
+                    length: 0,
+                    ..uniform
+                }],
+                ..textured_draw
+            },
+        );
+        if aligned {
+            refused(
+                "a misaligned uniform range",
+                Draw {
+                    uniforms: &[UniformBinding {
+                        offset: 1,
+                        ..uniform
+                    }],
+                    ..textured_draw
+                },
+            );
+        }
+        refused(
+            "a texture nothing has written",
+            Draw {
+                textures: &[TextureBinding {
+                    texture: &unwritten,
+                    ..sampled
+                }],
+                ..textured_draw
+            },
+        );
+        refused(
+            "the pass's own target, sampled",
+            Draw {
+                textures: &[TextureBinding {
+                    texture: &color,
+                    ..sampled
+                }],
+                ..textured_draw
+            },
+        );
+        refused(
+            "bindings for a program that has none",
+            Draw {
+                uniforms: &[uniform],
+                ..flat_draw
+            },
+        );
+        if fills_only {
+            let lines = DrawState {
+                polygon_mode: PolygonMode::Line,
+                ..DrawState::default()
+            };
+            refused(
+                "a polygon mode the device lacks",
+                Draw {
+                    state: &lines,
+                    ..flat_draw
+                },
+            );
+        }
+
+        // Nothing drawn is a draw, and records nothing; and after all the
+        // refusals the pass still takes one that is right, and submits.
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                count: 0,
+                ..flat_draw
+            },
+        )
+        .expect("a draw of nothing");
+        ctx.gpu_draw(&mut encoder, &flat_draw).expect("a good draw");
+        ctx.gpu_draw(&mut encoder, &textured_draw)
+            .expect("a good textured draw");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).expect("submitted after refusals");
+
+        for buffer in [six, quad, indices, block] {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        for texture in [color, unwritten, written] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        flat.destroy(&mut ctx);
+        textured.destroy(&mut ctx);
+    }
+}
+
+/// A pass over attachments that do not make one is refused, a submission
+/// with a pass left open is refused and released, and a recording can be
+/// given up.
+#[test]
+fn a_pass_that_is_not_one_is_refused() {
+    for mut ctx in contexts() {
+        let color = target(&mut ctx, SIZE, SIZE);
+        let smaller = target(&mut ctx, 8, 8);
+        let sampled_only = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                SIZE,
+                SIZE,
+            ))
+            .unwrap();
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let before = ctx.memory_used();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        let mut refused = |what: &str, target: PassTarget<'_>| {
+            assert!(
+                ctx.gpu_begin_pass(&mut encoder, &target).is_err(),
+                "{what} was accepted"
+            );
+        };
+        let cleared = ColorAttachment::cleared(&color, BLUE);
+        refused("no attachments", PassTarget::default());
+        refused(
+            "two sizes",
+            PassTarget {
+                colors: vec![cleared, ColorAttachment::cleared(&smaller, BLUE)],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "one texture twice",
+            PassTarget {
+                colors: vec![cleared, cleared],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a texture not made to be drawn into",
+            PassTarget {
+                colors: vec![ColorAttachment::cleared(&sampled_only, BLUE)],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a depth texture as a color",
+            PassTarget {
+                colors: vec![ColorAttachment::cleared(&depth, BLUE)],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a color texture as depth",
+            PassTarget {
+                colors: Vec::new(),
+                depth_stencil: Some(DepthStencilAttachment::transient(&color)),
+            },
+        );
+        refused(
+            "a level the texture lacks",
+            PassTarget {
+                colors: vec![ColorAttachment {
+                    level: 1,
+                    ..cleared
+                }],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a load of what was never written",
+            PassTarget {
+                colors: vec![ColorAttachment {
+                    load: LoadAction::Load,
+                    ..cleared
+                }],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a resolve from one sample",
+            PassTarget {
+                colors: vec![ColorAttachment {
+                    resolve: Some(&smaller),
+                    store: StoreAction::MultisampleResolve,
+                    ..cleared
+                }],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a resolving store with nowhere to resolve to",
+            PassTarget {
+                colors: vec![ColorAttachment {
+                    store: StoreAction::StoreAndMultisampleResolve,
+                    ..cleared
+                }],
+                depth_stencil: None,
+            },
+        );
+        refused(
+            "a transient attachment stored",
+            PassTarget {
+                colors: vec![cleared],
+                depth_stencil: Some(DepthStencilAttachment {
+                    depth_store: StoreAction::Store,
+                    ..DepthStencilAttachment::transient(&depth)
+                }),
+            },
+        );
+
+        // A pass left open: the submission is refused, and what it held is
+        // released, as the validation layer checks when the context goes.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![cleared],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .expect("a pass that is one");
+        assert!(matches!(
+            ctx.gpu_submit(encoder),
+            Err(Error::Unsupported(_))
+        ));
+
+        // And one given up, in a pass and out of one.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![cleared],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_discard(encoder);
+        let encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_discard(encoder);
+
+        assert_eq!(ctx.memory_used(), before);
+        for texture in [color, smaller, sampled_only, depth] {
+            ctx.gpu_destroy_texture(texture);
+        }
+    }
+}
+
+/// A shader that is not one is refused before the driver is given it, and
+/// so is a program made of the wrong stages or a layout that contradicts
+/// itself.
+#[test]
+fn a_shader_or_program_that_is_not_one_is_refused() {
+    for mut ctx in contexts() {
+        let vertex = words(include_bytes!("gpu_shaders/flat.vert.spv"));
+        let fragment = words(include_bytes!("gpu_shaders/flat.frag.spv"));
+        for (what, stage, module, entry) in [
+            ("no words", ShaderStage::Vertex, &[][..], "main"),
+            (
+                "not SPIR-V",
+                ShaderStage::Vertex,
+                &[1, 2, 3, 4, 5, 6][..],
+                "main",
+            ),
+            (
+                "a truncated module",
+                ShaderStage::Vertex,
+                &vertex[..vertex.len() - 3],
+                "main",
+            ),
+            (
+                "the wrong stage",
+                ShaderStage::Fragment,
+                &vertex[..],
+                "main",
+            ),
+            (
+                "no such entry point",
+                ShaderStage::Vertex,
+                &vertex[..],
+                "start",
+            ),
+        ] {
+            assert!(
+                ctx.gpu_create_shader(stage, module, entry).is_err(),
+                "{what} was accepted"
+            );
+        }
+        let vs = ctx
+            .gpu_create_shader(ShaderStage::Vertex, &vertex, "main")
+            .unwrap();
+        let fs = ctx
+            .gpu_create_shader(ShaderStage::Fragment, &fragment, "main")
+            .unwrap();
+        assert!(
+            ctx.gpu_create_program(&fs, &vs, VertexLayout::default(), Vec::new())
+                .is_err(),
+            "stages the wrong way round"
+        );
+        let twice = Binding {
+            binding: 0,
+            kind: BindingKind::UniformBuffer,
+            vertex: true,
+            fragment: false,
+        };
+        assert!(
+            ctx.gpu_create_program(&vs, &fs, VertexLayout::default(), vec![twice, twice])
+                .is_err(),
+            "a binding named twice"
+        );
+        assert!(
+            ctx.gpu_create_program(
+                &vs,
+                &fs,
+                VertexLayout::default(),
+                vec![Binding {
+                    vertex: false,
+                    ..twice
+                }]
+            )
+            .is_err(),
+            "a binding neither stage reads"
+        );
+        assert!(
+            ctx.gpu_create_program(
+                &vs,
+                &fs,
+                VertexLayout {
+                    buffers: Vec::new(),
+                    attributes: vec![VertexAttribute {
+                        location: 0,
+                        binding: 0,
+                        format: VertexFormat::Float3,
+                        offset: 0
+                    }],
+                },
+                Vec::new()
+            )
+            .is_err(),
+            "an attribute with no buffer"
+        );
+        ctx.gpu_destroy_shader(vs);
+        ctx.gpu_destroy_shader(fs);
+    }
+}

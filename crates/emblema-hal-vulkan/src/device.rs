@@ -628,6 +628,9 @@ pub struct VulkanContext {
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
     enabled_extensions: HashSet<String>,
+    /// What `gpu` keeps between draws.
+    #[cfg(feature = "gpu")]
+    pub(crate) gpu: crate::gpu::State,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     instance: ash::Instance,
@@ -1041,6 +1044,8 @@ impl VulkanContext {
             kept_color: crate::kept::Kept::default(),
             kept_stencil: crate::kept::Kept::default(),
             enabled_extensions: enabled,
+            #[cfg(feature = "gpu")]
+            gpu: crate::gpu::State::default(),
             api_version: api,
             instance,
             _entry: entry,
@@ -1507,6 +1512,13 @@ impl VulkanContext {
         Ok(cmd)
     }
 
+    /// Free a one-shot command buffer that was ended and never submitted.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn free_one_shot(&self, cmd: vk::CommandBuffer) {
+        // SAFETY: never submitted, so nothing is executing it.
+        unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
+    }
+
     /// End, submit, and wait for a one-shot command buffer, then free it.
     ///
     /// Blocking here is correct for setup and readback and wrong for the frame
@@ -1586,6 +1598,8 @@ impl Drop for VulkanContext {
         // The allocator must free its memory while the device is still alive,
         // so it is dropped explicitly before anything else is destroyed.
         self.pipelines.destroy(&self.device);
+        #[cfg(feature = "gpu")]
+        self.gpu.destroy(&self.device);
         // Before the allocator, since the placeholder holds an allocation.
         if let Some(texture) = self.placeholder.take() {
             self.destroy_texture(texture);

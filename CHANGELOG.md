@@ -52,6 +52,29 @@ caller's arithmetic. `gpu_format_support` says what the device can do with a
 format. The feature is off by default while the API is new; pipelines and
 passes come next.
 
+**Programs, passes and draws.** The same module now draws. A `Shader` is made
+from SPIR-V, checked first for a header, instructions that stay inside the
+module and the entry point asked for. A `Program` is a vertex and fragment
+pair with what they read, as `flutter_gpu`'s `RenderPipeline` is. A pass takes
+color attachments, each a level and a slice of a texture with a load and a
+store action and an optional resolve from four samples, and depth and stencil.
+A `Draw` is whole: its program, its `DrawState` (primitive, polygon mode,
+culling, winding, blending per attachment, depth and stencil), its buffers,
+uniform ranges and textures, its viewport, scissor and counts. A pipeline is
+built for each state a program is drawn with and kept, as Impeller builds one
+per descriptor, so this works the same on a device with no dynamic state. Its
+shaders get robust buffer access for that pipeline alone where the device has
+`VK_EXT_pipeline_robustness`.
+
+Every draw is checked before anything is recorded: the vertices and indices it
+reads are inside their buffers, each uniform range is aligned and inside its
+buffer, each binding the program has is given once, a sampled texture has been
+written and is not the pass's own target. A pass whose attachments differ in
+size, repeat a texture, load what was never written or store what is
+transient is refused. Each refusal names what was wrong, and the recording
+goes on. `gpu_submit` waits for the device; submission behind a fence, and a
+buffer rewritten while one is still reading it, come next.
+
 ### The highest Vulkan version, with a path for each
 
 **A context runs at the highest version it can.** The instance used to ask for

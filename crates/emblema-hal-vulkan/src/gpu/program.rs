@@ -1,0 +1,605 @@
+//! Programs: a vertex and fragment pair with the layout of what they read,
+//! and the pipelines built from one as draws ask for them.
+
+use std::collections::HashMap;
+use std::ffi::CString;
+
+use ash::vk;
+use emblema_hal::{Error, Result};
+
+use super::state::{DrawState, PolygonMode, SamplerDescriptor};
+use super::Shader;
+use super::ShaderStage;
+use crate::resource::backend_err;
+use crate::VulkanContext;
+
+/// The type of one vertex attribute: 32-bit components, one to four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    Float1,
+    Float2,
+    Float3,
+    Float4,
+    Int1,
+    Int2,
+    Int3,
+    Int4,
+    Uint1,
+    Uint2,
+    Uint3,
+    Uint4,
+}
+
+impl VertexFormat {
+    /// Bytes one attribute of this format takes.
+    pub const fn size(self) -> u32 {
+        4 * match self {
+            Self::Float1 | Self::Int1 | Self::Uint1 => 1,
+            Self::Float2 | Self::Int2 | Self::Uint2 => 2,
+            Self::Float3 | Self::Int3 | Self::Uint3 => 3,
+            Self::Float4 | Self::Int4 | Self::Uint4 => 4,
+        }
+    }
+
+    const fn vk(self) -> vk::Format {
+        match self {
+            Self::Float1 => vk::Format::R32_SFLOAT,
+            Self::Float2 => vk::Format::R32G32_SFLOAT,
+            Self::Float3 => vk::Format::R32G32B32_SFLOAT,
+            Self::Float4 => vk::Format::R32G32B32A32_SFLOAT,
+            Self::Int1 => vk::Format::R32_SINT,
+            Self::Int2 => vk::Format::R32G32_SINT,
+            Self::Int3 => vk::Format::R32G32B32_SINT,
+            Self::Int4 => vk::Format::R32G32B32A32_SINT,
+            Self::Uint1 => vk::Format::R32_UINT,
+            Self::Uint2 => vk::Format::R32G32_UINT,
+            Self::Uint3 => vk::Format::R32G32B32_UINT,
+            Self::Uint4 => vk::Format::R32G32B32A32_UINT,
+        }
+    }
+}
+
+/// One input of the vertex stage: where in which buffer it is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VertexAttribute {
+    /// The shader's `location`.
+    pub location: u32,
+    /// Which [`VertexBufferLayout`] it is read from, by its `binding`.
+    pub binding: u32,
+    pub format: VertexFormat,
+    /// Bytes from the start of a vertex.
+    pub offset: u32,
+}
+
+/// One vertex buffer slot: the bytes from one vertex to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VertexBufferLayout {
+    pub binding: u32,
+    pub stride: u32,
+}
+
+/// What a program's vertex stage reads, and from where.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct VertexLayout {
+    pub buffers: Vec<VertexBufferLayout>,
+    pub attributes: Vec<VertexAttribute>,
+}
+
+impl VertexLayout {
+    /// What is wrong with the layout, if anything: an attribute read from a
+    /// buffer the layout does not have or past the end of a vertex, a stride
+    /// of zero, a location or a binding named twice.
+    pub fn check(&self) -> Result<()> {
+        for (index, buffer) in self.buffers.iter().enumerate() {
+            if buffer.stride == 0 {
+                return Err(Error::Unsupported("a vertex buffer with a stride of zero"));
+            }
+            if self.buffers[..index]
+                .iter()
+                .any(|b| b.binding == buffer.binding)
+            {
+                return Err(Error::Unsupported("a vertex buffer binding named twice"));
+            }
+        }
+        for (index, attribute) in self.attributes.iter().enumerate() {
+            let Some(buffer) = self.buffers.iter().find(|b| b.binding == attribute.binding) else {
+                return Err(Error::Unsupported(
+                    "a vertex attribute read from a buffer the layout does not have",
+                ));
+            };
+            let end = attribute.offset.checked_add(attribute.format.size());
+            if end.is_none_or(|end| end > buffer.stride) {
+                return Err(Error::LimitExceeded {
+                    what: "a vertex attribute's end, which must be inside one vertex",
+                    requested: u64::from(attribute.offset) + u64::from(attribute.format.size()),
+                    limit: u64::from(buffer.stride),
+                });
+            }
+            if self.attributes[..index]
+                .iter()
+                .any(|a| a.location == attribute.location)
+            {
+                return Err(Error::Unsupported(
+                    "a vertex attribute location named twice",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The stride of the buffer at `binding`, if the layout has one.
+    pub fn stride(&self, binding: u32) -> Option<u32> {
+        self.buffers
+            .iter()
+            .find(|b| b.binding == binding)
+            .map(|b| b.stride)
+    }
+}
+
+/// What a binding of the program is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindingKind {
+    /// A uniform block, bound as a range of a buffer.
+    UniformBuffer,
+    /// A texture with its sampler.
+    SampledTexture,
+}
+
+/// One thing a program reads besides its vertices, at `binding` of set 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Binding {
+    pub binding: u32,
+    pub kind: BindingKind,
+    /// Read by the vertex stage.
+    pub vertex: bool,
+    /// Read by the fragment stage.
+    pub fragment: bool,
+}
+
+/// A vertex and fragment pair and the layout of what they read, as
+/// `flutter_gpu`'s `RenderPipeline`.
+///
+/// It is not yet a Vulkan pipeline: one is built, and kept, for each
+/// [`DrawState`] and pass it is drawn with. Released with
+/// [`VulkanContext::gpu_destroy_program`], which takes those with it. Its
+/// two shaders must outlive it.
+#[derive(Debug)]
+pub struct Program {
+    pub(crate) id: u64,
+    vertex: (vk::ShaderModule, CString),
+    fragment: (vk::ShaderModule, CString),
+    pub(crate) layout: VertexLayout,
+    pub(crate) bindings: Vec<Binding>,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+}
+
+impl Program {
+    /// What its vertex stage reads.
+    pub fn vertex_layout(&self) -> &VertexLayout {
+        &self.layout
+    }
+
+    /// What it reads besides its vertices.
+    pub fn bindings(&self) -> &[Binding] {
+        &self.bindings
+    }
+}
+
+/// What a pipeline is built for, and kept under.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineKey {
+    pub(crate) program: u64,
+    /// By handle: one render pass object per set of attachments, from
+    /// [`State::render_passes`], so equal handles are equal passes.
+    pub(crate) render_pass: vk::RenderPass,
+    /// With `blend` already one entry per color attachment.
+    pub(crate) state: DrawState,
+    pub(crate) samples: u32,
+    pub(crate) depth_stencil: bool,
+}
+
+/// One attachment of a render pass, as much of it as the pass object is
+/// made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AttachmentKey {
+    pub(crate) format: vk::Format,
+    pub(crate) samples: u32,
+    pub(crate) load: vk::AttachmentLoadOp,
+    pub(crate) store: vk::AttachmentStoreOp,
+    pub(crate) stencil_load: vk::AttachmentLoadOp,
+    pub(crate) stencil_store: vk::AttachmentStoreOp,
+    pub(crate) initial: vk::ImageLayout,
+    pub(crate) last: vk::ImageLayout,
+}
+
+/// The attachments of a pass, in the order the pass object lists them: each
+/// color, then the resolve of each color that has one, then depth/stencil.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PassKey {
+    pub(crate) colors: Vec<AttachmentKey>,
+    /// One per color: its resolve attachment, where it has one.
+    pub(crate) resolves: Vec<Option<AttachmentKey>>,
+    pub(crate) depth_stencil: Option<AttachmentKey>,
+}
+
+/// What the context keeps for this module: the objects made on demand and
+/// shared between draws, which go when the context does.
+#[derive(Default)]
+pub(crate) struct State {
+    next_program: u64,
+    pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
+    pub(crate) pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    samplers: HashMap<SamplerDescriptor, vk::Sampler>,
+}
+
+impl State {
+    /// Destroy everything kept. The context's teardown, before the device.
+    pub(crate) fn destroy(&mut self, device: &ash::Device) {
+        // SAFETY: nothing is in flight when the context goes, and each of
+        // these was made by this device.
+        unsafe {
+            for (_, pipeline) in self.pipelines.drain() {
+                device.destroy_pipeline(pipeline, None);
+            }
+            for (_, pass) in self.render_passes.drain() {
+                device.destroy_render_pass(pass, None);
+            }
+            for (_, sampler) in self.samplers.drain() {
+                device.destroy_sampler(sampler, None);
+            }
+        }
+    }
+}
+
+impl VulkanContext {
+    /// Make a program from a vertex and a fragment shader.
+    ///
+    /// `layout` is what the vertex stage reads and `bindings` what either
+    /// stage reads besides, both as the shaders declare them; they come from
+    /// the shaders' reflection, which this does not read. Refused when the
+    /// layout contradicts itself, a binding is named twice or read by
+    /// neither stage, or there are more of anything than the device takes.
+    pub fn gpu_create_program(
+        &mut self,
+        vertex: &Shader,
+        fragment: &Shader,
+        layout: VertexLayout,
+        bindings: Vec<Binding>,
+    ) -> Result<Program> {
+        if vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment {
+            return Err(Error::Unsupported(
+                "a program whose shaders are not a vertex and a fragment stage, in that order",
+            ));
+        }
+        layout.check()?;
+        let limits = unsafe {
+            self.raw_instance()
+                .get_physical_device_properties(self.raw_physical_device())
+        }
+        .limits;
+        for (what, count, limit) in [
+            (
+                "vertex attributes",
+                layout.attributes.len(),
+                limits.max_vertex_input_attributes,
+            ),
+            (
+                "vertex buffers",
+                layout.buffers.len(),
+                limits.max_vertex_input_bindings,
+            ),
+        ] {
+            if count as u64 > u64::from(limit) {
+                return Err(Error::LimitExceeded {
+                    what,
+                    requested: count as u64,
+                    limit: u64::from(limit),
+                });
+            }
+        }
+        for (index, binding) in bindings.iter().enumerate() {
+            if !(binding.vertex || binding.fragment) {
+                return Err(Error::Unsupported("a binding neither stage reads"));
+            }
+            if bindings[..index]
+                .iter()
+                .any(|b| b.binding == binding.binding)
+            {
+                return Err(Error::Unsupported("a binding named twice"));
+            }
+        }
+
+        let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
+            .iter()
+            .map(|b| {
+                let mut stages = vk::ShaderStageFlags::empty();
+                if b.vertex {
+                    stages |= vk::ShaderStageFlags::VERTEX;
+                }
+                if b.fragment {
+                    stages |= vk::ShaderStageFlags::FRAGMENT;
+                }
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b.binding)
+                    .descriptor_type(descriptor_type(b.kind))
+                    .descriptor_count(1)
+                    .stage_flags(stages)
+            })
+            .collect();
+        let device = self.raw_device().clone();
+        let set_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&vk_bindings);
+        let set_layout = unsafe { device.create_descriptor_set_layout(&set_info, None) }
+            .map_err(|e| backend_err("create_descriptor_set_layout", e))?;
+        let set_layouts = [set_layout];
+        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        let pipeline_layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
+            Ok(layout) => layout,
+            Err(e) => {
+                // SAFETY: made above, used by nothing.
+                unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(backend_err("create_pipeline_layout", e));
+            }
+        };
+
+        let id = self.gpu.next_program;
+        self.gpu.next_program += 1;
+        Ok(Program {
+            id,
+            vertex: (vertex.module, vertex.entry.clone()),
+            fragment: (fragment.module, fragment.entry.clone()),
+            layout,
+            bindings,
+            set_layout,
+            pipeline_layout,
+        })
+    }
+
+    /// Release a program, and every pipeline built from it.
+    ///
+    /// The caller has waited on every submission that drew with it.
+    pub fn gpu_destroy_program(&mut self, program: Program) {
+        let device = self.raw_device().clone();
+        self.gpu.pipelines.retain(|key, pipeline| {
+            if key.program == program.id {
+                // SAFETY: nothing submitted still draws with it.
+                unsafe { device.destroy_pipeline(*pipeline, None) };
+                false
+            } else {
+                true
+            }
+        });
+        // SAFETY: the pipelines that used them are gone.
+        unsafe {
+            device.destroy_pipeline_layout(program.pipeline_layout, None);
+            device.destroy_descriptor_set_layout(program.set_layout, None);
+        }
+    }
+
+    /// How many pipelines have been built for programs still alive: one per
+    /// program, state and pass that a draw has asked for.
+    pub fn gpu_pipeline_count(&self) -> usize {
+        self.gpu.pipelines.len()
+    }
+
+    /// The sampler for `desc`, made the first time it is asked for and kept
+    /// for the context.
+    pub(crate) fn gpu_sampler(&mut self, desc: SamplerDescriptor) -> Result<vk::Sampler> {
+        if let Some(sampler) = self.gpu.samplers.get(&desc) {
+            return Ok(*sampler);
+        }
+        let info = vk::SamplerCreateInfo::default()
+            .min_filter(desc.min_filter.vk())
+            .mag_filter(desc.mag_filter.vk())
+            .mipmap_mode(desc.mip_filter.vk())
+            .address_mode_u(desc.width_address_mode.vk())
+            .address_mode_v(desc.height_address_mode.vk())
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(vk::LOD_CLAMP_NONE);
+        let sampler = unsafe { self.raw_device().create_sampler(&info, None) }
+            .map_err(|e| backend_err("create_sampler", e))?;
+        self.gpu.samplers.insert(desc, sampler);
+        Ok(sampler)
+    }
+
+    /// The pipeline for `key`, built the first time a draw asks for it.
+    pub(crate) fn gpu_pipeline(
+        &mut self,
+        program: &Program,
+        key: PipelineKey,
+    ) -> Result<vk::Pipeline> {
+        if let Some(pipeline) = self.gpu.pipelines.get(&key) {
+            return Ok(*pipeline);
+        }
+        let state = &key.state;
+        if state.polygon_mode == PolygonMode::Line && !self.capabilities().gpu.fill_mode_non_solid {
+            return Err(Error::Unsupported(
+                "the line polygon mode; this device only fills",
+            ));
+        }
+
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(program.vertex.0)
+                .name(&program.vertex.1),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(program.fragment.0)
+                .name(&program.fragment.1),
+        ];
+        let vertex_bindings: Vec<vk::VertexInputBindingDescription> = program
+            .layout
+            .buffers
+            .iter()
+            .map(|b| {
+                vk::VertexInputBindingDescription::default()
+                    .binding(b.binding)
+                    .stride(b.stride)
+                    .input_rate(vk::VertexInputRate::VERTEX)
+            })
+            .collect();
+        let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = program
+            .layout
+            .attributes
+            .iter()
+            .map(|a| {
+                vk::VertexInputAttributeDescription::default()
+                    .location(a.location)
+                    .binding(a.binding)
+                    .format(a.format.vk())
+                    .offset(a.offset)
+            })
+            .collect();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&vertex_bindings)
+            .vertex_attribute_descriptions(&vertex_attributes);
+        let input_assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(state.primitive.vk());
+        // Counts only: both are set while recording.
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(state.polygon_mode.vk())
+            .cull_mode(state.cull_mode.vk())
+            .front_face(state.winding.vk())
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
+        // `Always` with no write is what "no depth test" is spelled as; the
+        // test is then left off, which is the same picture and lets a driver
+        // skip the depth buffer.
+        let depth_test =
+            state.depth_write || state.depth_compare != super::state::CompareFunction::Always;
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(depth_test)
+            .depth_write_enable(state.depth_write)
+            .depth_compare_op(state.depth_compare.vk())
+            .stencil_test_enable(state.uses_stencil())
+            .front(state.stencil_front.vk())
+            .back(state.stencil_back.vk());
+        let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = state
+            .blend
+            .iter()
+            .map(|b| {
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(b.enabled)
+                    .src_color_blend_factor(b.source_color.vk())
+                    .dst_color_blend_factor(b.destination_color.vk())
+                    .color_blend_op(b.color_operation.vk())
+                    .src_alpha_blend_factor(b.source_alpha.vk())
+                    .dst_alpha_blend_factor(b.destination_alpha.vk())
+                    .alpha_blend_op(b.alpha_operation.vk())
+                    .color_write_mask(vk::ColorComponentFlags::RGBA)
+            })
+            .collect();
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::STENCIL_REFERENCE,
+        ];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        // An application's shaders read these buffers, and an index's value
+        // is data nothing here can check. Robust access for this pipeline
+        // alone, where the device has it: the 2D renderer's pipelines pay
+        // nothing, which on V3D is a third of a frame.
+        let mut robustness = vk::PipelineRobustnessCreateInfoEXT::default()
+            .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS)
+            .vertex_inputs(vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS)
+            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DEVICE_DEFAULT)
+            .images(vk::PipelineRobustnessImageBehaviorEXT::DEVICE_DEFAULT);
+
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(program.pipeline_layout)
+            .render_pass(key.render_pass)
+            .subpass(0);
+        if key.depth_stencil {
+            info = info.depth_stencil_state(&depth_stencil);
+        }
+        if self.capabilities().gpu.pipeline_robustness {
+            info = info.push_next(&mut robustness);
+        }
+
+        // SAFETY: every struct above outlives the call, and the modules,
+        // layout and render pass are alive.
+        let pipeline = unsafe {
+            self.raw_device()
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+        }
+        .map_err(|(_, e)| backend_err("create_graphics_pipelines", e))?[0];
+        self.gpu.pipelines.insert(key, pipeline);
+        Ok(pipeline)
+    }
+}
+
+pub(crate) const fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
+    match kind {
+        BindingKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
+        BindingKind::SampledTexture => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> VertexLayout {
+        VertexLayout {
+            buffers: vec![VertexBufferLayout {
+                binding: 0,
+                stride: 20,
+            }],
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: VertexFormat::Float3,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 1,
+                    binding: 0,
+                    format: VertexFormat::Float2,
+                    offset: 12,
+                },
+            ],
+        }
+    }
+
+    /// A layout whose attributes fit their vertex passes, and each way of
+    /// not fitting is refused.
+    #[test]
+    fn a_vertex_layout_that_contradicts_itself_is_refused() {
+        assert!(layout().check().is_ok());
+        assert_eq!(layout().stride(0), Some(20));
+        assert_eq!(layout().stride(1), None);
+        let refused = |change: fn(&mut VertexLayout)| {
+            let mut l = layout();
+            change(&mut l);
+            l.check().is_err()
+        };
+        // One byte past the end of a vertex.
+        assert!(refused(|l| l.attributes[1].offset = 13));
+        assert!(refused(|l| l.attributes[1].offset = u32::MAX));
+        assert!(refused(|l| l.attributes[1].binding = 1));
+        assert!(refused(|l| l.attributes[1].location = 0));
+        assert!(refused(|l| l.buffers[0].stride = 0));
+        assert!(refused(|l| l.buffers.push(VertexBufferLayout {
+            binding: 0,
+            stride: 4
+        })));
+        assert!(VertexLayout::default().check().is_ok());
+    }
+}
