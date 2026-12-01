@@ -5751,7 +5751,8 @@ Both found the same fault here. The two HDR ASTC formats need an extension
 below 1.3 and were asked about and used without it: on the BeaglePlay the
 layer reported the question, and on the SA8155P, whose driver answered that
 it samples them, the texture that was then made. They are unsupported
-everywhere now, and the device is not asked.
+below 1.3 now, where the device is not asked; at 1.3 they are core and the
+device answers.
 
 The BeaglePlay's layer also reports six errors for every pipeline layout that
 has a binding, each that a count of one "exceeds device
