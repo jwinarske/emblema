@@ -34,10 +34,36 @@ use emblema_core::{
 use emblema_hal::Extent2D;
 
 /// The frame the document's number was taken from.
-pub(super) const EXTENT: Extent2D = Extent2D {
+const DEFAULT_EXTENT: Extent2D = Extent2D {
     width: 1920,
     height: 1080,
 };
+
+/// The size this run draws at, set once before anything is built.
+static EXTENT: std::sync::OnceLock<Extent2D> = std::sync::OnceLock::new();
+
+/// The size every frame here is drawn at: the document's 1920x1080 unless
+/// [`set_extent`] said otherwise.
+pub(super) fn extent() -> Extent2D {
+    *EXTENT.get().unwrap_or(&DEFAULT_EXTENT)
+}
+
+/// Draw at `size` for the rest of the process. Returns whether it took: it
+/// does once, before the first frame is built, and not again.
+///
+/// For a board too small for the default. An AM625's AXE-1-16M draws the
+/// distance-field frame at 1920x1080 in a second, so the four runs a
+/// comparison needs take most of two hours, and what they compare -- one
+/// configuration's cost against another's, per fragment -- reads the same at
+/// a ninth of the pixels in a ninth of the time.
+pub(super) fn set_extent(size: Extent2D) -> bool {
+    EXTENT.set(size).is_ok()
+}
+
+/// Whether this run draws at the size the baselines were recorded at.
+pub(super) fn is_default_extent() -> bool {
+    extent() == DEFAULT_EXTENT
+}
 
 /// A hundred and sixty rounded rectangles, as the document says.
 pub(super) const SHAPES: usize = 160;
@@ -142,8 +168,8 @@ const _: () = assert!(STROKE_WIDTH >= 1.0);
 pub(super) fn shapes() -> impl Iterator<Item = Rect> {
     let columns = 16usize;
     let rows = SHAPES / columns;
-    let width = EXTENT.width as f32 / columns as f32;
-    let height = EXTENT.height as f32 / rows as f32;
+    let width = extent().width as f32 / columns as f32;
+    let height = extent().height as f32 / rows as f32;
     (0..SHAPES).map(move |i| {
         let (column, row) = (i % columns, i / columns);
         let left = column as f32 * width + 4.3;
@@ -154,7 +180,7 @@ pub(super) fn shapes() -> impl Iterator<Item = Rect> {
 
 /// One frame's worth of drawing, recorded the way the path under test asks.
 pub fn recording(path: Path) -> Recording {
-    let mut canvas = Canvas::new(EXTENT);
+    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::BLACK);
     // The field route needs antialiasing -- its coverage *is* the distance, and
     // the analytic path declines a paint that asked for none -- while the
@@ -327,7 +353,7 @@ pub(super) fn concave_name(points: usize) -> &'static str {
 /// distance field. It also keeps the pass at one sample, so the GPU side is fill and
 /// not a resolve.
 pub(super) fn concave(points: usize) -> Recording {
-    let mut canvas = Canvas::new(EXTENT);
+    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::BLACK);
     let paint = Paint::fill(Color::srgb(0.28, 0.52, 0.86, 1.0)).with_anti_alias(false);
     for bounds in shapes() {
@@ -418,9 +444,9 @@ pub(super) const STACKED_STAGES: [Stacked; 3] = [Stacked::Wash, Stacked::Panels,
 /// a draw can be -- an occluder that carried a gradient or a blur would answer a
 /// different question and answer it less clearly.
 pub(super) fn stacked(stage: Stacked) -> Recording {
-    let (w, h) = (EXTENT.width as f32, EXTENT.height as f32);
+    let (w, h) = (extent().width as f32, extent().height as f32);
     let (bar_h, side_w, inset) = (BAR_H, SIDE_W, INSET);
-    let mut canvas = Canvas::new(EXTENT);
+    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::srgb(0.04, 0.05, 0.07, 1.0));
 
     // A vertical wash over the whole target. Axis-aligned with its endpoints on
@@ -516,8 +542,8 @@ pub(super) fn stacked(stage: Stacked) -> Recording {
 /// Static, at one instant of that scene rather than a moving one: a benchmark
 /// that changed its own content between runs would report the content.
 pub(super) fn frame(stage: Frame) -> Recording {
-    let (w, h) = (EXTENT.width as f32, EXTENT.height as f32);
-    let mut canvas = Canvas::new(EXTENT);
+    let (w, h) = (extent().width as f32, extent().height as f32);
+    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::srgb(0.05, 0.06, 0.09, 1.0));
 
     // A wash behind everything. A gradient rather than a flat fill because it

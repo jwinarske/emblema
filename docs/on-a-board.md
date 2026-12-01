@@ -5598,8 +5598,9 @@ Flutter GPU is one, which is why the question came up. The feature is the
 whole device's, so turning it on for that caller turns it on for every 2D
 pipeline too, and what that costs was not known for any board.
 
-It is now measured on nine devices, with a tenth that cannot draw, and
-the answer is a property of the driver and not of the feature. `cargo xtask bench --robust-buffer-access`
+It is now measured on ten devices, with an eleventh that cannot draw, and
+the answer is a property of the driver and not of the feature.
+`cargo xtask bench --robust-buffer-access`
 makes each Vulkan device with it; the rows are then named `<device> robust`,
 so a baseline never compares one against the other. Each device was run
 without it, with it, without and with again, in one sitting, and the change
@@ -5612,6 +5613,7 @@ below is between the faster run of each pair.
 | VisionFive 2, PowerVR BXE-4-32 | Imagination, proprietary | +2 to +3% | noise |
 | SA8155P, Adreno 640 | Qualcomm, proprietary | within 4% either way | noise |
 | i.MX 8M Plus, GC7000UL | VeriSilicon, proprietary | within 0.5% either way | within 1%, bar two rows |
+| BeaglePlay, PowerVR AXE-1-16M | Mesa pvr, Vulkan 1.2 | within 0.6% | **+3 to +7%** on four rows, at 640x480 |
 | RK3588, Mali-G610 | Mesa PanVK, Vulkan 1.4 | within 0.6% | within 1.2% |
 | Jetson Orin Nano, Ampere | NVIDIA, proprietary | within 1.1% | within 1% |
 | Radeon 610M, RDNA2 integrated | Mesa RADV | 0.0% | 0.0% |
@@ -5640,6 +5642,39 @@ anything. The RK3588 has the same governor and was given six pairs for the
 same reason; it did not need them, each side of every row repeating to
 within two per cent, and its figures are medians too.
 
+The BeaglePlay is the one board where the cost is on the other rows. Its
+shader-heavy rows do not move at all, and the four that are mostly geometry
+do, each by the same amount in every pair:
+
+| Row, at 640x480 | Without, three runs | With, three runs | Change in the median |
+|---|---|---|---|
+| tessellated, 1 sample | 56.0, 55.1, 55.1 ms | 57.8, 56.8, 56.7 ms | +3.0% |
+| stroked path, 1 sample | 37.9, 36.7, 36.7 ms | 40.5, 39.2, 39.3 ms | +6.9% |
+| concave, 12 points | 24.2, 23.5, 23.5 ms | 25.9, 24.8, 24.8 ms | +5.7% |
+| concave, 72 points | 46.9, 45.7, 45.8 ms | 50.9, 48.5, 48.4 ms | +6.1% |
+
+Those are the rows with the most vertices and the least per fragment, where
+V3D's are the reverse. It has no pipeline robustness, so a caller there
+turns the feature on for the device and the 2D renderer pays this.
+
+It was measured at 640x480 and not at the 1920x1080 every other row here is.
+The AXE-1-16M draws the distance-field frame at 1920x1080 in 993 ms, so one
+run of the bench is twenty-five minutes; `cargo xtask bench --size 640x480`
+draws the same frames laid out at that size, 134 ms for that row, and names
+each row's device with the size after it so that no baseline recorded at
+the default is compared with it. One pair at 1280x720 agrees on the four
+rows above (+3.1, +7.5, +7.4 and +6.5 per cent) and on the ones that do not
+move. It disagrees on the two field rows, which read ten per cent *faster*
+with the feature there; that is one pair, the first run at a new size, and
+the first run of each side at 640x480 was the slow one too, so those two
+figures are not read as anything.
+
+One more thing shows in its numbers and is not about robust access: at
+640x480 six of its fourteen rows land between 84.7 and 87.3 ms whatever
+they draw, a wash of one rectangle and a frame of shadowed cards alike, and
+at 1280x720 the same six land at 110 to 112. Something on that board costs
+about 85 ms a frame before content does. What, was not looked into.
+
 Where V3D's cost comes from was not measured. That it falls on the rows
 whose fragments read a uniform block, and scales with them, fits a bounds
 check added to each buffer read in the shader; that RADV shows nothing at
@@ -5657,6 +5692,7 @@ small:
 |---|---|---|
 | Pi 5, Pi 4 | yes | the pipeline, and the 2D renderer pays nothing |
 | VisionFive 2 | yes | the pipeline |
+| BeaglePlay | no | the device, at up to 7% on geometry-heavy frames |
 | RK3588 | yes | the pipeline, though either would do |
 | Jetson Orin Nano | yes | the pipeline, though either would do |
 | Radeon, both | yes | the pipeline, though either would do |
@@ -5665,8 +5701,9 @@ small:
 | RK3566 | no, and no drawing | nothing; it offers no such caller a context |
 
 So no board has to pay V3D's forty per cent, and
-`ContextConfig::robust_buffer_access` is for the two that lack the
-extension. [`GpuSupport::pipeline_robustness`] is what a caller branches on.
+`ContextConfig::robust_buffer_access` is for the three that lack the
+extension, of which only the BeaglePlay pays anything to speak of.
+[`GpuSupport::pipeline_robustness`] is what a caller branches on.
 
 ### The rest of what each device offers such a caller
 
@@ -5682,13 +5719,15 @@ highest version the device and this build allow:
 | Pi 5, Pi 4 | 1.3 | yes / yes | yes | **no** | yes | no | 32 |
 | VisionFive 2 | 1.3 | yes / yes | yes | yes | **no** | yes | 4 |
 | i.MX 8M Plus | 1.3 | yes / yes | yes | **no** | **no** | no | 256 |
+| BeaglePlay | 1.2 | yes / yes | yes | **no** | **no** | no | 4 |
 | SA8155P | not read | **no / no** | not read | yes | yes | yes | 64 |
 | RK3566 | 1.0 | none of these | | | | | 16 |
 
-No one path covers them. The Pis and the i.MX 8M Plus need descriptor pools
-where the others push descriptors; the SA8155P needs pipelines keyed by the
-state the others set while recording; the VisionFive 2, the i.MX 8M Plus
-and the RK3588 cannot draw lines or points as a polygon mode at all. Each
+No one path covers them. The Pis, the BeaglePlay and the i.MX 8M Plus need
+descriptor pools where the others push descriptors; the SA8155P needs
+pipelines keyed by the state the others set while recording; the VisionFive 2, the i.MX 8M Plus,
+the BeaglePlay and the RK3588 cannot draw lines or points as a polygon mode
+at all. Each
 of those is a fallback that runs on a real board, and each is withheld on
 lavapipe by a `Capability` so that it is tested where there is no such
 board.
@@ -5699,13 +5738,19 @@ RK3588's Mali-G610, with Mesa 26.0, it is a 1.4 driver that passes every
 device test and has every feature here but two. What a board offers is its
 GPU generation and its Mesa, not the name of its driver.
 
+The BeaglePlay is the only driver here that is 1.2 by its own report, so it
+is where the 1.2 path runs without a cap: both parts of dynamic state and
+dynamic rendering come from their extensions there, and the device tests
+pass on it, 24 of 24.
+
 The i.MX 8M Plus is the one that shows the version tiers on hardware. Its
 driver is 1.3; capped at 1.1 with `ContextConfig::max_api_version` it has no
 dynamic rendering, because it does not offer that extension's two 1.2
 dependencies by name, and at 1.2 and 1.3 it does.
 
 Two columns are older than the rest. The version-tier build ran on the
-Radeons, lavapipe, the Jetson, the RK3588 and the i.MX 8M Plus; the Pis, the VisionFive 2 and the
+Radeons, lavapipe, the Jetson, the RK3588, the BeaglePlay and the i.MX 8M
+Plus; the Pis, the VisionFive 2 and the
 RK3566 were off the bench by then, so the version each runs at is its
 driver's own report (1.3.305 on the Pi 4, 1.3.225 on the VisionFive 2,
 1.0.289 on the RK3566) and dynamic rendering is what a 1.3 driver must have.

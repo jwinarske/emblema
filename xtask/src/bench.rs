@@ -82,8 +82,8 @@ use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanH
 mod frames;
 
 use frames::{
-    concave, concave_name, frame, stacked, Frame, Stacked, CONCAVE_POINTS, EXTENT, FRAMES,
-    FRAME_STAGES, SHAPES, STACKED_STAGES, WARMUP,
+    concave, concave_name, frame, stacked, Frame, Stacked, CONCAVE_POINTS, FRAMES, FRAME_STAGES,
+    SHAPES, STACKED_STAGES, WARMUP,
 };
 pub use frames::{recording, Path};
 
@@ -248,7 +248,7 @@ where
 {
     let mut target = ctx
         .create_texture(&TextureDescriptor::offscreen(
-            EXTENT,
+            frames::extent(),
             PixelFormat::Rgba8Unorm,
         ))
         .map_err(|e| format!("no target: {e}"))?;
@@ -301,6 +301,36 @@ fn skipped(device: &str, skip: &[String]) -> bool {
     skip.iter().any(|s| device.contains(&s.to_lowercase()))
 }
 
+/// Draw at `width` by `height` for this run, not the document's 1920x1080.
+///
+/// Once, before anything is measured. Refused outside 64 to 8192 a side: a
+/// frame smaller than that is not the content these scenes lay out, and one
+/// larger is past what the smallest device here allocates.
+pub fn set_size(width: u32, height: u32) -> Result<(), String> {
+    if !(64..=8192).contains(&width) || !(64..=8192).contains(&height) {
+        return Err(format!(
+            "a size of {width}x{height}; each side is 64 to 8192"
+        ));
+    }
+    if frames::set_extent(emblema_hal::Extent2D { width, height }) {
+        Ok(())
+    } else {
+        Err("a second size; one run draws at one".to_owned())
+    }
+}
+
+/// A device's name with the run's size after it, when that is not the
+/// default: a row measured at another size is another row, and a baseline
+/// recorded at 1920x1080 must find nothing of that name to compare with.
+fn sized(device: String) -> String {
+    if frames::is_default_extent() {
+        device
+    } else {
+        let extent = frames::extent();
+        format!("{device} {}x{}", extent.width, extent.height)
+    }
+}
+
 /// `skip` names devices to open and then leave alone, matched as
 /// case-insensitive substrings of the device name. It exists because a device
 /// can be measurable and still not safe to measure: a software rasterizer at
@@ -327,9 +357,9 @@ pub fn gather(skip: &[String], robust: bool, report: &mut dyn FnMut(Event)) {
     // or absent.
     const BUILDING: &str = "recording";
     if skipped(BUILDING, skip) {
-        report(Event::Skipped(BUILDING.to_string()));
+        report(Event::Skipped(sized(BUILDING.to_string())));
     } else {
-        report(Event::Device(BUILDING.to_string()));
+        report(Event::Device(sized(BUILDING.to_string())));
         for path in paths {
             report(Event::Measured(time_building(
                 path.name(),
@@ -399,6 +429,7 @@ pub fn gather(skip: &[String], robust: bool, report: &mut dyn FnMut(Event)) {
                 continue;
             }
         };
+        let device = sized(device);
         if skipped(&device, skip) {
             report(Event::Skipped(device));
             continue;
@@ -438,7 +469,7 @@ pub fn gather(skip: &[String], robust: bool, report: &mut dyn FnMut(Event)) {
     }
 
     if let Ok(mut ctx) = GlesContext::new(DisplayTarget::Surfaceless) {
-        let device = format!("gles {}", ctx.capabilities().device_name);
+        let device = sized(format!("gles {}", ctx.capabilities().device_name));
         if skipped(&device, skip) {
             report(Event::Skipped(device));
             return;
@@ -526,8 +557,8 @@ fn header() -> String {
          content at the same size in {} stages, then an interface that \
          overdraws in {}, then the same grid of concave fills at two point \
          counts.\n{FRAMES} frames each after {WARMUP} warm-up{}\n",
-        EXTENT.width,
-        EXTENT.height,
+        frames::extent().width,
+        frames::extent().height,
         FRAME_STAGES.len(),
         STACKED_STAGES.len(),
         governor()
@@ -1277,7 +1308,10 @@ mod tests {
     /// this one.
     #[test]
     fn the_stacked_frame_overdraws_by_what_its_prose_claims() {
-        let (w, h) = (frames::EXTENT.width as f32, frames::EXTENT.height as f32);
+        let (w, h) = (
+            frames::extent().width as f32,
+            frames::extent().height as f32,
+        );
         let frame = w * h;
 
         let bar = w * frames::BAR_H;
@@ -1688,9 +1722,9 @@ mod tests {
         // makes the comparison about the path rather than about the content.
         let first: Vec<_> = shapes().collect();
         assert_eq!(first.len(), SHAPES);
-        assert!(first
-            .iter()
-            .all(|r| r.width() > 0.0 && r.height() > 0.0 && r.right <= EXTENT.width as f32));
+        assert!(first.iter().all(|r| r.width() > 0.0
+            && r.height() > 0.0
+            && r.right <= frames::extent().width as f32));
     }
 
     #[test]
