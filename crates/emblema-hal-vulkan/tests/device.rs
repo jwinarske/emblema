@@ -466,6 +466,12 @@ fn each_device_can_be_named_by_its_own_uuid() {
         let uuid = ctx.device_uuid();
         let name = ctx.capabilities().device_name.clone();
         drop(ctx);
+        // Not known: a 1.0 device, or a driver that reports nothing. Zeros
+        // name no device, which the next test checks.
+        if uuid == [0u8; 16] {
+            eprintln!("device {index} ({name}) reports no uuid");
+            continue;
+        }
 
         // Asked for by its own uuid, it must come back -- and be the same device.
         let Ok(again) = emblema_hal_vulkan::Validated::new(DevicePreference::Uuid(uuid)) else {
@@ -488,6 +494,20 @@ fn each_device_can_be_named_by_its_own_uuid() {
         seen.len(),
         "two devices reported the same uuid, so a uuid does not name one"
     );
+}
+
+/// An all-zero UUID, which is what a device that cannot say reports, names no device.
+#[test]
+fn an_all_zero_uuid_names_no_device() {
+    if context(DevicePreference::Auto).is_none() {
+        return;
+    }
+    if let Ok(ctx) = emblema_hal_vulkan::Validated::new(DevicePreference::Uuid([0; 16])) {
+        panic!(
+            "an all-zero uuid was answered by {}",
+            ctx.capabilities().device_name
+        );
+    }
 }
 
 /// A UUID no device has is an error, not a fallback.
@@ -745,9 +765,11 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
     }
 }
 
-/// A device whose API version is 1.0 is made without the 1.1-only GPU
-/// extensions, and reports none of them; the layer would otherwise reject
-/// the 1.1 feature query and chain on it. PanVK on a Mali-G52 is one.
+/// A device whose API version is 1.0 is made with the 1.0 set of
+/// extensions, and reports nothing they back: no GPU features, no dma-buf,
+/// no sync file, no advanced blending, no render node and no uuid. The
+/// layer would otherwise reject the 1.1 query behind each. PanVK on a
+/// Mali-G52 is one.
 #[test]
 fn a_vulkan_1_0_device_reports_no_gpu_features() {
     for preference in [DevicePreference::Auto, DevicePreference::Software] {
@@ -757,10 +779,16 @@ fn a_vulkan_1_0_device_reports_no_gpu_features() {
         if !ctx.capabilities().driver_name.starts_with("vulkan 1.0") {
             continue;
         }
-        let gpu = ctx.capabilities().gpu;
+        let caps = ctx.capabilities();
+        let gpu = caps.gpu;
         assert!(
             !(gpu.extended_dynamic_state || gpu.push_descriptor || gpu.pipeline_robustness),
             "{gpu:?}"
         );
+        assert!(!(caps.dma_buf.import || caps.dma_buf.export || caps.dma_buf.modifiers));
+        assert!(!(caps.sync.export_sync_file || caps.sync.import_sync_file));
+        assert!(!caps.advanced_blend);
+        assert_eq!(ctx.render_node(), None);
+        assert_eq!(ctx.device_uuid(), [0u8; 16]);
     }
 }

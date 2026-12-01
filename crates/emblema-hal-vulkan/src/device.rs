@@ -208,14 +208,36 @@ mod ext {
     pub const PIPELINE_ROBUSTNESS: &str = "VK_EXT_pipeline_robustness";
 }
 
-/// Extensions left out on a device whose API version is 1.0: each needs 1.1,
-/// or `VK_KHR_get_physical_device_properties2`, which this does not enable.
+/// Extensions left out on a device whose API version is 1.0.
+///
+/// Every one this backend asks for but the swapchain. Each needs 1.1, or a
+/// dependency that 1.1 made core -- `VK_KHR_get_physical_device_properties2`,
+/// `VK_KHR_external_memory`, `_semaphore`, `_fence` -- which this does not
+/// enable; and the probe behind each reads it with a 1.1 query. So a 1.0
+/// device gets the 1.0 set, and reports every capability they back as false,
+/// rather than being made with extensions whose dependencies are missing.
+/// PanVK on a Mali-G52 is such a device.
 const NEEDS_1_1: &[&str] = &[
+    ext::EXTERNAL_MEMORY_DMA_BUF,
+    ext::EXTERNAL_MEMORY_FD,
+    ext::IMAGE_DRM_FORMAT_MODIFIER,
+    ext::IMAGE_FORMAT_LIST,
+    ext::EXTERNAL_FENCE_FD,
+    ext::EXTERNAL_SEMAPHORE_FD,
+    ext::PHYSICAL_DEVICE_DRM,
+    ext::BLEND_OPERATION_ADVANCED,
     ext::EXTENDED_DYNAMIC_STATE,
     ext::EXTENDED_DYNAMIC_STATE_2,
     ext::PUSH_DESCRIPTOR,
     ext::PIPELINE_ROBUSTNESS,
 ];
+
+/// Whether this device's API version is at least 1.1, which every
+/// `properties2` and `features2` query here needs.
+fn is_vulkan_1_1(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
+    let props = unsafe { instance.get_physical_device_properties(pd) };
+    props.api_version >= vk::API_VERSION_1_1
+}
 
 /// Extensions each wanted extension depends on, beyond what the 1.1 baseline
 /// already provides as core.
@@ -641,14 +663,11 @@ impl VulkanContext {
         }
 
         // A 1.0 device -- PanVK on a Mali-G52 is one -- has neither
-        // `vkGetPhysicalDeviceFeatures2` nor the feature chain, and the four
-        // extensions for a pipeline-building caller each need 1.1 or an
-        // instance extension this does not enable. So such a device is made
-        // without them and its core features go through `pEnabledFeatures`.
-        let device_1_1 = {
-            let props = unsafe { instance.get_physical_device_properties(physical_device) };
-            props.api_version >= vk::API_VERSION_1_1
-        };
+        // `vkGetPhysicalDeviceFeatures2` nor the feature chain, and every
+        // extension in `NEEDS_1_1` needs one or the other. So such a device is
+        // made without them and its core features go through
+        // `pEnabledFeatures`.
+        let device_1_1 = is_vulkan_1_1(&instance, physical_device);
         if !device_1_1 {
             for name in NEEDS_1_1 {
                 available.remove(*name);
@@ -1532,7 +1551,9 @@ fn select_physical_device(
         // import fails later, somewhere that cannot say why.
         DevicePreference::Uuid(wanted) => devices
             .iter()
-            .find(|pd| device_uuid(instance, **pd) == wanted)
+            // Zeros are "not known", whether from a 1.0 device or a driver
+            // that reports nothing, and name no device.
+            .find(|pd| wanted != [0; 16] && device_uuid(instance, **pd) == wanted)
             .copied()
             .ok_or_else(|| Error::Backend {
                 backend: "vulkan",
@@ -1574,7 +1595,13 @@ fn select_physical_device(
 /// Core in Vulkan 1.1, which is what the instance asks for, so this needs no extension and cannot
 /// fail: a driver that reported nothing would leave the zeroes the struct defaults to, which no real
 /// device matches.
+///
+/// All zeros on a 1.0 device, which has no query to ask: the same answer as a driver that reports
+/// nothing, and one [`DevicePreference::Uuid`] never matches.
 fn device_uuid(instance: &ash::Instance, pd: vk::PhysicalDevice) -> [u8; 16] {
+    if !is_vulkan_1_1(instance, pd) {
+        return [0; 16];
+    }
     let mut id = vk::PhysicalDeviceIDProperties::default();
     let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
     unsafe { instance.get_physical_device_properties2(pd, &mut properties2) };
@@ -1591,6 +1618,10 @@ fn device_uuid(instance: &ash::Instance, pd: vk::PhysicalDevice) -> [u8; 16] {
 /// at its default, and a default of zero would read as render node `0:0` -- a match for a caller
 /// unlucky enough to ask for it.
 fn device_render_node(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(i64, i64)> {
+    // The extension is left out of a 1.0 device, and its query is 1.1.
+    if !is_vulkan_1_1(instance, pd) {
+        return None;
+    }
     let available = device_extensions(instance, pd).ok()?;
     if !available.contains(ext::PHYSICAL_DEVICE_DRM) {
         return None;
