@@ -60,7 +60,7 @@ Neither change alters a picture. The conditions they were taken under are in
 
 ```toml
 [dependencies]
-emblema = "0.4.7"
+emblema = "0.5.0"
 ```
 
 ```rust
@@ -327,6 +327,10 @@ where parity is partial and how it is verified.
 `emblema 0.4.7` is on crates.io, as are the thirteen crates it is assembled
 from. [`CHANGELOG.md`](https://github.com/jwinarske/emblema/blob/main/CHANGELOG.md) says what changed since `0.2.0`, the
 first release under this name.
+
+**The prepared release is `0.5.0`, and until it is pushed the dependency in
+the quick start will not resolve.** `cargo xtask release` prints the order it
+goes up in and what each step needs.
 
 `emblema 0.0.0` and `0.0.1` also exist and contain **no API**: they reserved the
 name ahead of this release. Nothing should depend on either.
