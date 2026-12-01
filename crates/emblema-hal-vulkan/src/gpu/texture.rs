@@ -25,9 +25,13 @@ pub enum TextureType {
 
 impl TextureType {
     /// The type at `flutter_gpu`'s index for it, or `None` past the end.
+    ///
+    /// Its fifth, `texture2DArray`, is [`Self::Texture2D`] here: an array is
+    /// a 2D texture whose descriptor has more than one layer. Its fourth,
+    /// `textureExternalOES`, is OpenGL ES's and nothing here.
     pub const fn from_index(index: u32) -> Option<Self> {
         match index {
-            0 => Some(Self::Texture2D),
+            0 | 4 => Some(Self::Texture2D),
             1 => Some(Self::Texture2DMultisample),
             2 => Some(Self::Cube),
             _ => None,
@@ -201,11 +205,11 @@ pub struct Texture {
     pub(crate) image: vk::Image,
     /// `None` only once destroyed.
     memory: Option<Memory>,
-    desc: TextureDescriptor,
+    pub(crate) desc: TextureDescriptor,
     /// The layout the whole image is in. One layout for every level and
     /// layer: nothing here needs two at once, and one is what a later
     /// transition can be told to come from.
-    layout: Cell<vk::ImageLayout>,
+    pub(crate) layout: Cell<vk::ImageLayout>,
 }
 
 impl Texture {
@@ -498,7 +502,12 @@ impl VulkanContext {
     }
 
     /// Record a transition of the whole image to `layout`, and track it.
-    fn gpu_transition(&self, cmd: vk::CommandBuffer, texture: &Texture, layout: vk::ImageLayout) {
+    pub(crate) fn gpu_transition(
+        &self,
+        cmd: vk::CommandBuffer,
+        texture: &Texture,
+        layout: vk::ImageLayout,
+    ) {
         let old = texture.layout.get();
         if old == layout {
             return;

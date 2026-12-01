@@ -1,4 +1,5 @@
-//! Buffers and textures for a caller that builds its own pipelines.
+//! Buffers, textures, programs and passes for a caller that builds its own
+//! pipelines.
 //!
 //! The 2D renderer above this crate decides every buffer, texture and
 //! pipeline it uses. This module is for the other kind of caller: one handed
@@ -27,10 +28,28 @@
 
 mod buffer;
 mod format;
+mod pass;
+mod program;
+mod shader;
+mod state;
 mod texture;
 
 pub use buffer::Buffer;
 pub use format::{FormatSupport, PixelFormat};
+pub use pass::{
+    ColorAttachment, DepthStencilAttachment, Draw, Encoder, IndexBinding, PassTarget, Scissor,
+    TextureBinding, UniformBinding, VertexBufferBinding, Viewport,
+};
+pub(crate) use program::State;
+pub use program::{
+    Binding, BindingKind, Program, VertexAttribute, VertexBufferLayout, VertexFormat, VertexLayout,
+};
+pub use shader::{Shader, ShaderStage};
+pub use state::{
+    BlendFactor, BlendOperation, ColorBlend, CompareFunction, CullMode, DrawState, IndexType,
+    LoadAction, MinMagFilter, MipFilter, PolygonMode, PrimitiveType, SamplerAddressMode,
+    SamplerDescriptor, StencilFace, StencilOperation, StoreAction, WindingOrder,
+};
 pub use texture::{Texture, TextureDescriptor, TextureType};
 
 /// Where a resource's memory lives, as `flutter_gpu`'s `StorageMode`.

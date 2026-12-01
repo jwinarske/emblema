@@ -55,11 +55,13 @@ pub enum Capability {
     PipelineRobustness,
     /// [`GpuSupport::dynamic_rendering`].
     DynamicRendering,
+    /// [`GpuSupport::subresource_load`].
+    SubresourceLoad,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 11] = [
+    pub const ALL: [Capability; 12] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -71,6 +73,7 @@ impl Capability {
         Self::FillModeNonSolid,
         Self::PipelineRobustness,
         Self::DynamicRendering,
+        Self::SubresourceLoad,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -87,6 +90,7 @@ impl Capability {
             Self::FillModeNonSolid => 1 << 8,
             Self::PipelineRobustness => 1 << 9,
             Self::DynamicRendering => 1 << 10,
+            Self::SubresourceLoad => 1 << 11,
         }
     }
 }
@@ -172,6 +176,7 @@ impl Withheld {
                 Capability::FillModeNonSolid => capabilities.gpu.fill_mode_non_solid = false,
                 Capability::PipelineRobustness => capabilities.gpu.pipeline_robustness = false,
                 Capability::DynamicRendering => capabilities.gpu.dynamic_rendering = false,
+                Capability::SubresourceLoad => capabilities.gpu.subresource_load = false,
             }
         }
     }
@@ -293,6 +298,16 @@ pub struct GpuSupport {
     /// Dynamic rendering is enabled, from core 1.3 or its extension: a pass
     /// begins on image views, with no render pass or framebuffer objects.
     pub dynamic_rendering: bool,
+    /// A pass can keep the contents of an attachment that is not its
+    /// texture's base level and first slice.
+    ///
+    /// Every driver ought to, and one does not: Mesa's `pvr`, on a
+    /// BeaglePlay's AXE-1-16M with Mesa 26.0.8, loads the base level's first
+    /// slice into whichever level, cube face or array layer is attached.
+    /// Clearing one, and drawing into one, are right there; only the load
+    /// is wrong. False on that driver, so that such a pass is refused and
+    /// not drawn over the wrong picture.
+    pub subresource_load: bool,
     /// `VK_KHR_push_descriptor` is enabled: a draw's bindings can be written
     /// into the command buffer rather than allocated from a pool.
     pub push_descriptor: bool,
@@ -676,6 +691,13 @@ mod tests {
                     ..FULL_GPU
                 },
             ),
+            (
+                Capability::SubresourceLoad,
+                GpuSupport {
+                    subresource_load: false,
+                    ..FULL_GPU
+                },
+            ),
         ] {
             let mut caps = full();
             Withheld::of(capability).apply_to(&mut caps);
@@ -690,6 +712,7 @@ mod tests {
         extended_dynamic_state: true,
         extended_dynamic_state2: true,
         dynamic_rendering: true,
+        subresource_load: true,
         push_descriptor: true,
         fill_mode_non_solid: true,
         pipeline_robustness: true,
