@@ -642,12 +642,13 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
             "got {}",
             gpu.min_uniform_buffer_offset_alignment
         );
-        // lavapipe has every one of these, so on it this is a positive
-        // control rather than a pair of agreeing falses.
+        // lavapipe has had these since well before any Mesa this runs on, so
+        // on it this is a positive control rather than a pair of agreeing
+        // falses. Not pipeline robustness: Mesa 22's lavapipe, on a Debian 12
+        // board, lacks it.
         if caps.software {
             assert!(gpu.extended_dynamic_state && gpu.extended_dynamic_state2);
             assert!(gpu.push_descriptor && gpu.fill_mode_non_solid);
-            assert!(gpu.pipeline_robustness);
         }
     }
 }
@@ -680,8 +681,7 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
     if !(full.extended_dynamic_state
         && full.extended_dynamic_state2
         && full.push_descriptor
-        && full.fill_mode_non_solid
-        && full.pipeline_robustness)
+        && full.fill_mode_non_solid)
     {
         eprintln!("skipping: the software device lacks a GPU feature to withhold");
         return;
@@ -705,6 +705,10 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             &["VK_EXT_pipeline_robustness"][..],
         ),
     ] {
+        if capability == Capability::PipelineRobustness && !full.pipeline_robustness {
+            eprintln!("skipping {capability:?}: the software device lacks it");
+            continue;
+        }
         let ctx = Validated::without(DevicePreference::Software, capability)
             .expect("a device that was just created can be created again");
         let gpu = ctx.capabilities().gpu;
@@ -738,5 +742,25 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             },
         };
         assert_eq!(gpu, expected, "{capability:?}");
+    }
+}
+
+/// A device whose API version is 1.0 is made without the 1.1-only GPU
+/// extensions, and reports none of them; the layer would otherwise reject
+/// the 1.1 feature query and chain on it. PanVK on a Mali-G52 is one.
+#[test]
+fn a_vulkan_1_0_device_reports_no_gpu_features() {
+    for preference in [DevicePreference::Auto, DevicePreference::Software] {
+        let Some(ctx) = context(preference) else {
+            return;
+        };
+        if !ctx.capabilities().driver_name.starts_with("vulkan 1.0") {
+            continue;
+        }
+        let gpu = ctx.capabilities().gpu;
+        assert!(
+            !(gpu.extended_dynamic_state || gpu.push_descriptor || gpu.pipeline_robustness),
+            "{gpu:?}"
+        );
     }
 }

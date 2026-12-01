@@ -208,6 +208,15 @@ mod ext {
     pub const PIPELINE_ROBUSTNESS: &str = "VK_EXT_pipeline_robustness";
 }
 
+/// Extensions left out on a device whose API version is 1.0: each needs 1.1,
+/// or `VK_KHR_get_physical_device_properties2`, which this does not enable.
+const NEEDS_1_1: &[&str] = &[
+    ext::EXTENDED_DYNAMIC_STATE,
+    ext::EXTENDED_DYNAMIC_STATE_2,
+    ext::PUSH_DESCRIPTOR,
+    ext::PIPELINE_ROBUSTNESS,
+];
+
 /// Extensions each wanted extension depends on, beyond what the 1.1 baseline
 /// already provides as core.
 ///
@@ -279,6 +288,7 @@ fn probe_gpu_features(
     enabled: &HashSet<String>,
     withheld: emblema_hal::Withheld,
     robust_buffer_access: bool,
+    device_1_1: bool,
 ) -> emblema_hal::GpuSupport {
     let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
     let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
@@ -294,8 +304,14 @@ fn probe_gpu_features(
     if enabled.contains(ext::PIPELINE_ROBUSTNESS) {
         features2 = features2.push_next(&mut robustness);
     }
-    unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
-    let core = features2.features;
+    // The extensions above are absent from a 1.0 device, so nothing was
+    // chained, and the 1.0 query is the only one it has.
+    let core = if device_1_1 {
+        unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
+        features2.features
+    } else {
+        unsafe { instance.get_physical_device_features(physical_device) }
+    };
 
     let extended_dynamic_state = enabled.contains(ext::EXTENDED_DYNAMIC_STATE)
         && dynamic_state.extended_dynamic_state == vk::TRUE;
@@ -624,6 +640,20 @@ impl VulkanContext {
             }
         }
 
+        // A 1.0 device -- PanVK on a Mali-G52 is one -- has neither
+        // `vkGetPhysicalDeviceFeatures2` nor the feature chain, and the four
+        // extensions for a pipeline-building caller each need 1.1 or an
+        // instance extension this does not enable. So such a device is made
+        // without them and its core features go through `pEnabledFeatures`.
+        let device_1_1 = {
+            let props = unsafe { instance.get_physical_device_properties(physical_device) };
+            props.api_version >= vk::API_VERSION_1_1
+        };
+        if !device_1_1 {
+            for name in NEEDS_1_1 {
+                available.remove(*name);
+            }
+        }
         let enabled = resolve_extensions(&wanted, &available);
         let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
         let gpu = probe_gpu_features(
@@ -632,6 +662,7 @@ impl VulkanContext {
             &enabled,
             withheld,
             robust_buffer_access,
+            device_1_1,
         );
 
         let queue_family_index = match select_queue_family(&instance, physical_device) {
@@ -672,12 +703,15 @@ impl VulkanContext {
         // so the extension features below can ride the same chain. Only what
         // the probe found and nothing was withheld from: a feature enabled is
         // a feature a pipeline may use.
-        let mut core_features = vk::PhysicalDeviceFeatures2::default().features(
-            vk::PhysicalDeviceFeatures::default()
-                .robust_buffer_access(gpu.robust_buffer_access)
-                .fill_mode_non_solid(gpu.fill_mode_non_solid),
-        );
-        device_info = device_info.push_next(&mut core_features);
+        let core = vk::PhysicalDeviceFeatures::default()
+            .robust_buffer_access(gpu.robust_buffer_access)
+            .fill_mode_non_solid(gpu.fill_mode_non_solid);
+        let mut core_features = vk::PhysicalDeviceFeatures2::default().features(core);
+        if device_1_1 {
+            device_info = device_info.push_next(&mut core_features);
+        } else {
+            device_info = device_info.enabled_features(&core);
+        }
         let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
             .extended_dynamic_state(true);
         if gpu.extended_dynamic_state {
