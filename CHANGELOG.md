@@ -7,6 +7,34 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+Adds variants to `PixelFormat` and `Capability` and fields to `Capabilities`,
+which breaks an exhaustive `match` or a struct literal, so the next version is
+0.5.0.
+
+### Snapshots and data textures
+
+**A drawn surface is an image, without a copy.** `Surface::into_image` hands
+the surface's texture over as an `Image` a later draw samples, which is what a
+snapshot is: a picture drawn once and drawn again many times. Every surface is
+made able to be sampled, so nothing refuses it, and the device keeps what it
+draws in order on both backends. `Context::read_image` reads an image back, as
+`Context::read` reads a surface. fl-engine's `Picture.toImageSync` and
+`Scene.toImageSync` are drawn this way; without it a snapshot was a readback
+and an upload, a wait for the device and the pixels across the bus twice.
+
+**`PixelFormat::Rgba32Float` and `PixelFormat::R32Float`.** Flutter's
+`Picture.toImageSync` takes `TargetPixelFormat.rgbaFloat32` and `rFloat32`, and
+Impeller renders into those formats: data rather than color, values outside
+zero to one and full single precision, for a shader to read back as numbers.
+Each device says what it can do with them in `Capabilities::rgba32_float` and
+`r32_float`: render, blend, filter. A target it cannot blend is written rather
+than blended; an image it cannot filter is read at the nearest texel; a target
+it cannot draw into, and a mip chain, are refused by name. `Capability` gains
+`Float32RenderTargets`, `Float32Blend` and `Float32Filter`, so a test withholds
+each on a device that has it.
+
 ## 0.4.7 — 2026-11-30
 
 Two merges past 0.4.6. #311 lets a runtime effect take the 1,552 floats

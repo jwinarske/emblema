@@ -76,15 +76,22 @@ pub fn image_binding(index: usize) -> u32 {
 }
 
 /// The one sampler every image draw uses.
-pub fn create_sampler(device: &ash::Device) -> Result<vk::Sampler> {
+/// A sampler filtering by `filter`: linear for every draw but one sampling
+/// an image the device cannot filter, which gets nearest throughout.
+pub fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sampler> {
+    let mipmap = if filter == vk::Filter::LINEAR {
+        vk::SamplerMipmapMode::LINEAR
+    } else {
+        vk::SamplerMipmapMode::NEAREST
+    };
     let info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::LINEAR)
-        .min_filter(vk::Filter::LINEAR)
+        .mag_filter(filter)
+        .min_filter(filter)
         // Between levels as well as within one, which is what trilinear means
         // and what `FilterQuality.medium` asks for. It changes nothing for the
         // draws that do not want it: the shader names the level it reads, and
         // every path but the mipmapped one names zero.
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .mipmap_mode(mipmap)
         // Without this the maximum level of detail defaults to zero and the
         // sampler clamps every read back to the largest level, which looks
         // exactly like a chain that was never generated.
@@ -294,6 +301,16 @@ pub fn build(
     // first use and so needs the context mutably.
     let layout = ctx.descriptor_layout()?;
     let sampler = ctx.sampler()?;
+    // Only made where a texture needs it: a set holding an image the device
+    // cannot filter binds the nearest sampler, which is valid for it where the
+    // linear one is not. The images it shares the set with are read at the
+    // nearest texel too, which a program sampling data alongside them wants.
+    let caps = ctx.capabilities().clone();
+    let nearest = if textures.iter().any(|t| caps.samples_nearest(t.format())) {
+        Some(ctx.nearest_sampler()?)
+    } else {
+        None
+    };
     let device = ctx.raw_device().clone();
 
     // Every distinct tuple the batch asks for. An ordinary draw contributes a
@@ -400,7 +417,15 @@ pub fn build(
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]);
         }
-        let sampler_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let unfilterable = tuple
+            .iter()
+            .flatten()
+            .any(|slot| caps.samples_nearest(textures[*slot as usize].format()));
+        let chosen = match nearest {
+            Some(nearest) if unfilterable => nearest,
+            _ => sampler,
+        };
+        let sampler_info = [vk::DescriptorImageInfo::default().sampler(chosen)];
         let mut writes: Vec<vk::WriteDescriptorSet> = image_infos
             .iter()
             .enumerate()

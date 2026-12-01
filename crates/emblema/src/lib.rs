@@ -77,9 +77,9 @@ pub use emblema_core::{
     Sprite, StrokeStyle, Style, TileMode, Transform2D, Vec2, VertexMode, Vertices, MAX_STOPS,
 };
 pub use emblema_hal::{
-    mip_levels_for, BlendFactor, Capabilities, Error, Hal, MaterialVariant, MemoryBlocks,
-    MemoryUse, Result, RuntimeProgram, ShaderVariant, TextureDescriptor, TextureUsage,
-    EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
+    mip_levels_for, BlendFactor, Capabilities, Error, Float32Support, Hal, MaterialVariant,
+    MemoryBlocks, MemoryUse, Result, RuntimeProgram, ShaderVariant, TextureDescriptor,
+    TextureUsage, EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
 };
 
 #[cfg(unix)]

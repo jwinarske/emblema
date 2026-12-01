@@ -1985,6 +1985,28 @@ export support, format-modifier support, sync-fd support, and backend feature
 level. **Tests and the presentation layer branch on capabilities, never on
 backend identity.**
 
+The 32-bit float formats, `Rgba32Float` and `R32Float`, are the case where the
+answer is three answers. Every device here samples one texel by texel; whether
+it can render to one, blend into one and filter one are separate, and
+`Capabilities::rgba32_float` and `r32_float` carry them as a `Float32Support`.
+Vulkan requires the attachment and not the blend or the linear filter; GLES
+needs `EXT_color_buffer_float`, `EXT_float_blend` and `OES_texture_float_linear`,
+and a four-sample renderbuffer of the format is tried, since a canvas draws at
+four and ES does not promise it for these. What follows from a missing answer
+is said once, on `Capabilities`, so the backends agree: a target that cannot
+blend is written (`writes_without_blending`), each draw replacing what is under
+it, which is what a pass of data wants; an image that cannot be filtered is
+read at the nearest texel (`samples_nearest`), Vulkan binding a nearest sampler
+for its set and GLES giving the texture nearest filters; a target the device
+cannot draw into, and a mip chain of either, are refused by name. They hold
+data, so they are never dithered and a layer under a float32 target is
+`Rgba32Float`.
+
+A surface becomes an image with `Surface::into_image`: the same texture,
+which every surface is made able to be sampled as, so a picture drawn once
+is sampled after without a copy. `Context::read_image` reads one back, as
+`Context::read` reads a surface.
+
 ## Backends
 
 ### Vulkan (`emblema-hal-vulkan`)

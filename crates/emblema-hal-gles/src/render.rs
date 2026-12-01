@@ -139,6 +139,7 @@ impl GlesContext {
             });
         }
 
+        let nearest = self.capabilities().samples_nearest(desc.format);
         let gl = self.raw_gl();
         // SAFETY: a context is current on this thread for the context's life.
         unsafe {
@@ -159,20 +160,19 @@ impl GlesContext {
             // incomplete, which GL answers by sampling black -- not by
             // reporting an error -- so this is stated from the level count
             // rather than set to whichever value is wanted more often.
+            // And a format the device cannot filter takes nearest: a linear
+            // filter on one leaves the texture incomplete, which samples black.
+            let filter = if nearest { glow::NEAREST } else { glow::LINEAR };
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
                 if mip_levels > 1 {
                     glow::LINEAR_MIPMAP_LINEAR as i32
                 } else {
-                    glow::LINEAR as i32
+                    filter as i32
                 },
             );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
             // Clamped, to match the Vulkan sampler. GL defaults to repeating,
             // and the difference is invisible until something samples an edge:
             // a linear filter at the last texel then blends with the first one
@@ -425,6 +425,9 @@ impl GlesContext {
             // implementation's alignment requires are zeros rather than
             // whatever the last batch left there.
             let target_format = target.format();
+            // A 32-bit float target the device cannot blend is written instead,
+            // as `Capabilities::writes_without_blending` says for both backends.
+            let writes_only = self.capabilities().writes_without_blending(target_format);
             let mut paints = vec![0u8; batch.draw_count().max(1) * program.paint_stride];
             for (index, draw) in batch.draws().iter().enumerate() {
                 let packed = draw.to_uniform(target_format);
@@ -474,7 +477,11 @@ impl GlesContext {
             for (index, draw) in batch.draws().iter().enumerate() {
                 // The mode the blend unit applies: a draw that reads its
                 // destination has blended in the shader and replaces.
-                let unit_blend = draw.unit_blend();
+                let unit_blend = if writes_only {
+                    BlendMode::Src
+                } else {
+                    draw.unit_blend()
+                };
                 if current != Some(unit_blend) {
                     apply_blend(gl, unit_blend);
                     current = Some(unit_blend);
@@ -735,7 +742,7 @@ impl GlesContext {
                 0,
                 extent.width as i32,
                 extent.height as i32,
-                transfer_format(texture.format),
+                read_format(texture.format),
                 read_type(texture.format),
                 glow::PixelPackData::Slice(&mut pixels),
             );
@@ -755,14 +762,21 @@ impl GlesContext {
             }
         }
         if wire != size {
-            // Every value here came out of a half-float attachment, so writing
-            // it back as one loses nothing: the round trip through the wider
-            // type is exact.
-            pixels = pixels
-                .chunks_exact(4)
-                .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-                .flat_map(|value| half::f16::from_f32(value).to_le_bytes())
-                .collect();
+            pixels = match texture.format {
+                // Every value here came out of a half-float attachment, so
+                // writing it back as one loses nothing: the round trip through
+                // the wider type is exact.
+                PixelFormat::Rgba16Float => pixels
+                    .chunks_exact(4)
+                    .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+                    .flat_map(|value| half::f16::from_f32(value).to_le_bytes())
+                    .collect(),
+                // Read as four floats a texel; the first is the one channel.
+                _ => pixels
+                    .chunks_exact(16)
+                    .flat_map(|texel| [texel[0], texel[1], texel[2], texel[3]])
+                    .collect(),
+            };
             debug_assert_eq!(pixels.len(), size);
         }
 
@@ -1556,6 +1570,8 @@ fn internal_format(format: PixelFormat) -> u32 {
         PixelFormat::Rgb10A2Unorm => glow::RGB10_A2,
         PixelFormat::Rgba16Float => glow::RGBA16F,
         PixelFormat::R8Unorm => glow::R8,
+        PixelFormat::Rgba32Float => glow::RGBA32F,
+        PixelFormat::R32Float => glow::R32F,
     }
 }
 
@@ -1606,8 +1622,18 @@ unsafe fn attach_temporarily(
 
 fn transfer_format(format: PixelFormat) -> u32 {
     match format {
-        PixelFormat::R8Unorm => glow::RED,
+        PixelFormat::R8Unorm | PixelFormat::R32Float => glow::RED,
         _ => glow::RGBA,
+    }
+}
+
+/// The channels a read names, which for a float buffer is all four whatever
+/// the format holds: four components of `FLOAT` is the one combination every
+/// implementation must accept for one ([`read_type`]).
+fn read_format(format: PixelFormat) -> u32 {
+    match format {
+        PixelFormat::R32Float => glow::RGBA,
+        other => transfer_format(other),
     }
 }
 
@@ -1622,6 +1648,7 @@ fn transfer_format(format: PixelFormat) -> u32 {
 fn transfer_type(format: PixelFormat) -> u32 {
     match format {
         PixelFormat::Rgba16Float => glow::HALF_FLOAT,
+        PixelFormat::Rgba32Float | PixelFormat::R32Float => glow::FLOAT,
         PixelFormat::Rgb10A2Unorm => glow::UNSIGNED_INT_2_10_10_10_REV,
         _ => glow::UNSIGNED_BYTE,
     }
@@ -1637,15 +1664,16 @@ fn transfer_type(format: PixelFormat) -> u32 {
 /// attachment in the first place.
 fn read_type(format: PixelFormat) -> u32 {
     match format {
-        PixelFormat::Rgba16Float => glow::FLOAT,
+        PixelFormat::Rgba16Float | PixelFormat::Rgba32Float | PixelFormat::R32Float => glow::FLOAT,
         other => transfer_type(other),
     }
 }
 
-/// Bytes one texel occupies on the wire when read with [`read_type`].
+/// Bytes one texel occupies on the wire when read with [`read_format`] and
+/// [`read_type`].
 fn read_bytes_per_pixel(format: PixelFormat) -> usize {
     match format {
-        PixelFormat::Rgba16Float => 16,
+        PixelFormat::Rgba16Float | PixelFormat::Rgba32Float | PixelFormat::R32Float => 16,
         other => other.bytes_per_pixel() as usize,
     }
 }

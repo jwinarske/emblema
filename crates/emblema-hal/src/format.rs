@@ -54,6 +54,19 @@ pub enum PixelFormat {
     /// case — where storing the same byte four times costs four times the
     /// memory and four times the bandwidth to sample it.
     R8Unorm,
+    /// 32-bit float per channel, four channels.
+    ///
+    /// For data rather than color: values outside zero to one, negative
+    /// values and full single precision, in a texture a shader reads back as
+    /// numbers. Flutter's `Picture.toImageSync` asks for it by
+    /// `TargetPixelFormat.rgbaFloat32`. What a device can do with it past
+    /// sampling it texel by texel is per device, in
+    /// [`crate::Capabilities::rgba32_float`].
+    Rgba32Float,
+    /// One 32-bit float channel. [`Self::Rgba32Float`]'s single-channel
+    /// sibling, for a scalar field: `TargetPixelFormat.rFloat32`.
+    /// [`crate::Capabilities::r32_float`] says what a device can do with it.
+    R32Float,
 }
 
 impl PixelFormat {
@@ -66,7 +79,15 @@ impl PixelFormat {
             | Self::Rgb10A2Unorm => 4,
             Self::Rgba16Float => 8,
             Self::R8Unorm => 1,
+            Self::Rgba32Float => 16,
+            Self::R32Float => 4,
         }
+    }
+
+    /// Whether this is one of the 32-bit float formats, whose support is
+    /// per device past sampling ([`crate::Capabilities::float32`]).
+    pub const fn is_float32(self) -> bool {
+        matches!(self, Self::Rgba32Float | Self::R32Float)
     }
 
     /// The format an offscreen layer takes when the frame lands in this one.
@@ -98,6 +119,10 @@ impl PixelFormat {
     pub const fn intermediate(self) -> Self {
         match self {
             Self::Rgba16Float => Self::Rgba16Float,
+            // A data target's layers hold what it holds. The single-channel
+            // one's are four channels wide, because a layer is composited and
+            // compositing needs alpha.
+            Self::Rgba32Float | Self::R32Float => Self::Rgba32Float,
             // Never the sRGB sibling of an eight-bit format, even when the
             // frame it composites into is one. The pipeline holds encoded
             // components, so a target that encodes on write would encode them a
@@ -129,7 +154,9 @@ impl PixelFormat {
                 1.0 / 255.0
             }
             Self::Rgb10A2Unorm => 1.0 / 1023.0,
-            Self::Rgba16Float | Self::R8Unorm => 0.0,
+            // Floats have no fixed quantum, and the 32-bit ones hold data a
+            // dither would change.
+            Self::Rgba16Float | Self::R8Unorm | Self::Rgba32Float | Self::R32Float => 0.0,
         }
     }
 
@@ -173,7 +200,7 @@ impl PixelFormat {
             // Neither is anything a display controller scans out: one is an
             // intermediate precision and the other is coverage rather than
             // color. Returning nothing is what keeps both out of negotiation.
-            Self::Rgba16Float | Self::R8Unorm => None,
+            Self::Rgba16Float | Self::R8Unorm | Self::Rgba32Float | Self::R32Float => None,
         }
     }
 }

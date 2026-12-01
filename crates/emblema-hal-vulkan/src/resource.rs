@@ -150,6 +150,8 @@ pub(crate) fn vk_format(format: PixelFormat) -> vk::Format {
         PixelFormat::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
         PixelFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
         PixelFormat::R8Unorm => vk::Format::R8_UNORM,
+        PixelFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
+        PixelFormat::R32Float => vk::Format::R32_SFLOAT,
     }
 }
 

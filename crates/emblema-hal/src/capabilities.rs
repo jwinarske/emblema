@@ -37,14 +37,32 @@ pub enum Capability {
     AdvancedBlend,
     /// [`Capabilities::float_render_targets`].
     FloatRenderTargets,
+    /// [`Float32Support::render`], for both 32-bit float formats.
+    Float32RenderTargets,
+    /// [`Float32Support::blend`], for both 32-bit float formats.
+    Float32Blend,
+    /// [`Float32Support::filter`], for both 32-bit float formats.
+    Float32Filter,
 }
 
 impl Capability {
+    /// Every capability, for a backend or a test that walks them all.
+    pub const ALL: [Capability; 5] = [
+        Self::AdvancedBlend,
+        Self::FloatRenderTargets,
+        Self::Float32RenderTargets,
+        Self::Float32Blend,
+        Self::Float32Filter,
+    ];
+
     /// Which bit of a [`Withheld`] set stands for this one.
     const fn bit(self) -> u32 {
         match self {
             Self::AdvancedBlend => 1 << 0,
             Self::FloatRenderTargets => 1 << 1,
+            Self::Float32RenderTargets => 1 << 2,
+            Self::Float32Blend => 1 << 3,
+            Self::Float32Filter => 1 << 4,
         }
     }
 }
@@ -104,13 +122,19 @@ impl Withheld {
     /// without it. This is what covers the fields backed by a format query
     /// rather than an extension, and it is the belt to that braces.
     pub fn apply_to(self, capabilities: &mut Capabilities) {
-        for capability in [Capability::AdvancedBlend, Capability::FloatRenderTargets] {
+        for capability in Capability::ALL {
             if !self.contains(capability) {
                 continue;
             }
+            let float32 = [&mut capabilities.rgba32_float, &mut capabilities.r32_float];
             match capability {
                 Capability::AdvancedBlend => capabilities.advanced_blend = false,
                 Capability::FloatRenderTargets => capabilities.float_render_targets = false,
+                Capability::Float32RenderTargets => {
+                    float32.into_iter().for_each(|f| f.render = false)
+                }
+                Capability::Float32Blend => float32.into_iter().for_each(|f| f.blend = false),
+                Capability::Float32Filter => float32.into_iter().for_each(|f| f.filter = false),
             }
         }
     }
@@ -120,6 +144,36 @@ impl From<Capability> for Withheld {
     fn from(capability: Capability) -> Self {
         Self::of(capability)
     }
+}
+
+/// What a device can do with one of the 32-bit float formats, past sampling
+/// it texel by texel, which every device here can.
+///
+/// The three are separate questions with separate answers. Vulkan requires a
+/// device to render to `R32G32B32A32_SFLOAT` and `R32_SFLOAT` and does not
+/// require it to blend or filter them; GLES needs `EXT_color_buffer_float` to
+/// render to them, `EXT_float_blend` to blend and `OES_texture_float_linear`
+/// to filter. A device that can render and not blend is drawn into with
+/// every draw written rather than blended, which is what a pass of data
+/// wants ([`Capabilities::writes_without_blending`]); one that cannot filter
+/// is sampled at the nearest texel whatever the paint's sampling asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Float32Support {
+    /// Can be a render target, at every sample count the renderer draws at.
+    pub render: bool,
+    /// Can be blended into as a render target.
+    pub blend: bool,
+    /// Can be sampled with a linear filter.
+    pub filter: bool,
+}
+
+impl Float32Support {
+    /// Everything, for a device that has all three.
+    pub const ALL: Self = Self {
+        render: true,
+        blend: true,
+        filter: true,
+    };
 }
 
 /// Supported MSAA sample counts, as a bitmask of powers of two.
@@ -242,6 +296,14 @@ pub struct Capabilities {
     /// by DRM fourcc and is empty on GLES. A format with no fourcc is
     /// deliberately absent from that list, so it cannot answer this.
     pub float_render_targets: bool,
+    /// What this device can do with [`PixelFormat::Rgba32Float`].
+    ///
+    /// [`PixelFormat::Rgba32Float`]: crate::PixelFormat::Rgba32Float
+    pub rgba32_float: Float32Support,
+    /// What this device can do with [`PixelFormat::R32Float`].
+    ///
+    /// [`PixelFormat::R32Float`]: crate::PixelFormat::R32Float
+    pub r32_float: Float32Support,
     /// Formats and layouts this device can render into and export.
     ///
     /// One half of format negotiation; the presentation target supplies the
@@ -334,7 +396,47 @@ impl Capabilities {
                 "a floating-point render target; this device can sample one but not draw into it",
             ));
         }
+        if let Some(support) = self.float32(desc.format) {
+            if desc.usage.render_target && !support.render {
+                return Err(crate::Error::Unsupported(
+                    "a 32-bit float render target; this device can sample one but not draw into it",
+                ));
+            }
+            // A chain is filled by downsampling with a linear filter, and
+            // nothing here wants one: a snapshot is drawn at its own size and
+            // a texture of data is read texel by texel.
+            if desc.mip_levels > 1 {
+                return Err(crate::Error::Unsupported(
+                    "mip levels for a 32-bit float image; it is data, read texel by texel",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// What this device can do with `format`, if it is one of the 32-bit
+    /// float formats; `None` for every other format, which every device here
+    /// renders to, blends and filters.
+    pub fn float32(&self, format: crate::PixelFormat) -> Option<Float32Support> {
+        match format {
+            crate::PixelFormat::Rgba32Float => Some(self.rgba32_float),
+            crate::PixelFormat::R32Float => Some(self.r32_float),
+            _ => None,
+        }
+    }
+
+    /// Whether draws into a target of `format` are written rather than
+    /// blended: a 32-bit float target on a device that cannot blend it. Each
+    /// draw then replaces what is under it, which is right for a pass of data
+    /// and is said here, once, so the two backends agree on it.
+    pub fn writes_without_blending(&self, format: crate::PixelFormat) -> bool {
+        self.float32(format).is_some_and(|f| !f.blend)
+    }
+
+    /// Whether an image of `format` is sampled at the nearest texel whatever
+    /// a paint asks: a 32-bit float image on a device that cannot filter it.
+    pub fn samples_nearest(&self, format: crate::PixelFormat) -> bool {
+        self.float32(format).is_some_and(|f| !f.filter)
     }
 
     /// Whether an extent fits within the device's texture limit.
@@ -369,6 +471,8 @@ mod tests {
             },
             advanced_blend: true,
             float_render_targets: true,
+            rgba32_float: Float32Support::ALL,
+            r32_float: Float32Support::ALL,
             render_formats: Vec::new(),
             device_name: String::from("a device"),
             driver_name: String::from("a driver"),
@@ -396,6 +500,90 @@ mod tests {
             .apply_to(&mut caps);
         assert!(!caps.advanced_blend && !caps.float_render_targets);
         assert_eq!(caps.max_texture_size, 8192, "a set of two reached further");
+
+        // Each 32-bit float capability clears its own field in both formats,
+        // and only that one.
+        for (capability, cleared) in [
+            (
+                Capability::Float32RenderTargets,
+                Float32Support {
+                    render: false,
+                    ..Float32Support::ALL
+                },
+            ),
+            (
+                Capability::Float32Blend,
+                Float32Support {
+                    blend: false,
+                    ..Float32Support::ALL
+                },
+            ),
+            (
+                Capability::Float32Filter,
+                Float32Support {
+                    filter: false,
+                    ..Float32Support::ALL
+                },
+            ),
+        ] {
+            let mut caps = full();
+            Withheld::of(capability).apply_to(&mut caps);
+            assert_eq!(caps.rgba32_float, cleared, "{capability:?}");
+            assert_eq!(caps.r32_float, cleared, "{capability:?}");
+            assert!(
+                caps.advanced_blend && caps.float_render_targets,
+                "{capability:?}"
+            );
+        }
+    }
+
+    /// What follows from a device that renders to the 32-bit float formats
+    /// but cannot blend or filter them: draws into one are written, images
+    /// of one are sampled at the nearest texel, and neither touches another
+    /// format. A render target it cannot draw into, and a mip chain, are
+    /// refused by name.
+    #[test]
+    fn a_float32_format_answers_for_what_the_device_can_do_with_it() {
+        use crate::PixelFormat::{R32Float, Rgba16Float, Rgba32Float, Rgba8Unorm};
+        let mut caps = Capabilities {
+            rgba32_float: Float32Support {
+                render: true,
+                blend: false,
+                filter: false,
+            },
+            r32_float: Float32Support::ALL,
+            ..Capabilities::default()
+        };
+        assert!(caps.writes_without_blending(Rgba32Float));
+        assert!(caps.samples_nearest(Rgba32Float));
+        assert!(!caps.writes_without_blending(R32Float));
+        assert!(!caps.samples_nearest(R32Float));
+        for other in [Rgba8Unorm, Rgba16Float] {
+            assert!(!caps.writes_without_blending(other) && !caps.samples_nearest(other));
+            assert_eq!(caps.float32(other), None);
+        }
+
+        let extent = Extent2D::new(4, 4);
+        assert!(caps
+            .check_texture(&crate::TextureDescriptor::offscreen(extent, Rgba32Float))
+            .is_ok());
+        let mipmapped = crate::TextureDescriptor::mipmapped(extent, R32Float);
+        assert!(
+            caps.check_texture(&mipmapped).is_err(),
+            "a float chain was allowed"
+        );
+
+        caps.rgba32_float.render = false;
+        let target = crate::TextureDescriptor::offscreen(extent, Rgba32Float);
+        assert!(
+            caps.check_texture(&target).is_err(),
+            "a float target was allowed"
+        );
+        let sampled = crate::TextureDescriptor::sampled(extent, Rgba32Float);
+        assert!(
+            caps.check_texture(&sampled).is_ok(),
+            "sampling one was refused"
+        );
     }
 
     /// It can clear and it can do nothing else.
@@ -410,9 +598,13 @@ mod tests {
         let mut caps = Capabilities::default();
         assert!(!caps.advanced_blend && !caps.float_render_targets);
 
-        Withheld::of(Capability::AdvancedBlend)
-            .with(Capability::FloatRenderTargets)
-            .apply_to(&mut caps);
+        let mut all = Withheld::none();
+        for capability in Capability::ALL {
+            all = all.with(capability);
+        }
+        all.apply_to(&mut caps);
+        assert_eq!(caps.rgba32_float, Float32Support::default());
+        assert_eq!(caps.r32_float, Float32Support::default());
 
         assert!(
             !caps.advanced_blend && !caps.float_render_targets,

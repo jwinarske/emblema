@@ -380,6 +380,27 @@ impl Context {
         }
     }
 
+    /// Read an image back, as [`Self::read`] reads a surface: its first level,
+    /// tightly packed, top row first, in whatever its format holds -- sixteen
+    /// bytes a texel for [`PixelFormat::Rgba32Float`], four for
+    /// [`PixelFormat::R32Float`], as little-endian floats.
+    ///
+    /// For an image a caller wants the pixels of after the fact: a snapshot
+    /// made with [`Surface::into_image`], or one written from host memory and
+    /// since released there. A wait for the device, like [`Self::read`].
+    pub fn read_image(&mut self, image: &mut Image) -> Result<Vec<u8>> {
+        match (self, image) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Image::Vulkan(texture)) => HalContext::read_texture(ctx, texture),
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Image::Gles(texture)) => HalContext::read_texture(ctx, texture),
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this image was created by a different context",
+            )),
+        }
+    }
+
     /// Release a surface.
     ///
     /// Explicit because the memory belongs to the context, which a surface
@@ -478,6 +499,30 @@ impl Surface {
             Self::Vulkan(texture) => texture.format(),
             #[cfg(feature = "gles")]
             Self::Gles(texture) => texture.format(),
+        }
+    }
+
+    /// This surface, drawn, as an image a later draw samples: the same
+    /// texture, not a copy.
+    ///
+    /// What a snapshot is. A picture drawn once into a surface the size of
+    /// the snapshot and then drawn many times as an image costs one pass,
+    /// where reading it back and writing it into an image would cost a wait
+    /// for the device and the pixels across the bus twice. Every surface is
+    /// made to be sampled as well as drawn into, so nothing can refuse this.
+    ///
+    /// The image has one level and no chain: a snapshot is drawn at or near
+    /// its own size, and a paint asking for mipmapped sampling reads that
+    /// level, as it does from an image made without one. The device keeps
+    /// what it draws in order, so a draw sampling the image sees everything
+    /// drawn into the surface before this was called, on either backend.
+    /// Released with [`Context::destroy_image`].
+    pub fn into_image(self) -> Image {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(texture) => Image::Vulkan(texture),
+            #[cfg(feature = "gles")]
+            Self::Gles(texture) => Image::Gles(texture),
         }
     }
 }

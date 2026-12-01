@@ -1100,6 +1100,14 @@ impl VulkanContext {
             None => None,
         };
         let cache = self.driver_cache()?;
+        // A 32-bit float target the device cannot blend is written instead,
+        // as `Capabilities::writes_without_blending` says for both backends.
+        let caps = self.capabilities();
+        let blends = match key.format {
+            vk::Format::R32G32B32A32_SFLOAT => caps.rgba32_float.blend,
+            vk::Format::R32_SFLOAT => caps.r32_float.blend,
+            _ => true,
+        };
         let pipeline = build_pipeline(
             &device,
             cache,
@@ -1107,6 +1115,7 @@ impl VulkanContext {
             render_pass,
             layout,
             fragment.as_deref(),
+            blends,
         )?;
         self.pipeline_cache_mut().pipelines.insert(key, pipeline);
         Ok(())
@@ -1425,6 +1434,7 @@ fn build_pipeline(
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     fragment: Option<&[u32]>,
+    blends: bool,
 ) -> Result<vk::Pipeline> {
     // The vertex stage is always this renderer's own: a runtime effect
     // replaces what a fragment does with a paint, not how geometry reaches
@@ -1521,7 +1531,7 @@ fn build_pipeline(
         },
     );
     let blend_attachments = [match key.blend.factors() {
-        _ if key.blend.is_plain_write() => {
+        _ if key.blend.is_plain_write() || !blends => {
             // Writing the source outright needs no blend unit at all, which is
             // worth switching off rather than expressing as ONE and ZERO.
             attachment.blend_enable(false)
