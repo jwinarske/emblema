@@ -38,7 +38,7 @@ pub use buffer::Buffer;
 pub use format::{FormatSupport, PixelFormat};
 pub use pass::{
     ColorAttachment, DepthStencilAttachment, Draw, Encoder, IndexBinding, PassTarget, Scissor,
-    TextureBinding, UniformBinding, VertexBufferBinding, Viewport,
+    Submission, TextureBinding, UniformBinding, VertexBufferBinding, Viewport,
 };
 pub(crate) use program::State;
 pub use program::{

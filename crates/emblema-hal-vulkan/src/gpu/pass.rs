@@ -182,6 +182,8 @@ struct ActivePass {
 /// dropped without either leaks what it made until the context goes.
 /// Everything it is given a reference to must stay alive until then.
 pub struct Encoder {
+    /// Which recording this is, for what it uses to remember.
+    serial: u64,
     cmd: vk::CommandBuffer,
     pass: Option<ActivePass>,
     /// Made for this submission and destroyed after it.
@@ -197,6 +199,23 @@ impl std::fmt::Debug for Encoder {
         f.debug_struct("Encoder")
             .field("in_pass", &self.pass.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// A recording the device has been given and may not have finished.
+///
+/// From [`VulkanContext::gpu_submit_deferred`]. Ask it whether the device
+/// is done with [`VulkanContext::gpu_wait`], and give it back with
+/// [`VulkanContext::gpu_retire`]; one dropped without that leaks what its
+/// recording made, and keeps everything it used, until the context goes.
+pub struct Submission {
+    encoder: Encoder,
+    fence: vk::Fence,
+}
+
+impl std::fmt::Debug for Submission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Submission").finish_non_exhaustive()
     }
 }
 
@@ -229,8 +248,10 @@ const fn store_op(action: StoreAction) -> vk::AttachmentStoreOp {
 impl VulkanContext {
     /// Start recording a submission.
     pub fn gpu_begin(&mut self) -> Result<Encoder> {
+        let cmd = self.begin_one_shot()?;
         Ok(Encoder {
-            cmd: self.begin_one_shot()?,
+            serial: self.gpu.begin(),
+            cmd,
             pass: None,
             views: Vec::new(),
             framebuffers: Vec::new(),
@@ -461,6 +482,7 @@ impl VulkanContext {
 
         let mut views = Vec::with_capacity(attached.len());
         for (texture, level, slice) in &attached {
+            texture.last_used.set(encoder.serial);
             self.gpu_transition(encoder.cmd, texture, rest_layout(texture));
             let info = vk::ImageViewCreateInfo::default()
                 .image(texture.image)
@@ -794,6 +816,21 @@ impl VulkanContext {
             return Ok(());
         }
         let extent = pass.extent;
+        // Everything the draw reads is in use until this recording is over.
+        let serial = encoder.serial;
+        draw.program.last_used.set(serial);
+        for bound in draw.vertex_buffers {
+            bound.buffer.last_used.set(serial);
+        }
+        if let Some(indices) = &draw.indices {
+            indices.buffer.last_used.set(serial);
+        }
+        for uniform in draw.uniforms {
+            uniform.buffer.last_used.set(serial);
+        }
+        for bound in draw.textures {
+            bound.texture.last_used.set(serial);
+        }
 
         // One blend entry per color attachment, whatever the caller gave.
         let mut state = draw.state.clone();
@@ -1032,12 +1069,16 @@ impl VulkanContext {
         Ok(())
     }
 
-    /// Submit what was recorded and wait for the device to finish it.
+    /// Submit what was recorded, without waiting for the device.
+    ///
+    /// The [`Submission`] says when the device has finished it, and is
+    /// given back to [`Self::gpu_retire`]. Until then everything the
+    /// recording used is kept: a buffer, texture or program destroyed in the
+    /// meantime is released when the submission is retired, and a buffer
+    /// written in the meantime is written into new memory.
     ///
     /// A pass left open is an error, and the recording is discarded.
-    /// Everything the encoder made for the submission is released either
-    /// way.
-    pub fn gpu_submit(&mut self, mut encoder: Encoder) -> Result<()> {
+    pub fn gpu_submit_deferred(&mut self, mut encoder: Encoder) -> Result<Submission> {
         if encoder.pass.take().is_some() {
             // SAFETY: a pass is open; ending it makes the buffer one that
             // can be freed.
@@ -1045,12 +1086,56 @@ impl VulkanContext {
             self.gpu_discard(encoder);
             return Err(Error::Unsupported("a submission with a pass left open"));
         }
-        let submitted = self.submit_one_shot(encoder.cmd);
-        self.release_encoder(&mut encoder);
-        submitted
+        match self.submit_one_shot_deferred(encoder.cmd) {
+            Ok(fence) => {
+                self.gpu.submit(encoder.serial);
+                Ok(Submission { encoder, fence })
+            }
+            Err(e) => {
+                // Ended by the attempt, or not; freed either way, as a
+                // recording that was never submitted.
+                self.free_one_shot(encoder.cmd);
+                self.release_encoder(&mut encoder);
+                self.gpu_finish(encoder.serial);
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the device has finished `submission`, waiting up to
+    /// `timeout` to find out. Zero asks without waiting.
+    pub fn gpu_wait(&self, submission: &Submission, timeout: std::time::Duration) -> Result<bool> {
+        self.fence_signaled(submission.fence, timeout)
+    }
+
+    /// Release what a submission held, and what was kept for it, once the
+    /// device has finished it; waits for that if it has not.
+    ///
+    /// An error is the device being lost. Everything is released then too:
+    /// a lost device executes nothing.
+    pub fn gpu_retire(&mut self, mut submission: Submission) -> Result<()> {
+        let finished = self
+            .fence_signaled(submission.fence, std::time::Duration::MAX)
+            .map(|_| ());
+        self.destroy_fence(submission.fence);
+        self.free_one_shot(submission.encoder.cmd);
+        self.release_encoder(&mut submission.encoder);
+        self.gpu_finish(submission.encoder.serial);
+        finished
+    }
+
+    /// Submit what was recorded and wait for the device to finish it.
+    ///
+    /// [`Self::gpu_submit_deferred`] and [`Self::gpu_retire`] in one.
+    pub fn gpu_submit(&mut self, encoder: Encoder) -> Result<()> {
+        let submission = self.gpu_submit_deferred(encoder)?;
+        self.gpu_retire(submission)
     }
 
     /// Give up a recording without submitting it.
+    ///
+    /// What it used is free of it: anything destroyed while it was being
+    /// recorded is released now.
     pub fn gpu_discard(&mut self, mut encoder: Encoder) {
         let device = self.raw_device().clone();
         // SAFETY: never submitted, so nothing is executing it. Ending a
@@ -1064,6 +1149,7 @@ impl VulkanContext {
         }
         self.free_one_shot(encoder.cmd);
         self.release_encoder(&mut encoder);
+        self.gpu_finish(encoder.serial);
     }
 
     /// Destroy what an encoder made for its submission, which is over.

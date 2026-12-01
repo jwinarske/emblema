@@ -1547,10 +1547,59 @@ impl VulkanContext {
         Ok(cmd)
     }
 
-    /// Free a one-shot command buffer that was ended and never submitted.
+    /// End and submit a one-shot command buffer without waiting for it, and
+    /// return the fence that signals when the device has finished it.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn submit_one_shot_deferred(&self, cmd: vk::CommandBuffer) -> Result<vk::Fence> {
+        unsafe { self.device.end_command_buffer(cmd) }
+            .map_err(|e| backend_err("end_command_buffer", e))?;
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| backend_err("create_fence", e))?;
+        let cmds = [cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        if let Err(e) = unsafe { self.device.queue_submit(self.queue, &[submit], fence) } {
+            // SAFETY: nothing was submitted, so nothing will signal it.
+            unsafe { self.device.destroy_fence(fence, None) };
+            return Err(match e {
+                vk::Result::ERROR_DEVICE_LOST => Error::DeviceLost,
+                other => backend_err("queue_submit", other),
+            });
+        }
+        Ok(fence)
+    }
+
+    /// Whether `fence` has signaled, waiting up to `timeout` for it. A
+    /// timeout is `Ok(false)`: the question was whether it is done.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn fence_signaled(
+        &self,
+        fence: vk::Fence,
+        timeout: std::time::Duration,
+    ) -> Result<bool> {
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        match unsafe { self.device.wait_for_fences(&[fence], true, nanos) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
+            Err(e) => Err(backend_err("wait_for_fences", e)),
+        }
+    }
+
+    /// Destroy a fence nothing waits on any more.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn destroy_fence(&self, fence: vk::Fence) {
+        // SAFETY: the submission it belonged to is over.
+        unsafe { self.device.destroy_fence(fence, None) };
+    }
+
+    /// Free a one-shot command buffer nothing is executing: one that was
+    /// never submitted, or whose submission has finished.
     #[cfg(feature = "gpu")]
     pub(crate) fn free_one_shot(&self, cmd: vk::CommandBuffer) {
-        // SAFETY: never submitted, so nothing is executing it.
+        // SAFETY: the caller's to say; see above.
         unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
     }
 
@@ -1634,7 +1683,10 @@ impl Drop for VulkanContext {
         // so it is dropped explicitly before anything else is destroyed.
         self.pipelines.destroy(&self.device);
         #[cfg(feature = "gpu")]
-        self.gpu.destroy(&self.device);
+        {
+            self.gpu_drain();
+            self.gpu.destroy(&self.device);
+        }
         // Before the allocator, since the placeholder holds an allocation.
         if let Some(texture) = self.placeholder.take() {
             self.destroy_texture(texture);

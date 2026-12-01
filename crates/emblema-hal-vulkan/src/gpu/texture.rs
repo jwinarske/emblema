@@ -188,7 +188,7 @@ impl TextureDescriptor {
 
 /// Where a texture's memory came from.
 #[derive(Debug)]
-enum Memory {
+pub(crate) enum Memory {
     /// From the context's blocks.
     Pooled(Allocation),
     /// Its own, lazily allocated: a transient attachment's, which a tiling
@@ -210,6 +210,8 @@ pub struct Texture {
     /// layer: nothing here needs two at once, and one is what a later
     /// transition can be told to come from.
     pub(crate) layout: Cell<vk::ImageLayout>,
+    /// The last recording that attached or sampled it, or zero.
+    pub(crate) last_used: Cell<u64>,
 }
 
 impl Texture {
@@ -432,6 +434,7 @@ impl VulkanContext {
             memory: Some(memory),
             desc: *desc,
             layout: Cell::new(vk::ImageLayout::UNDEFINED),
+            last_used: Cell::new(0),
         })
     }
 
@@ -579,6 +582,7 @@ impl VulkanContext {
         bytes: &[u8],
     ) -> Result<()> {
         let (extent, size) = texture.check_slice(level, slice)?;
+        self.check_not_recording(texture)?;
         if bytes.len() as u64 != size {
             return Err(Error::LimitExceeded {
                 what: "bytes for a texture level, which takes exactly its size",
@@ -623,6 +627,7 @@ impl VulkanContext {
         slice: u32,
     ) -> Result<Vec<u8>> {
         let (extent, size) = texture.check_slice(level, slice)?;
+        self.check_not_recording(texture)?;
         if texture.layout.get() == vk::ImageLayout::UNDEFINED {
             return Err(Error::Unsupported(
                 "reading a texture nothing has written; its contents are undefined",
@@ -654,18 +659,39 @@ impl VulkanContext {
 
     /// Release a texture and its memory.
     ///
-    /// The caller has waited on every submission that used it.
+    /// At once where nothing unfinished uses it, and when the last recording
+    /// or submission that does is over otherwise.
     pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
-        // SAFETY: the caller has given up the texture, and nothing
-        // submitted still uses it. The image goes before its memory.
-        unsafe { self.raw_device().destroy_image(texture.image, None) };
-        match texture.memory.take() {
-            Some(Memory::Pooled(allocation)) => {
-                let _ = self.free(allocation, MemoryLocation::GpuOnly);
-            }
-            // SAFETY: the image bound to it is gone.
-            Some(Memory::Lazy(memory)) => unsafe { self.raw_device().free_memory(memory, None) },
-            None => {}
+        let Some(memory) = texture.memory.take() else {
+            return;
+        };
+        let dead = super::program::Dead::Texture {
+            image: texture.image,
+            memory,
+        };
+        let last = texture.last_used.get();
+        if self.gpu.in_use(last) {
+            self.gpu.bury(last, dead);
+        } else {
+            self.gpu_release(dead);
+        }
+    }
+
+    /// Refuse a copy to or from a texture that a recording not yet
+    /// submitted uses.
+    ///
+    /// The recording has put the texture's layout into its commands as it
+    /// was when they were recorded. A copy made now runs before those
+    /// commands do and leaves the texture in another, so they would run
+    /// against a layout they do not name. Once the recording is submitted
+    /// the queue orders the two, and the copy is allowed.
+    fn check_not_recording(&self, texture: &Texture) -> Result<()> {
+        if self.gpu.is_recording(texture.last_used.get()) {
+            Err(Error::Unsupported(
+                "copying to or from a texture that a recording not yet submitted uses",
+            ))
+        } else {
+            Ok(())
         }
     }
 }

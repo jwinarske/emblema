@@ -25,6 +25,8 @@ pub struct Buffer {
     allocation: Option<Allocation>,
     size: u64,
     storage: StorageMode,
+    /// The last recording a draw bound it in, or zero.
+    pub(crate) last_used: std::cell::Cell<u64>,
 }
 
 impl Buffer {
@@ -158,15 +160,21 @@ impl VulkanContext {
             allocation: Some(allocation),
             size,
             storage,
+            last_used: std::cell::Cell::new(0),
         })
     }
 
     /// Write `bytes` into a host-visible buffer at `offset`.
     ///
     /// The range is checked against the buffer first. The memory is
-    /// coherent, so the device sees the bytes without a flush; a buffer a
-    /// submission is still reading must not be written, which the caller
-    /// orders.
+    /// coherent, so the device sees the bytes without a flush.
+    ///
+    /// A buffer that a recording or an unfinished submission has drawn with
+    /// is not written under it: the buffer is given new memory holding what
+    /// it held and the write, and the old memory is released when its last
+    /// reader is over. So a draw recorded before a write reads what the
+    /// buffer held when it was recorded, as it would if the device had
+    /// already run it.
     pub fn gpu_write_buffer(
         &mut self,
         buffer: &mut Buffer,
@@ -176,6 +184,23 @@ impl VulkanContext {
         buffer.check_range("a buffer write's end", offset, bytes.len() as u64)?;
         // In range of the buffer, which was allocated, so it fits a usize.
         let start = offset as usize;
+        // A recording or a submission that is not over still reads the
+        // memory, and the write would land under it. The buffer gets memory
+        // of its own, and the old is kept for whoever was reading it.
+        if self.gpu.in_use(buffer.last_used.get()) {
+            // Checked first, so that a refused write replaces nothing.
+            buffer.mapped()?;
+            let mut fresh = self.gpu_create_buffer(buffer.storage, buffer.size)?;
+            let whole = start == 0 && bytes.len() as u64 == buffer.size;
+            if !whole {
+                // What the write does not cover is what the buffer held.
+                let size = buffer.size as usize;
+                let held = buffer.mapped()?[..size].to_vec();
+                fresh.mapped_mut()?[..size].copy_from_slice(&held);
+            }
+            let old = std::mem::replace(buffer, fresh);
+            self.gpu_destroy_buffer(old);
+        }
         // The allocation may be longer than the buffer, by its alignment.
         buffer.mapped_mut()?[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
@@ -190,14 +215,23 @@ impl VulkanContext {
 
     /// Release a buffer and its memory.
     ///
-    /// The caller has waited on every submission that used it.
+    /// At once where nothing unfinished uses it, and when the last recording
+    /// or submission that does is over otherwise.
     pub fn gpu_destroy_buffer(&mut self, mut buffer: Buffer) {
         let location = buffer.location();
-        if let Some(allocation) = buffer.allocation.take() {
-            let _ = self.free(allocation, location);
+        let Some(allocation) = buffer.allocation.take() else {
+            return;
+        };
+        let dead = super::program::Dead::Buffer {
+            buffer: buffer.buffer,
+            allocation,
+            location,
+        };
+        let last = buffer.last_used.get();
+        if self.gpu.in_use(last) {
+            self.gpu.bury(last, dead);
+        } else {
+            self.gpu_release(dead);
         }
-        // SAFETY: the caller has given up the buffer, and nothing submitted
-        // still reads it.
-        unsafe { self.raw_device().destroy_buffer(buffer.buffer, None) };
     }
 }

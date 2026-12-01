@@ -1905,3 +1905,377 @@ fn a_load_the_driver_would_get_wrong_is_refused() {
         ctx.gpu_destroy_texture(texture);
     }
 }
+
+/// One draw of [`flat`]'s six vertices from `vertices` into a pass over
+/// `color`, cleared to blue, recorded into `encoder`.
+fn record_flat(
+    ctx: &mut Validated,
+    encoder: &mut emblema_hal_vulkan::gpu::Encoder,
+    program: &Program,
+    vertices: &Buffer,
+    color: &Texture,
+) {
+    let state = DrawState::default();
+    ctx.gpu_begin_pass(
+        encoder,
+        &PassTarget {
+            colors: vec![ColorAttachment::cleared(color, BLUE)],
+            depth_stencil: None,
+        },
+    )
+    .expect("a pass");
+    ctx.gpu_draw(
+        encoder,
+        &Draw {
+            program,
+            state: &state,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: vertices,
+                offset: 0,
+            }],
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 6,
+            instance_count: 1,
+        },
+    )
+    .expect("a draw");
+    ctx.gpu_end_pass(encoder).expect("the pass ended");
+}
+
+/// A submission is not waited for: it says when the device has finished,
+/// and what it drew is there once it has.
+#[test]
+fn a_deferred_submission_finishes_on_its_own() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        let submission = ctx.gpu_submit_deferred(encoder).expect("submitted");
+        // Asked without waiting, it has an answer either way; given time,
+        // the answer is yes.
+        ctx.gpu_wait(&submission, Duration::ZERO).expect("asked");
+        assert!(
+            ctx.gpu_wait(&submission, Duration::from_secs(30)).unwrap(),
+            "a small pass took more than thirty seconds"
+        );
+        ctx.gpu_retire(submission).expect("retired");
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// What a recording or an unfinished submission used is kept when it is
+/// destroyed, and released when that one is over: the picture is right,
+/// the layer sees nothing destroyed in use, and the memory comes back.
+#[test]
+fn what_a_submission_uses_outlives_its_destruction() {
+    for mut ctx in contexts() {
+        let before = ctx.memory_used();
+        let flat_made = flat(&mut ctx);
+        let textured_made = textured(&mut ctx);
+        let first = target(&mut ctx, SIZE, SIZE);
+        let second = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, GREEN));
+        let quad = buffer_of(&mut ctx, &uv_quad());
+        let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let indices = buffer_of(&mut ctx, &indices);
+        let block = buffer_of(&mut ctx, &info([1.0; 4], [0.0, 0.0], [1.0, 1.0]));
+        let state = DrawState::default();
+
+        // Green into the first target, then the first target sampled into
+        // the second: every kind of thing a draw uses.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(
+            &mut ctx,
+            &mut encoder,
+            &flat_made.program,
+            &vertices,
+            &first,
+        );
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&second, RED)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &textured_made.program,
+                state: &state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &quad,
+                    offset: 0,
+                }],
+                indices: Some(IndexBinding {
+                    buffer: &indices,
+                    offset: 0,
+                    ty: IndexType::Int16,
+                }),
+                uniforms: &[UniformBinding {
+                    binding: 0,
+                    buffer: &block,
+                    offset: 0,
+                    length: 32,
+                }],
+                textures: &[TextureBinding {
+                    binding: 1,
+                    texture: &first,
+                    sampler: SamplerDescriptor::default(),
+                }],
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                first: 0,
+                count: 6,
+                instance_count: 1,
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+
+        // Half destroyed while it is still being recorded, half after it is
+        // submitted and before it is retired.
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_buffer(quad);
+        flat_made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 3, "two buffers and a program");
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        ctx.gpu_destroy_buffer(indices);
+        ctx.gpu_destroy_buffer(block);
+        ctx.gpu_destroy_texture(first);
+        textured_made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 7);
+        assert!(ctx.memory_used() != before, "kept, so still counted");
+
+        ctx.gpu_retire(submission).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        let pixels = ctx.gpu_read_texture(&second, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(GREEN));
+        ctx.gpu_destroy_texture(second);
+        assert_eq!(ctx.memory_used(), before);
+
+        // Something nothing unfinished uses goes at once.
+        let idle = buffer_of(&mut ctx, &[1, 2, 3, 4]);
+        ctx.gpu_destroy_buffer(idle);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        assert_eq!(ctx.memory_used(), before);
+
+        // And a recording given up releases what was kept for it.
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 3);
+        ctx.gpu_discard(encoder);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        assert_eq!(ctx.memory_used(), before);
+    }
+}
+
+/// A buffer written after a draw was recorded with it does not change what
+/// that draw reads: each draw sees the buffer as it was when the draw was
+/// recorded, whether the write comes while recording or after submitting.
+#[test]
+fn a_write_does_not_reach_a_draw_already_recorded() {
+    for mut ctx in contexts() {
+        let before = ctx.memory_used();
+        let made = flat(&mut ctx);
+        let targets: Vec<Texture> = (0..3).map(|_| target(&mut ctx, SIZE, SIZE)).collect();
+        let mut vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let whole = vertices.size();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(
+            &mut ctx,
+            &mut encoder,
+            &made.program,
+            &vertices,
+            &targets[0],
+        );
+        // While still recording: the whole buffer, in green.
+        ctx.gpu_write_buffer(&mut vertices, 0, &full(0.5, GREEN))
+            .unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 1, "the memory the first draw reads");
+        record_flat(
+            &mut ctx,
+            &mut encoder,
+            &made.program,
+            &vertices,
+            &targets[1],
+        );
+        let first = ctx.gpu_submit_deferred(encoder).unwrap();
+
+        // After submitting: only the first vertex's color, so the rest of
+        // what the buffer held has to come with it. White in one corner.
+        ctx.gpu_write_buffer(&mut vertices, 12, &floats(&[1.0, 1.0, 1.0, 1.0]))
+            .unwrap();
+        assert_eq!(vertices.size(), whole);
+        assert_eq!(ctx.gpu_kept_count(), 2);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(
+            &mut ctx,
+            &mut encoder,
+            &made.program,
+            &vertices,
+            &targets[2],
+        );
+        let second = ctx.gpu_submit_deferred(encoder).unwrap();
+
+        ctx.gpu_retire(first).unwrap();
+        ctx.gpu_retire(second).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+
+        let read = |ctx: &mut Validated, index: usize| {
+            ctx.gpu_read_texture(&targets[index], 0, 0).unwrap()
+        };
+        let pixels = read(&mut ctx, 0);
+        assert_eq!(
+            texel(&pixels, SIZE, 12, 12),
+            bytes_of(RED),
+            "recorded before any write"
+        );
+        let pixels = read(&mut ctx, 1);
+        assert_eq!(
+            texel(&pixels, SIZE, 12, 12),
+            bytes_of(GREEN),
+            "after the first"
+        );
+        assert_eq!(texel(&pixels, SIZE, 0, 0), bytes_of(GREEN));
+        let pixels = read(&mut ctx, 2);
+        // The rewritten vertex is one corner of the upper right triangle
+        // only. The lower left one, which it is no part of, is the green the
+        // buffer held; the upper right one runs toward white at that corner.
+        assert_eq!(
+            texel(&pixels, SIZE, 2, 13),
+            bytes_of(GREEN),
+            "what it held, kept"
+        );
+        let corner = texel(&pixels, SIZE, 2, 0);
+        assert!(
+            corner[0] > 200 && corner[1] == 255 && corner[2] > 200,
+            "the rewritten corner is {corner:?}"
+        );
+
+        // With nothing unfinished, a write is in place: nothing is kept.
+        ctx.gpu_write_buffer(&mut vertices, 0, &full(0.5, RED))
+            .unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+
+        ctx.gpu_destroy_buffer(vertices);
+        for texture in targets {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.memory_used(), before);
+    }
+}
+
+/// A texture that a recording not yet submitted uses is not copied to or
+/// from: the recording has its layout in its commands already. Once the
+/// recording is submitted the queue orders the two, and the copy is taken.
+#[test]
+fn a_texture_a_recording_uses_is_not_copied_under_it() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let texels = vec![9u8; (SIZE * SIZE * 4) as usize];
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        assert!(matches!(
+            ctx.gpu_write_texture(&color, 0, 0, &texels),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            ctx.gpu_read_texture(&color, 0, 0),
+            Err(Error::Unsupported(_))
+        ));
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        // Submitted and not retired: the read is queued behind the pass,
+        // and sees what it drew.
+        let pixels = ctx
+            .gpu_read_texture(&color, 0, 0)
+            .expect("a read behind the pass");
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        ctx.gpu_write_texture(&color, 0, 0, &texels)
+            .expect("a write behind the pass");
+        ctx.gpu_retire(submission).unwrap();
+        assert_eq!(ctx.gpu_read_texture(&color, 0, 0).unwrap()[..4], [9; 4]);
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A frame loop: each frame rewrites its vertices, draws, submits without
+/// waiting, and retires the frame before. Memory does not grow with the
+/// number of frames, and the last frame shows the last write.
+#[test]
+fn a_frame_loop_keeps_no_more_than_a_frame_of_memory() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let mut vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut pending = None;
+        let mut peak_kept = 0;
+        let mut after_warm_up = None;
+        for frame in 0..200u32 {
+            let shade = (frame % 256) as f32 / 255.0;
+            ctx.gpu_write_buffer(&mut vertices, 0, &full(0.5, [shade, 0.0, 0.0, 1.0]))
+                .unwrap();
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+            let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+            if let Some(previous) = pending.replace(submission) {
+                ctx.gpu_retire(previous).unwrap();
+            }
+            peak_kept = peak_kept.max(ctx.gpu_kept_count());
+            if frame == 20 {
+                after_warm_up = Some(ctx.memory_used());
+            }
+        }
+        // One frame is always unfinished, so each write but the first finds
+        // the buffer in use and one old copy waits for the frame before.
+        assert!(peak_kept <= 2, "{peak_kept} old buffers were kept at once");
+        assert_eq!(
+            Some(ctx.memory_used()),
+            after_warm_up,
+            "memory in use moved between frame 20 and frame 200"
+        );
+        ctx.gpu_retire(pending.take().unwrap()).unwrap();
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), [199, 0, 0, 255]);
+        assert_eq!(ctx.gpu_pipeline_count(), 1);
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+    }
+}

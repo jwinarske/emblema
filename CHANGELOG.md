@@ -72,8 +72,25 @@ buffer, each binding the program has is given once, a sampled texture has been
 written and is not the pass's own target. A pass whose attachments differ in
 size, repeat a texture, load what was never written or store what is
 transient is refused. Each refusal names what was wrong, and the recording
-goes on. `gpu_submit` waits for the device; submission behind a fence, and a
-buffer rewritten while one is still reading it, come next.
+goes on.
+
+**Submissions that are not waited for.** `gpu_submit_deferred` gives back a
+`Submission` at once; `gpu_wait` asks whether the device has finished it, with
+a timeout, and `gpu_retire` releases what it held. `gpu_submit` is the two
+together, as before. Each buffer, texture and program remembers the last
+recording that used it, and until that recording is retired or given up:
+
+- one destroyed is kept, and released then. `gpu_kept_count` says how many
+  are;
+- a buffer written is given new memory holding what it held and the write, so
+  a draw recorded before the write reads what the buffer held when it was
+  recorded. An application that rewrites its uniforms every frame does this
+  every frame, and keeps one old copy at a time;
+- a texture is not copied to or from while the recording is still being made,
+  since the recording has its layout in its commands already; once submitted,
+  the queue orders the copy behind it.
+
+A context that goes with submissions unfinished waits for the device first.
 
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
