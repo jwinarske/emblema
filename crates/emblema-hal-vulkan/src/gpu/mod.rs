@@ -1,0 +1,59 @@
+//! Buffers and textures for a caller that builds its own pipelines.
+//!
+//! The 2D renderer above this crate decides every buffer, texture and
+//! pipeline it uses. This module is for the other kind of caller: one handed
+//! descriptors, bytes and shaders by an application and asked to make them
+//! real, which is what Flutter GPU is. Its types follow `flutter_gpu`'s --
+//! [`PixelFormat`], [`StorageMode`] and [`TextureType`] list the same things
+//! in the same order -- so that an embedder maps an index to a variant and
+//! does not keep a table of its own.
+//!
+//! It shares the context's device, queue and allocator with the 2D renderer,
+//! which is why it lives in this crate and not above it: a texture made here
+//! is an image the renderer can sample, on one device, with no copy.
+//!
+//! # What is checked, and where
+//!
+//! Everything a caller can get wrong with a number is refused here with an
+//! error that names it: a size of zero, a write past a buffer's end, a mip
+//! level a texture does not have, a format the device cannot use the way the
+//! descriptor asks. Nothing reaches the driver on the strength of a caller's
+//! arithmetic. The application above is trusted code, but a wrong offset in
+//! it should be an exception it can read, not a device fault that takes the
+//! display down with it.
+//!
+//! Behind the `gpu` feature. The API is new and is expected to move while
+//! the layer above it is written.
+
+mod buffer;
+mod format;
+mod texture;
+
+pub use buffer::Buffer;
+pub use format::{FormatSupport, PixelFormat};
+pub use texture::{Texture, TextureDescriptor, TextureType};
+
+/// Where a resource's memory lives, as `flutter_gpu`'s `StorageMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageMode {
+    /// Mapped: the caller writes it directly.
+    HostVisible,
+    /// On the device only: written by a copy.
+    DevicePrivate,
+    /// On the device only, and only for the length of a pass: an attachment
+    /// whose contents are not read afterwards. Given lazily allocated memory
+    /// where the device has it, which a tiling GPU never backs.
+    DeviceTransient,
+}
+
+impl StorageMode {
+    /// The mode at `flutter_gpu`'s index for it, or `None` past the end.
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::HostVisible),
+            1 => Some(Self::DevicePrivate),
+            2 => Some(Self::DeviceTransient),
+            _ => None,
+        }
+    }
+}

@@ -242,6 +242,7 @@ cargo build --features gles,present-egl       # GLES into an EGL window
 cargo build --features vulkan,drm             # Vulkan rendering, KMS scanout
 cargo build --features gbm                    # ...into buffers GBM allocates (Rust 1.94.1+)
 cargo build --features vulkan,gles,drm        # one binary that picks at runtime
+cargo build --features gpu                    # buffers and textures for a caller's own pipelines
 cargo test
 ```
 

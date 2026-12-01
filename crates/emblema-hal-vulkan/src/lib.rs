@@ -16,6 +16,8 @@ mod compiled;
 pub mod device;
 pub mod external;
 pub mod fence;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod hal;
 pub(crate) mod kept;
 pub(crate) mod materials;
