@@ -361,6 +361,33 @@ fn contexts_can_be_created_and_dropped_repeatedly() {
     }
 }
 
+/// A device that was there for the first context is there for the hundredth
+/// in the same process.
+///
+/// On a Jetson Orin it was not: each context loaded NVIDIA's driver again,
+/// a dozen times with that board's loader, and each load took static
+/// thread-local space that is never given back, until the driver could not
+/// be loaded and every instance was refused. Nothing here noticed, because
+/// a test that finds no device skips, and that is what the refusals looked
+/// like. So this one does not skip past the first: once a device has been
+/// seen, not finding it again is the failure. Without validation, so that
+/// the count is of contexts and not of the layer's own loading.
+#[test]
+fn a_device_stays_available_however_many_contexts_are_made() {
+    use emblema_hal_vulkan::VulkanContext;
+    let Ok(first) = VulkanContext::new(DevicePreference::Auto) else {
+        eprintln!("skipping: no usable Vulkan device");
+        return;
+    };
+    let name = first.capabilities().device_name.clone();
+    drop(first);
+    for made in 1..100 {
+        let ctx = VulkanContext::new(DevicePreference::Auto)
+            .unwrap_or_else(|e| panic!("{name} was refused after {made} contexts: {e}"));
+        assert_eq!(ctx.capabilities().device_name, name);
+    }
+}
+
 #[test]
 fn enabled_extensions_carry_their_dependencies() {
     let Some(ctx) = context(DevicePreference::Auto) else {

@@ -506,6 +506,63 @@ fn resolve_extensions(
     enabled
 }
 
+/// The Vulkan loader and its drivers, loaded once for the process and never
+/// unloaded.
+///
+/// A context used to load the loader and unload it again when dropped, and
+/// the loader unloads every driver library whenever no instance exists. An
+/// older loader (1.3.204, on a Jetson Orin) also loads the driver again on
+/// every scan it makes, a dozen for one context. glibc does not give back
+/// the static thread-local space a library took when it goes, and NVIDIA's
+/// driver takes some each time: after a few dozen contexts made and dropped
+/// in one process, `libnvidia-tls.so` failed with "cannot allocate memory in
+/// static TLS block" and every instance after that was refused as
+/// `ERROR_INCOMPATIBLE_DRIVER`. A process that makes one context never saw
+/// it. This crate's own device tests did, and most of them took the refusal
+/// for a machine with no Vulkan and skipped.
+///
+/// So the loader stays loaded, and one instance with nothing enabled is
+/// held open for the life of the process, which is what keeps the drivers
+/// loaded: while it exists, another load of a driver is a count going up
+/// and not a library being mapped. It is never destroyed; the process's end
+/// takes it.
+///
+/// A failure to load the loader is not kept, so a later context tries
+/// again. A failure to make the instance is: with no driver there is
+/// nothing to keep loaded, and each context reports that for itself.
+fn loader() -> Result<ash::Entry> {
+    struct Loader {
+        entry: ash::Entry,
+        /// Held, never used and never destroyed.
+        _keeps_drivers_loaded: Option<ash::Instance>,
+    }
+    static LOADER: std::sync::OnceLock<Loader> = std::sync::OnceLock::new();
+    if let Some(loader) = LOADER.get() {
+        return Ok(loader.entry.clone());
+    }
+    // SAFETY: the loader is dlopened, and the entry points are used only
+    // while the library is loaded, which from here on is for the life of the
+    // process.
+    let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Backend {
+        backend: "vulkan",
+        detail: format!("loader: {e}"),
+    })?;
+    Ok(LOADER
+        .get_or_init(|| {
+            // 1.0 and nothing enabled: every loader and driver takes it.
+            let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_0);
+            let info = vk::InstanceCreateInfo::default().application_info(&app_info);
+            // SAFETY: a valid create info, and the instance is never used.
+            let instance = unsafe { entry.create_instance(&info, None) }.ok();
+            Loader {
+                entry,
+                _keeps_drivers_loaded: instance,
+            }
+        })
+        .entry
+        .clone())
+}
+
 /// A Vulkan device, its queue, and what it can do.
 pub struct VulkanContext {
     // The messenger must be destroyed before the log it points at is dropped,
@@ -598,12 +655,7 @@ impl VulkanContext {
     /// break whoever writes one out in full.
     pub fn with_memory(config: ContextConfig, blocks: emblema_hal::MemoryBlocks) -> Result<Self> {
         let preference = config.device;
-        // SAFETY: the loader is dlopened and the returned entry points are
-        // used only for the lifetime of `entry`, which this struct owns.
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| Error::Backend {
-            backend: "vulkan",
-            detail: format!("loader: {e}"),
-        })?;
+        let entry = loader()?;
 
         // The highest the loader, this build and the cap all allow. Asking
         // for more than a device has is allowed and costs nothing: each
