@@ -2606,3 +2606,322 @@ fn a_dropped_recording_or_submission_is_cleaned_up_after() {
         made.destroy(&mut ctx);
     }
 }
+
+/// Distinct bytes for a `width` by `height` RGBA8 rectangle: each texel
+/// holds its own position, so a copy that lands a texel off shows.
+fn positions(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            bytes.extend([x as u8, y as u8, seed, 255]);
+        }
+    }
+    bytes
+}
+
+/// A copy from a buffer lands in the region named and nowhere else, a copy
+/// between textures moves a rectangle to another place, level and slice,
+/// and a copy to a buffer reads back what is there: all three recorded in
+/// one submission, in order.
+#[test]
+fn copies_move_what_they_name_and_nothing_else() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        let source = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                8,
+                8,
+            ))
+            .unwrap();
+        let destination = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                mip_levels: 2,
+                layers: 3,
+                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 16, 16)
+            })
+            .unwrap();
+        ctx.gpu_write_texture(&source, 0, 0, &[9u8; 8 * 8 * 4])
+            .unwrap();
+        for level in 0..2 {
+            let (w, h) = destination.descriptor().level_extent(level);
+            for slice in 0..3 {
+                let fill = vec![50 + slice as u8; (w * h * 4) as usize];
+                ctx.gpu_write_texture(&destination, level, slice, &fill)
+                    .unwrap();
+            }
+        }
+
+        // A 4 by 2 rectangle of bytes, after 16 bytes the copy skips.
+        let rectangle = positions(4, 2, 200);
+        let mut bytes = vec![0u8; 16];
+        bytes.extend(&rectangle);
+        let upload = buffer_of(&mut ctx, &bytes);
+        let download = ctx
+            .gpu_create_buffer(StorageMode::HostVisible, 8 + 4 * 2 * 4)
+            .unwrap();
+
+        let placed = TextureRegion {
+            x: 3,
+            y: 5,
+            width: 4,
+            height: 2,
+            level: 0,
+            slice: 0,
+        };
+        let moved = TextureRegion {
+            x: 2,
+            y: 1,
+            width: 4,
+            height: 2,
+            level: 1,
+            slice: 2,
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_buffer_to_texture(&mut encoder, &upload, 16, &source, placed)
+            .expect("buffer to texture");
+        ctx.gpu_copy_texture_to_texture(&mut encoder, &source, placed, &destination, moved)
+            .expect("texture to texture");
+        ctx.gpu_copy_texture_to_buffer(&mut encoder, &destination, moved, &download, 8)
+            .expect("texture to buffer");
+        ctx.gpu_submit(encoder).unwrap();
+
+        assert_eq!(
+            ctx.gpu_read_buffer(&download, 8, 32).unwrap(),
+            rectangle,
+            "what came back is what went in"
+        );
+        let level0 = ctx.gpu_read_texture(&source, 0, 0).unwrap();
+        for y in 0..8 {
+            for x in 0..8 {
+                let inside = (3..7).contains(&x) && (5..7).contains(&y);
+                let want = if inside {
+                    [(x - 3) as u8, (y - 5) as u8, 200, 255]
+                } else {
+                    [9; 4]
+                };
+                assert_eq!(texel(&level0, 8, x, y), want, "source {x},{y}");
+            }
+        }
+        let landed = ctx.gpu_read_texture(&destination, 1, 2).unwrap();
+        assert_eq!(texel(&landed, 8, 2, 1), [0, 0, 200, 255]);
+        assert_eq!(texel(&landed, 8, 5, 2), [3, 1, 200, 255]);
+        assert_eq!(texel(&landed, 8, 1, 1), [52; 4], "left of it");
+        assert_eq!(texel(&landed, 8, 6, 2), [52; 4], "right of it");
+        // No other level or slice was touched.
+        for (level, slice) in [(0, 2), (1, 1), (1, 0), (0, 0)] {
+            let other = ctx.gpu_read_texture(&destination, level, slice).unwrap();
+            assert!(
+                other.iter().all(|b| *b == 50 + slice as u8),
+                "level {level} slice {slice} was disturbed"
+            );
+        }
+
+        ctx.gpu_destroy_buffer(upload);
+        ctx.gpu_destroy_buffer(download);
+        ctx.gpu_destroy_texture(source);
+        ctx.gpu_destroy_texture(destination);
+    }
+}
+
+/// Every copy that names what is not there is refused, with nothing
+/// recorded: the recording still submits.
+#[test]
+fn a_copy_that_names_what_is_not_there_is_refused() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let written = four_colors(&mut ctx);
+        let unwritten = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                2,
+                2,
+            ))
+            .unwrap();
+        let other_format = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(PixelFormat::R8Unorm, 2, 2))
+            .unwrap();
+        let same_format = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        let buffer = buffer_of(&mut ctx, &[0u8; 64]);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let whole = TextureRegion::whole(&written, 0, 0);
+        let region = |x, y, width, height| TextureRegion {
+            x,
+            y,
+            width,
+            height,
+            level: 0,
+            slice: 0,
+        };
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        // Regions: past the right, past the bottom, empty, overflowing, and
+        // on a level or slice the texture lacks.
+        for bad in [
+            region(1, 0, 2, 2),
+            region(0, 1, 2, 2),
+            region(0, 0, 0, 1),
+            region(u32::MAX, 0, 2, 1),
+            TextureRegion { level: 1, ..whole },
+            TextureRegion { slice: 1, ..whole },
+        ] {
+            assert!(
+                ctx.gpu_copy_buffer_to_texture(&mut encoder, &buffer, 0, &written, bad)
+                    .is_err(),
+                "{bad:?} was accepted"
+            );
+        }
+        // Bytes: the 16 a 2 by 2 region holds do not fit from 52, and an
+        // offset that splits a texel.
+        assert!(ctx
+            .gpu_copy_buffer_to_texture(&mut encoder, &buffer, 52, &written, whole)
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_buffer(&mut encoder, &written, whole, &buffer, 2)
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_buffer(&mut encoder, &written, whole, &buffer, u64::MAX)
+            .is_err());
+        // Sources nothing has written.
+        assert!(ctx
+            .gpu_copy_texture_to_buffer(&mut encoder, &unwritten, whole, &buffer, 0)
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_texture(&mut encoder, &unwritten, whole, &same_format, whole)
+            .is_err());
+        // Two formats, two sizes, one texture.
+        assert!(ctx
+            .gpu_copy_texture_to_texture(&mut encoder, &written, whole, &other_format, whole)
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_texture(
+                &mut encoder,
+                &written,
+                whole,
+                &same_format,
+                region(0, 0, 1, 1)
+            )
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_texture(&mut encoder, &written, whole, &written, whole)
+            .is_err());
+        // And nothing but draws inside a pass.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        assert!(ctx
+            .gpu_copy_buffer_to_texture(&mut encoder, &buffer, 0, &written, whole)
+            .is_err());
+        assert!(ctx
+            .gpu_copy_texture_to_texture(&mut encoder, &written, whole, &same_format, whole)
+            .is_err());
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+
+        // After all of which a copy that is right is taken, and it submits.
+        ctx.gpu_copy_texture_to_texture(
+            &mut encoder,
+            &written,
+            whole,
+            &same_format,
+            region(2, 2, 2, 2),
+        )
+        .expect("a good copy");
+        ctx.gpu_submit(encoder).expect("submitted after refusals");
+
+        ctx.gpu_destroy_buffer(buffer);
+        ctx.gpu_destroy_buffer(vertices);
+        for texture in [color, written, unwritten, other_format, same_format] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A texture write does not wait for the device: it goes on the queue
+/// behind what is there, the context finishes with it when the device has,
+/// and what is submitted next sees what was written. A copy recorded and
+/// then given up leaves its textures as they were.
+#[test]
+fn a_texture_write_is_not_waited_for() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        let before = ctx.memory_used();
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let texture = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        let download = ctx
+            .gpu_create_buffer(StorageMode::HostVisible, 4 * 4 * 4)
+            .unwrap();
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+
+        // Behind a submission that is not retired, and twice over.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        let pending = ctx.gpu_submit_deferred(encoder).unwrap();
+        ctx.gpu_write_texture(&texture, 0, 0, &[1u8; 64]).unwrap();
+        ctx.gpu_write_texture(&texture, 0, 0, &positions(4, 4, 7))
+            .unwrap();
+
+        // What is recorded next reads the second.
+        let whole = TextureRegion::whole(&texture, 0, 0);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_texture_to_buffer(&mut encoder, &texture, whole, &download, 0)
+            .unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(
+            ctx.gpu_read_buffer(&download, 0, 64).unwrap(),
+            positions(4, 4, 7)
+        );
+        ctx.gpu_retire(pending).unwrap();
+
+        // A copy into it that is given up changed nothing, and did not
+        // leave it thought to be anywhere it is not.
+        let upload = buffer_of(&mut ctx, &[255u8; 64]);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_buffer_to_texture(&mut encoder, &upload, 0, &texture, whole)
+            .unwrap();
+        ctx.gpu_discard(encoder);
+        assert_eq!(
+            ctx.gpu_read_texture(&texture, 0, 0).unwrap(),
+            positions(4, 4, 7)
+        );
+
+        // Destroyed straight after a write, it is kept for the write, and
+        // gone once the device has run it.
+        ctx.gpu_write_texture(&texture, 0, 0, &[3u8; 64]).unwrap();
+        ctx.gpu_destroy_texture(texture);
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_buffer(upload);
+        ctx.gpu_destroy_buffer(download);
+        ctx.gpu_destroy_buffer(vertices);
+        made.destroy(&mut ctx);
+        assert!(
+            ctx.gpu_settle(Duration::from_secs(30)).unwrap(),
+            "a write took more than thirty seconds"
+        );
+        assert_eq!(ctx.gpu_adopted_count(), 0);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        assert_eq!(ctx.memory_used(), before);
+    }
+}

@@ -222,6 +222,9 @@ impl VulkanContext {
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
     pub fn gpu_destroy_buffer(&mut self, mut buffer: Buffer) {
+        // What the device has finished since is over, and no reason to keep
+        // this.
+        self.gpu_reap();
         let location = buffer.location();
         let Some(allocation) = buffer.allocation.take() else {
             return;

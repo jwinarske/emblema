@@ -101,6 +101,23 @@ and is taken over by the context, which releases it when the device does
 finish. A recording or a submission that is dropped is cleaned up after the
 same way, and a context that goes gives the device those ten seconds first.
 
+**Copies.** `gpu_copy_buffer_to_texture`, `gpu_copy_texture_to_buffer` and
+`gpu_copy_texture_to_texture` record a copy with a submission's other
+commands, outside a pass, as `flutter_gpu`'s `CommandBuffer` does. A
+`TextureRegion` names a rectangle of one level of one slice. Each is checked
+first: the region inside its level, on block boundaries for a compressed
+format, the bytes inside the buffer at an offset that is whole texels, the two
+regions of a texture copy the same size and format, and a source that has been
+written.
+
+**A texture write is not waited for.** `gpu_write_texture` waited for the
+device, behind everything already on the queue, so a texture rewritten while a
+frame was still being drawn held up its caller for that frame. The copy now
+goes on the queue and the context finishes with it when the device has; what
+is submitted next sees what was written. `gpu_settle` waits, up to a timeout,
+for everything the context is waiting on itself, for a caller that wants what
+it destroyed gone at a point of its choosing.
+
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
 texture's base level and first slice, whichever level, cube face or array

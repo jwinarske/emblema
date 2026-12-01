@@ -27,6 +27,7 @@
 //! the layer above it is written.
 
 mod buffer;
+mod copy;
 mod format;
 mod pass;
 mod program;
@@ -35,6 +36,7 @@ mod state;
 mod texture;
 
 pub use buffer::Buffer;
+pub use copy::TextureRegion;
 pub use format::{FormatSupport, PixelFormat};
 pub use pass::{
     ColorAttachment, DepthStencilAttachment, Draw, Encoder, IndexBinding, PassTarget, Scissor,
