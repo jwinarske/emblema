@@ -5687,10 +5687,11 @@ highest version the device and this build allow:
 
 No one path covers them. The Pis and the i.MX 8M Plus need descriptor pools
 where the others push descriptors; the SA8155P needs pipelines keyed by the
-state the others set while recording; the VisionFive 2 and the i.MX 8M Plus
-cannot draw lines or points as a polygon mode at all, and nor can the RK3588. Each of those is a
-fallback that runs on a real board, and each is withheld on lavapipe by a
-`Capability` so that it is tested where there is no such board.
+state the others set while recording; the VisionFive 2, the i.MX 8M Plus
+and the RK3588 cannot draw lines or points as a polygon mode at all. Each
+of those is a fallback that runs on a real board, and each is withheld on
+lavapipe by a `Capability` so that it is tested where there is no such
+board.
 
 PanVK is on two of these boards and is two different things. On the RK3566's
 Mali-G52, with Mesa 24.2, it is a 1.0 driver whose draws fail; on the
