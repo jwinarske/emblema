@@ -78,7 +78,7 @@
 use emblema_core::Recording;
 use emblema_hal::{Hal, HalContext, PixelFormat, TextureDescriptor};
 use emblema_hal_gles::{DisplayTarget, GlesContext, GlesHal};
-use emblema_hal_vulkan::{DevicePreference, VulkanContext, VulkanHal};
+use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanHal};
 mod frames;
 
 use frames::{
@@ -308,7 +308,12 @@ fn skipped(device: &str, skip: &[String]) -> bool {
 /// Raspberry Pi 5 locked up at that stage of the run four times in a row,
 /// having come through the hardware stages before it each time. Skipping it
 /// leaves the board's own GPU measurable, which is the number worth having.
-pub fn gather(skip: &[String], report: &mut dyn FnMut(Event)) {
+///
+/// `robust` makes each Vulkan device with `robustBufferAccess`, so a run with
+/// it and one without say what the feature costs this device. Its Vulkan
+/// rows name the device with ` robust` after it, so a baseline never compares
+/// one against the other.
+pub fn gather(skip: &[String], robust: bool, report: &mut dyn FnMut(Event)) {
     let paths = [
         Path::Analytic,
         Path::TessellatedMultisampled,
@@ -373,10 +378,27 @@ pub fn gather(skip: &[String], report: &mut dyn FnMut(Event)) {
     }
 
     for index in 0.. {
-        let Ok(mut ctx) = VulkanContext::new(DevicePreference::Index(index)) else {
+        let Ok(mut ctx) = VulkanContext::with_config(ContextConfig {
+            device: DevicePreference::Index(index),
+            robust_buffer_access: robust,
+            ..Default::default()
+        }) else {
             break;
         };
-        let device = format!("vulkan:{index} {}", ctx.capabilities().device_name);
+        let caps = ctx.capabilities();
+        let device = match (robust, caps.gpu.robust_buffer_access) {
+            (false, _) => format!("vulkan:{index} {}", caps.device_name),
+            (true, true) => format!("vulkan:{index} {} robust", caps.device_name),
+            // Asked for and not had: a row measured without it must not
+            // read as one measured with it.
+            (true, false) => {
+                report(Event::Skipped(format!(
+                    "vulkan:{index} {} (no robustBufferAccess)",
+                    caps.device_name
+                )));
+                continue;
+            }
+        };
         if skipped(&device, skip) {
             report(Event::Skipped(device));
             continue;
@@ -721,6 +743,7 @@ pub fn text(events: &[Event]) -> String {
 /// never instead of printing them.
 pub fn stream_collecting(
     skip: &[String],
+    robust: bool,
     out: &mut impl Write,
 ) -> io::Result<Vec<(String, String, f64)>> {
     write!(out, "{}", header())?;
@@ -730,7 +753,7 @@ pub fn stream_collecting(
     let mut device = String::new();
     let mut measured = 0usize;
     let mut failed = None;
-    gather(skip, &mut |event| {
+    gather(skip, robust, &mut |event| {
         if failed.is_some() {
             return;
         }

@@ -51,6 +51,9 @@ Commands:
   bench             Time the analytic and tessellated paths against each other
                     on every device here. Prints numbers; passes whatever they
                     say -- regression gating belongs on a quiet runner.
+                    --robust-buffer-access  make each Vulkan device with it,
+                    to set against a run without; those rows name the device
+                    with \"robust\" after it.
   drm               Whether this machine can run the direct-scanout lane.
   verify            Run the suite and report what did not run. Extra arguments
                     are passed to cargo test.
@@ -135,6 +138,7 @@ fn main() {
             // the measurement justifying it also lives, so the default no
             // longer has to cover it. See `docs/on-a-board.md`.
             let mut tolerance = 1.0_f64;
+            let mut robust = false;
             let mut rest = rest.iter();
             while let Some(arg) = rest.next() {
                 let mut wants = |what: &str| match rest.next() {
@@ -146,6 +150,7 @@ fn main() {
                 };
                 match arg.as_str() {
                     "--skip" => skip.push(wants("a device name to match")),
+                    "--robust-buffer-access" => robust = true,
                     "--record" => record = Some(wants("a path to write")),
                     "--check" => check = Some(wants("a path to read")),
                     "--tolerance" => {
@@ -173,7 +178,7 @@ fn main() {
             // point of streaming is that each line has left this process by the
             // time the next configuration starts.
             let mut out = std::io::stdout().lock();
-            let rows = match bench::stream_collecting(&skip, &mut out) {
+            let rows = match bench::stream_collecting(&skip, robust, &mut out) {
                 Ok(rows) => rows,
                 Err(e) => {
                     eprintln!("bench: {e}");

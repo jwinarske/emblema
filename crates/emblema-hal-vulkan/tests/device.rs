@@ -601,3 +601,166 @@ fn render_node_zero_matches_nothing() {
         Err(why) => eprintln!("refused as expected: {why}"),
     }
 }
+
+/// The features a caller building its own pipelines uses: each reported only
+/// with the extension that backs it, and the second part of extended dynamic
+/// state only with the first. `robustBufferAccess` is off unless asked for.
+#[test]
+fn gpu_features_are_reported_with_the_extensions_that_back_them() {
+    for preference in [DevicePreference::Auto, DevicePreference::Software] {
+        let Some(ctx) = context(preference) else {
+            return;
+        };
+        let caps = ctx.capabilities();
+        let gpu = caps.gpu;
+        eprintln!("{}: {gpu:?}", caps.device_name);
+        assert_eq!(
+            gpu.extended_dynamic_state,
+            ctx.has_extension("VK_EXT_extended_dynamic_state"),
+            "the first part of extended dynamic state and its extension disagree"
+        );
+        assert!(
+            !gpu.extended_dynamic_state2
+                || (gpu.extended_dynamic_state
+                    && ctx.has_extension("VK_EXT_extended_dynamic_state2")),
+            "the second part of extended dynamic state without the first or its extension"
+        );
+        assert_eq!(
+            gpu.push_descriptor,
+            ctx.has_extension("VK_KHR_push_descriptor")
+        );
+        assert!(
+            !gpu.pipeline_robustness || ctx.has_extension("VK_EXT_pipeline_robustness"),
+            "pipeline robustness without its extension"
+        );
+        assert!(
+            !gpu.robust_buffer_access,
+            "robustBufferAccess was enabled without being asked for"
+        );
+        assert!(
+            gpu.min_uniform_buffer_offset_alignment.is_power_of_two(),
+            "got {}",
+            gpu.min_uniform_buffer_offset_alignment
+        );
+        // lavapipe has had these since well before any Mesa this runs on, so
+        // on it this is a positive control rather than a pair of agreeing
+        // falses. Not pipeline robustness: Mesa 22's lavapipe, on a Debian 12
+        // board, lacks it.
+        if caps.software {
+            assert!(gpu.extended_dynamic_state && gpu.extended_dynamic_state2);
+            assert!(gpu.push_descriptor && gpu.fill_mode_non_solid);
+        }
+    }
+}
+
+/// Asked for, `robustBufferAccess` is enabled wherever the device has it,
+/// and the device is made without complaint from the layer.
+#[test]
+fn robust_buffer_access_is_enabled_when_asked_for() {
+    let Ok(ctx) = Validated::with_config(emblema_hal_vulkan::ContextConfig {
+        device: DevicePreference::Software,
+        robust_buffer_access: true,
+        ..Default::default()
+    }) else {
+        eprintln!("skipping: no software Vulkan device");
+        return;
+    };
+    // Core in 1.0 and offered by every driver this project runs on, lavapipe
+    // included.
+    assert!(ctx.capabilities().gpu.robust_buffer_access);
+}
+
+/// Each GPU feature withheld leaves the device without it, on a device that
+/// has it, and touches no other.
+#[test]
+fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
+    let Some(full) = context(DevicePreference::Software) else {
+        return;
+    };
+    let full = full.capabilities().gpu;
+    if !(full.extended_dynamic_state
+        && full.extended_dynamic_state2
+        && full.push_descriptor
+        && full.fill_mode_non_solid)
+    {
+        eprintln!("skipping: the software device lacks a GPU feature to withhold");
+        return;
+    }
+    for (capability, extensions) in [
+        (
+            Capability::ExtendedDynamicState,
+            &[
+                "VK_EXT_extended_dynamic_state",
+                "VK_EXT_extended_dynamic_state2",
+            ][..],
+        ),
+        (
+            Capability::ExtendedDynamicState2,
+            &["VK_EXT_extended_dynamic_state2"][..],
+        ),
+        (Capability::PushDescriptor, &["VK_KHR_push_descriptor"][..]),
+        (Capability::FillModeNonSolid, &[][..]),
+        (
+            Capability::PipelineRobustness,
+            &["VK_EXT_pipeline_robustness"][..],
+        ),
+    ] {
+        if capability == Capability::PipelineRobustness && !full.pipeline_robustness {
+            eprintln!("skipping {capability:?}: the software device lacks it");
+            continue;
+        }
+        let ctx = Validated::without(DevicePreference::Software, capability)
+            .expect("a device that was just created can be created again");
+        let gpu = ctx.capabilities().gpu;
+        for name in extensions {
+            assert!(
+                !ctx.has_extension(name),
+                "{capability:?}: {name} is still enabled"
+            );
+        }
+        let expected = match capability {
+            Capability::ExtendedDynamicState => emblema_hal::GpuSupport {
+                extended_dynamic_state: false,
+                extended_dynamic_state2: false,
+                ..full
+            },
+            Capability::ExtendedDynamicState2 => emblema_hal::GpuSupport {
+                extended_dynamic_state2: false,
+                ..full
+            },
+            Capability::PushDescriptor => emblema_hal::GpuSupport {
+                push_descriptor: false,
+                ..full
+            },
+            Capability::PipelineRobustness => emblema_hal::GpuSupport {
+                pipeline_robustness: false,
+                ..full
+            },
+            _ => emblema_hal::GpuSupport {
+                fill_mode_non_solid: false,
+                ..full
+            },
+        };
+        assert_eq!(gpu, expected, "{capability:?}");
+    }
+}
+
+/// A device whose API version is 1.0 is made without the 1.1-only GPU
+/// extensions, and reports none of them; the layer would otherwise reject
+/// the 1.1 feature query and chain on it. PanVK on a Mali-G52 is one.
+#[test]
+fn a_vulkan_1_0_device_reports_no_gpu_features() {
+    for preference in [DevicePreference::Auto, DevicePreference::Software] {
+        let Some(ctx) = context(preference) else {
+            return;
+        };
+        if !ctx.capabilities().driver_name.starts_with("vulkan 1.0") {
+            continue;
+        }
+        let gpu = ctx.capabilities().gpu;
+        assert!(
+            !(gpu.extended_dynamic_state || gpu.push_descriptor || gpu.pipeline_robustness),
+            "{gpu:?}"
+        );
+    }
+}
