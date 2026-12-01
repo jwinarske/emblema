@@ -5738,6 +5738,21 @@ RK3588's Mali-G610, with Mesa 26.0, it is a 1.4 driver that passes every
 device test and has every feature here but two. What a board offers is its
 GPU generation and its Mesa, not the name of its driver.
 
+The BeaglePlay's driver also gets one thing wrong, which the draw tests
+found on 2026-12-01 and nothing else here does. A pass that loads an
+attachment's contents, where the attachment is not its texture's base level
+and first slice, begins with the contents of that base: level 1, cube face 3
+and array layer 2 each start as a copy of level 0's first slice. A probe that
+wrote a different value to every level and slice of a cube, an array and a
+plain texture, then loaded each in turn, read the base's value back from
+every one of them but the base, on Mesa 26.0.8's `pvr`; lavapipe on the same
+board, through the same binary, read each one's own. Clearing any of them is
+right, a draw into one lands in it, and no other level or slice is touched.
+[`GpuSupport::subresource_load`] is false on that driver and such a pass is
+refused there, so that it is an error and not a wrong picture. The driver
+says of itself, on every start, that it is not conformant and for testing
+only.
+
 The BeaglePlay is the only driver here that is 1.2 by its own report, so it
 is where the 1.2 path runs without a cap: both parts of dynamic state and
 dynamic rendering come from their extensions there, and the device tests
@@ -5760,3 +5775,4 @@ The SA8155P's version was not read at all; its row is from the build before
 the tiers, which reported no dynamic state from the extension.
 
 [`GpuSupport::pipeline_robustness`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html
+[`GpuSupport::subresource_load`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html

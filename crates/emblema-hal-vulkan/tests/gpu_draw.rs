@@ -794,18 +794,35 @@ fn a_pass_draws_into_one_level_or_face_and_the_next_pass_samples_it() {
         }];
 
         let mut encoder = ctx.gpu_begin().unwrap();
-        // Level 1 of face 3 of the cube, loading what it held.
+        // Level 1 of face 3 of the cube, loading what it held, where the
+        // driver loads the right thing; where it does not, that pass is
+        // refused, and this one clears.
+        let loads = ctx.capabilities().gpu.subresource_load;
+        let face_pass = |load| PassTarget {
+            colors: vec![ColorAttachment {
+                level: 1,
+                slice: 3,
+                load,
+                ..ColorAttachment::cleared(&cube, BLUE)
+            }],
+            depth_stencil: None,
+        };
+        if !loads {
+            assert!(
+                matches!(
+                    ctx.gpu_begin_pass(&mut encoder, &face_pass(LoadAction::Load)),
+                    Err(Error::Unsupported(_))
+                ),
+                "a load this driver gets wrong was accepted"
+            );
+        }
         ctx.gpu_begin_pass(
             &mut encoder,
-            &PassTarget {
-                colors: vec![ColorAttachment {
-                    level: 1,
-                    slice: 3,
-                    load: LoadAction::Load,
-                    ..ColorAttachment::cleared(&cube, BLUE)
-                }],
-                depth_stencil: None,
-            },
+            &face_pass(if loads {
+                LoadAction::Load
+            } else {
+                LoadAction::Clear
+            }),
         )
         .unwrap();
         ctx.gpu_draw(
@@ -887,8 +904,8 @@ fn a_pass_draws_into_one_level_or_face_and_the_next_pass_samples_it() {
         assert_eq!(texel(&face, 4, 0, 0), bytes_of(GREEN), "drawn");
         assert_eq!(
             texel(&face, 4, 3, 3),
-            [43; 4],
-            "loaded, outside the scissor"
+            if loads { [43; 4] } else { bytes_of(BLUE) },
+            "outside the scissor: what was loaded, or cleared"
         );
         for (level, slice) in [(0, 3), (1, 2), (1, 4), (0, 0)] {
             let other = ctx.gpu_read_texture(&cube, level, slice).unwrap();
@@ -1817,5 +1834,74 @@ fn a_shader_or_program_that_is_not_one_is_refused() {
         );
         ctx.gpu_destroy_shader(vs);
         ctx.gpu_destroy_shader(fs);
+    }
+}
+
+/// On a driver that loads the wrong contents into an attachment that is not
+/// its texture's base level and first slice, such a load is refused, and
+/// everything short of it is not: a load of the base, and a clear of any
+/// level or slice. Withheld here, since the driver that has the defect is
+/// Mesa's `pvr` and the refusal has to be tested where there is none.
+#[test]
+fn a_load_the_driver_would_get_wrong_is_refused() {
+    use emblema_hal::{Capability, Withheld};
+    for device in [DevicePreference::Auto, DevicePreference::Software] {
+        let Ok(mut ctx) = Validated::with_config(ContextConfig {
+            device,
+            withheld: Withheld::of(Capability::SubresourceLoad),
+            ..Default::default()
+        }) else {
+            continue;
+        };
+        assert!(!ctx.capabilities().gpu.subresource_load);
+        let texture = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                render_target: true,
+                mip_levels: 2,
+                layers: 2,
+                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8)
+            })
+            .unwrap();
+        for level in 0..2 {
+            let (w, h) = texture.descriptor().level_extent(level);
+            for slice in 0..2 {
+                let bytes = vec![7u8; (w * h * 4) as usize];
+                ctx.gpu_write_texture(&texture, level, slice, &bytes)
+                    .unwrap();
+            }
+        }
+        let pass = |level, slice, load| PassTarget {
+            colors: vec![ColorAttachment {
+                level,
+                slice,
+                load,
+                ..ColorAttachment::cleared(&texture, BLUE)
+            }],
+            depth_stencil: None,
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        for (level, slice) in [(1, 0), (0, 1), (1, 1)] {
+            assert!(
+                matches!(
+                    ctx.gpu_begin_pass(&mut encoder, &pass(level, slice, LoadAction::Load)),
+                    Err(Error::Unsupported(_))
+                ),
+                "a load of level {level} slice {slice}"
+            );
+            ctx.gpu_begin_pass(&mut encoder, &pass(level, slice, LoadAction::Clear))
+                .expect("a clear of any level and slice");
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+        }
+        ctx.gpu_begin_pass(&mut encoder, &pass(0, 0, LoadAction::Load))
+            .expect("a load of the base level's first slice");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        // The base was loaded and kept; the last one cleared was cleared.
+        assert_eq!(ctx.gpu_read_texture(&texture, 0, 0).unwrap()[..4], [7; 4]);
+        assert_eq!(
+            ctx.gpu_read_texture(&texture, 1, 1).unwrap()[..4],
+            bytes_of(BLUE)
+        );
+        ctx.gpu_destroy_texture(texture);
     }
 }

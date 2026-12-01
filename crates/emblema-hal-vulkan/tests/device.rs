@@ -702,6 +702,9 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
         if caps.software {
             assert!(gpu.extended_dynamic_state && gpu.extended_dynamic_state2);
             assert!(gpu.push_descriptor && gpu.fill_mode_non_solid);
+            // lavapipe loads what an attachment held, wherever in its
+            // texture the attachment is.
+            assert!(gpu.subresource_load);
         }
     }
 }
@@ -757,6 +760,7 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             Capability::PipelineRobustness,
             &["VK_EXT_pipeline_robustness"][..],
         ),
+        (Capability::SubresourceLoad, &[][..]),
     ] {
         if capability == Capability::PipelineRobustness && !full.pipeline_robustness {
             eprintln!("skipping {capability:?}: the software device lacks it");
@@ -787,6 +791,10 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             },
             Capability::PipelineRobustness => emblema_hal::GpuSupport {
                 pipeline_robustness: false,
+                ..full
+            },
+            Capability::SubresourceLoad => emblema_hal::GpuSupport {
+                subresource_load: false,
                 ..full
             },
             _ => emblema_hal::GpuSupport {

@@ -229,6 +229,8 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         // Core in 1.3, so leaving the extension out is not enough there; the
         // probe checks the withholding as well.
         emblema_hal::Capability::DynamicRendering => &[ext::DYNAMIC_RENDERING],
+        // A driver's defect, not an extension: the probe reports it.
+        emblema_hal::Capability::SubresourceLoad => &[],
     }
 }
 
@@ -452,6 +454,8 @@ fn probe_gpu_features(
         extended_dynamic_state,
         extended_dynamic_state2,
         dynamic_rendering,
+        subresource_load: !withheld.contains(Capability::SubresourceLoad)
+            && !loads_the_base_subresource_only(instance, physical_device, api),
         push_descriptor: enabled.contains(ext::PUSH_DESCRIPTOR),
         fill_mode_non_solid: core.fill_mode_non_solid == vk::TRUE
             && !withheld.contains(emblema_hal::Capability::FillModeNonSolid),
@@ -461,6 +465,37 @@ fn probe_gpu_features(
         lazily_allocated_memory: false,
         min_uniform_buffer_offset_alignment: 0,
     }
+}
+
+/// Whether this driver loads the wrong contents into an attachment that is
+/// not its texture's base level and first slice.
+///
+/// Mesa's `pvr` (measured on a BeaglePlay's AXE-1-16M, Mesa 26.0.8): a pass
+/// whose attachment is level 1, or cube face 3, or array layer 2, with a load
+/// operation of `LOAD`, begins with the contents of level 0's first slice.
+/// `CLEAR` on the same attachment is right, a draw into it lands in it, and
+/// no other level or slice is disturbed; lavapipe on the same board, through
+/// the same binary, loads the right contents. The driver says of itself that
+/// it is "not a conformant Vulkan implementation, testing use only".
+///
+/// Named by its driver id, which is the one thing that tells it from
+/// Imagination's own driver on the same hardware family. That id is read
+/// with a 1.2 query; below 1.2 it cannot be, and a PowerVR device is then
+/// taken to be this driver, since refusing a load that would have worked
+/// costs a clear error and accepting one that does not costs a wrong picture.
+fn loads_the_base_subresource_only(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    api: ApiVersion,
+) -> bool {
+    if api < ApiVersion::V1_2 {
+        let props = unsafe { instance.get_physical_device_properties(physical_device) };
+        return device_name(&props).contains("PowerVR");
+    }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) };
+    driver.driver_id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA
 }
 
 /// Mesa's vendor id, which its drivers report where there is no PCI vendor.

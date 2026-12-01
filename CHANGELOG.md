@@ -75,6 +75,13 @@ transient is refused. Each refusal names what was wrong, and the recording
 goes on. `gpu_submit` waits for the device; submission behind a fence, and a
 buffer rewritten while one is still reading it, come next.
 
+**A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
+begins a pass that loads an attachment's contents with the contents of its
+texture's base level and first slice, whichever level, cube face or array
+layer is attached. `GpuSupport::subresource_load` is false on that driver,
+and a pass that would load anything but the base is refused there. Clearing
+and drawing into any level or slice are right on it, and unaffected.
+
 ### The highest Vulkan version, with a path for each
 
 **A context runs at the highest version it can.** The instance used to ask for

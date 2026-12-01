@@ -308,6 +308,15 @@ impl VulkanContext {
             same_shape(desc.level_extent(color.level), desc.sample_count)?;
             once(color.texture)?;
             loadable(color.texture, color.load)?;
+            if color.load == LoadAction::Load
+                && (color.level, color.slice) != (0, 0)
+                && !self.capabilities().gpu.subresource_load
+            {
+                return Err(Error::Unsupported(
+                    "loading an attachment that is not its texture's base level and first \
+                     slice; this driver loads the base into it instead",
+                ));
+            }
             if desc.storage == super::StorageMode::DeviceTransient && color.store.stores() {
                 return Err(Error::Unsupported(
                     "storing a transient attachment; its contents end with the pass",
