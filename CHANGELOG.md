@@ -13,7 +13,8 @@ Dates are the day a version reached crates.io.
 
 **What the device offers a 3D API over it.** `Capabilities::gpu` is a new
 `GpuSupport`. It says whether the device was made with extended dynamic state
-(its first two parts), push descriptors and polygon modes other than fill,
+(its first two parts), push descriptors, pipeline robustness and polygon modes
+other than fill,
 whether a memory type is lazily allocated, and the alignment a uniform range's
 offset needs. The 2D renderer uses none of these, since it builds every
 pipeline it draws with. They are for a caller that builds pipelines from
@@ -22,11 +23,16 @@ that caller can pick a path for each device instead of finding out from a
 validation error. GLES reports none of them. Each has a `Capability` variant to
 withhold it, so a fallback can be tested on a device that has the feature.
 
-**`robustBufferAccess` when asked for.** `ContextConfig::robust_buffer_access`
-makes the device with the feature, so a shader that reads a buffer outside its
-bounds gets a defined value, not undefined behavior. It is off by default: the
-2D renderer runs only its own shaders, and the feature has a cost on some
-drivers. `GpuSupport::robust_buffer_access` says whether it was enabled.
+**Robust buffer access for one pipeline, or the whole device.** A shader that
+reads a buffer outside its bounds gets a defined value, not undefined behavior,
+under either. `GpuSupport::pipeline_robustness` says that
+`VK_EXT_pipeline_robustness` is enabled, so a pipeline can ask for it for
+itself alone. `ContextConfig::robust_buffer_access` turns it on for every
+pipeline on the device, and is for a device without the extension. It is off by
+default, and it has a real cost: with it on, the bench's shader-heavy rows ran
+21 to 35 percent slower on a Raspberry Pi 4's V3D, and about 3 percent slower
+on the VisionFive 2's PowerVR. `cargo xtask bench --robust-buffer-access`
+measures this on any device.
 
 New fields on `Capabilities` and `ContextConfig` and new `Capability` variants
 break a struct literal or an exhaustive `match`, so this goes out as 0.6.0.

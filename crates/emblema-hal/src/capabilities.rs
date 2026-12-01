@@ -51,11 +51,13 @@ pub enum Capability {
     PushDescriptor,
     /// [`GpuSupport::fill_mode_non_solid`].
     FillModeNonSolid,
+    /// [`GpuSupport::pipeline_robustness`].
+    PipelineRobustness,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 9] = [
+    pub const ALL: [Capability; 10] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -65,6 +67,7 @@ impl Capability {
         Self::ExtendedDynamicState2,
         Self::PushDescriptor,
         Self::FillModeNonSolid,
+        Self::PipelineRobustness,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -79,6 +82,7 @@ impl Capability {
             Self::ExtendedDynamicState2 => 1 << 6,
             Self::PushDescriptor => 1 << 7,
             Self::FillModeNonSolid => 1 << 8,
+            Self::PipelineRobustness => 1 << 9,
         }
     }
 }
@@ -162,6 +166,7 @@ impl Withheld {
                 }
                 Capability::PushDescriptor => capabilities.gpu.push_descriptor = false,
                 Capability::FillModeNonSolid => capabilities.gpu.fill_mode_non_solid = false,
+                Capability::PipelineRobustness => capabilities.gpu.pipeline_robustness = false,
             }
         }
     }
@@ -286,6 +291,14 @@ pub struct GpuSupport {
     /// The `fillModeNonSolid` feature is enabled: lines and points as a
     /// polygon mode.
     pub fill_mode_non_solid: bool,
+    /// `VK_EXT_pipeline_robustness` is enabled with its feature: a pipeline
+    /// can ask for robust buffer access for itself alone.
+    ///
+    /// What a caller running shaders it did not write wants, rather than
+    /// [`Self::robust_buffer_access`]: that one is the whole device's, so
+    /// every 2D pipeline pays for it too, and on a Raspberry Pi 4's V3D the
+    /// 2D renderer's shader-heavy frames ran 21 to 35 percent slower with it.
+    pub pipeline_robustness: bool,
     /// The `robustBufferAccess` feature is enabled: a shader that reads a
     /// buffer out of its bounds gets a defined value rather than undefined
     /// behavior. Asked for when the context is made, not withheld, since it
@@ -641,6 +654,13 @@ mod tests {
                     ..FULL_GPU
                 },
             ),
+            (
+                Capability::PipelineRobustness,
+                GpuSupport {
+                    pipeline_robustness: false,
+                    ..FULL_GPU
+                },
+            ),
         ] {
             let mut caps = full();
             Withheld::of(capability).apply_to(&mut caps);
@@ -656,6 +676,7 @@ mod tests {
         extended_dynamic_state2: true,
         push_descriptor: true,
         fill_mode_non_solid: true,
+        pipeline_robustness: true,
         robust_buffer_access: true,
         lazily_allocated_memory: true,
         min_uniform_buffer_offset_alignment: 256,

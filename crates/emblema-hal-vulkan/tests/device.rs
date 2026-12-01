@@ -630,6 +630,10 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
             ctx.has_extension("VK_KHR_push_descriptor")
         );
         assert!(
+            !gpu.pipeline_robustness || ctx.has_extension("VK_EXT_pipeline_robustness"),
+            "pipeline robustness without its extension"
+        );
+        assert!(
             !gpu.robust_buffer_access,
             "robustBufferAccess was enabled without being asked for"
         );
@@ -643,6 +647,7 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
         if caps.software {
             assert!(gpu.extended_dynamic_state && gpu.extended_dynamic_state2);
             assert!(gpu.push_descriptor && gpu.fill_mode_non_solid);
+            assert!(gpu.pipeline_robustness);
         }
     }
 }
@@ -675,7 +680,8 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
     if !(full.extended_dynamic_state
         && full.extended_dynamic_state2
         && full.push_descriptor
-        && full.fill_mode_non_solid)
+        && full.fill_mode_non_solid
+        && full.pipeline_robustness)
     {
         eprintln!("skipping: the software device lacks a GPU feature to withhold");
         return;
@@ -694,6 +700,10 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
         ),
         (Capability::PushDescriptor, &["VK_KHR_push_descriptor"][..]),
         (Capability::FillModeNonSolid, &[][..]),
+        (
+            Capability::PipelineRobustness,
+            &["VK_EXT_pipeline_robustness"][..],
+        ),
     ] {
         let ctx = Validated::without(DevicePreference::Software, capability)
             .expect("a device that was just created can be created again");
@@ -716,6 +726,10 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             },
             Capability::PushDescriptor => emblema_hal::GpuSupport {
                 push_descriptor: false,
+                ..full
+            },
+            Capability::PipelineRobustness => emblema_hal::GpuSupport {
+                pipeline_robustness: false,
                 ..full
             },
             _ => emblema_hal::GpuSupport {

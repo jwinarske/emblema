@@ -79,8 +79,11 @@ pub struct ContextConfig {
     /// its bounds gets a defined value rather than undefined behavior.
     ///
     /// Off by default: the 2D renderer's shaders are its own and read only
-    /// what they bind, and the feature costs something on some drivers. A
-    /// caller that runs shaders it did not write turns it on.
+    /// what they bind, and the feature costs every pipeline on the device
+    /// something, a great deal on V3D. A caller that runs shaders it did not
+    /// write asks per pipeline where
+    /// [`emblema_hal::GpuSupport::pipeline_robustness`] is true, and turns
+    /// this on only where it is not.
     /// [`emblema_hal::GpuSupport::robust_buffer_access`] says whether it was
     /// enabled; a device without the feature reports false and is made
     /// without it.
@@ -164,6 +167,7 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         }
         emblema_hal::Capability::ExtendedDynamicState2 => &[ext::EXTENDED_DYNAMIC_STATE_2],
         emblema_hal::Capability::PushDescriptor => &[ext::PUSH_DESCRIPTOR],
+        emblema_hal::Capability::PipelineRobustness => &[ext::PIPELINE_ROBUSTNESS],
         // A core feature, not an extension: left out of the device's features
         // by the probe instead.
         emblema_hal::Capability::FillModeNonSolid => &[],
@@ -200,6 +204,8 @@ mod ext {
     pub const EXTENDED_DYNAMIC_STATE_2: &str = "VK_EXT_extended_dynamic_state2";
     /// A draw's bindings written into the command buffer.
     pub const PUSH_DESCRIPTOR: &str = "VK_KHR_push_descriptor";
+    /// Robust buffer access asked for by a pipeline, for itself.
+    pub const PIPELINE_ROBUSTNESS: &str = "VK_EXT_pipeline_robustness";
 }
 
 /// Extensions each wanted extension depends on, beyond what the 1.1 baseline
@@ -276,6 +282,7 @@ fn probe_gpu_features(
 ) -> emblema_hal::GpuSupport {
     let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
     let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+    let mut robustness = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
     // A feature struct may be chained only for an extension the device offers.
     if enabled.contains(ext::EXTENDED_DYNAMIC_STATE) {
@@ -283,6 +290,9 @@ fn probe_gpu_features(
     }
     if enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2) {
         features2 = features2.push_next(&mut dynamic_state2);
+    }
+    if enabled.contains(ext::PIPELINE_ROBUSTNESS) {
+        features2 = features2.push_next(&mut robustness);
     }
     unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
     let core = features2.features;
@@ -297,6 +307,8 @@ fn probe_gpu_features(
         push_descriptor: enabled.contains(ext::PUSH_DESCRIPTOR),
         fill_mode_non_solid: core.fill_mode_non_solid == vk::TRUE
             && !withheld.contains(emblema_hal::Capability::FillModeNonSolid),
+        pipeline_robustness: enabled.contains(ext::PIPELINE_ROBUSTNESS)
+            && robustness.pipeline_robustness == vk::TRUE,
         robust_buffer_access: robust_buffer_access && core.robust_buffer_access == vk::TRUE,
         lazily_allocated_memory: false,
         min_uniform_buffer_offset_alignment: 0,
@@ -597,6 +609,7 @@ impl VulkanContext {
             ext::EXTENDED_DYNAMIC_STATE,
             ext::EXTENDED_DYNAMIC_STATE_2,
             ext::PUSH_DESCRIPTOR,
+            ext::PIPELINE_ROBUSTNESS,
         ];
         // Taken out of what the device *offers*, before anything asks for it, so
         // everything downstream follows on its own: the probe below reports false
@@ -674,6 +687,11 @@ impl VulkanContext {
             .extended_dynamic_state2(true);
         if gpu.extended_dynamic_state2 {
             device_info = device_info.push_next(&mut dynamic_state2);
+        }
+        let mut robustness =
+            vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
+        if gpu.pipeline_robustness {
+            device_info = device_info.push_next(&mut robustness);
         }
 
         let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
