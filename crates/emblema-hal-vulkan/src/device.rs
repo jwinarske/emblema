@@ -144,7 +144,11 @@ pub struct FrameSync<'a> {
 fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'static str] {
     match capability {
         emblema_hal::Capability::AdvancedBlend => &[ext::BLEND_OPERATION_ADVANCED],
-        emblema_hal::Capability::FloatRenderTargets => &[],
+        // Format queries, all three: cleared after detection.
+        emblema_hal::Capability::FloatRenderTargets
+        | emblema_hal::Capability::Float32RenderTargets
+        | emblema_hal::Capability::Float32Blend
+        | emblema_hal::Capability::Float32Filter => &[],
     }
 }
 
@@ -317,6 +321,10 @@ pub struct VulkanContext {
     /// draw's paint and the next.
     uniform_alignment: u64,
     sampler: Option<vk::Sampler>,
+    /// The nearest-filtering sampler a draw binds when it samples a 32-bit
+    /// float image the device cannot filter: made on first use, as the
+    /// linear one is.
+    nearest_sampler: Option<vk::Sampler>,
     placeholder: Option<crate::resource::VulkanTexture>,
     /// Pool, view and set for the placeholder, owned by the context rather than
     /// by a submission so that a deferred submission may use it: a per-
@@ -521,10 +529,7 @@ impl VulkanContext {
         // because the extension is not enabled, the device is created without the
         // feature it backs, and `enabled_extensions` -- which some paths consult
         // instead of the capability -- agrees with all of it.
-        for capability in [
-            emblema_hal::Capability::AdvancedBlend,
-            emblema_hal::Capability::FloatRenderTargets,
-        ] {
+        for capability in emblema_hal::Capability::ALL {
             if withheld.contains(capability) {
                 for name in withheld_extensions(capability) {
                     available.remove(*name);
@@ -660,6 +665,7 @@ impl VulkanContext {
             runtime_programs: Vec::new(),
             uniform_alignment,
             sampler: None,
+            nearest_sampler: None,
             placeholder: None,
             placeholder_binding: None,
             kept_color: crate::kept::Kept::default(),
@@ -761,12 +767,28 @@ impl VulkanContext {
         Ok(self.descriptor_layout.expect("just created"))
     }
 
-    /// The one sampler every image draw uses.
+    /// The sampler every image draw uses.
     pub(crate) fn sampler(&mut self) -> Result<vk::Sampler> {
         if self.sampler.is_none() {
-            self.sampler = Some(crate::sampling::create_sampler(&self.device)?);
+            self.sampler = Some(crate::sampling::create_sampler(
+                &self.device,
+                vk::Filter::LINEAR,
+            )?);
         }
         Ok(self.sampler.expect("just created"))
+    }
+
+    /// The sampler a draw uses instead when it samples an image the device
+    /// cannot filter (`Capabilities::samples_nearest`). A linear sampler on
+    /// such an image is invalid, not merely blurry.
+    pub(crate) fn nearest_sampler(&mut self) -> Result<vk::Sampler> {
+        if self.nearest_sampler.is_none() {
+            self.nearest_sampler = Some(crate::sampling::create_sampler(
+                &self.device,
+                vk::Filter::NEAREST,
+            )?);
+        }
+        Ok(self.nearest_sampler.expect("just created"))
     }
 
     /// A one-pixel opaque white texture, bound where a draw samples nothing.
@@ -1201,6 +1223,9 @@ impl Drop for VulkanContext {
             if let Some(sampler) = self.sampler.take() {
                 self.device.destroy_sampler(sampler, None);
             }
+            if let Some(sampler) = self.nearest_sampler.take() {
+                self.device.destroy_sampler(sampler, None);
+            }
             // Both layouts, and they are separate fields because they are
             // separate sets: the texture and sampler in one, the material's
             // uniform block in the other. This one was missing for as long as
@@ -1485,6 +1510,42 @@ fn select_queue_family(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Resu
         .ok_or(Error::Unsupported("no graphics queue family"))
 }
 
+/// What the device can do with a 32-bit float `format`, from its format
+/// properties. A target needs to be an attachment at four samples, which is
+/// what a canvas draws at, as well as at one: Vulkan guarantees the
+/// attachment and not the count for every format, so both are asked.
+fn float32_support(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+    format: vk::Format,
+) -> emblema_hal::Float32Support {
+    let features = unsafe { instance.get_physical_device_format_properties(pd, format) }
+        .optimal_tiling_features;
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::SAMPLED
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let four_samples = unsafe {
+        instance.get_physical_device_image_format_properties(
+            pd,
+            format,
+            vk::ImageType::TYPE_2D,
+            vk::ImageTiling::OPTIMAL,
+            usage,
+            vk::ImageCreateFlags::empty(),
+        )
+    }
+    .is_ok_and(|p| p.sample_counts.contains(vk::SampleCountFlags::TYPE_4));
+    let render = features
+        .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::SAMPLED_IMAGE)
+        && four_samples;
+    emblema_hal::Float32Support {
+        render,
+        blend: render && features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND),
+        filter: features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+    }
+}
+
 fn detect_capabilities(
     instance: &ash::Instance,
     pd: vk::PhysicalDevice,
@@ -1533,9 +1594,14 @@ fn detect_capabilities(
             .contains(wanted)
     };
 
+    let rgba32_float = float32_support(instance, pd, vk::Format::R32G32B32A32_SFLOAT);
+    let r32_float = float32_support(instance, pd, vk::Format::R32_SFLOAT);
+
     Capabilities {
         advanced_blend,
         float_render_targets,
+        rgba32_float,
+        r32_float,
         max_texture_size: limits.max_image_dimension2_d,
         sample_counts: SampleCounts::from_mask(sample_mask.as_raw()),
         dma_buf: DmaBufSupport {

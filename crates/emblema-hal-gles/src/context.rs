@@ -48,6 +48,10 @@ mod ext {
     /// the half-float one is the weaker and is enough.
     pub const COLOR_BUFFER_FLOAT: &str = "GL_EXT_color_buffer_float";
     pub const COLOR_BUFFER_HALF_FLOAT: &str = "GL_EXT_color_buffer_half_float";
+    /// Blending into a 32-bit float attachment.
+    pub const FLOAT_BLEND: &str = "GL_EXT_float_blend";
+    /// A linear filter on a 32-bit float texture.
+    pub const TEXTURE_FLOAT_LINEAR: &str = "GL_OES_texture_float_linear";
 }
 
 /// Which extensions a withheld capability is backed by on this backend.
@@ -65,6 +69,11 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::FloatRenderTargets => {
             &[ext::COLOR_BUFFER_FLOAT, ext::COLOR_BUFFER_HALF_FLOAT]
         }
+        // Not `EXT_color_buffer_float`, which the half-float targets also
+        // stand on: cleared after detection, which is all this needs.
+        emblema_hal::Capability::Float32RenderTargets => &[],
+        emblema_hal::Capability::Float32Blend => &[ext::FLOAT_BLEND],
+        emblema_hal::Capability::Float32Filter => &[ext::TEXTURE_FLOAT_LINEAR],
     }
 }
 
@@ -356,10 +365,7 @@ impl GlesContext {
         // `has_gl_extension` and the coherent check below, so one subtraction
         // here makes all three agree.
         let mut gl_extensions = gl_extension_set(&gl);
-        for capability in [
-            emblema_hal::Capability::AdvancedBlend,
-            emblema_hal::Capability::FloatRenderTargets,
-        ] {
+        for capability in emblema_hal::Capability::ALL {
             if settings.withheld.contains(capability) {
                 for name in withheld_extensions(capability) {
                     gl_extensions.remove(*name);
@@ -959,6 +965,66 @@ fn multisample_mask(egl: &Egl, max_samples: u32) -> u32 {
     1 | (color & format_sample_mask(query, glow::STENCIL_INDEX8))
 }
 
+/// What the context can do with a 32-bit float `internal_format`. Core ES 3.0
+/// samples one at the nearest texel and renders to none: `EXT_color_buffer_float`
+/// makes it a target, and then it has to take the four samples a canvas draws
+/// at, which ES does not promise for these formats and so is tried, with a
+/// renderbuffer of one texel. `EXT_float_blend` and `OES_texture_float_linear`
+/// add the other two.
+fn float32_support(
+    gl: &glow::Context,
+    gl_extensions: &HashSet<String>,
+    internal_format: u32,
+) -> emblema_hal::Float32Support {
+    let render = gl_extensions.contains(ext::COLOR_BUFFER_FLOAT)
+        // SAFETY: a context is current on this thread.
+        && unsafe { four_samples(gl, internal_format) };
+    emblema_hal::Float32Support {
+        render,
+        blend: render && gl_extensions.contains(ext::FLOAT_BLEND),
+        filter: gl_extensions.contains(ext::TEXTURE_FLOAT_LINEAR),
+    }
+}
+
+/// Whether a four-sample renderbuffer of `internal_format` is accepted and
+/// makes a complete framebuffer.
+///
+/// # Safety
+///
+/// A context is current on this thread.
+unsafe fn four_samples(gl: &glow::Context, internal_format: u32) -> bool {
+    // SAFETY: as this function's; every object made here is deleted here.
+    unsafe {
+        while gl.get_error() != glow::NO_ERROR {}
+        let Ok(renderbuffer) = gl.create_renderbuffer() else {
+            return false;
+        };
+        gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer));
+        gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, 4, internal_format, 1, 1);
+        let stored = gl.get_error() == glow::NO_ERROR;
+        let complete = stored
+            && match gl.create_framebuffer() {
+                Ok(framebuffer) => {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                    gl.framebuffer_renderbuffer(
+                        glow::FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::RENDERBUFFER,
+                        Some(renderbuffer),
+                    );
+                    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    gl.delete_framebuffer(framebuffer);
+                    status == glow::FRAMEBUFFER_COMPLETE
+                }
+                Err(_) => false,
+            };
+        gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+        gl.delete_renderbuffer(renderbuffer);
+        complete
+    }
+}
+
 fn detect_capabilities(
     gl: &glow::Context,
     egl: &Egl,
@@ -1037,6 +1103,8 @@ fn detect_capabilities(
         // half-float one is the weaker of the two and is enough for this.
         float_render_targets: gl_extensions.contains(ext::COLOR_BUFFER_FLOAT)
             || gl_extensions.contains(ext::COLOR_BUFFER_HALF_FLOAT),
+        rgba32_float: float32_support(gl, gl_extensions, glow::RGBA32F),
+        r32_float: float32_support(gl, gl_extensions, glow::R32F),
         // Empty, because this backend exports nothing for it to describe:
         // `dma_buf` above is all false, so `DrmScanoutTarget::new` refuses at
         // `can_allocate_scanout()` before it reaches this list. It used to get

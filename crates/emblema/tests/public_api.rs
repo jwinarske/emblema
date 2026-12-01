@@ -18964,3 +18964,94 @@ fn a_runtime_effect_reads_its_own_position_under_a_transform() {
         eprintln!("skipping: no backend available");
     }
 }
+
+/// A surface drawn once and turned into an image is the same texture, read
+/// back as what was drawn, and a later draw samples it as it would an image
+/// written from the host: what a snapshot is.
+#[test]
+fn a_drawn_surface_is_sampled_as_an_image_on_both_backends() {
+    let extent = Extent2D::new(16, 16);
+    for mut ctx in every_backend() {
+        let backend = format!("{:?}", ctx.backend());
+        // The left half red, the right half clear.
+        let mut first = Canvas::new(extent);
+        first.clear(Color::TRANSPARENT);
+        first
+            .draw_rect(
+                Rect::new(0.0, 0.0, 8.0, 16.0),
+                &Paint::fill(Color::srgb(1.0, 0.0, 0.0, 1.0)).with_anti_alias(false),
+            )
+            .expect("rect");
+        let mut surface = ctx
+            .create_surface(extent, PixelFormat::Rgba8Unorm)
+            .expect("surface");
+        ctx.draw(&mut surface, &first.finish()).expect("draw");
+        let drawn = ctx.read(&mut surface).expect("read the surface");
+
+        let mut image = surface.into_image();
+        assert_eq!(image.extent(), extent, "{backend}");
+        let read = ctx.read_image(&mut image).expect("read the image");
+        assert_eq!(read, drawn, "{backend}: the image is not what was drawn");
+
+        // Drawn over blue at its own size: red on the left, blue on the right.
+        let mut second = Canvas::new(extent);
+        second.clear(Color::srgb(0.0, 0.0, 1.0, 1.0));
+        second
+            .draw_rect(
+                Rect::new(0.0, 0.0, 16.0, 16.0),
+                &Paint::image(0, Rect::new(0.0, 0.0, 16.0, 16.0)).with_anti_alias(false),
+            )
+            .expect("image");
+        let mut target = ctx
+            .create_surface(extent, PixelFormat::Rgba8Unorm)
+            .expect("target");
+        ctx.draw_with_images(&mut target, &second.finish(), &[&image])
+            .expect("draw the image");
+        let pixels = ctx.read(&mut target).expect("read");
+        let at = |x: u32, y: u32| {
+            let i = ((y * extent.width + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(at(3, 8), [255, 0, 0, 255], "{backend}: the left half");
+        assert_eq!(at(12, 8), [0, 0, 255, 255], "{backend}: the right half");
+        ctx.destroy_surface(target);
+        ctx.destroy_image(image);
+    }
+}
+
+/// A 32-bit float surface keeps full precision through `into_image` and
+/// `read_image`: sixteen bytes a texel, the floats as drawn.
+#[test]
+fn a_float32_surface_reads_back_as_floats_on_both_backends() {
+    let extent = Extent2D::new(4, 4);
+    for mut ctx in every_backend() {
+        let backend = format!("{:?}", ctx.backend());
+        if !ctx
+            .capabilities()
+            .float32(PixelFormat::Rgba32Float)
+            .is_some_and(|f| f.render)
+        {
+            eprintln!("skipping {backend}: no Rgba32Float target");
+            continue;
+        }
+        // A third has no exact half-float, so this says the precision is full.
+        let third = 1.0f32 / 3.0;
+        let mut canvas = Canvas::new(extent);
+        canvas.clear(Color::srgb(third, 0.5, 0.25, 1.0));
+        let mut surface = ctx
+            .create_surface(extent, PixelFormat::Rgba32Float)
+            .expect("surface");
+        ctx.draw(&mut surface, &canvas.finish()).expect("draw");
+        let mut image = surface.into_image();
+        let bytes = ctx.read_image(&mut image).expect("read");
+        ctx.destroy_image(image);
+        assert_eq!(bytes.len(), 4 * 4 * 16, "{backend}");
+        let floats: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for texel in floats.chunks_exact(4) {
+            assert_eq!(texel, [third, 0.5, 0.25, 1.0], "{backend}");
+        }
+    }
+}

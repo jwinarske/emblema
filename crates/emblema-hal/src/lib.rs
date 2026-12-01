@@ -48,7 +48,7 @@ pub mod sync;
 pub use batch::{Batch, BatchDraw, ClipRole, ClipState, EffectBlock, Vertex};
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{
-    Capabilities, Capability, DmaBufSupport, SampleCounts, SyncSupport, Withheld,
+    Capabilities, Capability, DmaBufSupport, Float32Support, SampleCounts, SyncSupport, Withheld,
 };
 pub use error::{Error, Result};
 pub use format::{Extent2D, FormatModifierSet, Fourcc, Modifier, PixelFormat};
