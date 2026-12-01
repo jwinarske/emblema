@@ -101,6 +101,35 @@ and is taken over by the context, which releases it when the device does
 finish. A recording or a submission that is dropped is cleaned up after the
 same way, and a context that goes gives the device those ten seconds first.
 
+**Copies.** `gpu_copy_buffer_to_texture`, `gpu_copy_texture_to_buffer` and
+`gpu_copy_texture_to_texture` record a copy with a submission's other
+commands, outside a pass, as `flutter_gpu`'s `CommandBuffer` does. A
+`TextureRegion` names a rectangle of one level of one slice. Each is checked
+first: the region inside its level, on block boundaries for a compressed
+format, the bytes inside the buffer at an offset that is whole texels, the two
+regions of a texture copy the same size and format, and a source that has been
+written. A copy into part of a compressed texture is whole blocks: a block cut
+short by the level's edge is written with its level and can be copied out on
+its own, and copied in on its own it is refused, since V3DV on a Raspberry
+Pi 5 leaves such a block zeroed.
+
+The bytes a copy from a texture is to fill are the device's until its
+submission is retired: reading them is refused, since they are not yet what
+the copy will put there, and so is writing them, or anything else that would
+give the buffer new memory and leave the copy filling the old. Once filled
+they are visible to whatever reads them next, a later copy or a draw in the
+same recording, with the ordering stated for the device.
+
+**A texture write is not waited for.** `gpu_write_texture` waited for the
+device, behind everything already on the queue, so a texture rewritten while a
+frame was still being drawn held up its caller for that frame. The copy now
+goes on the queue and the context finishes with it when the device has; what
+is submitted next sees what was written. No more than `MAX_PENDING_WRITES`
+wait at once. `gpu_read_texture` still waits, since the bytes are what was
+asked for, and now for no more than ten seconds. `gpu_settle` waits, up to a
+timeout, for everything the context is waiting on itself, for a caller that
+wants what it destroyed gone at a point of its choosing.
+
 **The HDR ASTC formats are unsupported.** `gpu_format_support` asked every
 device about all thirty formats. The two HDR ASTC ones need an extension below
 1.3, or a feature from it, and neither is enabled: asking was invalid on a 1.2
