@@ -5588,3 +5588,130 @@ asserted as a bound the way the first one is, so a fix makes it pass. It
 carries its own control: the subject rendered twice with nothing between is
 exact, which is what makes this a frame-loop defect rather than a second
 reading of the first.
+
+## What robust buffer access costs, board by board, measured 2026-12-01
+
+`robustBufferAccess` gives a shader that reads a buffer outside its bounds a
+defined value. The 2D renderer does not need it: its shaders are its own and
+read what they bind. A caller that runs an application's shaders does, and
+Flutter GPU is one, which is why the question came up. The feature is the
+whole device's, so turning it on for that caller turns it on for every 2D
+pipeline too, and what that costs was not known for any board.
+
+It is now measured on nine devices, with a tenth that cannot draw, and
+the answer is a property of the driver and not of the feature. `cargo xtask bench --robust-buffer-access`
+makes each Vulkan device with it; the rows are then named `<device> robust`,
+so a baseline never compares one against the other. Each device was run
+without it, with it, without and with again, in one sitting, and the change
+below is between the faster run of each pair.
+
+| Device | Driver | Shader-heavy rows | The rest |
+|---|---|---|---|
+| Raspberry Pi 5, V3D 7.1 | Mesa V3DV | **+32 to +42%** | +8 to +22% |
+| Raspberry Pi 4, V3D 4.2 | Mesa V3DV | **+21 to +35%** | +3 to +12% |
+| VisionFive 2, PowerVR BXE-4-32 | Imagination, proprietary | +2 to +3% | noise |
+| SA8155P, Adreno 640 | Qualcomm, proprietary | within 4% either way | noise |
+| i.MX 8M Plus, GC7000UL | VeriSilicon, proprietary | within 0.5% either way | within 1%, bar two rows |
+| RK3588, Mali-G610 | Mesa PanVK, Vulkan 1.4 | within 0.6% | within 1.2% |
+| Jetson Orin Nano, Ampere | NVIDIA, proprietary | within 1.1% | within 1% |
+| Radeon 610M, RDNA2 integrated | Mesa RADV | 0.0% | 0.0% |
+| Radeon RX 6950 XT, RDNA2 discrete | Mesa RADV | within 2% | within 2% |
+| RK3566, Mali-G52 | Mesa PanVK, Vulkan 1.0 | not measurable | its draws fail |
+
+"Shader-heavy" is the distance-field and stroked-field figures and the four
+stages of the mixed frame, whose fragments each read a uniform block; the
+rest are tessellated fills, the stacked interface and the concave grids.
+On the Pi 5 the two runs of every row agreed to within two per cent, so the
+forty is not noise. On the SA8155P the product's own stack was running and
+held the load near sixteen, and on the VisionFive 2 the governor was
+`ondemand`; their stable rows are what the figures are from. The RX 6950 XT
+draws these frames in a tenth to seven tenths of a millisecond, which is
+mostly the cost of submitting them, so "within two per cent" there says only
+that nothing moved.
+
+The Jetson needed more than two pairs. Its governor is `schedutil`, and a
+row's time lands in one of two states up to half again apart from one run to
+the next: the first four runs had "without" at 2.64 ms and 1.73 ms for the
+same row, and the faster-of-each-pair rule then read fifty per cent from a
+feature that costs nothing. Ten pairs and the median of each side is what
+its row is from, and the medians agree to within 1.1 per cent on every row.
+A board whose rows are bimodal needs that many before the rule above means
+anything. The RK3588 has the same governor and was given six pairs for the
+same reason; it did not need them, each side of every row repeating to
+within two per cent, and its figures are medians too.
+
+Where V3D's cost comes from was not measured. That it falls on the rows
+whose fragments read a uniform block, and scales with them, fits a bounds
+check added to each buffer read in the shader; that RADV shows nothing at
+all fits hardware that checks a buffer's bounds itself. Both are readings of
+the table, not findings.
+
+### What follows from it
+
+`VK_EXT_pipeline_robustness` lets one pipeline ask for robust access for
+itself, and the device-wide feature stay off. It is the right tool wherever
+it exists, and where it does not, the device-wide cost turns out to be
+small:
+
+| Device | Pipeline robustness | So a caller's shaders get robust access by |
+|---|---|---|
+| Pi 5, Pi 4 | yes | the pipeline, and the 2D renderer pays nothing |
+| VisionFive 2 | yes | the pipeline |
+| RK3588 | yes | the pipeline, though either would do |
+| Jetson Orin Nano | yes | the pipeline, though either would do |
+| Radeon, both | yes | the pipeline, though either would do |
+| SA8155P | no | the device, at nothing above its noise |
+| i.MX 8M Plus | no | the device, at nothing measurable |
+| RK3566 | no, and no drawing | nothing; it offers no such caller a context |
+
+So no board has to pay V3D's forty per cent, and
+`ContextConfig::robust_buffer_access` is for the two that lack the
+extension. [`GpuSupport::pipeline_robustness`] is what a caller branches on.
+
+### The rest of what each device offers such a caller
+
+Read by the device tests on each, 2026-12-01, with the context at the
+highest version the device and this build allow:
+
+| Device | Runs at | Dynamic state 1 / 2 | Dynamic rendering | Push descriptors | Non-solid fill | Lazy memory | Uniform alignment |
+|---|---|---|---|---|---|---|---|
+| Radeon 610M, RX 6950 XT | 1.3 (driver 1.4) | yes / yes | yes | yes | yes | no | 4 |
+| lavapipe | 1.3 (driver 1.4) | yes / yes | yes | yes | yes | no | 16 |
+| Jetson Orin Nano | 1.3 | yes / yes | yes | yes | yes | no | 64 |
+| RK3588 | 1.3 (driver 1.4) | yes / yes | yes | yes | **no** | no | 16 |
+| Pi 5, Pi 4 | 1.3 | yes / yes | yes | **no** | yes | no | 32 |
+| VisionFive 2 | 1.3 | yes / yes | yes | yes | **no** | yes | 4 |
+| i.MX 8M Plus | 1.3 | yes / yes | yes | **no** | **no** | no | 256 |
+| SA8155P | not read | **no / no** | not read | yes | yes | yes | 64 |
+| RK3566 | 1.0 | none of these | | | | | 16 |
+
+No one path covers them. The Pis and the i.MX 8M Plus need descriptor pools
+where the others push descriptors; the SA8155P needs pipelines keyed by the
+state the others set while recording; the VisionFive 2, the i.MX 8M Plus
+and the RK3588 cannot draw lines or points as a polygon mode at all. Each
+of those is a fallback that runs on a real board, and each is withheld on
+lavapipe by a `Capability` so that it is tested where there is no such
+board.
+
+PanVK is on two of these boards and is two different things. On the RK3566's
+Mali-G52, with Mesa 24.2, it is a 1.0 driver whose draws fail; on the
+RK3588's Mali-G610, with Mesa 26.0, it is a 1.4 driver that passes every
+device test and has every feature here but two. What a board offers is its
+GPU generation and its Mesa, not the name of its driver.
+
+The i.MX 8M Plus is the one that shows the version tiers on hardware. Its
+driver is 1.3; capped at 1.1 with `ContextConfig::max_api_version` it has no
+dynamic rendering, because it does not offer that extension's two 1.2
+dependencies by name, and at 1.2 and 1.3 it does.
+
+Two columns are older than the rest. The version-tier build ran on the
+Radeons, lavapipe, the Jetson, the RK3588 and the i.MX 8M Plus; the Pis, the VisionFive 2 and the
+RK3566 were off the bench by then, so the version each runs at is its
+driver's own report (1.3.305 on the Pi 4, 1.3.225 on the VisionFive 2,
+1.0.289 on the RK3566) and dynamic rendering is what a 1.3 driver must have.
+The Pi 5's version was not read; it is listed beside the Pi 4 on the
+strength of the same driver, which is an assumption until it is back.
+The SA8155P's version was not read at all; its row is from the build before
+the tiers, which reported no dynamic state from the extension.
+
+[`GpuSupport::pipeline_robustness`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html
