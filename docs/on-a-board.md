@@ -5599,7 +5599,8 @@ whole device's, so turning it on for that caller turns it on for every 2D
 pipeline too, and what that costs was not known for any board.
 
 It is now measured on ten devices, with an eleventh that cannot draw, and
-the answer is a property of the driver and not of the feature. `cargo xtask bench --robust-buffer-access`
+the answer is a property of the driver and not of the feature.
+`cargo xtask bench --robust-buffer-access`
 makes each Vulkan device with it; the rows are then named `<device> robust`,
 so a baseline never compares one against the other. Each device was run
 without it, with it, without and with again, in one sitting, and the change
@@ -5701,7 +5702,8 @@ small:
 
 So no board has to pay V3D's forty per cent, and
 `ContextConfig::robust_buffer_access` is for the three that lack the
-extension, of which only the BeaglePlay pays anything to speak of. [`GpuSupport::pipeline_robustness`] is what a caller branches on.
+extension, of which only the BeaglePlay pays anything to speak of.
+[`GpuSupport::pipeline_robustness`] is what a caller branches on.
 
 ### The rest of what each device offers such a caller
 
