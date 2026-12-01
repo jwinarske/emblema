@@ -294,6 +294,12 @@ impl Texture {
     }
 }
 
+/// How many texture writes, and other submissions the context has taken
+/// over, wait for the device at once before another write waits for the
+/// oldest. Each write holds a copy of what was written until the device has
+/// run it.
+pub const MAX_PENDING_WRITES: usize = 64;
+
 /// The accesses a layout stands for, as either side of a transition.
 fn access(layout: vk::ImageLayout) -> vk::AccessFlags {
     match layout {
@@ -601,9 +607,22 @@ impl VulkanContext {
     ///
     /// `bytes` is exactly that level's size
     /// ([`PixelFormat::level_size`] of [`TextureDescriptor::level_extent`]),
-    /// rows from the top, and anything else is refused. Waits for the
-    /// device: this is setup, as `flutter_gpu`'s `Texture.overwrite` is.
-    /// The other levels and slices keep what they held.
+    /// rows from the top, and anything else is refused. The other levels
+    /// and slices keep what they held.
+    ///
+    /// Not waited for, as `flutter_gpu`'s `Texture.overwrite` is not: the
+    /// copy goes on the queue, behind whatever is already there and ahead
+    /// of whatever is submitted next, and the context releases what it
+    /// used once the device has run it. A texture that is rewritten while
+    /// a frame is still being drawn, as a video's is, does not hold up the
+    /// caller for that frame. Nothing reports a device lost while the copy
+    /// waited; whatever is asked of the device next fails for the same
+    /// reason, and says so.
+    ///
+    /// No more than [`MAX_PENDING_WRITES`] wait at once. One more waits for
+    /// the oldest first, up to [`super::RETIRE_TIMEOUT`], so that a burst of
+    /// writes to a slow device holds a bounded number of copies of what was
+    /// written.
     pub fn gpu_write_texture(
         &mut self,
         texture: &Texture,
@@ -611,8 +630,10 @@ impl VulkanContext {
         slice: u32,
         bytes: &[u8],
     ) -> Result<()> {
+        self.gpu_reap();
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
+        self.gpu_make_room()?;
         if bytes.len() as u64 != size {
             return Err(Error::LimitExceeded {
                 what: "bytes for a texture level, which takes exactly its size",
@@ -621,7 +642,8 @@ impl VulkanContext {
             });
         }
         let mut staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
-        let copied = self
+        let before = texture.layout.get();
+        let submitted = self
             .gpu_write_buffer(&mut staging, 0, bytes)
             .and_then(|()| self.begin_one_shot())
             .and_then(|cmd| {
@@ -638,18 +660,43 @@ impl VulkanContext {
                         &[Self::copy_region(texture, level, slice, extent)],
                     );
                 }
-                if texture.desc.shader_read {
-                    self.gpu_transition(cmd, texture, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                self.gpu_transition(cmd, texture, super::pass::rest_layout(texture));
+                match self.submit_one_shot_deferred(cmd) {
+                    Ok(fence) => Ok((cmd, fence)),
+                    Err(e) => {
+                        self.free_one_shot(cmd);
+                        Err(e)
+                    }
                 }
-                self.submit_one_shot(cmd)
             });
-        self.gpu_destroy_buffer(staging);
-        copied
+        match submitted {
+            Ok((cmd, fence)) => {
+                // The copy uses both until the device has run it, and the
+                // context is who waits for that.
+                let serial = self.gpu.begin_submitted();
+                texture.users.mark(serial);
+                staging.uses.mark(serial, 0, size);
+                self.gpu
+                    .adopted
+                    .push(super::pass::Work::submitted(serial, cmd, fence));
+                self.gpu_destroy_buffer(staging);
+                Ok(())
+            }
+            Err(e) => {
+                // Nothing reached the queue: the texture is where it was.
+                texture.layout.set(before);
+                self.gpu_destroy_buffer(staging);
+                Err(e)
+            }
+        }
     }
 
     /// Read one level of one slice back, rows from the top.
     ///
-    /// Waits for the device.
+    /// Waits for the device, up to [`super::RETIRE_TIMEOUT`]. A level or
+    /// slice that nothing has written, of a texture where another has been,
+    /// reads as whatever its memory holds: what has been written is known
+    /// per texture, not per level.
     pub fn gpu_read_texture(
         &mut self,
         texture: &Texture,
@@ -664,27 +711,71 @@ impl VulkanContext {
             ));
         }
         let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
-        let read = self
-            .begin_one_shot()
-            .and_then(|cmd| {
-                let before = texture.layout.get();
-                self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                // SAFETY: as for the write, with the roles reversed.
-                unsafe {
-                    self.raw_device().cmd_copy_image_to_buffer(
-                        cmd,
-                        texture.image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        staging.buffer,
-                        &[Self::copy_region(texture, level, slice, extent)],
-                    );
+        let before = texture.layout.get();
+        let submitted = self.begin_one_shot().and_then(|cmd| {
+            self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            // SAFETY: as for the write, with the roles reversed.
+            unsafe {
+                self.raw_device().cmd_copy_image_to_buffer(
+                    cmd,
+                    texture.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &[Self::copy_region(texture, level, slice, extent)],
+                );
+            }
+            self.gpu_transition(cmd, texture, before);
+            match self.submit_one_shot_deferred(cmd) {
+                Ok(fence) => Ok((cmd, fence)),
+                Err(e) => {
+                    self.free_one_shot(cmd);
+                    Err(e)
                 }
-                self.gpu_transition(cmd, texture, before);
-                self.submit_one_shot(cmd)
-            })
-            .and_then(|()| self.gpu_read_buffer(&staging, 0, size));
-        self.gpu_destroy_buffer(staging);
-        read
+            }
+        });
+        let (cmd, fence) = match submitted {
+            Ok(submitted) => submitted,
+            Err(e) => {
+                self.gpu_destroy_buffer(staging);
+                return Err(e);
+            }
+        };
+        // Waited for, since the bytes are what was asked for, and for no
+        // longer than a retire waits: a read queued behind a submission
+        // that never ends is a timeout and not a caller that never returns.
+        match self.fence_signaled(fence, super::RETIRE_TIMEOUT) {
+            Ok(true) => {
+                self.destroy_fence(fence);
+                self.free_one_shot(cmd);
+                let read = self.gpu_read_buffer(&staging, 0, size);
+                self.gpu_destroy_buffer(staging);
+                read
+            }
+            Err(Error::DeviceLost) => {
+                // A lost device has finished everything.
+                self.destroy_fence(fence);
+                self.free_one_shot(cmd);
+                self.gpu_destroy_buffer(staging);
+                Err(Error::DeviceLost)
+            }
+            unfinished => {
+                // Not known to be over: the context keeps what the copy
+                // uses until it is.
+                let serial = self.gpu.begin_submitted();
+                texture.users.mark(serial);
+                staging.uses.mark(serial, 0, size);
+                self.gpu
+                    .adopted
+                    .push(super::pass::Work::submitted(serial, cmd, fence));
+                self.gpu_destroy_buffer(staging);
+                Err(match unfinished {
+                    Err(e) => e,
+                    _ => Error::Timeout {
+                        what: "a texture read to finish",
+                    },
+                })
+            }
+        }
     }
 
     /// Release a texture and its memory.
@@ -692,6 +783,7 @@ impl VulkanContext {
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
     pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
+        self.gpu_reap();
         let Some(memory) = texture.memory.take() else {
             return;
         };

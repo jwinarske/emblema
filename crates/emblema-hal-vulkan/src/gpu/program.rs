@@ -362,6 +362,14 @@ impl State {
         self.recording
     }
 
+    /// A serial for a submission the context makes for itself, already on
+    /// the queue: there is no recording to be open.
+    pub(crate) fn begin_submitted(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.submitted.insert(self.last_serial);
+        self.last_serial
+    }
+
     /// The recording `serial` has been submitted.
     pub(crate) fn submit(&mut self, serial: u64) {
         if self.recording == Some(serial) {
@@ -551,6 +559,7 @@ impl VulkanContext {
     /// recording or submission that did is over otherwise. Either way no
     /// later draw can use it.
     pub fn gpu_destroy_program(&mut self, program: Program) {
+        self.gpu_reap();
         let mut pipelines = Vec::new();
         self.gpu.pipelines.retain(|key, pipeline| {
             if key.program == program.id {

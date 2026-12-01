@@ -27,6 +27,7 @@
 //! the layer above it is written.
 
 mod buffer;
+mod copy;
 mod format;
 mod pass;
 mod program;
@@ -35,6 +36,7 @@ mod state;
 mod texture;
 
 pub use buffer::Buffer;
+pub use copy::TextureRegion;
 pub use format::{FormatSupport, PixelFormat};
 pub use pass::{
     ColorAttachment, DepthStencilAttachment, Draw, Encoder, IndexBinding, PassTarget, Scissor,
@@ -50,7 +52,7 @@ pub use state::{
     LoadAction, MinMagFilter, MipFilter, PolygonMode, PrimitiveType, SamplerAddressMode,
     SamplerDescriptor, StencilFace, StencilOperation, StoreAction, WindingOrder,
 };
-pub use texture::{Texture, TextureDescriptor, TextureType};
+pub use texture::{Texture, TextureDescriptor, TextureType, MAX_PENDING_WRITES};
 
 /// Where a resource's memory lives, as `flutter_gpu`'s `StorageMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -226,7 +226,57 @@ pub struct Encoder {
     dropped: Dropped,
 }
 
+impl Work {
+    /// The work of a submission the context makes for itself and has
+    /// already put on the queue: a texture write, which nobody waits for.
+    pub(super) fn submitted(serial: u64, cmd: vk::CommandBuffer, fence: vk::Fence) -> Self {
+        Self {
+            serial,
+            cmd,
+            views: Vec::new(),
+            framebuffers: Vec::new(),
+            pools: Vec::new(),
+            layouts: Vec::new(),
+            fence: Some(fence),
+            pass_open: false,
+        }
+    }
+}
+
 impl Encoder {
+    /// The command buffer being recorded.
+    pub(super) fn cmd(&self) -> vk::CommandBuffer {
+        self.work().cmd
+    }
+
+    /// Which recording this is.
+    pub(super) fn serial(&self) -> u64 {
+        self.work().serial
+    }
+
+    /// Whether a pass is open: nothing but draws may be recorded in one.
+    pub(super) fn in_pass(&self) -> bool {
+        self.pass.is_some()
+    }
+
+    /// `texture` is used by this recording, which is about to move its
+    /// layout: keep what it was, in case the recording never reaches the
+    /// queue.
+    pub(super) fn touch(&mut self, texture: &Texture) {
+        texture.users.mark(self.work().serial);
+        if !self
+            .work()
+            .layouts
+            .iter()
+            .any(|(layout, _)| layout.same(&texture.layout))
+        {
+            let before = texture.layout.get();
+            self.work_mut()
+                .layouts
+                .push((texture.layout.clone(), before));
+        }
+    }
+
     fn work(&self) -> &Work {
         self.work
             .as_ref()
@@ -298,9 +348,12 @@ const DESCRIPTORS_PER_SET: u32 = 8;
 
 /// The layout an attachment rests in between passes: readable where it is
 /// sampled, and its attachment layout otherwise.
-fn rest_layout(texture: &Texture) -> vk::ImageLayout {
+pub(super) fn rest_layout(texture: &Texture) -> vk::ImageLayout {
     if texture.desc.shader_read {
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    } else if !texture.desc.render_target {
+        // Neither sampled nor drawn into: only ever copied.
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
     } else if texture.desc.format.is_depth_stencil() {
         vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
     } else {
@@ -577,21 +630,7 @@ impl VulkanContext {
 
         let mut views = Vec::with_capacity(attached.len());
         for (texture, level, slice) in &attached {
-            texture.users.mark(encoder.work().serial);
-            // What it was before this recording first moved it, in case
-            // the recording never reaches the queue.
-            if !encoder
-                .work()
-                .layouts
-                .iter()
-                .any(|(layout, _)| layout.same(&texture.layout))
-            {
-                let before = texture.layout.get();
-                encoder
-                    .work_mut()
-                    .layouts
-                    .push((texture.layout.clone(), before));
-            }
+            encoder.touch(texture);
             self.gpu_transition(encoder.work().cmd, texture, rest_layout(texture));
             let info = vk::ImageViewCreateInfo::default()
                 .image(texture.image)
@@ -1380,6 +1419,65 @@ impl VulkanContext {
                 _ => self.gpu.adopted.push(work),
             }
         }
+    }
+
+    /// Wait up to `timeout` for the device to finish everything the context
+    /// is waiting on itself, and release it: texture writes, which are not
+    /// waited for when they are made, and submissions that were dropped or
+    /// timed out. Whether nothing is left.
+    ///
+    /// For a caller that wants what it destroyed to be gone, or its memory
+    /// counted, at a point of its choosing. Nothing needs it otherwise: the
+    /// context looks for finished work whenever it is asked for anything.
+    pub fn gpu_settle(&mut self, timeout: std::time::Duration) -> Result<bool> {
+        self.gpu_reap();
+        let deadline = std::time::Instant::now() + timeout;
+        // Every one is either finished with or put back, whatever goes
+        // wrong on the way: none is dropped holding what it holds.
+        let mut failed = None;
+        for work in std::mem::take(&mut self.gpu.adopted) {
+            if failed.is_some() {
+                self.gpu.adopted.push(work);
+                continue;
+            }
+            let fence = work.fence.expect("an adopted submission has a fence");
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.fence_signaled(fence, left) {
+                // A lost device has finished everything, this included.
+                Ok(true) | Err(Error::DeviceLost) => self.finish_work(work),
+                Ok(false) => self.gpu.adopted.push(work),
+                Err(e) => {
+                    self.gpu.adopted.push(work);
+                    failed = Some(e);
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(self.gpu.adopted.is_empty()),
+        }
+    }
+
+    /// Wait for the oldest of what the context is waiting on, if it is
+    /// waiting on as many as it will: so that one more can be added.
+    pub(crate) fn gpu_make_room(&mut self) -> Result<()> {
+        while self.gpu.adopted.len() >= super::MAX_PENDING_WRITES {
+            let work = self.gpu.adopted.remove(0);
+            let fence = work.fence.expect("an adopted submission has a fence");
+            match self.fence_signaled(fence, RETIRE_TIMEOUT) {
+                Ok(true) | Err(Error::DeviceLost) => self.finish_work(work),
+                unfinished => {
+                    self.gpu.adopted.insert(0, work);
+                    return Err(match unfinished {
+                        Err(e) => e,
+                        _ => Error::Timeout {
+                            what: "the device to finish earlier texture writes",
+                        },
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How many submissions the context has taken over and is waiting on:
