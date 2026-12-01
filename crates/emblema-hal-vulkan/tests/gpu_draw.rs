@@ -2925,3 +2925,424 @@ fn a_texture_write_is_not_waited_for() {
         assert_eq!(ctx.memory_used(), before);
     }
 }
+
+/// The bytes a copy from a texture is to fill are the device's until the
+/// copy is over: they cannot be read as if it had run, or written under
+/// it. Written, the buffer was given new memory and the copy filled the
+/// old, so that what the texture held never reached the buffer.
+#[test]
+fn a_copy_into_a_buffer_is_not_read_or_written_before_it_lands() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        let texture = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        ctx.gpu_write_texture(&texture, 0, 0, &[7u8; 64]).unwrap();
+        let other = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        // The copy fills the first 64 bytes; the next 64 are read by a
+        // copy the other way; the last 64 nothing touches.
+        let mut buffer = buffer_of(&mut ctx, &[1u8; 192]);
+        let whole = TextureRegion::whole(&texture, 0, 0);
+        // The write to the texture above may still be waiting, with what it
+        // holds: counted from here.
+        let kept = ctx.gpu_kept_count();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_texture_to_buffer(&mut encoder, &texture, whole, &buffer, 0)
+            .unwrap();
+        ctx.gpu_copy_buffer_to_texture(&mut encoder, &buffer, 64, &other, whole)
+            .unwrap();
+        let refused = |result: Result<(), Error>| matches!(result, Err(Error::Unsupported(_)));
+        // While it is still being recorded, and so has certainly not run.
+        assert!(matches!(
+            ctx.gpu_read_buffer(&buffer, 0, 4),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            ctx.gpu_read_buffer(&buffer, 60, 8),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(refused(ctx.gpu_write_buffer(&mut buffer, 0, &[9; 4])));
+        assert!(refused(ctx.gpu_write_buffer(&mut buffer, 63, &[9; 2])));
+        // Bytes the other copy reads would need new memory, which would
+        // leave the first copy filling the old: refused as well.
+        assert!(refused(ctx.gpu_write_buffer(&mut buffer, 64, &[9; 4])));
+        // Bytes nothing unfinished touches are read and written in place.
+        assert_eq!(ctx.gpu_read_buffer(&buffer, 128, 4).unwrap(), [1; 4]);
+        ctx.gpu_write_buffer(&mut buffer, 128, &[5; 4])
+            .expect("bytes nothing uses");
+        assert!(
+            ctx.gpu_kept_count() <= kept,
+            "a refused write replaced the buffer"
+        );
+
+        // Submitted and not retired is still not over.
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        assert!(ctx.gpu_read_buffer(&buffer, 0, 4).is_err());
+        assert!(refused(ctx.gpu_write_buffer(&mut buffer, 0, &[9; 4])));
+        ctx.gpu_retire(submission).unwrap();
+
+        // Over: what the texture held is in the buffer, and it is the
+        // application's again.
+        assert_eq!(ctx.gpu_read_buffer(&buffer, 0, 64).unwrap(), [7u8; 64]);
+        assert_eq!(ctx.gpu_read_buffer(&buffer, 128, 4).unwrap(), [5; 4]);
+        ctx.gpu_write_buffer(&mut buffer, 0, &[9; 4])
+            .expect("after the copy");
+        assert_eq!(
+            ctx.gpu_read_buffer(&buffer, 0, 8).unwrap(),
+            [9, 9, 9, 9, 7, 7, 7, 7]
+        );
+        assert_eq!(ctx.gpu_read_texture(&other, 0, 0).unwrap(), [1u8; 64]);
+
+        ctx.gpu_destroy_buffer(buffer);
+        ctx.gpu_destroy_texture(texture);
+        ctx.gpu_destroy_texture(other);
+    }
+}
+
+/// A block of a compressed texture is copied in and out whole, a region
+/// that does not sit on blocks is refused, and a stencil texture and a
+/// buffer the host cannot see copy as the others do.
+#[test]
+fn copies_of_blocks_of_stencil_and_through_a_private_buffer() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        let name = ctx.capabilities().device_name.clone();
+        let region = |x, y, width, height| TextureRegion {
+            x,
+            y,
+            width,
+            height,
+            level: 0,
+            slice: 0,
+        };
+
+        // BC1: nine blocks of eight bytes in a 12 by 12 texture.
+        if ctx.gpu_format_support(PixelFormat::Bc1RgbaUnorm).sampled {
+            let texture = ctx
+                .gpu_create_texture(&TextureDescriptor::sampled(
+                    PixelFormat::Bc1RgbaUnorm,
+                    12,
+                    12,
+                ))
+                .unwrap();
+            let blocks: Vec<u8> = (0..72).collect();
+            ctx.gpu_write_texture(&texture, 0, 0, &blocks).unwrap();
+            let one: Vec<u8> = (200..208).collect();
+            let upload = buffer_of(&mut ctx, &one);
+            let download = ctx.gpu_create_buffer(StorageMode::HostVisible, 16).unwrap();
+            let mut encoder = ctx.gpu_begin().unwrap();
+            // The middle block replaced, then it and its right neighbor
+            // read back.
+            ctx.gpu_copy_buffer_to_texture(&mut encoder, &upload, 0, &texture, region(4, 4, 4, 4))
+                .expect("one block in");
+            ctx.gpu_copy_texture_to_buffer(
+                &mut encoder,
+                &texture,
+                region(4, 4, 8, 4),
+                &download,
+                0,
+            )
+            .expect("two blocks out");
+            for off_block in [region(2, 4, 4, 4), region(4, 1, 4, 4), region(4, 4, 3, 4)] {
+                assert!(
+                    ctx.gpu_copy_texture_to_buffer(&mut encoder, &texture, off_block, &download, 0)
+                        .is_err(),
+                    "{name}: {off_block:?} is not on blocks"
+                );
+            }
+            // An offset that splits a block's eight bytes.
+            assert!(ctx
+                .gpu_copy_texture_to_buffer(
+                    &mut encoder,
+                    &texture,
+                    region(4, 4, 4, 4),
+                    &download,
+                    4
+                )
+                .is_err());
+            ctx.gpu_submit(encoder).unwrap();
+            let back = ctx.gpu_read_buffer(&download, 0, 16).unwrap();
+            assert_eq!(back[..8], one[..], "{name}: the block written");
+            assert_eq!(back[8..], blocks[40..48], "{name}: its neighbor, untouched");
+            ctx.gpu_destroy_buffer(upload);
+            ctx.gpu_destroy_buffer(download);
+            ctx.gpu_destroy_texture(texture);
+        } else {
+            eprintln!("{name}: no BC1 to copy");
+        }
+
+        // Stencil: one byte a texel, at an offset that is a multiple of
+        // four.
+        let stencil = ctx.gpu_create_texture(&TextureDescriptor {
+            render_target: true,
+            shader_read: false,
+            ..TextureDescriptor::sampled(PixelFormat::S8Uint, 4, 4)
+        });
+        match stencil {
+            Ok(stencil) => {
+                let values: Vec<u8> = (0..16).collect();
+                let mut bytes = vec![0u8; 4];
+                bytes.extend(&values);
+                let upload = buffer_of(&mut ctx, &bytes);
+                let download = ctx.gpu_create_buffer(StorageMode::HostVisible, 16).unwrap();
+                let whole = TextureRegion::whole(&stencil, 0, 0);
+                let mut encoder = ctx.gpu_begin().unwrap();
+                assert!(
+                    ctx.gpu_copy_buffer_to_texture(
+                        &mut encoder,
+                        &upload,
+                        2,
+                        &stencil,
+                        region(0, 0, 2, 1)
+                    )
+                    .is_err(),
+                    "{name}: a stencil copy from an offset that is not a multiple of four"
+                );
+                ctx.gpu_copy_buffer_to_texture(&mut encoder, &upload, 4, &stencil, whole)
+                    .expect("stencil in");
+                ctx.gpu_copy_texture_to_buffer(&mut encoder, &stencil, whole, &download, 0)
+                    .expect("stencil out");
+                ctx.gpu_submit(encoder).unwrap();
+                assert_eq!(
+                    ctx.gpu_read_buffer(&download, 0, 16).unwrap(),
+                    values,
+                    "{name}"
+                );
+                ctx.gpu_destroy_buffer(upload);
+                ctx.gpu_destroy_buffer(download);
+                ctx.gpu_destroy_texture(stencil);
+            }
+            Err(e) => eprintln!("{name}: no stencil-only texture to copy ({e})"),
+        }
+
+        // Through a buffer the host cannot see: texture to it, it to
+        // another texture, all on the device.
+        let from = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        let to = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                4,
+                4,
+            ))
+            .unwrap();
+        ctx.gpu_write_texture(&from, 0, 0, &positions(4, 4, 99))
+            .unwrap();
+        let private = ctx
+            .gpu_create_buffer(StorageMode::DevicePrivate, 64)
+            .unwrap();
+        let whole = TextureRegion::whole(&from, 0, 0);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_texture_to_buffer(&mut encoder, &from, whole, &private, 0)
+            .unwrap();
+        ctx.gpu_copy_buffer_to_texture(&mut encoder, &private, 0, &to, whole)
+            .unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(
+            ctx.gpu_read_texture(&to, 0, 0).unwrap(),
+            positions(4, 4, 99),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                ctx.gpu_read_buffer(&private, 0, 4),
+                Err(Error::Unsupported(_))
+            ),
+            "{name}: a private buffer was read from the host"
+        );
+        ctx.gpu_destroy_buffer(private);
+        ctx.gpu_destroy_texture(from);
+        ctx.gpu_destroy_texture(to);
+    }
+}
+
+/// At the edge of a compressed texture whose size is not a whole number of
+/// blocks, a block cut short by the edge is written with its level and
+/// copied out on its own, and is not copied in on its own: that is refused
+/// on every device, since on one it leaves the block zeroed.
+#[test]
+fn a_block_cut_short_by_the_edge_is_written_with_its_level() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        if !ctx.gpu_format_support(PixelFormat::Bc1RgbaUnorm).sampled {
+            continue;
+        }
+        let name = ctx.capabilities().device_name.clone();
+        // Four blocks each: the right and bottom ones are cut to two
+        // texels, to one, and, of nine, to two.
+        for (size, blocks_a_side) in [(6u32, 2u32), (5, 2), (10, 3)] {
+            let texture = ctx
+                .gpu_create_texture(&TextureDescriptor::sampled(
+                    PixelFormat::Bc1RgbaUnorm,
+                    size,
+                    size,
+                ))
+                .unwrap();
+            let count = blocks_a_side * blocks_a_side;
+            let blocks: Vec<u8> = (0..count * 8).map(|i| i as u8 + 1).collect();
+            ctx.gpu_write_texture(&texture, 0, 0, &blocks)
+                .expect("the level, cut blocks and all");
+            assert_eq!(
+                ctx.gpu_read_texture(&texture, 0, 0).unwrap(),
+                blocks,
+                "{name}: {size} a side, read whole"
+            );
+
+            let edge = (blocks_a_side - 1) * 4;
+            let corner = TextureRegion {
+                x: edge,
+                y: edge,
+                width: size - edge,
+                height: size - edge,
+                level: 0,
+                slice: 0,
+            };
+            let upload = buffer_of(&mut ctx, &[9u8; 8]);
+            let download = ctx.gpu_create_buffer(StorageMode::HostVisible, 8).unwrap();
+            let mut encoder = ctx.gpu_begin().unwrap();
+            assert!(
+                matches!(
+                    ctx.gpu_copy_buffer_to_texture(&mut encoder, &upload, 0, &texture, corner),
+                    Err(Error::Unsupported(_))
+                ),
+                "{name}: a cut block was copied in on its own"
+            );
+            ctx.gpu_copy_texture_to_buffer(&mut encoder, &texture, corner, &download, 0)
+                .expect("a cut block out");
+            // One that stops short of the edge is not a block at all.
+            assert!(ctx
+                .gpu_copy_texture_to_buffer(
+                    &mut encoder,
+                    &texture,
+                    TextureRegion {
+                        x: 0,
+                        y: 0,
+                        width: 3,
+                        height: 4,
+                        level: 0,
+                        slice: 0
+                    },
+                    &download,
+                    0
+                )
+                .is_err());
+            ctx.gpu_submit(encoder).unwrap();
+            assert_eq!(
+                ctx.gpu_read_buffer(&download, 0, 8).unwrap(),
+                blocks[blocks.len() - 8..],
+                "{name}: {size} a side, the corner block copied out"
+            );
+            ctx.gpu_destroy_buffer(upload);
+            ctx.gpu_destroy_buffer(download);
+            ctx.gpu_destroy_texture(texture);
+        }
+    }
+}
+
+/// However many textures are written at once, no more than
+/// [`MAX_PENDING_WRITES`] copies wait for the device at a time, and every
+/// one of them lands.
+#[test]
+fn a_burst_of_texture_writes_holds_a_bounded_number_of_copies() {
+    use emblema_hal_vulkan::gpu::MAX_PENDING_WRITES;
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let count = MAX_PENDING_WRITES * 4;
+        let textures: Vec<Texture> = (0..count)
+            .map(|_| {
+                ctx.gpu_create_texture(&TextureDescriptor::sampled(
+                    PixelFormat::R8G8B8A8Unorm,
+                    8,
+                    8,
+                ))
+                .unwrap()
+            })
+            .collect();
+        let mut most = 0;
+        for (index, texture) in textures.iter().enumerate() {
+            ctx.gpu_write_texture(texture, 0, 0, &[index as u8; 256])
+                .unwrap();
+            most = most.max(ctx.gpu_adopted_count());
+        }
+        assert!(
+            most <= MAX_PENDING_WRITES,
+            "{most} writes waited at once, of {MAX_PENDING_WRITES} allowed"
+        );
+        assert!(ctx.gpu_settle(Duration::from_secs(60)).unwrap());
+        for (index, texture) in textures.iter().enumerate().step_by(37) {
+            assert_eq!(
+                ctx.gpu_read_texture(texture, 0, 0).unwrap()[..4],
+                [index as u8; 4],
+                "write {index}"
+            );
+        }
+        for texture in textures {
+            ctx.gpu_destroy_texture(texture);
+        }
+    }
+}
+
+/// Vertices that reach their buffer by a copy from a texture are drawn by
+/// the same recording: the copy's bytes are there for the draw, with the
+/// ordering between them stated, which the layer checks. A buffer has no
+/// layout to carry that ordering as a texture's does, and none was stated.
+#[test]
+fn a_draw_reads_what_a_copy_in_the_same_recording_wrote() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        if !ctx.gpu_format_support(PixelFormat::R32Float).sampled {
+            continue;
+        }
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        // Six vertices of seven floats, as a texture 42 texels wide and one
+        // float a texel.
+        let vertices = full(0.5, GREEN);
+        assert_eq!(vertices.len(), 42 * 4);
+        let carrier = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(PixelFormat::R32Float, 42, 1))
+            .unwrap();
+        ctx.gpu_write_texture(&carrier, 0, 0, &vertices).unwrap();
+        // Device private: nothing but the copy ever fills it.
+        let buffer = ctx
+            .gpu_create_buffer(StorageMode::DevicePrivate, vertices.len() as u64)
+            .unwrap();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_texture_to_buffer(
+            &mut encoder,
+            &carrier,
+            TextureRegion::whole(&carrier, 0, 0),
+            &buffer,
+            0,
+        )
+        .unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &buffer, &color);
+        ctx.gpu_submit(encoder).unwrap();
+
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(GREEN));
+        assert_eq!(texel(&pixels, SIZE, 0, 15), bytes_of(GREEN));
+
+        ctx.gpu_destroy_buffer(buffer);
+        ctx.gpu_destroy_texture(carrier);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}

@@ -161,7 +161,10 @@ impl VulkanContext {
     /// into `region` of `texture`, rows from the top.
     ///
     /// Outside a pass. Refused, with nothing recorded, when the region is
-    /// not inside the texture or the bytes are not inside the buffer.
+    /// not inside the texture or the bytes are not inside the buffer. Into
+    /// a compressed texture the region is whole blocks or the whole level:
+    /// a block cut short by the level's edge is written with its level, not
+    /// on its own.
     pub fn gpu_copy_buffer_to_texture(
         &mut self,
         encoder: &mut Encoder,
@@ -171,6 +174,24 @@ impl VulkanContext {
         region: TextureRegion,
     ) -> Result<()> {
         let size = texture.check_region(&region)?;
+        // Into a compressed texture: whole blocks, or the whole level. A
+        // block cut short by the level's edge can be copied out, and is
+        // written with its level; written on its own it is not reliable.
+        // V3DV on a Raspberry Pi 5 (Mesa, V3D 7.1) leaves such a block
+        // zeroed, at 5, 6 and 10 texels a side, where lavapipe on the same
+        // board writes it; and the validation layer reports a hazard for
+        // this region alone, from the commands it accepts for whole blocks.
+        // Refused everywhere, so that it is the same on every device.
+        let block = texture.descriptor().format.block_dimension();
+        let (width, height) = texture.descriptor().level_extent(region.level);
+        let whole_level =
+            (region.x, region.y, region.width, region.height) == (0, 0, width, height);
+        if !whole_level && (region.width % block != 0 || region.height % block != 0) {
+            return Err(Error::Unsupported(
+                "a copy into part of a compressed texture that is not whole blocks; \
+                 copy whole blocks, or the whole level",
+            ));
+        }
         self.check_copy_buffer(encoder, buffer, offset, size, texture)?;
         encoder.touch(texture);
         buffer.uses.mark(encoder.serial(), offset, offset + size);
@@ -199,11 +220,16 @@ impl VulkanContext {
     /// Record a copy of `region` of `texture` into `buffer` from `offset`,
     /// rows from the top.
     ///
-    /// Outside a pass. The bytes are there once the submission has
-    /// finished, and a host-visible buffer is then read with
-    /// [`Self::gpu_read_buffer`]. Refused when the region is not inside the
-    /// texture, the bytes are not inside the buffer, or nothing has written
-    /// or drawn the texture.
+    /// Outside a pass. The bytes are there once the submission has been
+    /// retired, and a host-visible buffer is then read with
+    /// [`Self::gpu_read_buffer`]; until then those bytes of the buffer can
+    /// be neither read nor written, since they are the device's to fill.
+    /// Refused when the region is not inside the texture, the bytes are not
+    /// inside the buffer, or nothing has written or drawn the texture.
+    ///
+    /// What "written" means is per texture, not per level: a level or slice
+    /// of a texture that nothing has written, where another has been, is
+    /// copied as whatever its memory holds.
     pub fn gpu_copy_texture_to_buffer(
         &mut self,
         encoder: &mut Encoder,
@@ -221,6 +247,8 @@ impl VulkanContext {
         }
         encoder.touch(texture);
         buffer.uses.mark(encoder.serial(), offset, offset + size);
+        // And the device's to write, until this is over.
+        buffer.written.mark(encoder.serial(), offset, offset + size);
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let copy = vk::BufferImageCopy::default()
@@ -236,6 +264,41 @@ impl VulkanContext {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 buffer.buffer,
                 &[copy],
+            );
+        }
+        // What was written is to be seen by whatever this recording, or a
+        // later one, does with those bytes: another copy, or a draw that
+        // reads them as vertices, indices or uniforms. A texture gets that
+        // ordering from its layout transitions and a buffer has none, so it
+        // is stated here, once, for every reader there can be; a draw is
+        // recorded inside a pass, where it could not be stated any more.
+        let visible = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE
+                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags::INDEX_READ
+                    | vk::AccessFlags::UNIFORM_READ,
+            )
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer.buffer)
+            .offset(offset)
+            .size(size);
+        // SAFETY: the range is inside the buffer, checked above.
+        unsafe {
+            self.raw_device().cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER
+                    | vk::PipelineStageFlags::VERTEX_INPUT
+                    | vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[visible],
+                &[],
             );
         }
         self.gpu_transition(cmd, texture, rest_layout(texture));

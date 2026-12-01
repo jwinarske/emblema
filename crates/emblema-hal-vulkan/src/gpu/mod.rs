@@ -52,7 +52,7 @@ pub use state::{
     LoadAction, MinMagFilter, MipFilter, PolygonMode, PrimitiveType, SamplerAddressMode,
     SamplerDescriptor, StencilFace, StencilOperation, StoreAction, WindingOrder,
 };
-pub use texture::{Texture, TextureDescriptor, TextureType};
+pub use texture::{Texture, TextureDescriptor, TextureType, MAX_PENDING_WRITES};
 
 /// Where a resource's memory lives, as `flutter_gpu`'s `StorageMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

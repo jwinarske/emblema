@@ -1458,6 +1458,28 @@ impl VulkanContext {
         }
     }
 
+    /// Wait for the oldest of what the context is waiting on, if it is
+    /// waiting on as many as it will: so that one more can be added.
+    pub(crate) fn gpu_make_room(&mut self) -> Result<()> {
+        while self.gpu.adopted.len() >= super::MAX_PENDING_WRITES {
+            let work = self.gpu.adopted.remove(0);
+            let fence = work.fence.expect("an adopted submission has a fence");
+            match self.fence_signaled(fence, RETIRE_TIMEOUT) {
+                Ok(true) | Err(Error::DeviceLost) => self.finish_work(work),
+                unfinished => {
+                    self.gpu.adopted.insert(0, work);
+                    return Err(match unfinished {
+                        Err(e) => e,
+                        _ => Error::Timeout {
+                            what: "the device to finish earlier texture writes",
+                        },
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// How many submissions the context has taken over and is waiting on:
     /// dropped ones, and ones a retire timed out on.
     pub fn gpu_adopted_count(&self) -> usize {

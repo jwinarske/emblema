@@ -25,8 +25,13 @@ pub struct Buffer {
     allocation: Option<Allocation>,
     size: u64,
     storage: StorageMode,
-    /// What recordings and submissions not yet over read of it.
+    /// What recordings and submissions not yet over read of it or write to
+    /// it: everything that needs its memory to stay.
     pub(crate) uses: super::program::Ranges,
+    /// What recordings and submissions not yet over write to it: the
+    /// destination of a copy from a texture. Until one is over, those bytes
+    /// are neither what the buffer held nor yet what it will hold.
+    pub(crate) written: super::program::Ranges,
 }
 
 impl Buffer {
@@ -161,6 +166,7 @@ impl VulkanContext {
             size,
             storage,
             uses: super::program::Ranges::default(),
+            written: super::program::Ranges::default(),
         })
     }
 
@@ -192,7 +198,24 @@ impl VulkanContext {
         // was reading it. A write to bytes nothing unfinished reads is in
         // place, whatever else of the buffer is being read.
         let end = offset + bytes.len() as u64;
+        // Bytes a copy from a texture has yet to fill are the device's to
+        // write. Written now, they would be written again when the copy
+        // runs, or, if the buffer were given new memory for it, the copy
+        // would fill memory the buffer no longer has.
+        if !bytes.is_empty() && buffer.written.overlaps(&self.gpu, offset, end) {
+            return Err(Error::Unsupported(
+                "writing bytes of a buffer that a copy not yet finished is to fill",
+            ));
+        }
         if !bytes.is_empty() && buffer.uses.overlaps(&self.gpu, offset, end) {
+            // New memory would strand a copy that is to fill any other part
+            // of the buffer, for the same reason.
+            if !buffer.written.live(&self.gpu).is_empty() {
+                return Err(Error::Unsupported(
+                    "writing bytes of a buffer in use, while a copy not yet finished \
+                     is to fill another part of it",
+                ));
+            }
             // Checked first, so that a refused write replaces nothing.
             buffer.mapped()?;
             let mut fresh = self.gpu_create_buffer(buffer.storage, buffer.size)?;
@@ -211,8 +234,17 @@ impl VulkanContext {
     }
 
     /// Read `length` bytes of a host-visible buffer from `offset`.
+    ///
+    /// Refused for bytes that a copy from a texture is to fill and has not
+    /// yet: until its submission is retired they are not what the copy
+    /// will put there, and nothing about them would say so.
     pub fn gpu_read_buffer(&self, buffer: &Buffer, offset: u64, length: u64) -> Result<Vec<u8>> {
         buffer.check_range("a buffer read's end", offset, length)?;
+        if length > 0 && buffer.written.overlaps(&self.gpu, offset, offset + length) {
+            return Err(Error::Unsupported(
+                "reading bytes of a buffer that a copy not yet finished is to fill",
+            ));
+        }
         let start = offset as usize;
         Ok(buffer.mapped()?[start..start + length as usize].to_vec())
     }
