@@ -54,6 +54,9 @@ Commands:
                     --robust-buffer-access  make each Vulkan device with it,
                     to set against a run without; those rows name the device
                     with \"robust\" after it.
+                    --size WxH  draw at this size, not 1920x1080, for a
+                    board too small for that; those rows name the device
+                    with the size after it.
   drm               Whether this machine can run the direct-scanout lane.
   verify            Run the suite and report what did not run. Extra arguments
                     are passed to cargo test.
@@ -151,6 +154,20 @@ fn main() {
                 match arg.as_str() {
                     "--skip" => skip.push(wants("a device name to match")),
                     "--robust-buffer-access" => robust = true,
+                    "--size" => {
+                        let v = wants("a size, as 1280x720");
+                        let size = v
+                            .split_once('x')
+                            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                        let set = match size {
+                            Some((w, h)) => bench::set_size(w, h),
+                            None => Err(format!("{v:?}, which is not WIDTHxHEIGHT")),
+                        };
+                        if let Err(why) = set {
+                            eprintln!("bench: --size got {why}");
+                            std::process::exit(2);
+                        }
+                    }
                     "--record" => record = Some(wants("a path to write")),
                     "--check" => check = Some(wants("a path to read")),
                     "--tolerance" => {
