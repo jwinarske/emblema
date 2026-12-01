@@ -54,6 +54,52 @@ pub enum DevicePreference {
     },
 }
 
+/// A Vulkan API version, major and minor.
+///
+/// What a context runs at is the lowest of three: what the loader offers,
+/// what this build knows ([`Self::HIGHEST`]), and the device's own. A
+/// feature is then read from core where that version has it, from its
+/// extension where it does not, and is absent otherwise -- so a 1.3 driver
+/// is used as one, and a 1.0 driver still gets a context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ApiVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ApiVersion {
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+    pub const V1_1: Self = Self { major: 1, minor: 1 };
+    pub const V1_2: Self = Self { major: 1, minor: 2 };
+    pub const V1_3: Self = Self { major: 1, minor: 3 };
+    /// The highest version this build has bindings for: `ash` 0.38 stops at
+    /// 1.3. A 1.4 driver runs at 1.3, and what 1.4 made core comes from its
+    /// extension, which a 1.4 driver still offers.
+    pub const HIGHEST: Self = Self::V1_3;
+
+    /// Every version this build can run at, lowest first.
+    pub const ALL: [Self; 4] = [Self::V1_0, Self::V1_1, Self::V1_2, Self::V1_3];
+
+    /// The packed form Vulkan uses, patch zero.
+    pub const fn raw(self) -> u32 {
+        vk::make_api_version(0, self.major, self.minor, 0)
+    }
+
+    /// From the packed form, dropping the variant and patch.
+    pub const fn from_raw(raw: u32) -> Self {
+        Self {
+            major: vk::api_version_major(raw),
+            minor: vk::api_version_minor(raw),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
 /// How to create a context.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContextConfig {
@@ -88,6 +134,15 @@ pub struct ContextConfig {
     /// enabled; a device without the feature reports false and is made
     /// without it.
     pub robust_buffer_access: bool,
+    /// Run at no higher than this API version, whatever the loader and the
+    /// device offer.
+    ///
+    /// `None`, the default, runs at the highest all three allow. A cap is
+    /// how each version's path is tested on one machine: lavapipe or a 1.3
+    /// GPU capped at 1.0, 1.1 or 1.2 takes the same fallbacks a driver of
+    /// that version does. [`VulkanContext::api_version`] says what the
+    /// context runs at.
+    pub max_api_version: Option<ApiVersion>,
 }
 
 /// Instance extensions a presentation target may need.
@@ -171,6 +226,9 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         // A core feature, not an extension: left out of the device's features
         // by the probe instead.
         emblema_hal::Capability::FillModeNonSolid => &[],
+        // Core in 1.3, so leaving the extension out is not enough there; the
+        // probe checks the withholding as well.
+        emblema_hal::Capability::DynamicRendering => &[ext::DYNAMIC_RENDERING],
     }
 }
 
@@ -206,6 +264,13 @@ mod ext {
     pub const PUSH_DESCRIPTOR: &str = "VK_KHR_push_descriptor";
     /// Robust buffer access asked for by a pipeline, for itself.
     pub const PIPELINE_ROBUSTNESS: &str = "VK_EXT_pipeline_robustness";
+    /// Passes begun on image views, with no render pass or framebuffer
+    /// objects. Core in 1.3.
+    pub const DYNAMIC_RENDERING: &str = "VK_KHR_dynamic_rendering";
+    /// What the dynamic rendering extension needs below 1.2, where these
+    /// two became core.
+    pub const DEPTH_STENCIL_RESOLVE: &str = "VK_KHR_depth_stencil_resolve";
+    pub const CREATE_RENDERPASS_2: &str = "VK_KHR_create_renderpass2";
 }
 
 /// Extensions left out on a device whose API version is 1.0.
@@ -230,13 +295,19 @@ const NEEDS_1_1: &[&str] = &[
     ext::EXTENDED_DYNAMIC_STATE_2,
     ext::PUSH_DESCRIPTOR,
     ext::PIPELINE_ROBUSTNESS,
+    ext::DYNAMIC_RENDERING,
 ];
 
-/// Whether this device's API version is at least 1.1, which every
-/// `properties2` and `features2` query here needs.
-fn is_vulkan_1_1(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
+/// The version a device runs at under an instance of `instance_version`:
+/// the lower of the two. Every `properties2` and `features2` query here
+/// needs at least 1.1 of it.
+fn effective_version(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+    instance_version: ApiVersion,
+) -> ApiVersion {
     let props = unsafe { instance.get_physical_device_properties(pd) };
-    props.api_version >= vk::API_VERSION_1_1
+    ApiVersion::from_raw(props.api_version).min(instance_version)
 }
 
 /// Extensions each wanted extension depends on, beyond what the 1.1 baseline
@@ -247,10 +318,14 @@ fn is_vulkan_1_1(instance: &ash::Instance, pd: vk::PhysicalDevice) -> bool {
 /// work. Omitting one here surfaces only under validation, which is why the
 /// resolution below drops any extension whose dependencies are unavailable
 /// rather than enabling it regardless.
-fn required_dependencies(name: &str) -> &'static [&'static str] {
+fn required_dependencies(name: &str, api: ApiVersion) -> &'static [&'static str] {
     match name {
         ext::IMAGE_DRM_FORMAT_MODIFIER => &[ext::IMAGE_FORMAT_LIST],
         ext::EXTERNAL_MEMORY_DMA_BUF => &[ext::EXTERNAL_MEMORY_FD],
+        // Both core from 1.2, where a driver need not offer them by name.
+        ext::DYNAMIC_RENDERING if api < ApiVersion::V1_2 => {
+            &[ext::DEPTH_STENCIL_RESOLVE, ext::CREATE_RENDERPASS_2]
+        }
         _ => &[],
     }
 }
@@ -310,38 +385,73 @@ fn probe_gpu_features(
     enabled: &HashSet<String>,
     withheld: emblema_hal::Withheld,
     robust_buffer_access: bool,
-    device_1_1: bool,
+    api: ApiVersion,
 ) -> emblema_hal::GpuSupport {
+    use emblema_hal::Capability;
+    let core_1_3 = api >= ApiVersion::V1_3;
     let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
     let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
     let mut robustness = vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default();
+    let mut features_1_3 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut dynamic_rendering = vk::PhysicalDeviceDynamicRenderingFeatures::default();
     let mut features2 = vk::PhysicalDeviceFeatures2::default();
-    // A feature struct may be chained only for an extension the device offers.
-    if enabled.contains(ext::EXTENDED_DYNAMIC_STATE) {
-        features2 = features2.push_next(&mut dynamic_state);
-    }
-    if enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2) {
-        features2 = features2.push_next(&mut dynamic_state2);
+    // A feature struct may be chained only for an extension the device
+    // offers, or for a version it runs at; and what 1.3 made core is read
+    // from the 1.3 struct there, not from its extension's.
+    if core_1_3 {
+        features2 = features2.push_next(&mut features_1_3);
+    } else {
+        if enabled.contains(ext::EXTENDED_DYNAMIC_STATE) {
+            features2 = features2.push_next(&mut dynamic_state);
+        }
+        if enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2) {
+            features2 = features2.push_next(&mut dynamic_state2);
+        }
+        if enabled.contains(ext::DYNAMIC_RENDERING) {
+            features2 = features2.push_next(&mut dynamic_rendering);
+        }
     }
     if enabled.contains(ext::PIPELINE_ROBUSTNESS) {
         features2 = features2.push_next(&mut robustness);
     }
     // The extensions above are absent from a 1.0 device, so nothing was
     // chained, and the 1.0 query is the only one it has.
-    let core = if device_1_1 {
+    let core = if api >= ApiVersion::V1_1 {
         unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
         features2.features
     } else {
         unsafe { instance.get_physical_device_features(physical_device) }
     };
 
-    let extended_dynamic_state = enabled.contains(ext::EXTENDED_DYNAMIC_STATE)
-        && dynamic_state.extended_dynamic_state == vk::TRUE;
+    // Core in 1.3, with no feature bit: every 1.3 device has both parts.
+    // Withholding is checked here because there is no extension to leave
+    // out.
+    let extended_dynamic_state = !withheld.contains(Capability::ExtendedDynamicState)
+        && if core_1_3 {
+            true
+        } else {
+            enabled.contains(ext::EXTENDED_DYNAMIC_STATE)
+                && dynamic_state.extended_dynamic_state == vk::TRUE
+        };
+    let extended_dynamic_state2 = extended_dynamic_state
+        && !withheld.contains(Capability::ExtendedDynamicState2)
+        && if core_1_3 {
+            true
+        } else {
+            enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2)
+                && dynamic_state2.extended_dynamic_state2 == vk::TRUE
+        };
+    let dynamic_rendering = !withheld.contains(Capability::DynamicRendering)
+        && if core_1_3 {
+            features_1_3.dynamic_rendering == vk::TRUE
+        } else {
+            enabled.contains(ext::DYNAMIC_RENDERING)
+                && dynamic_rendering.dynamic_rendering == vk::TRUE
+        };
     emblema_hal::GpuSupport {
         extended_dynamic_state,
-        extended_dynamic_state2: extended_dynamic_state
-            && enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2)
-            && dynamic_state2.extended_dynamic_state2 == vk::TRUE,
+        extended_dynamic_state2,
+        dynamic_rendering,
         push_descriptor: enabled.contains(ext::PUSH_DESCRIPTOR),
         fill_mode_non_solid: core.fill_mode_non_solid == vk::TRUE
             && !withheld.contains(emblema_hal::Capability::FillModeNonSolid),
@@ -373,13 +483,17 @@ fn advanced_blend_flattens_varyings(device: &vk::PhysicalDeviceProperties) -> bo
 
 /// Expand the wanted set to include dependencies, dropping anything whose
 /// dependencies this device does not offer.
-fn resolve_extensions(wanted: &[&str], available: &HashSet<String>) -> HashSet<String> {
+fn resolve_extensions(
+    wanted: &[&str],
+    available: &HashSet<String>,
+    api: ApiVersion,
+) -> HashSet<String> {
     let mut enabled = HashSet::new();
     for name in wanted {
         if !available.contains(*name) {
             continue;
         }
-        let deps = required_dependencies(name);
+        let deps = required_dependencies(name, api);
         if deps.iter().any(|d| !available.contains(*d)) {
             // Enabling this would produce an invalid device. Skipping it means
             // the capability it backs is reported false, which is the honest
@@ -457,6 +571,8 @@ pub struct VulkanContext {
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
     enabled_extensions: HashSet<String>,
+    /// What this context runs at; see [`ApiVersion`].
+    api_version: ApiVersion,
     instance: ash::Instance,
     _entry: ash::Entry,
 }
@@ -489,14 +605,23 @@ impl VulkanContext {
             detail: format!("loader: {e}"),
         })?;
 
+        // The highest the loader, this build and the cap all allow. Asking
+        // for more than a device has is allowed and costs nothing: each
+        // device then runs at the lower of the two. A loader that cannot say
+        // is a 1.0 loader.
+        let loader = unsafe { entry.try_enumerate_instance_version() }
+            .ok()
+            .flatten()
+            .map_or(ApiVersion::V1_0, ApiVersion::from_raw);
+        let instance_version = loader
+            .min(ApiVersion::HIGHEST)
+            .min(config.max_api_version.unwrap_or(ApiVersion::HIGHEST));
         let app_name =
             CString::new("emblema").expect("no interior NUL in an extension or layer name");
         let app_info = vk::ApplicationInfo::default()
             .application_name(&app_name)
             .engine_name(&app_name)
-            // 1.1 is the floor the project targets. Later features are used
-            // when present rather than required.
-            .api_version(vk::make_api_version(0, 1, 1, 0));
+            .api_version(instance_version.raw());
 
         // The layer and the debug-utils extension are only requested when both
         // are actually present, so asking for validation on a machine without
@@ -591,7 +716,8 @@ impl VulkanContext {
             None
         };
 
-        let physical_device = match select_physical_device(&instance, preference) {
+        let physical_device = match select_physical_device(&instance, preference, instance_version)
+        {
             Ok(pd) => pd,
             Err(e) => {
                 unsafe { instance.destroy_instance(None) };
@@ -608,6 +734,7 @@ impl VulkanContext {
             sync_validation_available,
             config.withheld,
             config.robust_buffer_access,
+            instance_version,
             blocks,
         )
     }
@@ -622,6 +749,7 @@ impl VulkanContext {
         sync_validation: bool,
         withheld: emblema_hal::Withheld,
         robust_buffer_access: bool,
+        instance_version: ApiVersion,
         blocks: emblema_hal::MemoryBlocks,
     ) -> Result<Self> {
         let mut available = match device_extensions(&instance, physical_device) {
@@ -648,6 +776,7 @@ impl VulkanContext {
             ext::EXTENDED_DYNAMIC_STATE_2,
             ext::PUSH_DESCRIPTOR,
             ext::PIPELINE_ROBUSTNESS,
+            ext::DYNAMIC_RENDERING,
         ];
         // Taken out of what the device *offers*, before anything asks for it, so
         // everything downstream follows on its own: the probe below reports false
@@ -667,13 +796,14 @@ impl VulkanContext {
         // extension in `NEEDS_1_1` needs one or the other. So such a device is
         // made without them and its core features go through
         // `pEnabledFeatures`.
-        let device_1_1 = is_vulkan_1_1(&instance, physical_device);
+        let api = effective_version(&instance, physical_device, instance_version);
+        let device_1_1 = api >= ApiVersion::V1_1;
         if !device_1_1 {
             for name in NEEDS_1_1 {
                 available.remove(*name);
             }
         }
-        let enabled = resolve_extensions(&wanted, &available);
+        let enabled = resolve_extensions(&wanted, &available, api);
         let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
         let gpu = probe_gpu_features(
             &instance,
@@ -681,8 +811,11 @@ impl VulkanContext {
             &enabled,
             withheld,
             robust_buffer_access,
-            device_1_1,
+            api,
         );
+        // What 1.3 made core comes from core there, and from its extension
+        // below, so each feature struct is chained from one place only.
+        let core_1_3 = api >= ApiVersion::V1_3;
 
         let queue_family_index = match select_queue_family(&instance, physical_device) {
             Ok(i) => i,
@@ -731,15 +864,28 @@ impl VulkanContext {
         } else {
             device_info = device_info.enabled_features(&core);
         }
+        // Core in 1.3 with no feature to enable; the extension's below it.
         let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
             .extended_dynamic_state(true);
-        if gpu.extended_dynamic_state {
+        if gpu.extended_dynamic_state && !core_1_3 {
             device_info = device_info.push_next(&mut dynamic_state);
         }
         let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
             .extended_dynamic_state2(true);
-        if gpu.extended_dynamic_state2 {
+        if gpu.extended_dynamic_state2 && !core_1_3 {
             device_info = device_info.push_next(&mut dynamic_state2);
+        }
+        // The 1.3 struct, or the extension's: a device may not be given both.
+        let mut features_1_3 =
+            vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+        let mut dynamic_rendering =
+            vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
+        if gpu.dynamic_rendering {
+            if core_1_3 {
+                device_info = device_info.push_next(&mut features_1_3);
+            } else {
+                device_info = device_info.push_next(&mut dynamic_rendering);
+            }
         }
         let mut robustness =
             vk::PhysicalDevicePipelineRobustnessFeaturesEXT::default().pipeline_robustness(true);
@@ -843,6 +989,7 @@ impl VulkanContext {
             kept_color: crate::kept::Kept::default(),
             kept_stencil: crate::kept::Kept::default(),
             enabled_extensions: enabled,
+            api_version: api,
             instance,
             _entry: entry,
         })
@@ -863,7 +1010,7 @@ impl VulkanContext {
     /// why.
     #[must_use]
     pub fn device_uuid(&self) -> [u8; 16] {
-        device_uuid(&self.instance, self.physical_device)
+        device_uuid(&self.instance, self.physical_device, self.api_version)
     }
 
     /// This device's DRM render node as `(major, minor)`, or `None` when it reports none.
@@ -871,9 +1018,18 @@ impl VulkanContext {
     /// `None` for a driver without `VK_EXT_physical_device_drm`, and for one that has it and says it
     /// has no render node. A caller matching on a node cannot use either, so they are not
     /// distinguished -- see [`DevicePreference::RenderNode`].
+    /// The API version this context runs at: the lowest of the loader's,
+    /// this build's, the device's and [`ContextConfig::max_api_version`].
+    /// A caller building its own passes reads this to call a feature's core
+    /// entry point or its extension's.
+    #[must_use]
+    pub fn api_version(&self) -> ApiVersion {
+        self.api_version
+    }
+
     #[must_use]
     pub fn render_node(&self) -> Option<(i64, i64)> {
-        device_render_node(&self.instance, self.physical_device)
+        device_render_node(&self.instance, self.physical_device, self.api_version)
     }
 
     /// The descriptor set layout every pipeline is built against.
@@ -1510,6 +1666,7 @@ fn device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result
 fn select_physical_device(
     instance: &ash::Instance,
     preference: DevicePreference,
+    instance_version: ApiVersion,
 ) -> Result<vk::PhysicalDevice> {
     let devices = unsafe { instance.enumerate_physical_devices() }
         .map_err(|e| backend_err("enumerate_physical_devices", e))?;
@@ -1553,7 +1710,7 @@ fn select_physical_device(
             .iter()
             // Zeros are "not known", whether from a 1.0 device or a driver
             // that reports nothing, and name no device.
-            .find(|pd| wanted != [0; 16] && device_uuid(instance, **pd) == wanted)
+            .find(|pd| wanted != [0; 16] && device_uuid(instance, **pd, instance_version) == wanted)
             .copied()
             .ok_or_else(|| Error::Backend {
                 backend: "vulkan",
@@ -1563,14 +1720,14 @@ fn select_physical_device(
                     devices.len(),
                     devices
                         .iter()
-                        .map(|pd| hyphenated(&device_uuid(instance, *pd)))
+                        .map(|pd| hyphenated(&device_uuid(instance, *pd, instance_version)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
             }),
         DevicePreference::RenderNode { major, minor } => devices
             .iter()
-            .find(|pd| device_render_node(instance, **pd) == Some((major, minor)))
+            .find(|pd| device_render_node(instance, **pd, instance_version) == Some((major, minor)))
             .copied()
             .ok_or_else(|| Error::Backend {
                 backend: "vulkan",
@@ -1579,10 +1736,12 @@ fn select_physical_device(
                     devices.len(),
                     devices
                         .iter()
-                        .map(|pd| match device_render_node(instance, *pd) {
-                            Some((major, minor)) => format!("{major}:{minor}"),
-                            None => "none".to_owned(),
-                        })
+                        .map(
+                            |pd| match device_render_node(instance, *pd, instance_version) {
+                                Some((major, minor)) => format!("{major}:{minor}"),
+                                None => "none".to_owned(),
+                            }
+                        )
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
@@ -1598,8 +1757,12 @@ fn select_physical_device(
 ///
 /// All zeros on a 1.0 device, which has no query to ask: the same answer as a driver that reports
 /// nothing, and one [`DevicePreference::Uuid`] never matches.
-fn device_uuid(instance: &ash::Instance, pd: vk::PhysicalDevice) -> [u8; 16] {
-    if !is_vulkan_1_1(instance, pd) {
+fn device_uuid(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+    instance_version: ApiVersion,
+) -> [u8; 16] {
+    if effective_version(instance, pd, instance_version) < ApiVersion::V1_1 {
         return [0; 16];
     }
     let mut id = vk::PhysicalDeviceIDProperties::default();
@@ -1617,9 +1780,13 @@ fn device_uuid(instance: &ash::Instance, pd: vk::PhysicalDevice) -> [u8; 16] {
 /// The extension is checked by name first. Chaining a struct the driver does not recognize leaves it
 /// at its default, and a default of zero would read as render node `0:0` -- a match for a caller
 /// unlucky enough to ask for it.
-fn device_render_node(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(i64, i64)> {
+fn device_render_node(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+    instance_version: ApiVersion,
+) -> Option<(i64, i64)> {
     // The extension is left out of a 1.0 device, and its query is 1.1.
-    if !is_vulkan_1_1(instance, pd) {
+    if effective_version(instance, pd, instance_version) < ApiVersion::V1_1 {
         return None;
     }
     let available = device_extensions(instance, pd).ok()?;

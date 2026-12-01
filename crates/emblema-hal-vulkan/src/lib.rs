@@ -26,7 +26,7 @@ pub mod stencil;
 pub mod validation;
 
 pub use compiled::PIPELINE_CACHE_LIMIT;
-pub use device::{ContextConfig, DevicePreference, FrameSync, VulkanContext};
+pub use device::{ApiVersion, ContextConfig, DevicePreference, FrameSync, VulkanContext};
 pub use fence::VulkanFence;
 pub use hal::VulkanHal;
 pub use resource::VulkanTexture;

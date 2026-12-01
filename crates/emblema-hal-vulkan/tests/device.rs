@@ -6,8 +6,8 @@
 //! it by running on images that provide it.
 
 use emblema_hal::Capability;
-use emblema_hal_vulkan::DevicePreference;
 use emblema_hal_vulkan::Validated;
+use emblema_hal_vulkan::{ApiVersion, DevicePreference};
 
 /// Create a context, or `None` if this machine has no usable Vulkan.
 fn context(preference: DevicePreference) -> Option<Validated> {
@@ -634,16 +634,22 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
         let caps = ctx.capabilities();
         let gpu = caps.gpu;
         eprintln!("{}: {gpu:?}", caps.device_name);
+        // Core from 1.3, and from the extension below it.
+        let core_1_3 = ctx.api_version() >= ApiVersion::V1_3;
         assert_eq!(
             gpu.extended_dynamic_state,
-            ctx.has_extension("VK_EXT_extended_dynamic_state"),
-            "the first part of extended dynamic state and its extension disagree"
+            core_1_3 || ctx.has_extension("VK_EXT_extended_dynamic_state"),
+            "the first part of extended dynamic state, its version and its extension disagree"
         );
         assert!(
             !gpu.extended_dynamic_state2
                 || (gpu.extended_dynamic_state
-                    && ctx.has_extension("VK_EXT_extended_dynamic_state2")),
-            "the second part of extended dynamic state without the first or its extension"
+                    && (core_1_3 || ctx.has_extension("VK_EXT_extended_dynamic_state2"))),
+            "the second part of extended dynamic state without the first, 1.3 or its extension"
+        );
+        assert!(
+            !gpu.dynamic_rendering || core_1_3 || ctx.has_extension("VK_KHR_dynamic_rendering"),
+            "dynamic rendering below 1.3 without its extension"
         );
         assert_eq!(
             gpu.push_descriptor,
@@ -790,5 +796,90 @@ fn a_vulkan_1_0_device_reports_no_gpu_features() {
         assert!(!caps.advanced_blend);
         assert_eq!(ctx.render_node(), None);
         assert_eq!(ctx.device_uuid(), [0u8; 16]);
+    }
+}
+
+/// A context capped at each API version runs at no more than the cap, is
+/// made without complaint from the layer, and takes that version's path to
+/// each feature: none of them at 1.0, the extensions at 1.1 and 1.2, core at
+/// 1.3. On lavapipe, which offers every extension and 1.4, each tier is a
+/// positive control, so the paths a 1.0, 1.1 or 1.2 driver takes are all
+/// exercised on one machine.
+#[test]
+fn each_api_version_takes_its_own_path_to_each_feature() {
+    for preference in [DevicePreference::Auto, DevicePreference::Software] {
+        let Some(uncapped) = context(preference) else {
+            return;
+        };
+        let highest = uncapped.api_version();
+        let software = uncapped.capabilities().software;
+        let name = uncapped.capabilities().device_name.clone();
+        drop(uncapped);
+        assert!(highest <= ApiVersion::HIGHEST, "{name} runs at {highest}");
+
+        for cap in ApiVersion::ALL {
+            let ctx = Validated::with_config(emblema_hal_vulkan::ContextConfig {
+                device: preference,
+                max_api_version: Some(cap),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("{name} capped at {cap}: {e}"));
+            let version = ctx.api_version();
+            assert_eq!(version, cap.min(highest), "{name} capped at {cap}");
+            let gpu = ctx.capabilities().gpu;
+            eprintln!("{name} at {version}: {gpu:?}");
+
+            if version < ApiVersion::V1_1 {
+                assert!(
+                    !(gpu.extended_dynamic_state
+                        || gpu.dynamic_rendering
+                        || gpu.push_descriptor
+                        || gpu.pipeline_robustness),
+                    "{name} at {version}: {gpu:?}"
+                );
+                assert_eq!(ctx.device_uuid(), [0u8; 16], "{name} at {version}");
+                continue;
+            }
+            assert_ne!(ctx.device_uuid(), [0u8; 16], "{name} at {version}");
+            if version >= ApiVersion::V1_3 {
+                assert!(
+                    gpu.extended_dynamic_state && gpu.extended_dynamic_state2,
+                    "{name} at {version}: core 1.3 has both parts"
+                );
+                assert!(gpu.dynamic_rendering, "{name} at {version}");
+            }
+            if software {
+                // lavapipe offers each extension, so below 1.3 they are
+                // where the features come from.
+                assert!(
+                    gpu.extended_dynamic_state && gpu.extended_dynamic_state2,
+                    "{name} at {version}: {gpu:?}"
+                );
+                assert!(
+                    gpu.dynamic_rendering && gpu.push_descriptor,
+                    "{name} at {version}"
+                );
+            }
+        }
+    }
+}
+
+/// Withheld, dynamic rendering is absent at 1.3, where it is core and there
+/// is no extension to leave out, as well as below it.
+#[test]
+fn withholding_dynamic_rendering_holds_at_every_version() {
+    use emblema_hal::Withheld;
+    for cap in [ApiVersion::V1_1, ApiVersion::V1_3] {
+        let Ok(ctx) = Validated::with_config(emblema_hal_vulkan::ContextConfig {
+            device: DevicePreference::Software,
+            max_api_version: Some(cap),
+            withheld: Withheld::of(Capability::DynamicRendering),
+            ..Default::default()
+        }) else {
+            eprintln!("skipping: no software Vulkan device");
+            return;
+        };
+        assert!(!ctx.capabilities().gpu.dynamic_rendering, "at {cap}");
+        assert!(!ctx.has_extension("VK_KHR_dynamic_rendering"), "at {cap}");
     }
 }

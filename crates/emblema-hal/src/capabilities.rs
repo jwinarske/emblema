@@ -53,11 +53,13 @@ pub enum Capability {
     FillModeNonSolid,
     /// [`GpuSupport::pipeline_robustness`].
     PipelineRobustness,
+    /// [`GpuSupport::dynamic_rendering`].
+    DynamicRendering,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -68,6 +70,7 @@ impl Capability {
         Self::PushDescriptor,
         Self::FillModeNonSolid,
         Self::PipelineRobustness,
+        Self::DynamicRendering,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -83,6 +86,7 @@ impl Capability {
             Self::PushDescriptor => 1 << 7,
             Self::FillModeNonSolid => 1 << 8,
             Self::PipelineRobustness => 1 << 9,
+            Self::DynamicRendering => 1 << 10,
         }
     }
 }
@@ -167,6 +171,7 @@ impl Withheld {
                 Capability::PushDescriptor => capabilities.gpu.push_descriptor = false,
                 Capability::FillModeNonSolid => capabilities.gpu.fill_mode_non_solid = false,
                 Capability::PipelineRobustness => capabilities.gpu.pipeline_robustness = false,
+                Capability::DynamicRendering => capabilities.gpu.dynamic_rendering = false,
             }
         }
     }
@@ -285,6 +290,9 @@ pub struct GpuSupport {
     /// only with [`Self::extended_dynamic_state`], so a caller has one ladder
     /// of fallbacks rather than four combinations.
     pub extended_dynamic_state2: bool,
+    /// Dynamic rendering is enabled, from core 1.3 or its extension: a pass
+    /// begins on image views, with no render pass or framebuffer objects.
+    pub dynamic_rendering: bool,
     /// `VK_KHR_push_descriptor` is enabled: a draw's bindings can be written
     /// into the command buffer rather than allocated from a pool.
     pub push_descriptor: bool,
@@ -661,6 +669,13 @@ mod tests {
                     ..FULL_GPU
                 },
             ),
+            (
+                Capability::DynamicRendering,
+                GpuSupport {
+                    dynamic_rendering: false,
+                    ..FULL_GPU
+                },
+            ),
         ] {
             let mut caps = full();
             Withheld::of(capability).apply_to(&mut caps);
@@ -674,6 +689,7 @@ mod tests {
     const FULL_GPU: GpuSupport = GpuSupport {
         extended_dynamic_state: true,
         extended_dynamic_state2: true,
+        dynamic_rendering: true,
         push_descriptor: true,
         fill_mode_non_solid: true,
         pipeline_robustness: true,

@@ -80,7 +80,8 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         | emblema_hal::Capability::ExtendedDynamicState2
         | emblema_hal::Capability::PushDescriptor
         | emblema_hal::Capability::FillModeNonSolid
-        | emblema_hal::Capability::PipelineRobustness => &[],
+        | emblema_hal::Capability::PipelineRobustness
+        | emblema_hal::Capability::DynamicRendering => &[],
     }
 }
 

@@ -34,6 +34,32 @@ default, and it has a real cost: with it on, the bench's shader-heavy rows ran
 on the VisionFive 2's PowerVR. `cargo xtask bench --robust-buffer-access`
 measures this on any device.
 
+**Dynamic rendering.** `GpuSupport::dynamic_rendering` says a pass can begin
+on image views, with no render pass or framebuffer objects, from core 1.3 or
+from `VK_KHR_dynamic_rendering` below it.
+
+### The highest Vulkan version, with a path for each
+
+**A context runs at the highest version it can.** The instance used to ask for
+1.1, so a 1.3 driver ran as a 1.1 one. It now asks for the highest that the
+loader and this build allow (1.3, which is as far as `ash` 0.38 goes), and
+each device runs at the lower of that and its own version, which
+`VulkanContext::api_version` reports as an `ApiVersion`. A feature 1.3 made
+core comes from core there and from its extension below 1.3. `GpuSupport` says
+what can be used, not where it came from.
+
+**A cap, so each version's path is tested on one machine.**
+`ContextConfig::max_api_version` runs a context at no more than the version
+given. lavapipe or a 1.3 GPU capped at 1.0, 1.1 or 1.2 takes the paths a
+driver of that version takes, and a device test walks every cap on both.
+
+**A Vulkan 1.0 device gets the 1.0 set.** PanVK on a Mali-G52 is one. It was
+made with extensions that each need 1.1 and probed with 1.1 queries, and the
+validation layer refused it. It is now made with only the swapchain extension
+and reports every capability those extensions back as false. Its UUID reads as
+all zeros and its render node as none, and `DevicePreference::Uuid` matches
+no device by all zeros.
+
 New fields on `Capabilities` and `ContextConfig` and new `Capability` variants
 break a struct literal or an exhaustive `match`, so this goes out as 0.6.0.
 
