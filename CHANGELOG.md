@@ -7,11 +7,15 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.5.0 — 2026-11-30
 
-Adds variants to `PixelFormat` and `Capability` and fields to `Capabilities`,
-which breaks an exhaustive `match` or a struct literal, so the next version is
-0.5.0.
+One merge past 0.4.7. #314 lets a drawn surface be sampled as an image without
+a copy, which fl-engine's `Picture.toImageSync` and `Scene.toImageSync` are
+drawn with, and adds the two 32-bit float formats Flutter's
+`Picture.toImageSync` can ask for, with what each device can do with them. It
+adds variants to `PixelFormat` and `Capability` and fields to `Capabilities`,
+which breaks an exhaustive `match` or a struct literal, so the version is 0.5.0
+rather than 0.4.8. Nothing is removed or changes meaning.
 
 ### Snapshots and data textures
 
