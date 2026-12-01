@@ -74,6 +74,15 @@ and reports every capability those extensions back as false. Its UUID reads as
 all zeros and its render node as none, and `DevicePreference::Uuid` matches
 no device by all zeros.
 
+**The loader and its drivers stay loaded.** A context loaded the Vulkan
+loader and unloaded it when dropped, and the loader unloads each driver when
+no instance exists. On a Jetson Orin, whose loader also loads the driver again
+on every scan, NVIDIA's driver took static thread-local space each time that
+glibc never returns, and after a few dozen contexts in one process every new
+one was refused as `ERROR_INCOMPATIBLE_DRIVER`. The loader is now loaded once
+for the process, with one instance that enables nothing held open so the
+drivers stay loaded with it. A process that makes one context is unchanged.
+
 New fields on `Capabilities` and `ContextConfig` and new `Capability` variants
 break a struct literal or an exhaustive `match`, so this goes out as 0.6.0.
 
