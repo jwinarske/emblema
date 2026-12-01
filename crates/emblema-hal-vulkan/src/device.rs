@@ -75,6 +75,16 @@ pub struct ContextConfig {
     /// and assert the log is clean, which is what keeps "validation-clean"
     /// from depending on someone reading stderr.
     pub validation: bool,
+    /// Enable `robustBufferAccess`, so that a shader reading a buffer out of
+    /// its bounds gets a defined value rather than undefined behavior.
+    ///
+    /// Off by default: the 2D renderer's shaders are its own and read only
+    /// what they bind, and the feature costs something on some drivers. A
+    /// caller that runs shaders it did not write turns it on.
+    /// [`emblema_hal::GpuSupport::robust_buffer_access`] says whether it was
+    /// enabled; a device without the feature reports false and is made
+    /// without it.
+    pub robust_buffer_access: bool,
 }
 
 /// Instance extensions a presentation target may need.
@@ -149,6 +159,14 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         | emblema_hal::Capability::Float32RenderTargets
         | emblema_hal::Capability::Float32Blend
         | emblema_hal::Capability::Float32Filter => &[],
+        emblema_hal::Capability::ExtendedDynamicState => {
+            &[ext::EXTENDED_DYNAMIC_STATE, ext::EXTENDED_DYNAMIC_STATE_2]
+        }
+        emblema_hal::Capability::ExtendedDynamicState2 => &[ext::EXTENDED_DYNAMIC_STATE_2],
+        emblema_hal::Capability::PushDescriptor => &[ext::PUSH_DESCRIPTOR],
+        // A core feature, not an extension: left out of the device's features
+        // by the probe instead.
+        emblema_hal::Capability::FillModeNonSolid => &[],
     }
 }
 
@@ -175,6 +193,13 @@ mod ext {
     /// display, which is a normal thing for a compute-only or headless card to
     /// be.
     pub const SWAPCHAIN: &str = "VK_KHR_swapchain";
+    /// Cull mode, front face, depth and stencil state and topology set while
+    /// recording, for a caller whose passes set them per draw.
+    pub const EXTENDED_DYNAMIC_STATE: &str = "VK_EXT_extended_dynamic_state";
+    /// Depth bias enable, primitive restart and rasterizer discard as well.
+    pub const EXTENDED_DYNAMIC_STATE_2: &str = "VK_EXT_extended_dynamic_state2";
+    /// A draw's bindings written into the command buffer.
+    pub const PUSH_DESCRIPTOR: &str = "VK_KHR_push_descriptor";
 }
 
 /// Extensions each wanted extension depends on, beyond what the 1.1 baseline
@@ -232,6 +257,50 @@ fn probe_advanced_blend(
     properties.advanced_blend_all_operations == vk::TRUE
         && features.advanced_blend_coherent_operations == vk::TRUE
         && properties.advanced_blend_max_color_attachments >= 1
+}
+
+/// The features a caller building its own pipelines can use, each one only
+/// where the device has it and nothing withheld it, as the device will be
+/// made with them.
+///
+/// The second part of extended dynamic state only with the first, so that a
+/// caller has one ladder of fallbacks; `robustBufferAccess` only when the
+/// config asks for it. The alignment and lazily allocated memory are read
+/// with the other capabilities and left at their defaults here.
+fn probe_gpu_features(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    enabled: &HashSet<String>,
+    withheld: emblema_hal::Withheld,
+    robust_buffer_access: bool,
+) -> emblema_hal::GpuSupport {
+    let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+    let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2::default();
+    // A feature struct may be chained only for an extension the device offers.
+    if enabled.contains(ext::EXTENDED_DYNAMIC_STATE) {
+        features2 = features2.push_next(&mut dynamic_state);
+    }
+    if enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2) {
+        features2 = features2.push_next(&mut dynamic_state2);
+    }
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
+    let core = features2.features;
+
+    let extended_dynamic_state = enabled.contains(ext::EXTENDED_DYNAMIC_STATE)
+        && dynamic_state.extended_dynamic_state == vk::TRUE;
+    emblema_hal::GpuSupport {
+        extended_dynamic_state,
+        extended_dynamic_state2: extended_dynamic_state
+            && enabled.contains(ext::EXTENDED_DYNAMIC_STATE_2)
+            && dynamic_state2.extended_dynamic_state2 == vk::TRUE,
+        push_descriptor: enabled.contains(ext::PUSH_DESCRIPTOR),
+        fill_mode_non_solid: core.fill_mode_non_solid == vk::TRUE
+            && !withheld.contains(emblema_hal::Capability::FillModeNonSolid),
+        robust_buffer_access: robust_buffer_access && core.robust_buffer_access == vk::TRUE,
+        lazily_allocated_memory: false,
+        min_uniform_buffer_offset_alignment: 0,
+    }
 }
 
 /// Mesa's vendor id, which its drivers report where there is no PCI vendor.
@@ -488,6 +557,7 @@ impl VulkanContext {
             validation_log,
             sync_validation_available,
             config.withheld,
+            config.robust_buffer_access,
             blocks,
         )
     }
@@ -501,6 +571,7 @@ impl VulkanContext {
         validation_log: Arc<ValidationLog>,
         sync_validation: bool,
         withheld: emblema_hal::Withheld,
+        robust_buffer_access: bool,
         blocks: emblema_hal::MemoryBlocks,
     ) -> Result<Self> {
         let mut available = match device_extensions(&instance, physical_device) {
@@ -523,6 +594,9 @@ impl VulkanContext {
             ext::PHYSICAL_DEVICE_DRM,
             ext::BLEND_OPERATION_ADVANCED,
             ext::SWAPCHAIN,
+            ext::EXTENDED_DYNAMIC_STATE,
+            ext::EXTENDED_DYNAMIC_STATE_2,
+            ext::PUSH_DESCRIPTOR,
         ];
         // Taken out of what the device *offers*, before anything asks for it, so
         // everything downstream follows on its own: the probe below reports false
@@ -539,6 +613,13 @@ impl VulkanContext {
 
         let enabled = resolve_extensions(&wanted, &available);
         let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
+        let gpu = probe_gpu_features(
+            &instance,
+            physical_device,
+            &enabled,
+            withheld,
+            robust_buffer_access,
+        );
 
         let queue_family_index = match select_queue_family(&instance, physical_device) {
             Ok(i) => i,
@@ -574,6 +655,26 @@ impl VulkanContext {
         if advanced_blend {
             device_info = device_info.push_next(&mut advanced_features);
         }
+        // Core features through the 1.1 chain rather than `pEnabledFeatures`,
+        // so the extension features below can ride the same chain. Only what
+        // the probe found and nothing was withheld from: a feature enabled is
+        // a feature a pipeline may use.
+        let mut core_features = vk::PhysicalDeviceFeatures2::default().features(
+            vk::PhysicalDeviceFeatures::default()
+                .robust_buffer_access(gpu.robust_buffer_access)
+                .fill_mode_non_solid(gpu.fill_mode_non_solid),
+        );
+        device_info = device_info.push_next(&mut core_features);
+        let mut dynamic_state = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(true);
+        if gpu.extended_dynamic_state {
+            device_info = device_info.push_next(&mut dynamic_state);
+        }
+        let mut dynamic_state2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(true);
+        if gpu.extended_dynamic_state2 {
+            device_info = device_info.push_next(&mut dynamic_state2);
+        }
 
         let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
             Ok(d) => d,
@@ -585,7 +686,7 @@ impl VulkanContext {
 
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let mut capabilities =
-            detect_capabilities(&instance, physical_device, &enabled, advanced_blend);
+            detect_capabilities(&instance, physical_device, &enabled, advanced_blend, gpu);
         // Covers what the subtraction above cannot: a capability read from a
         // format query rather than from an extension. Idempotent, so the fields
         // already false because their extension was left out stay false.
@@ -1551,6 +1652,7 @@ fn detect_capabilities(
     pd: vk::PhysicalDevice,
     enabled: &HashSet<String>,
     advanced_blend: bool,
+    gpu: emblema_hal::GpuSupport,
 ) -> Capabilities {
     // Modifier queries need the extension enabled; without it the only honest
     // answer about layouts is that nothing is known.
@@ -1597,7 +1699,22 @@ fn detect_capabilities(
     let rgba32_float = float32_support(instance, pd, vk::Format::R32G32B32A32_SFLOAT);
     let r32_float = float32_support(instance, pd, vk::Format::R32_SFLOAT);
 
+    let memory = unsafe { instance.get_physical_device_memory_properties(pd) };
+    let lazily_allocated_memory = memory.memory_types_as_slice().iter().any(|t| {
+        t.property_flags
+            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+    });
+    let gpu = emblema_hal::GpuSupport {
+        lazily_allocated_memory,
+        min_uniform_buffer_offset_alignment: u32::try_from(
+            limits.min_uniform_buffer_offset_alignment,
+        )
+        .unwrap_or(u32::MAX),
+        ..gpu
+    };
+
     Capabilities {
+        gpu,
         advanced_blend,
         float_render_targets,
         rgba32_float,

@@ -43,16 +43,28 @@ pub enum Capability {
     Float32Blend,
     /// [`Float32Support::filter`], for both 32-bit float formats.
     Float32Filter,
+    /// [`GpuSupport::extended_dynamic_state`].
+    ExtendedDynamicState,
+    /// [`GpuSupport::extended_dynamic_state2`].
+    ExtendedDynamicState2,
+    /// [`GpuSupport::push_descriptor`].
+    PushDescriptor,
+    /// [`GpuSupport::fill_mode_non_solid`].
+    FillModeNonSolid,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 9] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
         Self::Float32Blend,
         Self::Float32Filter,
+        Self::ExtendedDynamicState,
+        Self::ExtendedDynamicState2,
+        Self::PushDescriptor,
+        Self::FillModeNonSolid,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -63,6 +75,10 @@ impl Capability {
             Self::Float32RenderTargets => 1 << 2,
             Self::Float32Blend => 1 << 3,
             Self::Float32Filter => 1 << 4,
+            Self::ExtendedDynamicState => 1 << 5,
+            Self::ExtendedDynamicState2 => 1 << 6,
+            Self::PushDescriptor => 1 << 7,
+            Self::FillModeNonSolid => 1 << 8,
         }
     }
 }
@@ -135,6 +151,17 @@ impl Withheld {
                 }
                 Capability::Float32Blend => float32.into_iter().for_each(|f| f.blend = false),
                 Capability::Float32Filter => float32.into_iter().for_each(|f| f.filter = false),
+                Capability::ExtendedDynamicState => {
+                    capabilities.gpu.extended_dynamic_state = false;
+                    // The second part is reported only with the first, so
+                    // withholding the first withholds both.
+                    capabilities.gpu.extended_dynamic_state2 = false;
+                }
+                Capability::ExtendedDynamicState2 => {
+                    capabilities.gpu.extended_dynamic_state2 = false
+                }
+                Capability::PushDescriptor => capabilities.gpu.push_descriptor = false,
+                Capability::FillModeNonSolid => capabilities.gpu.fill_mode_non_solid = false,
             }
         }
     }
@@ -232,6 +259,47 @@ impl DmaBufSupport {
     }
 }
 
+/// What a device offers a caller that builds its own pipelines and passes,
+/// as a 3D API over this device does, rather than drawing through the 2D
+/// renderer.
+///
+/// None of it is needed by the 2D renderer, which builds every pipeline it
+/// uses and knows their state up front. Each field is a choice between two
+/// paths for such a caller, not a refusal: without dynamic state a pipeline is
+/// keyed by the state instead, and without push descriptors a set comes from
+/// a pool. So a device with none of these is still usable, and every field is
+/// false on GLES, which has no such caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuSupport {
+    /// `VK_EXT_extended_dynamic_state` is enabled with its feature: cull mode,
+    /// front face, depth test, write and compare, stencil test and ops, and
+    /// primitive topology can be set while recording.
+    pub extended_dynamic_state: bool,
+    /// `VK_EXT_extended_dynamic_state2` is enabled with its feature: depth
+    /// bias enable, primitive restart and rasterizer discard as well. Reported
+    /// only with [`Self::extended_dynamic_state`], so a caller has one ladder
+    /// of fallbacks rather than four combinations.
+    pub extended_dynamic_state2: bool,
+    /// `VK_KHR_push_descriptor` is enabled: a draw's bindings can be written
+    /// into the command buffer rather than allocated from a pool.
+    pub push_descriptor: bool,
+    /// The `fillModeNonSolid` feature is enabled: lines and points as a
+    /// polygon mode.
+    pub fill_mode_non_solid: bool,
+    /// The `robustBufferAccess` feature is enabled: a shader that reads a
+    /// buffer out of its bounds gets a defined value rather than undefined
+    /// behavior. Asked for when the context is made, not withheld, since it
+    /// has a cost on some drivers and only a caller running shaders it did not
+    /// write wants it.
+    pub robust_buffer_access: bool,
+    /// A memory type is lazily allocated: an attachment whose contents never
+    /// leave its pass, such as depth or a multisampled color that is
+    /// resolved, can be given memory a tiling GPU never backs.
+    pub lazily_allocated_memory: bool,
+    /// The alignment a uniform buffer range's offset must have, in bytes.
+    pub min_uniform_buffer_offset_alignment: u32,
+}
+
 /// Whether GPU completion can be handed to another component as a fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyncSupport {
@@ -304,6 +372,8 @@ pub struct Capabilities {
     ///
     /// [`PixelFormat::R32Float`]: crate::PixelFormat::R32Float
     pub r32_float: Float32Support,
+    /// What a caller building its own pipelines and passes can use.
+    pub gpu: GpuSupport,
     /// Formats and layouts this device can render into and export.
     ///
     /// One half of format negotiation; the presentation target supplies the
@@ -473,6 +543,7 @@ mod tests {
             float_render_targets: true,
             rgba32_float: Float32Support::ALL,
             r32_float: Float32Support::ALL,
+            gpu: FULL_GPU,
             render_formats: Vec::new(),
             device_name: String::from("a device"),
             driver_name: String::from("a driver"),
@@ -534,8 +605,61 @@ mod tests {
                 caps.advanced_blend && caps.float_render_targets,
                 "{capability:?}"
             );
+            assert_eq!(caps.gpu, FULL_GPU, "{capability:?}");
+        }
+
+        // Each of the GPU ones clears its own field; withholding the first
+        // part of extended dynamic state clears the second with it, since the
+        // second is reported only beside the first.
+        for (capability, cleared) in [
+            (
+                Capability::ExtendedDynamicState,
+                GpuSupport {
+                    extended_dynamic_state: false,
+                    extended_dynamic_state2: false,
+                    ..FULL_GPU
+                },
+            ),
+            (
+                Capability::ExtendedDynamicState2,
+                GpuSupport {
+                    extended_dynamic_state2: false,
+                    ..FULL_GPU
+                },
+            ),
+            (
+                Capability::PushDescriptor,
+                GpuSupport {
+                    push_descriptor: false,
+                    ..FULL_GPU
+                },
+            ),
+            (
+                Capability::FillModeNonSolid,
+                GpuSupport {
+                    fill_mode_non_solid: false,
+                    ..FULL_GPU
+                },
+            ),
+        ] {
+            let mut caps = full();
+            Withheld::of(capability).apply_to(&mut caps);
+            assert_eq!(caps.gpu, cleared, "{capability:?}");
+            assert!(caps.advanced_blend && caps.float_render_targets);
+            assert_eq!(caps.rgba32_float, Float32Support::ALL, "{capability:?}");
         }
     }
+
+    /// A device with every GPU feature, for the test above.
+    const FULL_GPU: GpuSupport = GpuSupport {
+        extended_dynamic_state: true,
+        extended_dynamic_state2: true,
+        push_descriptor: true,
+        fill_mode_non_solid: true,
+        robust_buffer_access: true,
+        lazily_allocated_memory: true,
+        min_uniform_buffer_offset_alignment: 256,
+    };
 
     /// What follows from a device that renders to the 32-bit float formats
     /// but cannot blend or filter them: draws into one are written, images

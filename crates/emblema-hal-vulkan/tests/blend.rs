@@ -272,6 +272,7 @@ fn a_device_without_the_extension_refuses_advanced_modes() {
         device: DevicePreference::Auto,
         validation: true,
         withheld: emblema_hal::Withheld::of(emblema_hal::Capability::AdvancedBlend),
+        ..Default::default()
     }) {
         Ok(ctx) => ctx,
         Err(e) => {

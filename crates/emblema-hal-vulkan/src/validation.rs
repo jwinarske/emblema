@@ -174,6 +174,19 @@ impl Validated {
         .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
     }
 
+    /// A context made from `config`, with the layer requested whatever
+    /// `config` says about it.
+    ///
+    /// For a test of something only the config can ask for, such as
+    /// `robust_buffer_access`, that still wants the log checked on drop.
+    pub fn with_config(config: crate::ContextConfig) -> emblema_hal::Result<Self> {
+        crate::VulkanContext::with_config(crate::ContextConfig {
+            validation: true,
+            ..config
+        })
+        .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
+    }
+
     /// The same, built without the capabilities named.
     ///
     /// What a test reaches for to exercise a refusal on a machine whose device
@@ -196,6 +209,7 @@ impl Validated {
             device,
             validation: true,
             withheld: withheld.into(),
+            ..Default::default()
         })
         .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
     }

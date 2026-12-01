@@ -74,6 +74,12 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::Float32RenderTargets => &[],
         emblema_hal::Capability::Float32Blend => &[ext::FLOAT_BLEND],
         emblema_hal::Capability::Float32Filter => &[ext::TEXTURE_FLOAT_LINEAR],
+        // Vulkan's, for a caller building its own pipelines: always false
+        // here, so there is nothing to withhold.
+        emblema_hal::Capability::ExtendedDynamicState
+        | emblema_hal::Capability::ExtendedDynamicState2
+        | emblema_hal::Capability::PushDescriptor
+        | emblema_hal::Capability::FillModeNonSolid => &[],
     }
 }
 
@@ -1073,6 +1079,8 @@ fn detect_capabilities(
     // process, which is no use to an atomic commit.
     let fence = egl_extensions.contains(ext::NATIVE_FENCE_SYNC);
     Capabilities {
+        // A caller building its own pipelines and passes is Vulkan's alone.
+        gpu: emblema_hal::GpuSupport::default(),
         // The extension requires the fragment stage to declare
         // `blend_support_all_equations`, which naga cannot emit from WGSL --
         // recorded here for a while as needing a hand-written GLSL stage, and
