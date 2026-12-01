@@ -5598,7 +5598,7 @@ Flutter GPU is one, which is why the question came up. The feature is the
 whole device's, so turning it on for that caller turns it on for every 2D
 pipeline too, and what that costs was not known for any board.
 
-It is now measured on seven devices, with an eighth that cannot draw, and
+It is now measured on eight devices, with a ninth that cannot draw, and
 the answer is a property of the driver and not of the feature. `cargo xtask bench --robust-buffer-access`
 makes each Vulkan device with it; the rows are then named `<device> robust`,
 so a baseline never compares one against the other. Each device was run
@@ -5612,6 +5612,7 @@ below is between the faster run of each pair.
 | VisionFive 2, PowerVR BXE-4-32 | Imagination, proprietary | +2 to +3% | noise |
 | SA8155P, Adreno 640 | Qualcomm, proprietary | within 4% either way | noise |
 | i.MX 8M Plus, GC7000UL | VeriSilicon, proprietary | within 0.5% either way | within 1%, bar two rows |
+| Jetson Orin Nano, Ampere | NVIDIA, proprietary | within 1.1% | within 1% |
 | Radeon 610M, RDNA2 integrated | Mesa RADV | 0.0% | 0.0% |
 | Radeon RX 6950 XT, RDNA2 discrete | Mesa RADV | within 2% | within 2% |
 | RK3566, Mali-G52 | Mesa PanVK, Vulkan 1.0 | not measurable | its draws fail |
@@ -5626,6 +5627,15 @@ held the load near sixteen, and on the VisionFive 2 the governor was
 draws these frames in a tenth to seven tenths of a millisecond, which is
 mostly the cost of submitting them, so "within two per cent" there says only
 that nothing moved.
+
+The Jetson needed more than two pairs. Its governor is `schedutil`, and a
+row's time lands in one of two states up to half again apart from one run to
+the next: the first four runs had "without" at 2.64 ms and 1.73 ms for the
+same row, and the faster-of-each-pair rule then read fifty per cent from a
+feature that costs nothing. Ten pairs and the median of each side is what
+its row is from, and the medians agree to within 1.1 per cent on every row.
+A board whose rows are bimodal needs that many before the rule above means
+anything.
 
 Where V3D's cost comes from was not measured. That it falls on the rows
 whose fragments read a uniform block, and scales with them, fits a bounds
@@ -5644,6 +5654,7 @@ small:
 |---|---|---|
 | Pi 5, Pi 4 | yes | the pipeline, and the 2D renderer pays nothing |
 | VisionFive 2 | yes | the pipeline |
+| Jetson Orin Nano | yes | the pipeline, though either would do |
 | Radeon, both | yes | the pipeline, though either would do |
 | SA8155P | no | the device, at nothing above its noise |
 | i.MX 8M Plus | no | the device, at nothing measurable |
@@ -5662,6 +5673,7 @@ highest version the device and this build allow:
 |---|---|---|---|---|---|---|---|
 | Radeon 610M, RX 6950 XT | 1.3 (driver 1.4) | yes / yes | yes | yes | yes | no | 4 |
 | lavapipe | 1.3 (driver 1.4) | yes / yes | yes | yes | yes | no | 16 |
+| Jetson Orin Nano | 1.3 | yes / yes | yes | yes | yes | no | 64 |
 | Pi 5, Pi 4 | 1.3 | yes / yes | yes | **no** | yes | no | 32 |
 | VisionFive 2 | 1.3 | yes / yes | yes | yes | **no** | yes | 4 |
 | i.MX 8M Plus | 1.3 | yes / yes | yes | **no** | **no** | no | 256 |
@@ -5681,7 +5693,7 @@ dynamic rendering, because it does not offer that extension's two 1.2
 dependencies by name, and at 1.2 and 1.3 it does.
 
 Two columns are older than the rest. The version-tier build ran on the
-Radeons, lavapipe and the i.MX 8M Plus; the Pis, the VisionFive 2 and the
+Radeons, lavapipe, the Jetson and the i.MX 8M Plus; the Pis, the VisionFive 2 and the
 RK3566 were off the bench by then, so the version each runs at is its
 driver's own report (1.3.305 on the Pi 4, 1.3.225 on the VisionFive 2,
 1.0.289 on the RK3566) and dynamic rendering is what a 1.3 driver must have.
