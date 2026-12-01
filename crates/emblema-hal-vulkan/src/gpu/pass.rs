@@ -10,7 +10,7 @@ use super::program::{descriptor_type, AttachmentKey, BindingKind, PassKey, Pipel
 use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
-use super::texture::TextureType;
+use super::texture::{Layout, TextureType};
 use super::{Buffer, Program, Texture};
 use crate::resource::backend_err;
 use crate::VulkanContext;
@@ -175,23 +175,78 @@ struct ActivePass {
     images: Vec<vk::Image>,
 }
 
-/// Commands being recorded for one submission.
-///
-/// Made by [`VulkanContext::gpu_begin`] and consumed by
-/// [`VulkanContext::gpu_submit`] or [`VulkanContext::gpu_discard`]; one
-/// dropped without either leaks what it made until the context goes.
-/// Everything it is given a reference to must stay alive until then.
-pub struct Encoder {
+/// What one recording made on the device, and what the context needs to
+/// finish with it whoever is holding it: an [`Encoder`], a [`Submission`],
+/// or the context itself once either is dropped or cannot be waited for.
+pub(crate) struct Work {
     /// Which recording this is, for what it uses to remember.
-    serial: u64,
+    pub(crate) serial: u64,
     cmd: vk::CommandBuffer,
-    pass: Option<ActivePass>,
     /// Made for this submission and destroyed after it.
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     pools: Vec<vk::DescriptorPool>,
+    /// The layout each texture was tracked in before this recording first
+    /// moved it. A recording that never reaches the queue puts them back:
+    /// the transitions it recorded did not happen.
+    layouts: Vec<(Layout, vk::ImageLayout)>,
+    /// Signals when the device has finished it. `None` while recording.
+    fence: Option<vk::Fence>,
+    /// Whether a pass was open when it was dropped, so that the command
+    /// buffer can be ended.
+    pass_open: bool,
+}
+
+/// Where a dropped recording or submission leaves its [`Work`].
+type Dropped = std::sync::Arc<std::sync::Mutex<Vec<Work>>>;
+
+/// Hand `work` to the context, which is not here to be given it.
+fn leave(dropped: &Dropped, work: Work) {
+    // A poisoned lock still holds the list, and this runs in `drop`.
+    dropped
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(work);
+}
+
+/// Commands being recorded for one submission.
+///
+/// Made by [`VulkanContext::gpu_begin`] and consumed by
+/// [`VulkanContext::gpu_submit`], [`VulkanContext::gpu_submit_deferred`] or
+/// [`VulkanContext::gpu_discard`]. One at a time. One dropped without any of
+/// those is given up: the context cleans up after it the next time it is
+/// asked for anything here. Everything it is given a reference to must stay
+/// alive until then, or be destroyed through the context, which keeps it.
+pub struct Encoder {
+    /// `None` only once consumed.
+    work: Option<Work>,
+    pass: Option<ActivePass>,
     /// The view each sampled texture is read through, by image.
     sampled: HashMap<vk::Image, vk::ImageView>,
+    dropped: Dropped,
+}
+
+impl Encoder {
+    fn work(&self) -> &Work {
+        self.work
+            .as_ref()
+            .expect("an encoder holds its work until consumed")
+    }
+
+    fn work_mut(&mut self) -> &mut Work {
+        self.work
+            .as_mut()
+            .expect("an encoder holds its work until consumed")
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(mut work) = self.work.take() {
+            work.pass_open = self.pass.is_some();
+            leave(&self.dropped, work);
+        }
+    }
 }
 
 impl std::fmt::Debug for Encoder {
@@ -206,11 +261,20 @@ impl std::fmt::Debug for Encoder {
 ///
 /// From [`VulkanContext::gpu_submit_deferred`]. Ask it whether the device
 /// is done with [`VulkanContext::gpu_wait`], and give it back with
-/// [`VulkanContext::gpu_retire`]; one dropped without that leaks what its
-/// recording made, and keeps everything it used, until the context goes.
+/// [`VulkanContext::gpu_retire`]. One dropped without that is taken over by
+/// the context, which releases what it held once the device has finished.
 pub struct Submission {
-    encoder: Encoder,
-    fence: vk::Fence,
+    /// `None` only once consumed.
+    work: Option<Work>,
+    dropped: Dropped,
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            leave(&self.dropped, work);
+        }
+    }
 }
 
 impl std::fmt::Debug for Submission {
@@ -218,6 +282,13 @@ impl std::fmt::Debug for Submission {
         f.debug_struct("Submission").finish_non_exhaustive()
     }
 }
+
+/// How long a retire, or a context that is going, waits for the device to
+/// finish a submission before giving up on it.
+///
+/// A frame takes milliseconds, and a shader that never ends takes forever;
+/// ten seconds tells them apart without making either wait for the other.
+pub const RETIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sets a pool is made to hold. A pool that runs out is followed by another.
 const SETS_PER_POOL: u32 = 64;
@@ -247,16 +318,40 @@ const fn store_op(action: StoreAction) -> vk::AttachmentStoreOp {
 
 impl VulkanContext {
     /// Start recording a submission.
+    ///
+    /// One recording is open at a time, and a second is refused until the
+    /// first is submitted or given up. A texture's layout is tracked as
+    /// commands are recorded, so recordings have to reach the queue in the
+    /// order they were made; with one open at a time there is no other
+    /// order to get wrong.
     pub fn gpu_begin(&mut self) -> Result<Encoder> {
-        let cmd = self.begin_one_shot()?;
+        self.gpu_reap();
+        let Some(serial) = self.gpu.begin() else {
+            return Err(Error::Unsupported(
+                "a recording begun while another is open",
+            ));
+        };
+        let cmd = match self.begin_one_shot() {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                self.gpu_finish(serial);
+                return Err(e);
+            }
+        };
         Ok(Encoder {
-            serial: self.gpu.begin(),
-            cmd,
+            work: Some(Work {
+                serial,
+                cmd,
+                views: Vec::new(),
+                framebuffers: Vec::new(),
+                pools: Vec::new(),
+                layouts: Vec::new(),
+                fence: None,
+                pass_open: false,
+            }),
             pass: None,
-            views: Vec::new(),
-            framebuffers: Vec::new(),
-            pools: Vec::new(),
             sampled: HashMap::new(),
+            dropped: self.gpu.dropped.clone(),
         })
     }
 
@@ -482,8 +577,22 @@ impl VulkanContext {
 
         let mut views = Vec::with_capacity(attached.len());
         for (texture, level, slice) in &attached {
-            texture.last_used.set(encoder.serial);
-            self.gpu_transition(encoder.cmd, texture, rest_layout(texture));
+            texture.users.mark(encoder.work().serial);
+            // What it was before this recording first moved it, in case
+            // the recording never reaches the queue.
+            if !encoder
+                .work()
+                .layouts
+                .iter()
+                .any(|(layout, _)| layout.same(&texture.layout))
+            {
+                let before = texture.layout.get();
+                encoder
+                    .work_mut()
+                    .layouts
+                    .push((texture.layout.clone(), before));
+            }
+            self.gpu_transition(encoder.work().cmd, texture, rest_layout(texture));
             let info = vk::ImageViewCreateInfo::default()
                 .image(texture.image)
                 .view_type(vk::ImageViewType::TYPE_2D)
@@ -499,12 +608,12 @@ impl VulkanContext {
                 Ok(view) => views.push(view),
                 Err(e) => {
                     // Kept for the submission to destroy with the rest.
-                    encoder.views.extend(views);
+                    encoder.work_mut().views.extend(views);
                     return Err(backend_err("create_image_view", e));
                 }
             }
         }
-        encoder.views.extend(views.iter().copied());
+        encoder.work_mut().views.extend(views.iter().copied());
 
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
@@ -514,7 +623,7 @@ impl VulkanContext {
             .layers(1);
         let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
             .map_err(|e| backend_err("create_framebuffer", e))?;
-        encoder.framebuffers.push(framebuffer);
+        encoder.work_mut().framebuffers.push(framebuffer);
 
         let mut clears: Vec<vk::ClearValue> = target
             .colors
@@ -549,7 +658,9 @@ impl VulkanContext {
             .clear_values(&clears);
         // SAFETY: the pass, framebuffer and views are alive until the
         // submission is, and the images are in the layouts the pass names.
-        unsafe { device.cmd_begin_render_pass(encoder.cmd, &begin, vk::SubpassContents::INLINE) };
+        unsafe {
+            device.cmd_begin_render_pass(encoder.work().cmd, &begin, vk::SubpassContents::INLINE)
+        };
 
         encoder.pass = Some(ActivePass {
             render_pass,
@@ -816,20 +927,40 @@ impl VulkanContext {
             return Ok(());
         }
         let extent = pass.extent;
-        // Everything the draw reads is in use until this recording is over.
-        let serial = encoder.serial;
-        draw.program.last_used.set(serial);
+        // Everything the draw reads is in use until this recording is over:
+        // of each buffer, the bytes it reads.
+        let serial = encoder.work().serial;
+        let end = u64::from(draw.first) + u64::from(draw.count);
+        draw.program.users.mark(serial);
         for bound in draw.vertex_buffers {
-            bound.buffer.last_used.set(serial);
+            let stride = u64::from(draw.program.layout.stride(bound.binding).unwrap_or(0));
+            let (start, end) = match &draw.indices {
+                // Which vertices are read is in the index data: all of it
+                // from the offset on.
+                Some(_) => (bound.offset, bound.buffer.size()),
+                None => (
+                    bound.offset + u64::from(draw.first) * stride,
+                    bound.offset + end * stride,
+                ),
+            };
+            bound.buffer.uses.mark(serial, start, end);
         }
         if let Some(indices) = &draw.indices {
-            indices.buffer.last_used.set(serial);
+            let size = indices.ty.size();
+            indices.buffer.uses.mark(
+                serial,
+                indices.offset + u64::from(draw.first) * size,
+                indices.offset + end * size,
+            );
         }
         for uniform in draw.uniforms {
-            uniform.buffer.last_used.set(serial);
+            uniform
+                .buffer
+                .uses
+                .mark(serial, uniform.offset, uniform.offset + uniform.length);
         }
         for bound in draw.textures {
-            bound.texture.last_used.set(serial);
+            bound.texture.users.mark(serial);
         }
 
         // One blend entry per color attachment, whatever the caller gave.
@@ -846,7 +977,7 @@ impl VulkanContext {
         let set = self.gpu_descriptor_set(encoder, draw)?;
 
         let device = self.raw_device().clone();
-        let cmd = encoder.cmd;
+        let cmd = encoder.work().cmd;
         let viewport = draw.viewport.unwrap_or(Viewport {
             x: 0.0,
             y: 0.0,
@@ -953,7 +1084,7 @@ impl VulkanContext {
         };
         // The last pool first; one that is full, or too small for this
         // program, is followed by a new one sized for it.
-        let set = match encoder.pools.last().map(|pool| allocate(*pool)) {
+        let set = match encoder.work_mut().pools.last().map(|pool| allocate(*pool)) {
             Some(Ok(set)) => set,
             _ => {
                 let per_set = DESCRIPTORS_PER_SET.max(program.bindings.len() as u32);
@@ -972,7 +1103,7 @@ impl VulkanContext {
                     .pool_sizes(&sizes);
                 let pool = unsafe { device.create_descriptor_pool(&info, None) }
                     .map_err(|e| backend_err("create_descriptor_pool", e))?;
-                encoder.pools.push(pool);
+                encoder.work_mut().pools.push(pool);
                 allocate(pool).map_err(|e| backend_err("allocate_descriptor_sets", e))?
             }
         };
@@ -1054,7 +1185,7 @@ impl VulkanContext {
             });
         let view = unsafe { self.raw_device().create_image_view(&info, None) }
             .map_err(|e| backend_err("create_image_view", e))?;
-        encoder.views.push(view);
+        encoder.work_mut().views.push(view);
         encoder.sampled.insert(texture.image, view);
         Ok(view)
     }
@@ -1065,7 +1196,7 @@ impl VulkanContext {
             return Err(Error::Unsupported("ending a pass that was not begun"));
         }
         // SAFETY: a pass is open on this command buffer.
-        unsafe { self.raw_device().cmd_end_render_pass(encoder.cmd) };
+        unsafe { self.raw_device().cmd_end_render_pass(encoder.work().cmd) };
         Ok(())
     }
 
@@ -1074,29 +1205,35 @@ impl VulkanContext {
     /// The [`Submission`] says when the device has finished it, and is
     /// given back to [`Self::gpu_retire`]. Until then everything the
     /// recording used is kept: a buffer, texture or program destroyed in the
-    /// meantime is released when the submission is retired, and a buffer
-    /// written in the meantime is written into new memory.
+    /// meantime is released when the submission is retired, and bytes of a
+    /// buffer it reads that are written in the meantime are written into
+    /// new memory.
     ///
-    /// A pass left open is an error, and the recording is discarded.
+    /// A pass left open is an error, and the recording is given up.
     pub fn gpu_submit_deferred(&mut self, mut encoder: Encoder) -> Result<Submission> {
-        if encoder.pass.take().is_some() {
-            // SAFETY: a pass is open; ending it makes the buffer one that
-            // can be freed.
-            unsafe { self.raw_device().cmd_end_render_pass(encoder.cmd) };
+        self.gpu_reap();
+        if encoder.pass.is_some() {
             self.gpu_discard(encoder);
             return Err(Error::Unsupported("a submission with a pass left open"));
         }
-        match self.submit_one_shot_deferred(encoder.cmd) {
+        let mut work = encoder
+            .work
+            .take()
+            .expect("an encoder holds its work until consumed");
+        match self.submit_one_shot_deferred(work.cmd) {
             Ok(fence) => {
-                self.gpu.submit(encoder.serial);
-                Ok(Submission { encoder, fence })
+                work.fence = Some(fence);
+                // On the queue now: the transitions it recorded will happen.
+                work.layouts.clear();
+                self.gpu.submit(work.serial);
+                Ok(Submission {
+                    work: Some(work),
+                    dropped: self.gpu.dropped.clone(),
+                })
             }
             Err(e) => {
-                // Ended by the attempt, or not; freed either way, as a
-                // recording that was never submitted.
-                self.free_one_shot(encoder.cmd);
-                self.release_encoder(&mut encoder);
-                self.gpu_finish(encoder.serial);
+                // Never on the queue: as a recording given up.
+                self.give_up(work);
                 Err(e)
             }
         }
@@ -1105,23 +1242,49 @@ impl VulkanContext {
     /// Whether the device has finished `submission`, waiting up to
     /// `timeout` to find out. Zero asks without waiting.
     pub fn gpu_wait(&self, submission: &Submission, timeout: std::time::Duration) -> Result<bool> {
-        self.fence_signaled(submission.fence, timeout)
+        let work = submission
+            .work
+            .as_ref()
+            .expect("a submission holds its work until consumed");
+        self.fence_signaled(work.fence.expect("a submission has a fence"), timeout)
     }
 
     /// Release what a submission held, and what was kept for it, once the
-    /// device has finished it; waits for that if it has not.
+    /// device has finished it; waits up to [`RETIRE_TIMEOUT`] for that.
     ///
-    /// An error is the device being lost. Everything is released then too:
-    /// a lost device executes nothing.
+    /// A device that is lost has finished everything, and the submission is
+    /// released with that as the error. One that has not finished in time
+    /// is a [`Error::Timeout`], and the context takes the submission over:
+    /// what it holds is kept until the device does finish it, and released
+    /// then, by whatever is next asked of the context here.
     pub fn gpu_retire(&mut self, mut submission: Submission) -> Result<()> {
-        let finished = self
-            .fence_signaled(submission.fence, std::time::Duration::MAX)
-            .map(|_| ());
-        self.destroy_fence(submission.fence);
-        self.free_one_shot(submission.encoder.cmd);
-        self.release_encoder(&mut submission.encoder);
-        self.gpu_finish(submission.encoder.serial);
-        finished
+        self.gpu_reap();
+        let work = submission
+            .work
+            .take()
+            .expect("a submission holds its work until consumed");
+        let fence = work.fence.expect("a submission has a fence");
+        match self.fence_signaled(fence, RETIRE_TIMEOUT) {
+            Ok(true) => {
+                self.finish_work(work);
+                Ok(())
+            }
+            Err(Error::DeviceLost) => {
+                self.finish_work(work);
+                Err(Error::DeviceLost)
+            }
+            // Not known to be over: nothing it uses may be released.
+            Ok(false) => {
+                self.gpu.adopted.push(work);
+                Err(Error::Timeout {
+                    what: "a submission to finish",
+                })
+            }
+            Err(e) => {
+                self.gpu.adopted.push(work);
+                Err(e)
+            }
+        }
     }
 
     /// Submit what was recorded and wait for the device to finish it.
@@ -1134,40 +1297,121 @@ impl VulkanContext {
 
     /// Give up a recording without submitting it.
     ///
-    /// What it used is free of it: anything destroyed while it was being
-    /// recorded is released now.
+    /// Nothing it recorded happened: each texture it moved is tracked where
+    /// it was before, and what it used is free of it, so that anything
+    /// destroyed while it was being recorded is released now unless
+    /// something else unfinished uses it too.
     pub fn gpu_discard(&mut self, mut encoder: Encoder) {
+        let mut work = encoder
+            .work
+            .take()
+            .expect("an encoder holds its work until consumed");
+        work.pass_open = encoder.pass.take().is_some();
+        self.give_up(work);
+    }
+
+    /// Finish with a recording that never reached the queue.
+    fn give_up(&mut self, work: Work) {
         let device = self.raw_device().clone();
         // SAFETY: never submitted, so nothing is executing it. Ending a
         // buffer that is recording is what allows it to be freed; an error
-        // from that changes nothing about freeing it.
+        // from that, or its having been ended already by a submit that
+        // failed, changes nothing about freeing it.
         unsafe {
-            if encoder.pass.take().is_some() {
-                device.cmd_end_render_pass(encoder.cmd);
+            if work.pass_open {
+                device.cmd_end_render_pass(work.cmd);
             }
-            let _ = device.end_command_buffer(encoder.cmd);
+            let _ = device.end_command_buffer(work.cmd);
         }
-        self.free_one_shot(encoder.cmd);
-        self.release_encoder(&mut encoder);
-        self.gpu_finish(encoder.serial);
+        for (layout, before) in &work.layouts {
+            layout.set(*before);
+        }
+        self.finish_work(work);
     }
 
-    /// Destroy what an encoder made for its submission, which is over.
-    fn release_encoder(&mut self, encoder: &mut Encoder) {
+    /// Release everything a recording made, and what was kept for it.
+    /// Nothing is executing it: it was never submitted, the device has
+    /// finished it, or the device is lost.
+    fn finish_work(&mut self, mut work: Work) {
         let device = self.raw_device().clone();
-        // SAFETY: the submission that used these was waited on, or never
-        // made.
+        if let Some(fence) = work.fence.take() {
+            self.destroy_fence(fence);
+        }
+        self.free_one_shot(work.cmd);
+        // SAFETY: see above.
         unsafe {
-            for framebuffer in encoder.framebuffers.drain(..) {
+            for framebuffer in work.framebuffers.drain(..) {
                 device.destroy_framebuffer(framebuffer, None);
             }
-            for view in encoder.views.drain(..) {
+            for view in work.views.drain(..) {
                 device.destroy_image_view(view, None);
             }
-            for pool in encoder.pools.drain(..) {
+            for pool in work.pools.drain(..) {
                 device.destroy_descriptor_pool(pool, None);
             }
         }
-        encoder.sampled.clear();
+        self.gpu_finish(work.serial);
+    }
+
+    /// Clean up after recordings and submissions that were dropped, and
+    /// release the ones the context has taken over that the device has
+    /// since finished. Called at the start of whatever is asked of the
+    /// context next, so that nothing dropped lingers past that.
+    pub(crate) fn gpu_reap(&mut self) {
+        let dropped: Vec<Work> = std::mem::take(
+            &mut *self
+                .gpu
+                .dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for work in dropped {
+            match work.fence {
+                // A recording: given up.
+                None => self.give_up(work),
+                // A submission: the device decides when.
+                Some(_) => self.gpu.adopted.push(work),
+            }
+        }
+        for work in std::mem::take(&mut self.gpu.adopted) {
+            let fence = work.fence.expect("an adopted submission has a fence");
+            match self.fence_signaled(fence, std::time::Duration::ZERO) {
+                Ok(true) | Err(Error::DeviceLost) => self.finish_work(work),
+                _ => self.gpu.adopted.push(work),
+            }
+        }
+    }
+
+    /// How many submissions the context has taken over and is waiting on:
+    /// dropped ones, and ones a retire timed out on.
+    pub fn gpu_adopted_count(&self) -> usize {
+        self.gpu.adopted.len()
+    }
+
+    /// The context's teardown: give the device [`RETIRE_TIMEOUT`] to finish
+    /// what it was given, then release everything. A device that has not
+    /// finished by then is not going to, and the context is going either
+    /// way.
+    pub(crate) fn gpu_drain(&mut self) {
+        self.gpu_reap();
+        let deadline = std::time::Instant::now() + RETIRE_TIMEOUT;
+        for work in std::mem::take(&mut self.gpu.adopted) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(fence) = work.fence {
+                let _ = self.fence_signaled(fence, left);
+            }
+            self.finish_work(work);
+        }
+        // A submission its owner still holds, and so neither retired nor
+        // dropped: the context was to outlive it. Nothing here has its
+        // fence, so the device is asked to finish everything.
+        if self.gpu.any_submitted() {
+            // SAFETY: the device is alive. An error is a lost device, on
+            // which nothing is executing either.
+            let _ = unsafe { self.raw_device().device_wait_idle() };
+        }
+        for dead in self.gpu.exhume() {
+            self.gpu_release(dead);
+        }
     }
 }

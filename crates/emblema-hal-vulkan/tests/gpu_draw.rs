@@ -2279,3 +2279,330 @@ fn a_frame_loop_keeps_no_more_than_a_frame_of_memory() {
         assert_eq!(ctx.gpu_kept_count(), 0);
     }
 }
+
+/// One draw of three of [`flat`]'s vertices, read from `offset` of
+/// `vertices`, in the open pass.
+fn draw_three(
+    ctx: &mut Validated,
+    encoder: &mut emblema_hal_vulkan::gpu::Encoder,
+    program: &Program,
+    vertices: &Buffer,
+    offset: u64,
+) {
+    let state = DrawState::default();
+    ctx.gpu_draw(
+        encoder,
+        &Draw {
+            program,
+            state: &state,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: vertices,
+                offset,
+            }],
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 3,
+            instance_count: 1,
+        },
+    )
+    .expect("a draw");
+}
+
+/// What a submission the device has not finished reads is kept when a later
+/// recording that also read it is given up. Remembering only the last user
+/// released it then, under the submission: the layer reported the buffer
+/// destroyed while a command buffer used it.
+#[test]
+fn giving_up_a_recording_frees_nothing_an_earlier_submission_reads() {
+    for mut ctx in contexts() {
+        let before = ctx.memory_used();
+        let made = flat(&mut ctx);
+        let first = target(&mut ctx, SIZE, SIZE);
+        let second = target(&mut ctx, SIZE, SIZE);
+        let destroyed = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut written = buffer_of(&mut ctx, &full(0.5, RED));
+
+        // Both buffers drawn by a submission that is not retired, then by a
+        // recording.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &destroyed, &first);
+        record_flat(&mut ctx, &mut encoder, &made.program, &written, &second);
+        let pending = ctx.gpu_submit_deferred(encoder).unwrap();
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &destroyed, &first);
+        record_flat(&mut ctx, &mut encoder, &made.program, &written, &second);
+
+        ctx.gpu_destroy_buffer(destroyed);
+        assert_eq!(ctx.gpu_kept_count(), 1);
+        ctx.gpu_discard(encoder);
+        assert_eq!(
+            ctx.gpu_kept_count(),
+            1,
+            "given up by the recording, and still read by the submission"
+        );
+        // And a write to the other still finds it read, by the submission
+        // alone now, and goes to new memory.
+        ctx.gpu_write_buffer(&mut written, 0, &full(0.5, GREEN))
+            .unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 2);
+
+        ctx.gpu_retire(pending).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        let pixels = ctx.gpu_read_texture(&second, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED), "as recorded");
+
+        ctx.gpu_destroy_buffer(written);
+        ctx.gpu_destroy_texture(first);
+        ctx.gpu_destroy_texture(second);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.memory_used(), before);
+    }
+}
+
+/// A recording that is given up did nothing, and that includes moving a
+/// texture's layout: a texture whose only pass was given up is still one
+/// nothing has drawn, and one that held something still holds it.
+#[test]
+fn giving_up_a_recording_leaves_each_texture_as_it_was() {
+    for mut ctx in contexts() {
+        let fresh = target(&mut ctx, SIZE, SIZE);
+        let held = target(&mut ctx, SIZE, SIZE);
+        let texels = vec![77u8; (SIZE * SIZE * 4) as usize];
+        ctx.gpu_write_texture(&held, 0, 0, &texels).unwrap();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        for texture in [&fresh, &held] {
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(texture, BLUE)],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+        }
+        ctx.gpu_discard(encoder);
+
+        assert!(
+            matches!(
+                ctx.gpu_read_texture(&fresh, 0, 0),
+                Err(Error::Unsupported(_))
+            ),
+            "a texture whose only pass was given up was read as if drawn"
+        );
+        assert_eq!(
+            ctx.gpu_read_texture(&held, 0, 0).unwrap(),
+            texels,
+            "a texture whose pass was given up lost what it held"
+        );
+        // And both are still good for a pass that does happen.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![
+                    ColorAttachment::cleared(&fresh, RED),
+                    ColorAttachment {
+                        load: LoadAction::Load,
+                        ..ColorAttachment::cleared(&held, BLUE)
+                    },
+                ],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(
+            ctx.gpu_read_texture(&fresh, 0, 0).unwrap()[..4],
+            bytes_of(RED)
+        );
+        assert_eq!(ctx.gpu_read_texture(&held, 0, 0).unwrap(), texels);
+
+        ctx.gpu_destroy_texture(fresh);
+        ctx.gpu_destroy_texture(held);
+    }
+}
+
+/// A buffer filled from front to back as draws are recorded, each draw
+/// reading what was just written, is written in place every time: no write
+/// touches bytes a draw reads. This is how an application keeps a frame's
+/// uniforms, and by buffer rather than by range each write after the first
+/// draw copied the whole buffer.
+#[test]
+fn a_write_to_bytes_no_draw_reads_is_made_in_place() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        // Room for a hundred triangles, three vertices of 28 bytes each.
+        let triangle = 84u64;
+        let mut vertices = ctx
+            .gpu_create_buffer(StorageMode::HostVisible, 100 * triangle)
+            .unwrap();
+        let corner = floats(
+            &[
+                [-1.0, -1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+                [1.0, -1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.5, 1.0, 0.0, 0.0, 1.0],
+            ]
+            .concat(),
+        );
+        let used = ctx.memory_used();
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        for index in 0..100 {
+            ctx.gpu_write_buffer(&mut vertices, index * triangle, &corner)
+                .unwrap();
+            draw_three(
+                &mut ctx,
+                &mut encoder,
+                &made.program,
+                &vertices,
+                index * triangle,
+            );
+        }
+        assert_eq!(
+            ctx.gpu_kept_count(),
+            0,
+            "a write in place copied the buffer"
+        );
+        assert_eq!(ctx.memory_used(), used);
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        let pending = ctx.gpu_submit_deferred(encoder).unwrap();
+
+        // The next frame starts at the front again, where the frame before
+        // is still reading: that one write does get memory of its own.
+        ctx.gpu_write_buffer(&mut vertices, 0, &corner).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 1);
+        // And past everything the frame before read, in place again.
+        ctx.gpu_retire(pending).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 2, 2), bytes_of(RED));
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// One recording is open at a time: a second is refused until the first is
+/// submitted or given up, and then is not.
+#[test]
+fn a_second_recording_waits_for_the_first() {
+    for mut ctx in contexts() {
+        let first = ctx.gpu_begin().unwrap();
+        assert!(matches!(ctx.gpu_begin(), Err(Error::Unsupported(_))));
+        ctx.gpu_discard(first);
+        let second = ctx.gpu_begin().expect("after the first was given up");
+        assert!(ctx.gpu_begin().is_err());
+        let submission = ctx.gpu_submit_deferred(second).unwrap();
+        // Submitted and not retired is not open.
+        let third = ctx.gpu_begin().expect("after the second was submitted");
+        ctx.gpu_discard(third);
+        ctx.gpu_retire(submission).unwrap();
+    }
+}
+
+/// A recording or a submission that is dropped, not given up or retired, is
+/// cleaned up after by the context: the next recording begins, textures are
+/// as they were, what was kept is released once the device has finished,
+/// and the layer finds nothing left behind when the context goes.
+#[test]
+fn a_dropped_recording_or_submission_is_cleaned_up_after() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+
+        // Dropped while a pass is open.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        let state = DrawState::default();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &made.program,
+                state: &state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &vertices,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms: &[],
+                textures: &[],
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                first: 0,
+                count: 6,
+                instance_count: 1,
+            },
+        )
+        .unwrap();
+        drop(encoder);
+        // The next thing asked of the context finds it and gives it up.
+        let mut encoder = ctx.gpu_begin().expect("after one was dropped");
+        assert!(
+            matches!(
+                ctx.gpu_read_texture(&color, 0, 0),
+                Err(Error::Unsupported(_))
+            ),
+            "the dropped recording's pass counted as drawn"
+        );
+
+        // Dropped once submitted: the context takes it over, and keeps what
+        // it uses until the device is done.
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        ctx.gpu_destroy_buffer(vertices);
+        drop(submission);
+        // Each begin looks; within thirty seconds the device has finished.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_discard(encoder);
+            if ctx.gpu_adopted_count() == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED), "it did run");
+
+        // And one still unfinished when the context goes is waited for.
+        let vertices = buffer_of(&mut ctx, &full(0.5, GREEN));
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        drop(ctx.gpu_submit_deferred(encoder).unwrap());
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}

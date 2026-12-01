@@ -1,7 +1,8 @@
 //! Textures an application describes: mip chains, cube maps, array layers,
 //! depth and stencil, and attachments that live only for a pass.
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use ash::vk;
 use emblema_hal::{Error, Result};
@@ -209,9 +210,38 @@ pub struct Texture {
     /// The layout the whole image is in. One layout for every level and
     /// layer: nothing here needs two at once, and one is what a later
     /// transition can be told to come from.
-    pub(crate) layout: Cell<vk::ImageLayout>,
-    /// The last recording that attached or sampled it, or zero.
-    pub(crate) last_used: Cell<u64>,
+    pub(crate) layout: Layout,
+    /// The recordings that attached or sampled it and are not over.
+    pub(crate) users: super::program::Users,
+}
+
+/// The layout a texture is tracked as being in.
+///
+/// Shared, so that a recording can keep hold of it: a recording moves the
+/// tracked layout as it records transitions, and one that is given up has
+/// to put it back, whether or not the texture is still around to be told.
+#[derive(Debug, Clone)]
+pub(crate) struct Layout(Arc<AtomicI32>);
+
+impl Layout {
+    fn new() -> Self {
+        Self(Arc::new(AtomicI32::new(
+            vk::ImageLayout::UNDEFINED.as_raw(),
+        )))
+    }
+
+    pub(crate) fn get(&self) -> vk::ImageLayout {
+        vk::ImageLayout::from_raw(self.0.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set(&self, layout: vk::ImageLayout) {
+        self.0.store(layout.as_raw(), Ordering::Relaxed);
+    }
+
+    /// Whether this is the same texture's layout as `other`.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl Texture {
@@ -433,8 +463,8 @@ impl VulkanContext {
             image,
             memory: Some(memory),
             desc: *desc,
-            layout: Cell::new(vk::ImageLayout::UNDEFINED),
-            last_used: Cell::new(0),
+            layout: Layout::new(),
+            users: super::program::Users::default(),
         })
     }
 
@@ -669,12 +699,7 @@ impl VulkanContext {
             image: texture.image,
             memory,
         };
-        let last = texture.last_used.get();
-        if self.gpu.in_use(last) {
-            self.gpu.bury(last, dead);
-        } else {
-            self.gpu_release(dead);
-        }
+        self.gpu_bury_or_release(texture.users.live(&self.gpu), dead);
     }
 
     /// Refuse a copy to or from a texture that a recording not yet
@@ -686,7 +711,7 @@ impl VulkanContext {
     /// against a layout they do not name. Once the recording is submitted
     /// the queue orders the two, and the copy is allowed.
     fn check_not_recording(&self, texture: &Texture) -> Result<()> {
-        if self.gpu.is_recording(texture.last_used.get()) {
+        if texture.users.recording(&self.gpu) {
             Err(Error::Unsupported(
                 "copying to or from a texture that a recording not yet submitted uses",
             ))
