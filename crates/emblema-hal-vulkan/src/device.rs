@@ -646,9 +646,12 @@ pub struct VulkanContext {
     /// consumed by pipeline creation, and the same program may be needed again
     /// for a different blend, sample count or clip role.
     runtime_programs: Vec<Vec<u32>>,
-    /// `minUniformBufferOffsetAlignment`, which sets the stride between one
-    /// draw's paint and the next.
-    uniform_alignment: u64,
+    /// The device's limits, read once: they cannot change, and reading
+    /// them is a call into the driver that a caller checking every draw
+    /// against them would make for every draw. Its
+    /// `minUniformBufferOffsetAlignment` sets the stride between one draw's
+    /// paint and the next.
+    limits: vk::PhysicalDeviceLimits,
     sampler: Option<vk::Sampler>,
     /// The nearest-filtering sampler a draw binds when it samples a 32-bit
     /// float image the device cannot filter: made on first use, as the
@@ -1059,9 +1062,7 @@ impl VulkanContext {
         let command_pool = unsafe { device.create_command_pool(&pool_info, None) }
             .map_err(|e| backend_err("create_command_pool", e))?;
 
-        let uniform_alignment = unsafe { instance.get_physical_device_properties(physical_device) }
-            .limits
-            .min_uniform_buffer_offset_alignment;
+        let limits = unsafe { instance.get_physical_device_properties(physical_device) }.limits;
 
         Ok(Self {
             debug_messenger,
@@ -1080,7 +1081,7 @@ impl VulkanContext {
             descriptor_layout: None,
             material_layout: None,
             runtime_programs: Vec::new(),
-            uniform_alignment,
+            limits,
             sampler: None,
             nearest_sampler: None,
             placeholder: None,
@@ -1186,7 +1187,13 @@ impl VulkanContext {
     /// the device, and querying it inside the record path would mean a call
     /// into the loader for a number that cannot change.
     pub(crate) fn uniform_alignment(&self) -> u64 {
-        self.uniform_alignment
+        self.limits.min_uniform_buffer_offset_alignment
+    }
+
+    /// The device's limits, as they were read when the context was made.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn limits(&self) -> &vk::PhysicalDeviceLimits {
+        &self.limits
     }
 
     pub(crate) fn descriptor_layout(&mut self) -> Result<vk::DescriptorSetLayout> {

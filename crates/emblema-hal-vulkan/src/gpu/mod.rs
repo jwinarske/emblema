@@ -44,7 +44,8 @@ pub use pass::{
 };
 pub(crate) use program::State;
 pub use program::{
-    Binding, BindingKind, Program, VertexAttribute, VertexBufferLayout, VertexFormat, VertexLayout,
+    Binding, BindingKind, Limits, Program, VertexAttribute, VertexBufferLayout, VertexFormat,
+    VertexLayout,
 };
 pub use shader::{Shader, ShaderStage};
 pub use state::{

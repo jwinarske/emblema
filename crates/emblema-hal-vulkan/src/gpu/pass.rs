@@ -176,6 +176,9 @@ pub struct Draw<'a> {
 /// The pass being recorded.
 struct ActivePass {
     render_pass: vk::RenderPass,
+    /// Which passes a pipeline built for this one also draws in
+    /// ([`PassKey::class`]).
+    class: u32,
     extent: (u32, u32),
     samples: u32,
     colors: usize,
@@ -232,7 +235,19 @@ pub struct Encoder {
     pass: Option<ActivePass>,
     /// The view each sampled texture is read through, by image.
     sampled: HashMap<vk::Image, vk::ImageView>,
+    /// The pipeline the last draw was made with, and what it was asked
+    /// for: draws that follow one another mostly ask for the same.
+    last: Option<LastPipeline>,
     dropped: Dropped,
+}
+
+/// A draw's pipeline, and everything that chose it.
+struct LastPipeline {
+    program: u64,
+    class: u32,
+    /// As a key has it ([`key_state`]).
+    state: DrawState,
+    pipeline: vk::Pipeline,
 }
 
 impl Work {
@@ -349,6 +364,46 @@ impl std::fmt::Debug for Submission {
 /// ten seconds tells them apart without making either wait for the other.
 pub const RETIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The state a pipeline is kept under for a draw's: one blend entry per
+/// color attachment, whatever the caller gave, and the stencil masks left
+/// out, since they are set as the draw is recorded.
+fn key_state(state: &DrawState, colors: usize) -> DrawState {
+    let mut key = state.clone();
+    key.blend.resize(colors, Default::default());
+    key.stencil_front = unmasked(state.stencil_front);
+    key.stencil_back = unmasked(state.stencil_back);
+    key
+}
+
+/// A stencil face with its masks left out.
+fn unmasked(face: super::state::StencilFace) -> super::state::StencilFace {
+    let masks = super::state::StencilFace::default();
+    super::state::StencilFace {
+        read_mask: masks.read_mask,
+        write_mask: masks.write_mask,
+        ..face
+    }
+}
+
+/// Whether `key` is what [`key_state`] makes of `state` for a pass of
+/// `colors` color attachments, without making it.
+fn is_key_of(key: &DrawState, state: &DrawState, colors: usize) -> bool {
+    key.primitive == state.primitive
+        && key.polygon_mode == state.polygon_mode
+        && key.cull_mode == state.cull_mode
+        && key.winding == state.winding
+        && key.depth_write == state.depth_write
+        && key.depth_compare == state.depth_compare
+        && key.stencil_front == unmasked(state.stencil_front)
+        && key.stencil_back == unmasked(state.stencil_back)
+        && key.blend.len() == colors
+        && key
+            .blend
+            .iter()
+            .enumerate()
+            .all(|(index, blend)| *blend == state.blend.get(index).copied().unwrap_or_default())
+}
+
 /// Sets a pool is made to hold. A pool that runs out is followed by another.
 const SETS_PER_POOL: u32 = 64;
 /// Descriptors of each kind per set a pool is sized for; a program with more
@@ -413,6 +468,7 @@ impl VulkanContext {
             }),
             pass: None,
             sampled: HashMap::new(),
+            last: None,
             dropped: self.gpu.dropped.clone(),
         })
     }
@@ -420,11 +476,7 @@ impl VulkanContext {
     /// What is wrong with `target` as a pass, if anything, and otherwise its
     /// extent and sample count.
     fn check_target(&self, target: &PassTarget<'_>) -> Result<((u32, u32), u32)> {
-        let limits = unsafe {
-            self.raw_instance()
-                .get_physical_device_properties(self.raw_physical_device())
-        }
-        .limits;
+        let limits = self.limits();
         if target.colors.is_empty() && target.depth_stencil.is_none() {
             return Err(Error::Unsupported("a pass with nothing to draw into"));
         }
@@ -628,6 +680,7 @@ impl VulkanContext {
             }),
         };
         let render_pass = self.gpu_render_pass(&key)?;
+        let class = self.gpu.class(&key);
 
         // The whole image is brought to its resting layout before the pass,
         // not only the level and slice attached: one layout is tracked for
@@ -721,6 +774,7 @@ impl VulkanContext {
 
         encoder.pass = Some(ActivePass {
             render_pass,
+            class,
             extent,
             samples,
             colors: target.colors.len(),
@@ -843,11 +897,7 @@ impl VulkanContext {
 
     /// What is wrong with `draw` in the open pass, if anything.
     fn check_draw(&self, pass: &ActivePass, draw: &Draw<'_>) -> Result<()> {
-        let limits = unsafe {
-            self.raw_instance()
-                .get_physical_device_properties(self.raw_physical_device())
-        }
-        .limits;
+        let limits = self.limits();
         let program = draw.program;
         let end = u64::from(draw.first) + u64::from(draw.count);
 
@@ -1035,8 +1085,10 @@ impl VulkanContext {
     /// is read from: see each field of [`Draw`]. An indexed draw's vertices
     /// are bounded by the pipeline's robust access where the device has it
     /// ([`emblema_hal::GpuSupport::pipeline_robustness`]), since which are
-    /// read is in the index data. A draw of nothing is accepted and records
-    /// nothing.
+    /// read is in the index data. Refused too when it would make one more
+    /// pipeline than is kept for a program
+    /// ([`Limits::max_pipelines_per_program`](super::Limits)). A draw of
+    /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         let Some(pass) = &encoder.pass else {
             return Err(Error::Unsupported("a draw outside a pass"));
@@ -1082,20 +1134,56 @@ impl VulkanContext {
             bound.texture.users.mark(serial);
         }
 
-        // One blend entry per color attachment, whatever the caller gave.
-        let mut state = draw.state.clone();
-        state.blend.resize(pass.colors, Default::default());
-        let key = PipelineKey {
-            program: draw.program.id,
-            render_pass: pass.render_pass,
-            state,
-            samples: pass.samples,
-            depth_stencil: pass.depth_stencil,
+        // The pipeline of the draw before, where this one asks for the
+        // same: a comparison, where a key is a copy of the state and a
+        // look-up of it. The stencil masks are not asked of, being the
+        // draw's own, so a draw that differs from the last by a mask is
+        // the same to this.
+        let (program, class) = (draw.program.id, pass.class);
+        let pipeline = match &mut encoder.last {
+            Some(last)
+                if last.program == program
+                    && last.class == class
+                    && is_key_of(&last.state, draw.state, pass.colors) =>
+            {
+                last.pipeline
+            }
+            last => {
+                let key = PipelineKey {
+                    program,
+                    class,
+                    state: key_state(draw.state, pass.colors),
+                };
+                let passed = (pass.render_pass, pass.samples, pass.depth_stencil);
+                let pipeline = match self.gpu.pipelines.get(&key) {
+                    Some(pipeline) => *pipeline,
+                    None => self.gpu_build_pipeline(draw.program, &key, passed)?,
+                };
+                match last {
+                    // Its blend entries' memory is taken over, where there
+                    // is some.
+                    Some(last) => {
+                        last.program = program;
+                        last.class = class;
+                        last.state = key.state;
+                        last.pipeline = pipeline;
+                    }
+                    None => {
+                        *last = Some(LastPipeline {
+                            program,
+                            class,
+                            state: key.state,
+                            pipeline,
+                        });
+                    }
+                }
+                pipeline
+            }
         };
-        let pipeline = self.gpu_pipeline(draw.program, key)?;
         let set = self.gpu_descriptor_set(encoder, draw)?;
 
-        let device = self.raw_device().clone();
+        // Borrowed, not cloned: nothing below changes the context.
+        let device = self.raw_device();
         let cmd = encoder.work().cmd;
         let viewport = draw.viewport.unwrap_or(Viewport {
             x: 0.0,
@@ -1147,6 +1235,16 @@ impl VulkanContext {
                 vk::StencilFaceFlags::FRONT_AND_BACK,
                 draw.stencil_reference,
             );
+            // The masks are the draw's and not the pipeline's, as the
+            // reference is: a caller that changes one per draw does not
+            // get a pipeline for each.
+            for (face, of) in [
+                (vk::StencilFaceFlags::FRONT, &draw.state.stencil_front),
+                (vk::StencilFaceFlags::BACK, &draw.state.stencil_back),
+            ] {
+                device.cmd_set_stencil_compare_mask(cmd, face, of.read_mask);
+                device.cmd_set_stencil_write_mask(cmd, face, of.write_mask);
+            }
             for bound in draw.vertex_buffers {
                 device.cmd_bind_vertex_buffers(
                     cmd,

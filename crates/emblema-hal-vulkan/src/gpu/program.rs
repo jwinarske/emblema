@@ -179,6 +179,29 @@ pub struct Binding {
     pub fragment: bool,
 }
 
+/// What a device takes, for a caller that wants to refuse what it will not
+/// before asking: each is checked here as well, and a draw or a pass past
+/// one is an error that names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// The most color attachments a pass may have.
+    pub max_color_attachments: u32,
+    /// The widest and the tallest a viewport may be.
+    pub max_viewport_dimensions: [u32; 2],
+    /// The least and the greatest any edge of a viewport may be at.
+    pub viewport_bounds_range: [f32; 2],
+    /// The longest range of a buffer a uniform block may be bound to.
+    pub max_uniform_buffer_range: u32,
+    /// What a uniform range's offset in its buffer must be a multiple of.
+    pub min_uniform_buffer_offset_alignment: u64,
+    /// The most pipelines kept for one program: one for each state and
+    /// kind of pass it is drawn with. The stencil masks and reference are
+    /// no part of the state, and passes are of one kind that have
+    /// attachments of the same formats and sample counts.
+    pub max_pipelines_per_program: u32,
+}
+
 /// A vertex and fragment pair and the layout of what they read, as
 /// `flutter_gpu`'s `RenderPipeline`.
 ///
@@ -211,17 +234,47 @@ impl Program {
     }
 }
 
+/// The most pipelines kept for one program. A program drawn with every
+/// pairing of a few blend, depth and cull states, into a few kinds of pass,
+/// has a hundred or two; a caller that makes a new state for every draw
+/// stops here and is told, where it would otherwise compile a pipeline a
+/// draw until memory went.
+pub(crate) const MAX_PIPELINES_PER_PROGRAM: usize = 1024;
+
 /// What a pipeline is built for, and kept under.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PipelineKey {
     pub(crate) program: u64,
-    /// By handle: one render pass object per set of attachments, from
-    /// [`State::render_passes`], so equal handles are equal passes.
-    pub(crate) render_pass: vk::RenderPass,
-    /// With `blend` already one entry per color attachment.
+    /// Which passes it draws in ([`PassKey::class`]): a pipeline built for
+    /// one render pass object is drawn with in any that is compatible with
+    /// it, so what a pass does to its attachments on the way in and out
+    /// makes no pipeline of its own.
+    pub(crate) class: u32,
+    /// With `blend` already one entry per color attachment, and the
+    /// stencil masks left out.
     pub(crate) state: DrawState,
-    pub(crate) samples: u32,
-    pub(crate) depth_stencil: bool,
+}
+
+/// What two render passes must share for a pipeline built for one to be
+/// drawn with in the other, as Vulkan has it: the format and sample count
+/// of each attachment, and which there are.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PassClass {
+    colors: Vec<(vk::Format, u32)>,
+    resolves: Vec<Option<(vk::Format, u32)>>,
+    depth_stencil: Option<(vk::Format, u32)>,
+}
+
+impl PassKey {
+    /// What of the pass a pipeline is built for.
+    pub(crate) fn class(&self) -> PassClass {
+        let of = |a: &AttachmentKey| (a.format, a.samples);
+        PassClass {
+            colors: self.colors.iter().map(of).collect(),
+            resolves: self.resolves.iter().map(|r| r.as_ref().map(of)).collect(),
+            depth_stencil: self.depth_stencil.as_ref().map(of),
+        }
+    }
 }
 
 /// One attachment of a render pass, as much of it as the pass object is
@@ -255,6 +308,14 @@ pub(crate) struct State {
     next_program: u64,
     pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
     pub(crate) pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    /// A number for each class of pass met, by which a pipeline's key and
+    /// a pass name it.
+    classes: HashMap<PassClass, u32>,
+    /// How many pipelines each program has, by its id.
+    kept_pipelines: HashMap<u64, usize>,
+    /// The most a program may have; [`MAX_PIPELINES_PER_PROGRAM`] unless a
+    /// test has asked for fewer.
+    most_pipelines: Option<usize>,
     samplers: HashMap<SamplerDescriptor, vk::Sampler>,
     /// The last serial given to a recording.
     last_serial: u64,
@@ -372,6 +433,16 @@ pub(crate) enum Dead {
 }
 
 impl State {
+    /// The number of `key`'s class, given the first time it is met.
+    pub(crate) fn class(&mut self, key: &PassKey) -> u32 {
+        let next = self.classes.len() as u32;
+        *self.classes.entry(key.class()).or_insert(next)
+    }
+
+    fn most_pipelines(&self) -> usize {
+        self.most_pipelines.unwrap_or(MAX_PIPELINES_PER_PROGRAM)
+    }
+
     /// A serial for a recording that is beginning, or `None` while another
     /// is open.
     pub(crate) fn begin(&mut self) -> Option<u64> {
@@ -492,11 +563,7 @@ impl VulkanContext {
             ));
         }
         layout.check()?;
-        let limits = unsafe {
-            self.raw_instance()
-                .get_physical_device_properties(self.raw_physical_device())
-        }
-        .limits;
+        let limits = *self.limits();
         for (what, count, limit) in [
             (
                 "vertex attributes",
@@ -595,6 +662,7 @@ impl VulkanContext {
                 true
             }
         });
+        self.gpu.kept_pipelines.remove(&program.id);
         let dead = Dead::Program {
             pipelines,
             pipeline_layout: program.pipeline_layout,
@@ -672,8 +740,30 @@ impl VulkanContext {
         self.gpu.kept()
     }
 
+    /// Holds a program to `most` pipelines, for a test of what happens at
+    /// the limit that does not want to compile a thousand.
+    #[doc(hidden)]
+    pub fn gpu_hold_programs_to(&mut self, most: usize) {
+        self.gpu.most_pipelines = Some(most);
+    }
+
+    /// What the device takes of what a caller of this module decides,
+    /// read once when the context was made.
+    pub fn gpu_limits(&self) -> Limits {
+        let limits = self.limits();
+        Limits {
+            max_color_attachments: limits.max_color_attachments,
+            max_viewport_dimensions: limits.max_viewport_dimensions,
+            viewport_bounds_range: limits.viewport_bounds_range,
+            max_uniform_buffer_range: limits.max_uniform_buffer_range,
+            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
+            max_pipelines_per_program: self.gpu.most_pipelines() as u32,
+        }
+    }
+
     /// How many pipelines have been built for programs still alive: one per
-    /// program, state and pass that a draw has asked for.
+    /// program, state and pass that a draw has asked for. The stencil
+    /// masks and reference are a draw's own and make none.
     pub fn gpu_pipeline_count(&self) -> usize {
         self.gpu.pipelines.len()
     }
@@ -698,20 +788,39 @@ impl VulkanContext {
         Ok(sampler)
     }
 
-    /// The pipeline for `key`, built the first time a draw asks for it.
-    pub(crate) fn gpu_pipeline(
+    /// Builds the pipeline for `key`, which has none, in the pass `passed`
+    /// names by its render pass object, sample count and whether it has a
+    /// depth and stencil attachment.
+    pub(crate) fn gpu_build_pipeline(
         &mut self,
         program: &Program,
-        key: PipelineKey,
+        key: &PipelineKey,
+        passed: (vk::RenderPass, u32, bool),
     ) -> Result<vk::Pipeline> {
-        if let Some(pipeline) = self.gpu.pipelines.get(&key) {
-            return Ok(*pipeline);
-        }
+        let (render_pass, samples, has_depth_stencil) = passed;
         let state = &key.state;
         if state.polygon_mode == PolygonMode::Line && !self.capabilities().gpu.fill_mode_non_solid {
             return Err(Error::Unsupported(
                 "the line polygon mode; this device only fills",
             ));
+        }
+        // Held to a number for each program: what a caller varies per draw
+        // that is not a draw's own to set makes a pipeline each time,
+        // compiled here and kept until the program goes.
+        let most = self.gpu.most_pipelines();
+        let kept = self
+            .gpu
+            .kept_pipelines
+            .get(&key.program)
+            .copied()
+            .unwrap_or(0);
+        if kept >= most {
+            return Err(Error::LimitExceeded {
+                what: "the pipelines kept for one program, one for each state and kind of \
+                       pass it is drawn with",
+                requested: kept as u64 + 1,
+                limit: most as u64,
+            });
         }
 
         let stages = [
@@ -762,7 +871,7 @@ impl VulkanContext {
             .front_face(state.winding.vk())
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
+            .rasterization_samples(vk::SampleCountFlags::from_raw(samples));
         // `Always` with no write is what "no depth test" is spelled as; the
         // test is then left off, which is the same picture and lets a driver
         // skip the depth buffer.
@@ -796,6 +905,8 @@ impl VulkanContext {
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
         ];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
@@ -819,9 +930,9 @@ impl VulkanContext {
             .color_blend_state(&color_blend)
             .dynamic_state(&dynamic)
             .layout(program.pipeline_layout)
-            .render_pass(key.render_pass)
+            .render_pass(render_pass)
             .subpass(0);
-        if key.depth_stencil {
+        if has_depth_stencil {
             info = info.depth_stencil_state(&depth_stencil);
         }
         if self.capabilities().gpu.pipeline_robustness {
@@ -835,7 +946,8 @@ impl VulkanContext {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         }
         .map_err(|(_, e)| backend_err("create_graphics_pipelines", e))?[0];
-        self.gpu.pipelines.insert(key, pipeline);
+        self.gpu.pipelines.insert(key.clone(), pipeline);
+        *self.gpu.kept_pipelines.entry(key.program).or_insert(0) += 1;
         Ok(pipeline)
     }
 }
