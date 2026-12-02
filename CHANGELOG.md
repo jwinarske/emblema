@@ -130,6 +130,14 @@ asked for, and now for no more than ten seconds. `gpu_settle` waits, up to a
 timeout, for everything the context is waiting on itself, for a caller that
 wants what it destroyed gone at a point of its choosing.
 
+**The HDR ASTC formats are unsupported below 1.3.** `gpu_format_support`
+asked every device about all thirty formats. The two HDR ASTC ones exist below
+1.3 only with an extension that is not enabled: asking was invalid on a 1.2
+driver, and Adreno 640 at 1.1 answered that it samples them, so a texture was
+made in a format the device was never set up for. A device running below 1.3
+is no longer asked and they are unsupported there; one at 1.3, where they are
+core, answers for them as before.
+
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
 texture's base level and first slice, whichever level, cube face or array
