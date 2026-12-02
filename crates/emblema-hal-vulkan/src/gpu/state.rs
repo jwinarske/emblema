@@ -300,7 +300,10 @@ pub struct DrawState {
     pub cull_mode: CullMode,
     pub winding: WindingOrder,
     /// One per color attachment of the pass, in order. Fewer than the pass
-    /// has leaves the rest at the default.
+    /// has leaves the rest at the default, and any past them are not used.
+    /// The entries used, those left at the default among them, must all be
+    /// the same on a device without
+    /// [`independent_blend`](super::Limits::independent_blend).
     pub blend: Vec<ColorBlend>,
     /// Whether a fragment that passes the depth test writes its depth.
     pub depth_write: bool,

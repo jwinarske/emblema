@@ -385,6 +385,13 @@ fn unmasked(face: super::state::StencilFace) -> super::state::StencilFace {
     }
 }
 
+/// Whether a pass's `colors` color attachments all blend the same way with
+/// `blend`, one with no entry being at the default.
+fn blends_alike(blend: &[super::state::ColorBlend], colors: usize) -> bool {
+    let entry = |index: usize| blend.get(index).copied().unwrap_or_default();
+    (1..colors).all(|index| entry(index) == entry(0))
+}
+
 /// Whether `key` is what [`key_state`] makes of `state` for a pass of
 /// `colors` color attachments, without making it.
 fn is_key_of(key: &DrawState, state: &DrawState, colors: usize) -> bool {
@@ -899,6 +906,12 @@ impl VulkanContext {
     fn check_draw(&self, pass: &ActivePass, draw: &Draw<'_>) -> Result<()> {
         let limits = self.limits();
         let program = draw.program;
+        if !self.independent_blend && !blends_alike(&draw.state.blend, pass.colors) {
+            return Err(Error::Unsupported(
+                "color attachments that blend differently, one left without an entry \
+                 being at the default; this device blends every one the same way",
+            ));
+        }
         let end = u64::from(draw.first) + u64::from(draw.count);
 
         if draw.vertex_buffers.len() != program.layout.buffers.len() {
@@ -1087,7 +1100,9 @@ impl VulkanContext {
     /// ([`emblema_hal::GpuSupport::pipeline_robustness`]), since which are
     /// read is in the index data. Refused too when it would make one more
     /// pipeline than is kept for a program
-    /// ([`Limits::max_pipelines_per_program`](super::Limits)). A draw of
+    /// ([`Limits::max_pipelines_per_program`](super::Limits)), or when the
+    /// pass's color attachments would blend differently on a device that
+    /// cannot ([`Limits::independent_blend`](super::Limits)). A draw of
     /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         let Some(pass) = &encoder.pass else {

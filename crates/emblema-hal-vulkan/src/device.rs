@@ -673,6 +673,9 @@ pub struct VulkanContext {
     /// What `gpu` keeps between draws.
     #[cfg(feature = "gpu")]
     pub(crate) gpu: crate::gpu::State,
+    /// The device was made with `independentBlend`.
+    #[cfg(feature = "gpu")]
+    pub(crate) independent_blend: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     instance: ash::Instance,
@@ -915,6 +918,10 @@ impl VulkanContext {
             robust_buffer_access,
             api,
         );
+        // Only the `gpu` module's passes have more than one color attachment.
+        let independent_blend = cfg!(feature = "gpu")
+            && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
+                == vk::TRUE;
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -959,7 +966,8 @@ impl VulkanContext {
         // a feature a pipeline may use.
         let core = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(gpu.robust_buffer_access)
-            .fill_mode_non_solid(gpu.fill_mode_non_solid);
+            .fill_mode_non_solid(gpu.fill_mode_non_solid)
+            .independent_blend(independent_blend);
         let mut core_features = vk::PhysicalDeviceFeatures2::default().features(core);
         if device_1_1 {
             device_info = device_info.push_next(&mut core_features);
@@ -1091,6 +1099,8 @@ impl VulkanContext {
             enabled_extensions: enabled,
             #[cfg(feature = "gpu")]
             gpu: crate::gpu::State::default(),
+            #[cfg(feature = "gpu")]
+            independent_blend,
             api_version: api,
             instance,
             _entry: entry,
