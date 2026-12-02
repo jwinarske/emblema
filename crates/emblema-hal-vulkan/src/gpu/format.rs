@@ -269,9 +269,10 @@ impl VulkanContext {
         }
         .optimal_tiling_features;
         let has = |flag| features.contains(flag);
-        // Core from 1.1; a 1.0 device implies both by supporting the format
-        // at all, since every use it lists can be copied.
-        let transfer = if self.api_version() >= crate::ApiVersion::V1_1 {
+        // The two bits are `VK_KHR_maintenance1`'s, core from 1.1. A device
+        // without it implies both by supporting the format at all, since
+        // every use it lists can be copied.
+        let transfer = if self.has_maintenance1() {
             has(vk::FormatFeatureFlags::TRANSFER_SRC) && has(vk::FormatFeatureFlags::TRANSFER_DST)
         } else {
             !features.is_empty()
