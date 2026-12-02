@@ -187,6 +187,9 @@ pub struct Binding {
 pub struct Limits {
     /// The most color attachments a pass may have.
     pub max_color_attachments: u32,
+    /// The widest and the tallest a pass may be, which is the size of the
+    /// levels it draws into. A texture may be larger than this.
+    pub max_framebuffer_dimensions: [u32; 2],
     /// The widest and the tallest a viewport may be.
     pub max_viewport_dimensions: [u32; 2],
     /// The least and the greatest any edge of a viewport may be at.
@@ -764,6 +767,10 @@ impl VulkanContext {
         let limits = self.limits();
         Limits {
             max_color_attachments: limits.max_color_attachments,
+            max_framebuffer_dimensions: [
+                limits.max_framebuffer_width,
+                limits.max_framebuffer_height,
+            ],
             max_viewport_dimensions: limits.max_viewport_dimensions,
             viewport_bounds_range: limits.viewport_bounds_range,
             max_uniform_buffer_range: limits.max_uniform_buffer_range,

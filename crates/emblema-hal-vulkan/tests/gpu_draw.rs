@@ -3964,6 +3964,10 @@ fn the_limits_given_are_the_device_s() {
         .limits;
         assert_eq!(limits.max_color_attachments, device.max_color_attachments);
         assert_eq!(
+            limits.max_framebuffer_dimensions,
+            [device.max_framebuffer_width, device.max_framebuffer_height]
+        );
+        assert_eq!(
             limits.max_viewport_dimensions,
             device.max_viewport_dimensions
         );
@@ -3973,6 +3977,7 @@ fn the_limits_given_are_the_device_s() {
             device.max_uniform_buffer_range
         );
         assert!(limits.max_color_attachments >= 4);
+        assert!(limits.max_framebuffer_dimensions.iter().all(|d| *d >= 4096));
         assert!(limits.max_viewport_dimensions.iter().all(|d| *d >= 4096));
         assert!(limits.max_uniform_buffer_range >= 16384);
         assert_eq!(
