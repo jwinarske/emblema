@@ -634,8 +634,9 @@ impl VulkanContext {
     /// target is not one: an attachment of the wrong kind or shape, a level
     /// or slice a texture lacks, attachments that differ in size or sample
     /// count, a load of contents that do not exist, a resolve that is not
-    /// from four samples to one, or a depth clear value outside zero to one,
-    /// whether or not the depth is cleared.
+    /// from four samples to one, a depth clear value outside zero to one,
+    /// whether or not the depth is cleared, or a size past
+    /// [`Limits::max_framebuffer_dimensions`](super::Limits).
     pub fn gpu_begin_pass(&mut self, encoder: &mut Encoder, target: &PassTarget<'_>) -> Result<()> {
         if encoder.pass.is_some() {
             return Err(Error::Unsupported("a pass begun inside another"));
