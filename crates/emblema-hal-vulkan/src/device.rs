@@ -269,6 +269,10 @@ mod ext {
     /// Passes begun on image views, with no render pass or framebuffer
     /// objects. Core in 1.3.
     pub const DYNAMIC_RENDERING: &str = "VK_KHR_dynamic_rendering";
+    /// A viewport of negative height, which turns what is drawn upside down.
+    /// Core in 1.1, so asked for by name on a 1.0 device alone. It depends on
+    /// nothing.
+    pub const MAINTENANCE1: &str = "VK_KHR_maintenance1";
     /// What the dynamic rendering extension needs below 1.2, where these
     /// two became core.
     pub const DEPTH_STENCIL_RESOLVE: &str = "VK_KHR_depth_stencil_resolve";
@@ -893,7 +897,12 @@ impl VulkanContext {
                 available.remove(*name);
             }
         }
-        let enabled = resolve_extensions(&wanted, &available, api);
+        let mut enabled = resolve_extensions(&wanted, &available, api);
+        // What 1.1 made core and a 1.0 device has by name only: the `gpu`
+        // module's caller turns its viewport over with it.
+        if !device_1_1 && available.contains(ext::MAINTENANCE1) {
+            enabled.insert(ext::MAINTENANCE1.to_string());
+        }
         let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
         let gpu = probe_gpu_features(
             &instance,
@@ -1352,6 +1361,15 @@ impl VulkanContext {
     /// Whether a device extension was enabled at device creation.
     pub fn has_extension(&self, name: &str) -> bool {
         self.enabled_extensions.contains(name)
+    }
+
+    /// Whether the device has what `VK_KHR_maintenance1` adds: from 1.1,
+    /// where it is core, or on a 1.0 device made with the extension. A
+    /// viewport may then have a negative height, and a format says whether
+    /// it can be copied from and to with bits of its own.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn has_maintenance1(&self) -> bool {
+        self.api_version >= ApiVersion::V1_1 || self.has_extension(ext::MAINTENANCE1)
     }
 
     pub fn raw_device(&self) -> &ash::Device {

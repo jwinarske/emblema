@@ -129,6 +129,27 @@ impl VertexLayout {
         Ok(())
     }
 
+    /// What is longer in the layout than a device takes, if anything:
+    /// `max_stride` and `max_offset` are its `maxVertexInputBindingStride`
+    /// and `maxVertexInputAttributeOffset`, the longest it does take.
+    pub(crate) fn check_reach(&self, max_stride: u32, max_offset: u32) -> Result<()> {
+        if let Some(buffer) = self.buffers.iter().find(|b| b.stride > max_stride) {
+            return Err(Error::LimitExceeded {
+                what: "a vertex buffer's stride",
+                requested: u64::from(buffer.stride),
+                limit: u64::from(max_stride),
+            });
+        }
+        if let Some(attribute) = self.attributes.iter().find(|a| a.offset > max_offset) {
+            return Err(Error::LimitExceeded {
+                what: "a vertex attribute's offset",
+                requested: u64::from(attribute.offset),
+                limit: u64::from(max_offset),
+            });
+        }
+        Ok(())
+    }
+
     /// The stride of the buffer at `binding`, if the layout has one.
     pub fn stride(&self, binding: u32) -> Option<u32> {
         self.buffers
@@ -456,7 +477,8 @@ impl VulkanContext {
     /// stage reads besides, both as the shaders declare them; they come from
     /// the shaders' reflection, which this does not read. Refused when the
     /// layout contradicts itself, a binding is named twice or read by
-    /// neither stage, or there are more of anything than the device takes.
+    /// neither stage, or there are more of anything than the device takes,
+    /// or a stride or an offset longer than it takes.
     pub fn gpu_create_program(
         &mut self,
         vertex: &Shader,
@@ -495,6 +517,10 @@ impl VulkanContext {
                 });
             }
         }
+        layout.check_reach(
+            limits.max_vertex_input_binding_stride,
+            limits.max_vertex_input_attribute_offset,
+        )?;
         for (index, binding) in bindings.iter().enumerate() {
             if !(binding.vertex || binding.fragment) {
                 return Err(Error::Unsupported("a binding neither stage reads"));
@@ -824,6 +850,45 @@ pub(crate) const fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stride or an offset is refused past the device's limit and taken
+    /// at it. An offset past its limit is inside the vertex only on a
+    /// device whose strides run longer than its offsets, so this is asked
+    /// with limits and not of a device.
+    #[test]
+    fn a_layout_reaches_no_further_than_the_device_takes() {
+        let layout = VertexLayout {
+            buffers: vec![VertexBufferLayout {
+                binding: 0,
+                stride: 4096,
+            }],
+            attributes: vec![VertexAttribute {
+                location: 0,
+                binding: 0,
+                format: VertexFormat::Float3,
+                offset: 2048,
+            }],
+        };
+        layout.check().expect("a layout that is one");
+        layout.check_reach(4096, 2048).expect("at both limits");
+        assert!(matches!(
+            layout.check_reach(4095, 2048),
+            Err(Error::LimitExceeded {
+                requested: 4096,
+                limit: 4095,
+                ..
+            })
+        ));
+        assert!(matches!(
+            layout.check_reach(4096, 2047),
+            Err(Error::LimitExceeded {
+                requested: 2048,
+                limit: 2047,
+                ..
+            })
+        ));
+        layout.check_reach(u32::MAX, u32::MAX).expect("no limit");
+    }
 
     fn layout() -> VertexLayout {
         VertexLayout {

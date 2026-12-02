@@ -16,7 +16,7 @@ use emblema_hal_vulkan::gpu::{
     PixelFormat, PolygonMode, Program, SamplerDescriptor, Scissor, Shader, ShaderStage,
     StencilOperation, StorageMode, StoreAction, Texture, TextureBinding, TextureDescriptor,
     TextureType, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayout,
-    VertexFormat, VertexLayout, WindingOrder,
+    VertexFormat, VertexLayout, Viewport, WindingOrder,
 };
 use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
 
@@ -248,6 +248,7 @@ fn close(a: [u8; 4], b: [u8; 4], by: u8) -> bool {
 struct FlatDraw<'a> {
     vertices: &'a [u8],
     state: DrawState,
+    viewport: Option<Viewport>,
     scissor: Option<Scissor>,
     stencil_reference: u32,
 }
@@ -257,6 +258,7 @@ impl<'a> FlatDraw<'a> {
         Self {
             vertices,
             state: DrawState::default(),
+            viewport: None,
             scissor: None,
             stencil_reference: 0,
         }
@@ -294,7 +296,7 @@ fn draw_flat(ctx: &mut Validated, depth: bool, draws: &[FlatDraw<'_>]) -> Vec<u8
                 indices: None,
                 uniforms: &[],
                 textures: &[],
-                viewport: None,
+                viewport: draw.viewport,
                 scissor: draw.scissor,
                 stencil_reference: draw.stencil_reference,
                 first: 0,
@@ -564,6 +566,139 @@ fn a_scissor_keeps_a_draw_inside_it() {
             bytes_of(BLUE),
             "wholly outside"
         );
+    }
+}
+
+/// A viewport places a draw in part of the target, and one of negative
+/// height turns it over: the half of clip space with `y` above zero lands in
+/// the lower rows with a height above zero, as Vulkan has it, and in the
+/// upper rows with the same viewport turned over, as OpenGL and Metal have
+/// it. Which way a triangle winds turns over with it.
+#[test]
+fn a_viewport_places_a_draw_and_a_negative_height_turns_it_over() {
+    for mut ctx in contexts() {
+        let size = SIZE as f32;
+        // Clip space's `y` from 0 to 1, across all of `x`.
+        let half = rect(-1.0, 0.0, 1.0, 1.0, 0.5, RED);
+        let whole = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: size,
+            height: size,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let turned = Viewport {
+            y: size,
+            height: -size,
+            ..whole
+        };
+        let with = |viewport, state: DrawState| FlatDraw {
+            viewport: Some(viewport),
+            state,
+            ..FlatDraw::of(&half)
+        };
+        let rows = |pixels: &[u8]| {
+            (
+                texel(pixels, SIZE, 8, 2) == bytes_of(RED),
+                texel(pixels, SIZE, 8, 13) == bytes_of(RED),
+            )
+        };
+
+        let pixels = draw_flat(&mut ctx, false, &[with(whole, DrawState::default())]);
+        assert_eq!(rows(&pixels), (false, true), "y above zero is below");
+        assert_eq!(texel(&pixels, SIZE, 8, 2), bytes_of(BLUE));
+
+        if !ctx.gpu_flips_viewports() {
+            // A 1.0 device without `VK_KHR_maintenance1`: refused, and the
+            // rest is not this device's to show.
+            let made = flat(&mut ctx);
+            let color = target(&mut ctx, SIZE, SIZE);
+            let buffer = buffer_of(&mut ctx, &half);
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            let state = DrawState::default();
+            let refused = ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &buffer,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: Some(turned),
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            );
+            assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+            ctx.gpu_discard(encoder);
+            ctx.gpu_destroy_buffer(buffer);
+            ctx.gpu_destroy_texture(color);
+            made.destroy(&mut ctx);
+            eprintln!("this device takes no viewport of negative height");
+            continue;
+        }
+        let pixels = draw_flat(&mut ctx, false, &[with(turned, DrawState::default())]);
+        assert_eq!(rows(&pixels), (true, false), "turned over, it is above");
+        assert_eq!(texel(&pixels, SIZE, 8, 13), bytes_of(BLUE));
+        // The boundary is the middle row either way.
+        assert_eq!(texel(&pixels, SIZE, 8, 7), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(BLUE));
+
+        // The winding is judged in the target, so it turns over too: what
+        // one viewport culls as a back face the other draws.
+        let culled = |winding| DrawState {
+            cull_mode: CullMode::BackFace,
+            winding,
+            ..DrawState::default()
+        };
+        let drawn = |ctx: &mut Validated, viewport, winding| {
+            let pixels = draw_flat(ctx, false, &[with(viewport, culled(winding))]);
+            let (above, below) = rows(&pixels);
+            above || below
+        };
+        let upright = drawn(&mut ctx, whole, WindingOrder::Clockwise);
+        assert_eq!(
+            drawn(&mut ctx, whole, WindingOrder::CounterClockwise),
+            !upright
+        );
+        assert_eq!(drawn(&mut ctx, turned, WindingOrder::Clockwise), !upright);
+        assert_eq!(
+            drawn(&mut ctx, turned, WindingOrder::CounterClockwise),
+            upright
+        );
+
+        // A viewport smaller than the target, turned over: the same half of
+        // it, and nothing outside it.
+        let quarter = Viewport {
+            x: 8.0,
+            y: 8.0,
+            width: 8.0,
+            height: -8.0,
+            ..whole
+        };
+        let pixels = draw_flat(&mut ctx, false, &[with(quarter, DrawState::default())]);
+        assert_eq!(texel(&pixels, SIZE, 12, 1), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 12, 6), bytes_of(BLUE));
+        for (x, y) in [(4, 1), (12, 12), (4, 12)] {
+            assert_eq!(texel(&pixels, SIZE, x, y), bytes_of(BLUE), "{x},{y}");
+        }
     }
 }
 
@@ -1548,6 +1683,78 @@ fn a_draw_that_names_what_it_should_not_is_refused() {
                 ..flat_draw
             },
         );
+        let whole = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: SIZE as f32,
+            height: SIZE as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        for (what, viewport) in [
+            (
+                "a viewport of no height",
+                Viewport {
+                    height: 0.0,
+                    ..whole
+                },
+            ),
+            (
+                "a viewport of no width",
+                Viewport {
+                    width: 0.0,
+                    ..whole
+                },
+            ),
+            (
+                "a viewport of negative width",
+                Viewport {
+                    width: -(SIZE as f32),
+                    ..whole
+                },
+            ),
+            (
+                "a viewport that is not a number",
+                Viewport {
+                    y: f32::NAN,
+                    ..whole
+                },
+            ),
+            (
+                "a viewport without end",
+                Viewport {
+                    height: f32::NEG_INFINITY,
+                    ..whole
+                },
+            ),
+            (
+                "a viewport further out than any device's bounds",
+                Viewport { x: 1.0e9, ..whole },
+            ),
+            (
+                "a viewport turned over from further up than any device's bounds",
+                Viewport {
+                    y: -1.0e9,
+                    height: -(SIZE as f32),
+                    ..whole
+                },
+            ),
+            (
+                "a viewport whose depth is past one",
+                Viewport {
+                    max_depth: 1.5,
+                    ..whole
+                },
+            ),
+        ] {
+            refused(
+                what,
+                Draw {
+                    viewport: Some(viewport),
+                    ..flat_draw
+                },
+            );
+        }
         if fills_only {
             let lines = DrawState {
                 polygon_mode: PolygonMode::Line,
@@ -1692,6 +1899,22 @@ fn a_pass_that_is_not_one_is_refused() {
                 depth_stencil: None,
             },
         );
+        // Cleared or not: the device is given the value either way.
+        for depth_load in [LoadAction::Clear, LoadAction::DontCare] {
+            for depth_clear in [-0.25, 1.5, f32::NAN, f32::INFINITY] {
+                refused(
+                    "a depth clear value outside zero to one",
+                    PassTarget {
+                        colors: vec![cleared],
+                        depth_stencil: Some(DepthStencilAttachment {
+                            depth_load,
+                            depth_clear,
+                            ..DepthStencilAttachment::transient(&depth)
+                        }),
+                    },
+                );
+            }
+        }
         refused(
             "a transient attachment stored",
             PassTarget {
@@ -1832,6 +2055,31 @@ fn a_shader_or_program_that_is_not_one_is_refused() {
             .is_err(),
             "an attribute with no buffer"
         );
+        // A stride one past what the device takes, where that is a
+        // number, is refused before the driver sees it. An offset past its
+        // limit lies outside the vertex on most devices, which is refused
+        // for that; the limit's own check is unit-tested beside it.
+        let limits = unsafe {
+            ctx.raw_instance()
+                .get_physical_device_properties(ctx.raw_physical_device())
+        }
+        .limits;
+        if let Some(stride) = limits.max_vertex_input_binding_stride.checked_add(1) {
+            let layout = VertexLayout {
+                buffers: vec![VertexBufferLayout { binding: 0, stride }],
+                attributes: vec![VertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: VertexFormat::Float3,
+                    offset: 0,
+                }],
+            };
+            assert!(
+                ctx.gpu_create_program(&vs, &fs, layout, Vec::new())
+                    .is_err(),
+                "a stride of {stride}"
+            );
+        }
         ctx.gpu_destroy_shader(vs);
         ctx.gpu_destroy_shader(fs);
     }

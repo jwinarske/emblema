@@ -117,6 +117,15 @@ pub struct TextureBinding<'a> {
 
 /// Where in the target a draw lands. Depth runs from `min_depth` to
 /// `max_depth`.
+///
+/// A negative `height` turns the draw upside down: `y` is then the edge the
+/// bottom of clip space lands on, and the viewport reaches up from it. That
+/// is how a caller whose clip space has `y` up, as OpenGL's and Metal's
+/// does, draws here, where it is down; Impeller does it for Flutter GPU.
+/// Which way a triangle winds is judged in the target, so it turns over
+/// too: what is a front face through one viewport is a back face through
+/// the other.
+/// [`VulkanContext::gpu_flips_viewports`] says whether the device takes one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub x: f32,
@@ -525,6 +534,14 @@ impl VulkanContext {
             if depth.depth_store.resolves() || depth.stencil_store.resolves() {
                 return Err(Error::Unsupported("resolving depth or stencil"));
             }
+            // Whether or not the depth is cleared: the device is given the
+            // value with the pass either way, and takes none outside the
+            // range. NaN is in no range.
+            if !(0.0..=1.0).contains(&depth.depth_clear) {
+                return Err(Error::Unsupported(
+                    "a depth clear value outside zero to one",
+                ));
+            }
             same_shape(desc.level_extent(0), desc.sample_count)?;
             once(depth.texture)?;
             loadable(depth.texture, depth.depth_load)?;
@@ -557,8 +574,9 @@ impl VulkanContext {
     /// Refused, with nothing recorded, when a pass is already open or the
     /// target is not one: an attachment of the wrong kind or shape, a level
     /// or slice a texture lacks, attachments that differ in size or sample
-    /// count, a load of contents that do not exist, or a resolve that is not
-    /// from four samples to one.
+    /// count, a load of contents that do not exist, a resolve that is not
+    /// from four samples to one, or a depth clear value outside zero to one,
+    /// whether or not the depth is cleared.
     pub fn gpu_begin_pass(&mut self, encoder: &mut Encoder, target: &PassTarget<'_>) -> Result<()> {
         if encoder.pass.is_some() {
             return Err(Error::Unsupported("a pass begun inside another"));
@@ -971,19 +989,29 @@ impl VulkanContext {
         }
 
         if let Some(viewport) = &draw.viewport {
+            // The far edge on each axis: with a negative height, above `y`.
+            let (right, far) = (viewport.x + viewport.width, viewport.y + viewport.height);
+            let bounds = limits.viewport_bounds_range[0]..=limits.viewport_bounds_range[1];
             let fits = viewport.width > 0.0
-                && viewport.height > 0.0
+                && viewport.height != 0.0
                 && viewport.width <= limits.max_viewport_dimensions[0] as f32
-                && viewport.height <= limits.max_viewport_dimensions[1] as f32
-                && [viewport.x, viewport.y, viewport.width, viewport.height]
+                && viewport.height.abs() <= limits.max_viewport_dimensions[1] as f32
+                // Not finite is in no range, so this refuses that as well.
+                && [viewport.x, right, viewport.y, far]
                     .iter()
-                    .all(|v| v.is_finite())
+                    .all(|v| bounds.contains(v))
                 && (0.0..=1.0).contains(&viewport.min_depth)
                 && (0.0..=1.0).contains(&viewport.max_depth);
             if !fits {
                 return Err(Error::Unsupported(
-                    "a viewport that is empty, not finite, larger than the device \
-                     allows, or with a depth outside zero to one",
+                    "a viewport that is empty, not finite, larger or further out than \
+                     the device allows, or with a depth outside zero to one",
+                ));
+            }
+            if viewport.height < 0.0 && !self.has_maintenance1() {
+                return Err(Error::Unsupported(
+                    "a viewport of negative height; this device is Vulkan 1.0 without \
+                     VK_KHR_maintenance1",
                 ));
             }
         }
@@ -991,6 +1019,13 @@ impl VulkanContext {
             return Err(Error::Unsupported("a draw of no instances"));
         }
         Ok(())
+    }
+
+    /// Whether a [`Viewport`] may have a negative height here: on every
+    /// device but a Vulkan 1.0 one without `VK_KHR_maintenance1`, where a
+    /// draw with one is refused.
+    pub fn gpu_flips_viewports(&self) -> bool {
+        self.has_maintenance1()
     }
 
     /// Record one draw in the open pass.

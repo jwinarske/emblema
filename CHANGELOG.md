@@ -7,6 +7,29 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+**A viewport can be turned over.** A `gpu::Viewport` with a negative `height`
+draws upside down: `y` is the edge the bottom of clip space lands on, and the
+viewport reaches up from it. A caller whose clip space has `y` up, as OpenGL's
+and Metal's does, draws through one; Impeller does it for Flutter GPU on
+Vulkan, so fl-engine has to. It is core from Vulkan 1.1. A 1.0 device is now
+made with `VK_KHR_maintenance1` where it has it, and
+`VulkanContext::gpu_flips_viewports` says whether a device takes one: every
+device but a 1.0 one without the extension, where a draw with one is refused.
+A viewport of no height is still refused, and one above zero draws as before.
+
+**More of what a caller can get wrong with a number is refused.** A viewport
+is checked against the device's `viewportBoundsRange`, not only its largest
+size, so one placed further out than the device allows is an error and not
+undefined. A depth clear value outside zero to one, or one that is not a
+number, is refused when the pass begins, whether or not the depth is cleared:
+the device is given it either way. A vertex buffer's stride and a
+vertex attribute's offset are checked against the device's limits when a
+program is made. Each was passed to the driver as it was given. And on a 1.0
+device made with `VK_KHR_maintenance1`, whether a format can be copied is read
+from the bits that extension gives it, as it is from 1.1.
+
 ## 0.6.0 — 2026-12-01
 
 Twelve merges past 0.5.0, #317 to #328. They add what a 3D API over the
