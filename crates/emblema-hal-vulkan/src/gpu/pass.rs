@@ -769,9 +769,54 @@ impl VulkanContext {
             subpass = subpass.depth_stencil_attachment(depth_ref);
         }
         let subpasses = [subpass];
+        // What the pass does to its attachments on the way in and on the
+        // way out is a layout transition, and a transition is a write. Left
+        // unstated, the pass orders the one on the way out before nothing:
+        // the default says no later stage waits for it, so a draw in the
+        // next pass that samples what this one drew reads an image whose
+        // transition it was never told to wait for. Both ends are stated,
+        // against every way a texture is used outside a pass: sampled,
+        // copied, or attached again. The side that comes first names its
+        // writes alone: a read before needs only the wait, which its stage
+        // gives, where a write must also be made visible.
+        let inside_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let inside_access = vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let outside_stages = inside_stages
+            | vk::PipelineStageFlags::VERTEX_SHADER
+            | vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::TRANSFER;
+        let outside_access = inside_access
+            | vk::AccessFlags::SHADER_READ
+            | vk::AccessFlags::TRANSFER_READ
+            | vk::AccessFlags::TRANSFER_WRITE;
+        let inside_writes = vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let outside_writes = inside_writes | vk::AccessFlags::TRANSFER_WRITE;
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(outside_stages)
+                .src_access_mask(outside_writes)
+                .dst_stage_mask(inside_stages)
+                .dst_access_mask(inside_access),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(inside_stages)
+                .src_access_mask(inside_writes)
+                .dst_stage_mask(outside_stages)
+                .dst_access_mask(outside_access),
+        ];
         let info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)
-            .subpasses(&subpasses);
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
         let pass = unsafe { self.raw_device().create_render_pass(&info, None) }
             .map_err(|e| backend_err("create_render_pass", e))?;
         self.gpu.render_passes.insert(key.clone(), pass);

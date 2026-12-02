@@ -138,6 +138,15 @@ made in a format the device was never set up for. A device running below 1.3
 is no longer asked and they are unsupported there; one at 1.3, where they are
 core, answers for them as before.
 
+**A pass states what it waits for and what waits for it.** On a device without
+dynamic rendering a pass is a render pass object, and it moves each attachment
+to its resting layout as it ends. Its dependencies were left to the defaults,
+which order that move before nothing: a draw in the next pass that sampled
+what this one drew read an image whose transition it had not been told to wait
+for. The validation layer of 2023 on an RK3566 reported it; the layers of 2025
+and 2026 on six other devices do not. Both ends of the pass are now stated,
+against a texture being sampled, copied or attached again.
+
 **A load one driver gets wrong is refused.** Mesa's `pvr`, on a BeaglePlay,
 begins a pass that loads an attachment's contents with the contents of its
 texture's base level and first slice, whichever level, cube face or array
