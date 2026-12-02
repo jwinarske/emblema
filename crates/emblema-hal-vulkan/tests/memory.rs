@@ -6,8 +6,10 @@
 //! and 64 MiB blocks whatever was asked for, which nothing noticed until a
 //! driver charged for every page of them.
 
+mod common;
+
 use emblema_hal::{Extent2D, MemoryBlocks, PixelFormat, TextureDescriptor};
-use emblema_hal_vulkan::{ContextConfig, VulkanContext};
+use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
 
 const MIB: u64 = 1 << 20;
 
@@ -23,7 +25,7 @@ fn context(blocks: Option<MemoryBlocks>) -> Option<VulkanContext> {
     match made {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

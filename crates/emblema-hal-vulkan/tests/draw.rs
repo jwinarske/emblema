@@ -5,6 +5,8 @@
 //! pixel. These tests assert on specific pixel coordinates so orientation
 //! errors cannot pass.
 
+mod common;
+
 use emblema_hal::{BlendMode, Extent2D, Material, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::Validated;
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
@@ -23,7 +25,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

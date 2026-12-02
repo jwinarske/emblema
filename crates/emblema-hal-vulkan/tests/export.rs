@@ -6,6 +6,8 @@
 //! and handed over as a file descriptor, which is what the DRM presentation
 //! path will be built on.
 
+mod common;
+
 use emblema_hal::{BlendMode, Extent2D, Material, PassDescriptor, PixelFormat};
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
 use emblema_present::{negotiate, PREFERRED_FORMATS};
@@ -18,7 +20,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

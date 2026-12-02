@@ -5,6 +5,8 @@
 //! applying alpha twice by pairing a premultiplied source with a `SRC_ALPHA`
 //! blend factor — produces output that looks plausible and is simply too dark.
 
+mod common;
+
 use emblema_hal::{BlendMode, Extent2D, Material, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::Validated;
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
@@ -21,7 +23,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }
@@ -276,7 +278,7 @@ fn a_device_without_the_extension_refuses_advanced_modes() {
     }) {
         Ok(ctx) => ctx,
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             return;
         }
     };

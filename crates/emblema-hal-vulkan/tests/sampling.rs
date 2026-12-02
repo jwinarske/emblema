@@ -6,6 +6,8 @@
 //! a plausible image on one driver and garbage on the next, so the layer's
 //! verdict matters at least as much as the pixels do.
 
+mod common;
+
 use emblema_hal::{
     Batch, BlendMode, Extent2D, Material, PassDescriptor, PixelFormat, TextureDescriptor, TileMode,
 };
@@ -40,7 +42,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

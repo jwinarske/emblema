@@ -5,6 +5,8 @@
 //! They skip where the layer is not installed, since a machine without the SDK
 //! should still get a green run.
 
+mod common;
+
 use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
 
@@ -124,13 +126,16 @@ fn synchronization_validation_is_switched_on() {
     // constructed a hazard on purpose was written first and then removed,
     // because every hazard reachable through this HAL is now prevented by the
     // fix -- which is the outcome wanted, and leaves nothing to provoke.
-    let Ok(ctx) = VulkanContext::with_config(ContextConfig {
+    let ctx = match VulkanContext::with_config(ContextConfig {
         device: DevicePreference::Auto,
         validation: true,
         ..Default::default()
-    }) else {
-        eprintln!("skipping: no Vulkan device");
-        return;
+    }) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            common::unmade(DevicePreference::Auto, e);
+            return;
+        }
     };
     if !ctx.validation_active() {
         eprintln!("skipping: the validation layer is unavailable");

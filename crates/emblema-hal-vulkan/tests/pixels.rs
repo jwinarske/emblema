@@ -6,6 +6,8 @@
 //! reported. Everything in the golden and conformance apparatus is built on
 //! this path.
 
+mod common;
+
 use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::DevicePreference;
 use emblema_hal_vulkan::Validated;
@@ -14,7 +16,7 @@ fn context() -> Option<Validated> {
     match Validated::new(DevicePreference::Auto) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

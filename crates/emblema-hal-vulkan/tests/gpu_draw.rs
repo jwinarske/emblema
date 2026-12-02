@@ -9,6 +9,8 @@
 
 #![cfg(feature = "gpu")]
 
+mod common;
+
 use emblema_hal::Error;
 use emblema_hal_vulkan::gpu::{
     Binding, BindingKind, Buffer, ColorAttachment, ColorBlend, CompareFunction, CullMode,
@@ -37,7 +39,7 @@ fn contexts() -> Vec<Validated> {
                 ..Default::default()
             }) {
                 Ok(ctx) => all.push(ctx),
-                Err(e) => eprintln!("skipping {device:?}: {e}"),
+                Err(e) => common::unmade(device, e),
             }
         }
     }

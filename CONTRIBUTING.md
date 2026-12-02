@@ -128,6 +128,12 @@ the output of a passing test — so a run with nothing to run on looks exactly
 like a run that covered everything. `cargo xtask verify` runs the same suite
 and prints what did *not* run, which is the number worth reading.
 
+The Vulkan backend's suites go further: where no context can be made on the
+default device they fail, saying why, since a layer that will not load or a
+driver that has stopped loading otherwise passes every test. On a machine
+with no Vulkan at all, set `EMBLEMA_NO_VULKAN=1` to have them skip. A device
+asked for by name, such as the software rasterizer, still skips on its own.
+
 ## Toolchains
 
 `rust-toolchain.toml` pins the compiler this is *built* with to 1.94.1, which

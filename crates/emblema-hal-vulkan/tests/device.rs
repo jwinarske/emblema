@@ -1,20 +1,22 @@
 //! Device bring-up against whatever drivers this machine has.
 //!
 //! These tests need a Vulkan loader and at least one device. Where neither
-//! exists they skip rather than fail: a developer without a GPU stack should
-//! still get a green `cargo test`, and the lanes that must have Vulkan enforce
-//! it by running on images that provide it.
+//! exists they fail, unless the run says this machine has no Vulkan by
+//! setting `EMBLEMA_NO_VULKAN`: they used to skip, and a run whose every
+//! context failed then passed having tested nothing (#331). `common` has it.
+
+mod common;
 
 use emblema_hal::Capability;
 use emblema_hal_vulkan::Validated;
 use emblema_hal_vulkan::{ApiVersion, DevicePreference};
 
-/// Create a context, or `None` if this machine has no usable Vulkan.
+/// Create a context, or `None` where [`common::unmade`] skips.
 fn context(preference: DevicePreference) -> Option<Validated> {
     match Validated::new(preference) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(preference, e);
             None
         }
     }
@@ -254,9 +256,12 @@ fn withholding_advanced_blend_leaves_the_extension_out_of_the_device() {
 /// claim rather than a paragraph in a commit message.
 #[test]
 fn a_restricted_device_reports_flags_that_match_its_extensions() {
-    let Ok(ctx) = Validated::without(DevicePreference::Auto, Capability::AdvancedBlend) else {
-        eprintln!("skipping: no Vulkan device");
-        return;
+    let ctx = match Validated::without(DevicePreference::Auto, Capability::AdvancedBlend) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            common::unmade(DevicePreference::Auto, e);
+            return;
+        }
     };
     // Withholding something the device never had is a no-op, which is exactly
     // what makes this safe to run on any device: the pairs below hold either way.
@@ -375,9 +380,12 @@ fn contexts_can_be_created_and_dropped_repeatedly() {
 #[test]
 fn a_device_stays_available_however_many_contexts_are_made() {
     use emblema_hal_vulkan::VulkanContext;
-    let Ok(first) = VulkanContext::new(DevicePreference::Auto) else {
-        eprintln!("skipping: no usable Vulkan device");
-        return;
+    let first = match VulkanContext::new(DevicePreference::Auto) {
+        Ok(first) => first,
+        Err(e) => {
+            common::unmade(DevicePreference::Auto, e);
+            return;
+        }
     };
     let name = first.capabilities().device_name.clone();
     drop(first);
@@ -508,7 +516,7 @@ fn each_device_can_be_named_by_its_own_uuid() {
         seen.push(uuid);
     }
     if seen.is_empty() {
-        eprintln!("skipping: no usable Vulkan device");
+        common::no_vulkan("no device at any index");
         return;
     }
     eprintln!("{} device(s): {seen:02x?}", seen.len());
