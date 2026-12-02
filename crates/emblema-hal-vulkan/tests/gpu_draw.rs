@@ -3594,3 +3594,391 @@ fn a_draw_reads_what_a_copy_in_the_same_recording_wrote() {
         made.destroy(&mut ctx);
     }
 }
+
+/// A stencil mask is the draw's, as the reference is: it does what it
+/// says, and a draw that changes one is not given a pipeline of its own.
+#[test]
+fn a_stencil_mask_is_the_draw_s_and_makes_no_pipeline() {
+    for mut ctx in contexts() {
+        let left = rect(-1.0, -1.0, 0.0, 1.0, 0.5, GREEN);
+        let everywhere = full(0.5, RED);
+        let mut mark = DrawState::default();
+        mark.stencil_front.depth_stencil_pass = StencilOperation::SetToReferenceValue;
+        mark.stencil_back = mark.stencil_front;
+        let mut only_marked = DrawState::default();
+        only_marked.stencil_front.compare = CompareFunction::Equal;
+        only_marked.stencil_back = only_marked.stencil_front;
+        let with = |state: &DrawState, read: u32, write: u32| {
+            let mut state = state.clone();
+            for face in [&mut state.stencil_front, &mut state.stencil_back] {
+                face.read_mask = read;
+                face.write_mask = write;
+            }
+            state
+        };
+        let marked_then_asked =
+            |ctx: &mut Validated, marking: DrawState, asking: DrawState, asked| {
+                let pixels = draw_flat(
+                    ctx,
+                    true,
+                    &[
+                        FlatDraw {
+                            state: marking,
+                            stencil_reference: 5,
+                            ..FlatDraw::of(&left)
+                        },
+                        FlatDraw {
+                            state: asking,
+                            stencil_reference: asked,
+                            ..FlatDraw::of(&everywhere)
+                        },
+                    ],
+                );
+                (
+                    texel(&pixels, SIZE, 3, 8) == bytes_of(RED),
+                    texel(&pixels, SIZE, 12, 8) == bytes_of(RED),
+                )
+            };
+
+        // The write mask: of the 5 that is written only its 4 lands, so
+        // what is marked equals 4 and not 5.
+        let wrote_four = with(&mark, !0, 4);
+        assert_eq!(
+            marked_then_asked(&mut ctx, wrote_four.clone(), only_marked.clone(), 4),
+            (true, false)
+        );
+        assert_eq!(
+            marked_then_asked(&mut ctx, wrote_four, only_marked.clone(), 5),
+            (false, false)
+        );
+        // The read mask: 5 is marked, and through a mask of 1 it equals 1,
+        // where the cleared 0 beside it does not.
+        assert_eq!(
+            marked_then_asked(&mut ctx, mark.clone(), with(&only_marked, 1, !0), 1),
+            (true, false)
+        );
+        assert_eq!(
+            marked_then_asked(&mut ctx, mark.clone(), only_marked.clone(), 1),
+            (false, false),
+            "unmasked, 5 is not 1"
+        );
+
+        // Each face has its own. A quad wound each way marks with the one
+        // reference through two write masks, so the two halves hold
+        // different values, whichever way round the device has the faces.
+        let right_backwards: Vec<u8> = rect(0.0, -1.0, 1.0, 1.0, 0.5, GREEN)
+            .chunks_exact(28)
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        let mut two_faced = mark.clone();
+        two_faced.stencil_front.write_mask = 4;
+        two_faced.stencil_back.write_mask = 1;
+        let holds = |ctx: &mut Validated, asked: u32| {
+            let pixels = draw_flat(
+                ctx,
+                true,
+                &[
+                    FlatDraw {
+                        state: two_faced.clone(),
+                        stencil_reference: 5,
+                        ..FlatDraw::of(&left)
+                    },
+                    FlatDraw {
+                        state: two_faced.clone(),
+                        stencil_reference: 5,
+                        ..FlatDraw::of(&right_backwards)
+                    },
+                    FlatDraw {
+                        state: only_marked.clone(),
+                        stencil_reference: asked,
+                        ..FlatDraw::of(&everywhere)
+                    },
+                ],
+            );
+            (
+                texel(&pixels, SIZE, 3, 8) == bytes_of(RED),
+                texel(&pixels, SIZE, 12, 8) == bytes_of(RED),
+            )
+        };
+        let (four, one) = (holds(&mut ctx, 4), holds(&mut ctx, 1));
+        assert!(
+            (four, one) == ((true, false), (false, true))
+                || (four, one) == ((false, true), (true, false)),
+            "one half holds 4 and the other 1: {four:?} {one:?}"
+        );
+        assert_eq!(holds(&mut ctx, 5), (false, false), "neither holds all of 5");
+
+        // And eight masks are one pipeline.
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let vertices = buffer_of(&mut ctx, &everywhere);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .unwrap();
+        for mask in 0..8u32 {
+            let state = with(&only_marked, 1 << mask, 0xff >> mask);
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: mask,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .unwrap();
+        }
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 1);
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(depth);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A pipeline is built for a state and a kind of pass, and drawn with in
+/// every pass of that kind: what a pass does to its attachments on the way
+/// in and out makes none, and a pass with other attachments makes its own.
+/// The draw before is no guide to the draw after where either differs.
+#[test]
+fn a_pipeline_is_for_a_state_and_a_kind_of_pass() {
+    for mut ctx in contexts() {
+        let quad = full(0.5, RED);
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let vertices = buffer_of(&mut ctx, &quad);
+        let plain = DrawState::default();
+        let culled = DrawState {
+            cull_mode: CullMode::BackFace,
+            ..DrawState::default()
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        let draw = |ctx: &mut Validated, encoder: &mut _, state: &DrawState| {
+            ctx.gpu_draw(
+                encoder,
+                &Draw {
+                    program: &made.program,
+                    state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .expect("a draw");
+        };
+        let cleared = ColorAttachment::cleared(&color, BLUE);
+
+        // One state after another and back, in one pass: two pipelines.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![cleared],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        for state in [&plain, &plain, &culled, &plain] {
+            draw(&mut ctx, &mut encoder, state);
+        }
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+
+        // The same attachment loaded and not cleared is a different render
+        // pass object and the same kind of pass: no pipeline more.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment {
+                    load: LoadAction::Load,
+                    ..cleared
+                }],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        draw(&mut ctx, &mut encoder, &plain);
+        draw(&mut ctx, &mut encoder, &culled);
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+
+        // With depth beside it, it is another kind, and the state that was
+        // drawn last in the pass before is built again for it.
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![cleared],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .unwrap();
+        draw(&mut ctx, &mut encoder, &culled);
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        assert_eq!(ctx.gpu_pipeline_count(), 3);
+        ctx.gpu_submit(encoder).expect("submitted");
+
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(depth);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// The pipelines kept for one program are held to a number: a draw that
+/// would make one more is refused and says so, the draws before it stand,
+/// and the program's pipelines go with it.
+#[test]
+fn a_program_s_pipelines_are_held_to_a_number() {
+    use emblema_hal_vulkan::gpu::{BlendFactor, BlendOperation};
+    for mut ctx in contexts() {
+        assert_eq!(ctx.gpu_limits().max_pipelines_per_program, 1024);
+        // A thousand pipelines are not compiled to show what the next one
+        // meets: the same limit, set lower.
+        ctx.gpu_hold_programs_to(12);
+        let limit = ctx.gpu_limits().max_pipelines_per_program as usize;
+        assert_eq!(limit, 12);
+        let quad = full(0.5, RED);
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &quad);
+        // More different blend states than the limit.
+        let mut states = Vec::new();
+        for operation in [BlendOperation::Add, BlendOperation::Subtract] {
+            for source in BlendFactor::ALL {
+                for destination in BlendFactor::ALL {
+                    states.push(DrawState {
+                        blend: vec![ColorBlend {
+                            enabled: true,
+                            color_operation: operation,
+                            source_color: *source,
+                            destination_color: *destination,
+                            ..ColorBlend::default()
+                        }],
+                        ..DrawState::default()
+                    });
+                }
+            }
+        }
+        assert!(states.len() > limit);
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        let mut draw = |ctx: &mut Validated, state: &DrawState| {
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+        };
+        for state in &states[..limit] {
+            draw(&mut ctx, state).expect("a pipeline under the limit");
+        }
+        assert_eq!(ctx.gpu_pipeline_count(), limit);
+        assert!(matches!(
+            draw(&mut ctx, &states[limit]),
+            Err(Error::LimitExceeded { .. })
+        ));
+        assert_eq!(ctx.gpu_pipeline_count(), limit);
+        // One it has already is still drawn with, the last and the first.
+        draw(&mut ctx, &states[limit - 1]).expect("the last one made");
+        draw(&mut ctx, &states[0]).expect("the first one made");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_pipeline_count(), 0);
+    }
+}
+
+/// The limits a caller is given are the device's: at least what every
+/// Vulkan device has, and what a pass and a draw are held to.
+#[test]
+fn the_limits_given_are_the_device_s() {
+    for ctx in contexts() {
+        let limits = ctx.gpu_limits();
+        let device = unsafe {
+            ctx.raw_instance()
+                .get_physical_device_properties(ctx.raw_physical_device())
+        }
+        .limits;
+        assert_eq!(limits.max_color_attachments, device.max_color_attachments);
+        assert_eq!(
+            limits.max_viewport_dimensions,
+            device.max_viewport_dimensions
+        );
+        assert_eq!(limits.viewport_bounds_range, device.viewport_bounds_range);
+        assert_eq!(
+            limits.max_uniform_buffer_range,
+            device.max_uniform_buffer_range
+        );
+        assert!(limits.max_color_attachments >= 4);
+        assert!(limits.max_viewport_dimensions.iter().all(|d| *d >= 4096));
+        assert!(limits.max_uniform_buffer_range >= 16384);
+        assert_eq!(
+            limits.min_uniform_buffer_offset_alignment,
+            device.min_uniform_buffer_offset_alignment
+        );
+        assert!(limits.max_pipelines_per_program >= 1);
+    }
+}

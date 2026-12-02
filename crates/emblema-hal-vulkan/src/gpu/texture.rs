@@ -327,11 +327,7 @@ impl VulkanContext {
     /// written or drawn.
     pub fn gpu_create_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture> {
         desc.check_shape()?;
-        let limits = unsafe {
-            self.raw_instance()
-                .get_physical_device_properties(self.raw_physical_device())
-        }
-        .limits;
+        let limits = *self.limits();
         let max_side = match desc.ty {
             TextureType::Cube => limits.max_image_dimension_cube,
             _ => limits.max_image_dimension2_d,

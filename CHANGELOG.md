@@ -7,6 +7,50 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+**A stencil mask is a draw's, not a pipeline's.** `DrawState`'s stencil read
+and write masks are set as a draw is recorded, as its reference already was,
+and are no longer part of what a pipeline is built for. A caller that changes
+a mask per draw gets one pipeline where it got one for each mask.
+
+**A pipeline is for a kind of pass, not for one render pass object.** A
+pipeline was built for each render pass object a program was drawn in, and
+there is one of those for every way a pass loads, stores and lays out its
+attachments. Vulkan lets a pipeline be drawn with in any pass whose
+attachments have the same formats and sample counts, so one is now built for
+those and shared: a program drawn into a target that is cleared in one pass
+and loaded in the next has one pipeline for a state where it had two.
+
+**The pipelines kept for one program are held to 1,024.** Each state and kind
+of pass a program is drawn with makes a pipeline, compiled when the draw is
+recorded and kept until the program is destroyed, and nothing bounded how
+many. A draw that would make one more is refused with
+`Error::LimitExceeded`; the draws before it stand and the pipelines it has
+are still drawn with. This is the one thing here a caller of 0.6.1 can meet
+as a refusal: a program drawn with every pairing of a few blend, depth and
+cull states has a hundred or two, and one given a new state for every draw
+is what the limit is for.
+
+**What the device takes, for a caller to ask.** `VulkanContext::gpu_limits`
+gives a new `gpu::Limits`: the most color attachments, the largest viewport
+and how far out one may be placed, the longest uniform range and the
+alignment its offset needs, and the pipelines kept for a program. Each is
+still checked here. A caller that refuses a thing at its own API, as
+fl-engine does for Flutter GPU, can refuse exactly what the device would.
+
+**Recording a draw of the same state as the one before costs half what it
+did.** The device's limits were read from the driver on every pass, draw,
+program and texture; they are read once when the context is made. A draw
+copied the device's table of functions, and its own state to look its
+pipeline up; it borrows the one, and compares the other with the draw
+before. Over 20,000 draws of one state, without the validation layer, a draw
+recorded in 247 ns on an RDNA2 integrated GPU records in 107, and on lavapipe
+186 ns became 103, with the calls that set the masks added. Draws that
+alternate between two states cost what they did, about 460 ns on that GPU
+and 190 on lavapipe: there the driver's own work on a change of pipeline is
+most of it. With the validation layer a draw costs some 2,800 ns either way.
+
 ## 0.6.1 — 2026-12-02
 
 One merge past 0.6.0, #337, for fl-engine's Flutter GPU, which draws through a
