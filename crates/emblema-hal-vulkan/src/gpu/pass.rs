@@ -776,7 +776,9 @@ impl VulkanContext {
         // next pass that samples what this one drew reads an image whose
         // transition it was never told to wait for. Both ends are stated,
         // against every way a texture is used outside a pass: sampled,
-        // copied, or attached again.
+        // copied, or attached again. The side that comes first names its
+        // writes alone: a read before needs only the wait, which its stage
+        // gives, where a write must also be made visible.
         let inside_stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
             | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
@@ -792,19 +794,22 @@ impl VulkanContext {
             | vk::AccessFlags::SHADER_READ
             | vk::AccessFlags::TRANSFER_READ
             | vk::AccessFlags::TRANSFER_WRITE;
+        let inside_writes = vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let outside_writes = inside_writes | vk::AccessFlags::TRANSFER_WRITE;
         let dependencies = [
             vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(0)
                 .src_stage_mask(outside_stages)
-                .src_access_mask(outside_access)
+                .src_access_mask(outside_writes)
                 .dst_stage_mask(inside_stages)
                 .dst_access_mask(inside_access),
             vk::SubpassDependency::default()
                 .src_subpass(0)
                 .dst_subpass(vk::SUBPASS_EXTERNAL)
                 .src_stage_mask(inside_stages)
-                .src_access_mask(inside_access)
+                .src_access_mask(inside_writes)
                 .dst_stage_mask(outside_stages)
                 .dst_access_mask(outside_access),
         ];
