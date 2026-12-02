@@ -7,7 +7,17 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.6.0 — 2026-12-01
+
+Twelve merges past 0.5.0, #317 to #328. They add what a 3D API over the
+Vulkan backend needs, which fl-engine's Flutter GPU is built on: what the
+device offers such a caller, and a `gpu` module of buffers, textures, programs,
+passes, draws, copies and submissions that are not waited for. A context now
+runs at the highest Vulkan version its loader and device share, with a path
+for each version down to 1.0. The 2D renderer draws what it drew. New fields
+on `Capabilities` and `ContextConfig` and new `Capability` variants break a
+struct literal or an exhaustive `match`, so the version is 0.6.0 rather than
+0.5.1. Nothing is removed or changes meaning.
 
 ### A device for a caller that builds its own pipelines
 
@@ -184,9 +194,6 @@ glibc never returns, and after a few dozen contexts in one process every new
 one was refused as `ERROR_INCOMPATIBLE_DRIVER`. The loader is now loaded once
 for the process, with one instance that enables nothing held open so the
 drivers stay loaded with it. A process that makes one context is unchanged.
-
-New fields on `Capabilities` and `ContextConfig` and new `Capability` variants
-break a struct literal or an exhaustive `match`, so this goes out as 0.6.0.
 
 ## 0.5.0 — 2026-11-30
 
