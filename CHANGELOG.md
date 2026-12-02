@@ -7,7 +7,12 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.6.1 — 2026-12-02
+
+One merge past 0.6.0, #337, for fl-engine's Flutter GPU, which draws through a
+viewport turned over as Impeller does. One function is new, behind the `gpu`
+feature; nothing is removed, and the 2D renderer draws what it drew. What is
+newly refused was undefined in the driver before.
 
 **A viewport can be turned over.** A `gpu::Viewport` with a negative `height`
 draws upside down: `y` is the edge the bottom of clip space lands on, and the
