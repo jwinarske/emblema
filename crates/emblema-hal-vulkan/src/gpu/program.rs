@@ -200,6 +200,10 @@ pub struct Limits {
     /// no part of the state, and passes are of one kind that have
     /// attachments of the same formats and sample counts.
     pub max_pipelines_per_program: u32,
+    /// Whether a pass's color attachments may blend differently: the
+    /// `independentBlend` feature, enabled where the device has it. Without
+    /// it, a draw whose blend entries are not all the same is refused.
+    pub independent_blend: bool,
 }
 
 /// A vertex and fragment pair and the layout of what they read, as
@@ -747,6 +751,13 @@ impl VulkanContext {
         self.gpu.most_pipelines = Some(most);
     }
 
+    /// Takes the device to be without `independentBlend`, for a test of
+    /// what is refused then on a device that has it.
+    #[doc(hidden)]
+    pub fn gpu_withhold_independent_blend(&mut self) {
+        self.independent_blend = false;
+    }
+
     /// What the device takes of what a caller of this module decides,
     /// read once when the context was made.
     pub fn gpu_limits(&self) -> Limits {
@@ -758,6 +769,7 @@ impl VulkanContext {
             max_uniform_buffer_range: limits.max_uniform_buffer_range,
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_pipelines_per_program: self.gpu.most_pipelines() as u32,
+            independent_blend: self.independent_blend,
         }
     }
 

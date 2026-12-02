@@ -3980,5 +3980,134 @@ fn the_limits_given_are_the_device_s() {
             device.min_uniform_buffer_offset_alignment
         );
         assert!(limits.max_pipelines_per_program >= 1);
+        let features = unsafe {
+            ctx.raw_instance()
+                .get_physical_device_features(ctx.raw_physical_device())
+        };
+        assert_eq!(limits.independent_blend, features.independent_blend != 0);
+    }
+}
+
+/// Color attachments of one pass blend differently where the device has
+/// `independentBlend`, including where the state gives fewer entries than
+/// the pass has attachments and the rest are the default. Where the device
+/// has not, such a draw is refused, and one whose entries are the same is
+/// not: Vulkan takes those on every device.
+#[test]
+fn color_attachments_blend_differently_only_where_the_device_can() {
+    for mut ctx in contexts() {
+        let flat = flat(&mut ctx);
+        let layout = flat.program.vertex_layout().clone();
+        let made = make(
+            &mut ctx,
+            include_bytes!("gpu_shaders/flat.vert.spv"),
+            include_bytes!("gpu_shaders/pair.frag.spv"),
+            layout,
+            Vec::new(),
+        );
+        flat.destroy(&mut ctx);
+        let first = target(&mut ctx, SIZE, SIZE);
+        let second = target(&mut ctx, SIZE, SIZE);
+        // Half of red over blue, premultiplied.
+        let half = [0.5, 0.0, 0.0, 0.5];
+        let vertices = buffer_of(&mut ctx, &full(0.5, half));
+        let over = ColorBlend {
+            enabled: true,
+            ..ColorBlend::default()
+        };
+        let with = |blend: &[ColorBlend]| DrawState {
+            blend: blend.to_vec(),
+            ..DrawState::default()
+        };
+        let draw = |ctx: &mut Validated, colors: &[&Texture], state: &DrawState| {
+            let mut encoder = ctx.gpu_begin().expect("an encoder");
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: colors
+                        .iter()
+                        .map(|color| ColorAttachment::cleared(color, BLUE))
+                        .collect(),
+                    depth_stencil: None,
+                },
+            )
+            .expect("a pass");
+            let drawn = ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            );
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+            ctx.gpu_submit(encoder).expect("submitted");
+            drawn
+        };
+        let blended = [128, 0, 128, 255];
+        let replaced = bytes_of(half);
+        let shows = |ctx: &mut Validated, texture: &Texture, expected: [u8; 4], what: &str| {
+            let pixels = ctx.gpu_read_texture(texture, 0, 0).expect("read back");
+            let got = texel(&pixels, SIZE, 8, 8);
+            assert!(close(got, expected, 1), "{what}: {got:?}, not {expected:?}");
+        };
+
+        let short = with(&[over]);
+        let differ = with(&[ColorBlend::default(), over]);
+        if ctx.gpu_limits().independent_blend {
+            draw(&mut ctx, &[&first, &second], &short).expect("one entry of two");
+            shows(&mut ctx, &first, blended, "the entry given");
+            shows(&mut ctx, &second, replaced, "the entry left at the default");
+            draw(&mut ctx, &[&first, &second], &differ).expect("two that differ");
+            shows(&mut ctx, &first, replaced, "the first of two");
+            shows(&mut ctx, &second, blended, "the second of two");
+        } else {
+            eprintln!("skipping: no independent blending on this device");
+        }
+
+        ctx.gpu_withhold_independent_blend();
+        assert!(!ctx.gpu_limits().independent_blend);
+        let pipelines = ctx.gpu_pipeline_count();
+        for state in [&short, &differ] {
+            assert!(
+                matches!(
+                    draw(&mut ctx, &[&first, &second], state),
+                    Err(Error::Unsupported(_))
+                ),
+                "entries that differ were accepted"
+            );
+        }
+        assert_eq!(ctx.gpu_pipeline_count(), pipelines);
+        draw(&mut ctx, &[&first, &second], &with(&[over, over])).expect("two the same");
+        shows(&mut ctx, &first, blended, "the first of two the same");
+        shows(&mut ctx, &second, blended, "the second of two the same");
+        draw(&mut ctx, &[&first, &second], &with(&[])).expect("none, so both the default");
+        shows(&mut ctx, &second, replaced, "both the default");
+        // An entry past the pass's last attachment is no attachment's.
+        draw(
+            &mut ctx,
+            &[&first, &second],
+            &with(&[over, over, ColorBlend::default()]),
+        )
+        .expect("a third entry for two attachments");
+        shows(&mut ctx, &second, blended, "two and one to spare");
+
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(first);
+        ctx.gpu_destroy_texture(second);
+        made.destroy(&mut ctx);
     }
 }
