@@ -205,6 +205,17 @@ impl PixelFormat {
         }
     }
 
+    /// Whether a device running at `version` has this format at all, so
+    /// that it can be asked about it.
+    ///
+    /// Every format but the two HDR ASTC ones is in 1.0. Those came with
+    /// `VK_EXT_texture_compression_astc_hdr`, which nothing here enables,
+    /// and are core from 1.3; below that, naming one to the device is
+    /// invalid, in a query as much as in a texture.
+    pub(crate) fn exists_at(self, version: crate::ApiVersion) -> bool {
+        !matches!(self, Self::Astc4x4Hdr | Self::Astc8x8Hdr) || version >= crate::ApiVersion::V1_3
+    }
+
     /// The aspects an image of this format has.
     pub(crate) const fn aspects(self) -> vk::ImageAspectFlags {
         match self {
@@ -241,10 +252,17 @@ pub struct FormatSupport {
 impl VulkanContext {
     /// What this device can do with `format`.
     ///
-    /// The 1.0 query, which every device has. A format the driver does not
-    /// know -- the HDR ASTC ones, without their extension -- answers with
-    /// no features, so it reads as unsupported and nothing more is needed.
+    /// The 1.0 query, which every device has.
+    ///
+    /// The two HDR ASTC formats are unsupported on a device running below
+    /// 1.3, and such a device is not asked ([`PixelFormat::exists_at`]).
+    /// A driver asked anyway may say yes, as Adreno 640's does at 1.1, and
+    /// a texture made on the strength of that is one the device was never
+    /// set up for. A device at 1.3 answers for them as for any other.
     pub fn gpu_format_support(&self, format: PixelFormat) -> FormatSupport {
+        if !format.exists_at(self.api_version()) {
+            return FormatSupport::default();
+        }
         let features = unsafe {
             self.raw_instance()
                 .get_physical_device_format_properties(self.raw_physical_device(), format.vk())
@@ -272,6 +290,30 @@ impl VulkanContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HDR ASTC formats exist from 1.3 and no earlier, and every other
+    /// format exists everywhere. This is what keeps a device below 1.3 from
+    /// being asked about them, and no driver here that would say yes to
+    /// the question runs where this is tested.
+    #[test]
+    fn the_hdr_astc_formats_exist_from_1_3() {
+        use crate::ApiVersion as V;
+        for format in PixelFormat::ALL {
+            let hdr = matches!(format, PixelFormat::Astc4x4Hdr | PixelFormat::Astc8x8Hdr);
+            for (version, late) in [
+                (V::V1_0, false),
+                (V::V1_1, false),
+                (V::V1_2, false),
+                (V::V1_3, true),
+            ] {
+                assert_eq!(
+                    format.exists_at(version),
+                    !hdr || late,
+                    "{format:?} at {version}"
+                );
+            }
+        }
+    }
 
     /// The index an embedder is handed maps to the variant `flutter_gpu`
     /// means by it: 0 is `unknown` there and nothing here, and the last

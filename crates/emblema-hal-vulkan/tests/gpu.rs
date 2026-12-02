@@ -295,3 +295,39 @@ fn attachments_are_made_and_transient_ones_are_lazy_where_they_can_be() {
         assert_eq!(ctx.memory_used(), before, "{name}");
     }
 }
+
+/// Below 1.3 the two HDR ASTC formats are unsupported, whatever the driver
+/// says of them, and a texture in one is refused: they need an extension
+/// that is not enabled. Adreno 640 at 1.1 says it samples them, and the
+/// layer reported the texture that was then made; Mesa's `pvr` at 1.2 had
+/// the layer report the question itself. At 1.3 they are the device's to
+/// answer for, and the round trip above makes whatever it says it samples.
+#[test]
+fn the_hdr_astc_formats_are_unsupported_below_1_3() {
+    for mut ctx in contexts() {
+        let name = ctx.capabilities().device_name.clone();
+        let version = ctx.api_version();
+        for format in [PixelFormat::Astc4x4Hdr, PixelFormat::Astc8x8Hdr] {
+            let support = ctx.gpu_format_support(format);
+            if version >= ApiVersion::V1_3 {
+                eprintln!(
+                    "{name} at {version}: {format:?} sampled: {}",
+                    support.sampled
+                );
+                continue;
+            }
+            assert_eq!(
+                support,
+                emblema_hal_vulkan::gpu::FormatSupport::default(),
+                "{name} at {version}: {format:?}"
+            );
+            assert!(
+                matches!(
+                    ctx.gpu_create_texture(&TextureDescriptor::sampled(format, 8, 8)),
+                    Err(Error::Unsupported(_))
+                ),
+                "{name} at {version}: {format:?} was made"
+            );
+        }
+    }
+}
