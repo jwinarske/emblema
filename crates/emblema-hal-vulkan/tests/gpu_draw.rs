@@ -3777,7 +3777,7 @@ fn a_pipeline_is_for_a_state_and_a_kind_of_pass() {
             ..DrawState::default()
         };
         let mut encoder = ctx.gpu_begin().unwrap();
-        let mut draw = |ctx: &mut Validated, encoder: &mut _, state: &DrawState| {
+        let draw = |ctx: &mut Validated, encoder: &mut _, state: &DrawState| {
             ctx.gpu_draw(
                 encoder,
                 &Draw {
