@@ -7,7 +7,14 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.6.2 — 2026-12-02
+
+One merge past 0.6.1, #344, again for fl-engine's Flutter GPU: fewer
+pipelines for what a caller varies, a bound on how many a program keeps, the
+device's limits for a caller to ask, and a draw that is recorded faster. One
+function and one type are new, behind the `gpu` feature; nothing is removed,
+and the 2D renderer draws what it drew. A program held to 1,024 pipelines is
+the one thing a caller of 0.6.1 can meet as a refusal.
 
 **A stencil mask is a draw's, not a pipeline's.** `DrawState`'s stencil read
 and write masks are set as a draw is recorded, as its reference already was,
