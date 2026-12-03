@@ -72,6 +72,9 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// Which slot the caller is currently drawing into.
     acquired: Option<usize>,
     format: PixelFormat,
+    /// The layout negotiated when the target was built, which a resize builds
+    /// the ring at again. Unused by a GBM ring, which asks GBM afresh.
+    modifier: emblema_hal::Modifier,
     extent: Extent2D,
     /// Set once the first commit has established the mode.
     mode_set: bool,
@@ -133,6 +136,7 @@ where
             slots: Vec::with_capacity(depth),
             acquired: None,
             format,
+            modifier: chosen.modifier,
             extent,
             mode_set: false,
             flip_pending: false,
@@ -141,7 +145,13 @@ where
             #[cfg(feature = "gbm")]
             gbm: None,
         };
-        target.build_ring(ctx, depth.max(2), &candidates)?;
+        if let Err(e) = target.build_ring(ctx, depth.max(2), &candidates) {
+            // What was built before the refusal is given back, so a caller
+            // that goes on to the GBM path is not left paying for a ring it
+            // cannot use.
+            target.release(ctx);
+            return Err(e);
+        }
         Ok(target)
     }
 
@@ -194,6 +204,7 @@ where
             slots: Vec::with_capacity(depth),
             acquired: None,
             format,
+            modifier: chosen.modifier,
             extent,
             mode_set: false,
             flip_pending: false,
@@ -204,7 +215,10 @@ where
                 fourcc: chosen.fourcc,
             }),
         };
-        target.build_ring_from_gbm(ctx, depth.max(2))?;
+        if let Err(e) = target.build_ring_from_gbm(ctx, depth.max(2)) {
+            target.release(ctx);
+            return Err(e);
+        }
         Ok(target)
     }
 
@@ -247,14 +261,22 @@ where
     ) -> Result<()> {
         for _ in 0..depth {
             let texture = ctx.create_exportable_texture(self.extent, self.format, modifiers)?;
-            let exported = ctx.export_texture(&texture)?;
-            let fb = self.output.import_dmabuf(DmaBufPlanes {
-                #[cfg(unix)]
-                planes: exported.planes,
-                fourcc: exported.fourcc,
-                modifier: exported.modifier,
-                extent: self.extent,
-            })?;
+            let imported = ctx.export_texture(&texture).and_then(|exported| {
+                self.output.import_dmabuf(DmaBufPlanes {
+                    #[cfg(unix)]
+                    planes: exported.planes,
+                    fourcc: exported.fourcc,
+                    modifier: exported.modifier,
+                    extent: self.extent,
+                })
+            });
+            let fb = match imported {
+                Ok(fb) => fb,
+                Err(e) => {
+                    ctx.destroy_texture(texture);
+                    return Err(e);
+                }
+            };
             self.slots.push(Slot {
                 texture,
                 fb,
@@ -322,13 +344,21 @@ where
                 }
                 Err(refused) => return Err(refused),
             };
-            let for_display = allocated.describe()?;
-            let fb = self.output.import_dmabuf(DmaBufPlanes {
-                planes: for_display.planes,
-                fourcc: for_display.fourcc,
-                modifier: for_display.modifier,
-                extent: self.extent,
-            })?;
+            let imported = allocated.describe().and_then(|for_display| {
+                self.output.import_dmabuf(DmaBufPlanes {
+                    planes: for_display.planes,
+                    fourcc: for_display.fourcc,
+                    modifier: for_display.modifier,
+                    extent: self.extent,
+                })
+            });
+            let fb = match imported {
+                Ok(fb) => fb,
+                Err(e) => {
+                    ctx.destroy_texture(texture);
+                    return Err(e);
+                }
+            };
             self.slots.push(Slot {
                 texture,
                 fb,
@@ -605,7 +635,10 @@ where
         self.output.set_mode(wanted)?;
 
         let depth = self.slots.len().max(2);
-        let modifiers = vec![emblema_hal::Modifier::LINEAR];
+        // The layout negotiated at the start, not linear: the display and the
+        // renderer agreed on it for this format, and a new size changes
+        // neither.
+        let modifiers = [self.modifier];
         // Everything is rebuilt: a new mode means new buffer dimensions, and a
         // framebuffer built for the old one cannot be scanned out.
         self.release(ctx);

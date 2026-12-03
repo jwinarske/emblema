@@ -382,10 +382,29 @@ impl ScanoutOutput for KmsOutput {
         let mut offsets = [0u32; 4];
         let mut handles = [None; 4];
         for (i, plane) in buffer.planes.iter().enumerate().take(4) {
-            let handle = self
+            let handle = match self
                 .device
                 .prime_fd_to_buffer(std::os::fd::AsFd::as_fd(&plane.fd))
-                .map_err(|e| err("prime_fd_to_buffer", e))?;
+            {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // The planes already imported are closed, or each refused
+                    // buffer would leave a GEM handle open on the card.
+                    for imported in buffers {
+                        let _ = self.device.close_buffer(imported);
+                    }
+                    // A descriptor the export handed over is a dma-buf, so a
+                    // driver that answers EINVAL is declining the memory behind
+                    // it: vc4 on a Pi 4, with no IOMMU, scans out only
+                    // physically contiguous memory and declines a render
+                    // device's. A caller can act on that, where it cannot on
+                    // an errno.
+                    if e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) {
+                        return Err(Error::Unsupported(DECLINED_MEMORY));
+                    }
+                    return Err(err("prime_fd_to_buffer", e));
+                }
+            };
             buffers.push(handle);
             handles[i] = Some(handle);
             pitches[i] = plane.stride;
@@ -400,10 +419,18 @@ impl ScanoutOutput for KmsOutput {
             offsets,
             handles,
         };
-        let fb = self
+        let fb = match self
             .device
             .add_planar_framebuffer(&planar, control::FbCmd2Flags::MODIFIERS)
-            .map_err(|e| err("add_planar_framebuffer", e))?;
+        {
+            Ok(fb) => fb,
+            Err(e) => {
+                for imported in buffers {
+                    let _ = self.device.close_buffer(imported);
+                }
+                return Err(err("add_planar_framebuffer", e));
+            }
+        };
 
         let key = u64::from(u32::from(fb));
         self.framebuffers.insert(key, Framebuffer { fb, buffers });
@@ -735,6 +762,12 @@ fn as_mode(mode: &control::Mode) -> Mode {
         refresh_mhz: mode.vrefresh() * 1000,
     }
 }
+
+/// What [`KmsOutput::import_dmabuf`] reports where the display declines the
+/// memory of a buffer it was handed.
+const DECLINED_MEMORY: &str = "the display declined the memory of an exported buffer, as one \
+     that scans out only physically contiguous memory declines a render device's; \
+     use DrmScanoutTarget::with_gbm, behind the `gbm` feature";
 
 fn err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Backend {

@@ -134,10 +134,18 @@ fn a_rendered_frame_reaches_a_real_display_controller() {
     };
 
     // The whole point: a buffer this renderer allocated, drew into and
-    // exported, accepted by a display controller as a framebuffer.
-    let fb = output
-        .import_dmabuf(planes)
-        .expect("the display controller refused the exported buffer");
+    // exported, accepted by a display controller as a framebuffer. A display
+    // that declines the memory itself, as a Pi 4's does, has not failed this:
+    // it wants the GBM path, which the `gbm` tests below drive.
+    let fb = match output.import_dmabuf(planes) {
+        Ok(fb) => fb,
+        Err(emblema_hal::Error::Unsupported(what)) => {
+            eprintln!("skipping: {what}");
+            ctx.destroy_texture(target);
+            return;
+        }
+        Err(e) => panic!("the display controller refused the exported buffer: {e}"),
+    };
 
     // First commit sets the mode; a flip alone would have nothing to flip onto.
     output
@@ -200,14 +208,27 @@ fn several_frames_flip_in_turn() {
         ctx.submit_batch(&mut texture, &batch, PassDescriptor::clear([0.0; 4]))
             .expect("render");
         let exported = ctx.export_texture(&texture).expect("export");
-        let fb = output
-            .import_dmabuf(DmaBufPlanes {
-                planes: exported.planes,
-                fourcc: agreed.fourcc,
-                modifier: agreed.modifier,
-                extent: mode.extent,
-            })
-            .expect("import");
+        let imported = output.import_dmabuf(DmaBufPlanes {
+            planes: exported.planes,
+            fourcc: agreed.fourcc,
+            modifier: agreed.modifier,
+            extent: mode.extent,
+        });
+        let fb = match imported {
+            Ok(fb) => fb,
+            // As in the test above: the display declines the memory and wants
+            // the GBM path.
+            Err(emblema_hal::Error::Unsupported(what)) => {
+                eprintln!("skipping: {what}");
+                ctx.destroy_texture(texture);
+                for (texture, fb) in slots {
+                    output.release_framebuffer(fb);
+                    ctx.destroy_texture(texture);
+                }
+                return;
+            }
+            Err(e) => panic!("import: {e}"),
+        };
         slots.push((texture, fb));
     }
 

@@ -122,7 +122,6 @@ pub trait ScanoutOutput {
     /// render side guessing, and guessing means linear.
     fn supported_formats(&self) -> &[FormatModifierSet];
 
-    /// Turn an exported buffer into a framebuffer.
     /// The DRM device this output is driven through, where there is one.
     ///
     /// Needed by the GBM path and nothing else: GBM allocates on the display's
@@ -139,6 +138,17 @@ pub trait ScanoutOutput {
         None
     }
 
+    /// Turn an exported buffer into a framebuffer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] where the display declines the memory itself
+    /// rather than the request, which is what a display that scans out only
+    /// physically contiguous memory does with a render device's: the caller's
+    /// way on is a buffer allocated on the display's side, as the GBM path
+    /// does. Any other refusal is reported as the backend's.
+    ///
+    /// [`Error::Unsupported`]: emblema_hal::Error::Unsupported
     fn import_dmabuf(&mut self, buffer: DmaBufPlanes) -> Result<FbHandle>;
 
     /// Release a framebuffer.
