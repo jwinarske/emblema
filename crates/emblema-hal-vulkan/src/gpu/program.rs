@@ -212,6 +212,12 @@ pub struct Limits {
     /// every one of its eight bits is refused: the device would write them
     /// all. VeriSilicon's driver is such a device.
     pub stencil_write_mask: bool,
+    /// Whether each face's stencil write mask is its own. Where it is not,
+    /// a draw whose back face would write stencil through a mask other than
+    /// the front face's is refused: the device would use the front's for
+    /// both. Qualcomm's driver on an Adreno 640, up to 512.649.0, is such a
+    /// device; no other Adreno is taken to be one.
+    pub stencil_write_mask_per_face: bool,
 }
 
 /// A vertex and fragment pair and the layout of what they read, as
@@ -774,6 +780,14 @@ impl VulkanContext {
         self.stencil_write_mask = false;
     }
 
+    /// Takes the device to be one that writes both faces' stencil through
+    /// the front face's write mask, for a test of what is refused then on a
+    /// device that does not.
+    #[doc(hidden)]
+    pub fn gpu_withhold_stencil_write_mask_per_face(&mut self) {
+        self.stencil_write_mask_per_face = false;
+    }
+
     /// What the device takes of what a caller of this module decides,
     /// read once when the context was made.
     pub fn gpu_limits(&self) -> Limits {
@@ -791,6 +805,7 @@ impl VulkanContext {
             max_pipelines_per_program: self.gpu.most_pipelines() as u32,
             independent_blend: self.independent_blend,
             stencil_write_mask: self.stencil_write_mask,
+            stencil_write_mask_per_face: self.stencil_write_mask_per_face,
         }
     }
 

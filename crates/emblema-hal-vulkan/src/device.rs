@@ -612,6 +612,45 @@ fn reports_update_after_bind_below_ordinary(
     .any(|(after_bind, ordinary)| after_bind < ordinary)
 }
 
+/// Whether this driver writes both faces' stencil through the front face's
+/// write mask.
+///
+/// Qualcomm's own on an Adreno 640 (measured on an SA8155P, driver
+/// 512.649.0 of 2025-02-13, Vulkan 1.1.128): a quad wound each way, with a
+/// front mask of 4 and a back mask of 1, left 4 in both, and swapping the
+/// masks left 1 in both. It is the same whether the masks are set while
+/// recording, in either order, or built into the pipeline. Each face's
+/// operations and the facing itself are honored, and so is a back face that
+/// keeps the value; the validation layer says nothing.
+///
+/// Named by vendor, device and driver version together, all of which a 1.0
+/// query reads, so that no other Adreno, and no later driver for this one,
+/// is taken to have it without having been measured. Earlier drivers for
+/// the same GPU are taken to share it: a refusal where the draw would have
+/// worked costs a clear error, and a draw accepted where it does not costs
+/// a wrong picture. A later driver that still has it fails
+/// `a_stencil_mask_is_the_draw_s_and_makes_no_pipeline`, which says so.
+#[cfg(feature = "gpu")]
+fn shares_the_front_stencil_write_mask(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_QUALCOMM
+        && device.device_id == DEVICE_ID_ADRENO_640
+        && device.driver_version <= ADRENO_640_SHARED_WRITE_MASK_UP_TO
+}
+
+/// Qualcomm's PCI vendor id.
+#[cfg(feature = "gpu")]
+const VENDOR_ID_QUALCOMM: u32 = 0x5143;
+
+/// The Adreno 640's device id, as Qualcomm's driver reports it.
+#[cfg(feature = "gpu")]
+const DEVICE_ID_ADRENO_640: u32 = 0x0604_0001;
+
+/// The latest of Qualcomm's Adreno 640 drivers measured to share the front
+/// face's stencil write mask: 512.649.0, which Qualcomm encodes as
+/// `VK_MAKE_VERSION(512, 649, 0)`.
+#[cfg(feature = "gpu")]
+const ADRENO_640_SHARED_WRITE_MASK_UP_TO: u32 = (512 << 22) | (649 << 12);
+
 /// Mesa's vendor id, which its drivers report where there is no PCI vendor.
 const VENDOR_ID_MESA: u32 = 0x10005;
 
@@ -791,6 +830,10 @@ pub struct VulkanContext {
     /// A stencil write mask is honored; see [`ignores_stencil_write_masks`].
     #[cfg(feature = "gpu")]
     pub(crate) stencil_write_mask: bool,
+    /// Each face's stencil write mask is its own; see
+    /// [`shares_the_front_stencil_write_mask`].
+    #[cfg(feature = "gpu")]
+    pub(crate) stencil_write_mask_per_face: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     instance: ash::Instance,
@@ -1044,9 +1087,13 @@ impl VulkanContext {
             && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
                 == vk::TRUE;
         #[cfg(feature = "gpu")]
-        let stencil_write_mask = !ignores_stencil_write_masks(&unsafe {
-            instance.get_physical_device_properties(physical_device)
-        });
+        let (stencil_write_mask, stencil_write_mask_per_face) = {
+            let props = unsafe { instance.get_physical_device_properties(physical_device) };
+            (
+                !ignores_stencil_write_masks(&props),
+                !shares_the_front_stencil_write_mask(&props),
+            )
+        };
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -1236,6 +1283,8 @@ impl VulkanContext {
             independent_blend,
             #[cfg(feature = "gpu")]
             stencil_write_mask,
+            #[cfg(feature = "gpu")]
+            stencil_write_mask_per_face,
             api_version: api,
             instance,
             _entry: entry,
