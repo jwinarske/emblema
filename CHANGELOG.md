@@ -7,6 +7,88 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.6.4 — 2026-12-03
+
+Nine merges past 0.6.3: #355 to #362, and #365. One is new API that
+fl-engine's `Texture.asImage` needs; the others come from running 0.6.3 on two
+boards, an i.MX 8M Plus (VeriSilicon GC7000UL) and an SA8155P (Qualcomm
+Adreno 640). One method and two fields of `gpu::Limits` are new, behind the
+`gpu` feature; `VulkanContext::has_instance_extension` beside
+`has_extension`, and an `EXCUSED` constant in each backend's validation log,
+are new without it. Nothing is removed. Three things a caller of 0.6.3 could do
+are now refused. One was undefined before: writing or reading back, with the
+renderer's own calls, an image that is another module's texture. The other
+two drew the wrong picture on the one device each is refused on: a stencil
+write mask on the GC7000UL, and a back face's own stencil write mask on the
+Adreno 640.
+
+**The 2D renderer draws a `gpu` texture as an image.**
+`VulkanContext::gpu_texture_image` gives a `VulkanTexture` over a texture of
+the `gpu` module's, to draw as any image is drawn, with nothing copied:
+`flutter_gpu`'s `Texture.asImage`. It borrows the texture, as a swapchain
+image is borrowed, so destroying it releases nothing; the caller keeps the
+texture past every frame that draws the image, and draws it between the
+module's submissions and not within one. It is refused for a texture that is
+not a single-sampled 2D one a shader reads, one nothing has written or
+drawn, one a recording not yet submitted uses, and a format the renderer has
+no image of. It has every level only where each has been written. The
+renderer's `write_image` and `read_image` are refused for such an image:
+they would leave the texture in a layout only the borrowed handle knew of
+(#355).
+
+**A surface extension is asked for before it is called into.**
+`create_headless_surface` said it returned `Unsupported` where the loader
+does not offer `VK_EXT_headless_surface`, and never asked; on an instance
+without the extension the call aborted the process. On the i.MX 8M Plus,
+whose driver offers only `VK_KHR_surface` and `VK_KHR_wayland_surface`, that
+took down two test suites whole. The context keeps the instance extensions
+it was made with, `has_instance_extension` asks for one, and the headless
+surface, `SwapchainTarget::new` and `destroy_surface` each refuse or do
+nothing without theirs (#356).
+
+**A stencil write mask is refused where the device writes every bit.** On
+the i.MX 8M Plus's GC7000UL, with driver 6.4.11, stencil is written through
+no write mask at all, whether the mask is set while recording or built into
+the pipeline. A mask cannot be emulated, so there a draw that would write
+through a mask holding back any of the eight bits is refused with
+`Error::Unsupported`; a face whose every outcome keeps the value writes
+nothing and is drawn with. `Limits::stencil_write_mask` says which devices.
+The device is named by vendor, device id and driver version together, so no
+other Vivante GPU and no later driver is taken to have the fault without
+having been measured (#357, #362). The test of each face's own mask, which
+draws through a partial one, skips there and says so (#365).
+
+**A back face's own stencil write mask is refused on the Adreno 640.**
+Qualcomm's Vulkan driver 512.649.0 for it writes both faces' stencil through
+the front face's write mask. A draw whose back face changes stencil through
+a mask that is not the front's is refused there with `Error::Unsupported`,
+and `Limits::stencil_write_mask_per_face` says which devices. Named by
+vendor, device id and driver version, as above. The 2D renderer never gives
+the faces different masks and draws as it did (#360).
+
+**The 2D renderer's pipelines are made on the Adreno 640.** Qualcomm's
+shader compiler stopped on every one of them, with `ERROR_UNKNOWN`: it takes
+the names naga gives a module's varyings as symbols, and these sources name
+an input and an output alike. The varyings are now left unnamed in the
+SPIR-V. A name has no meaning there, so nothing any driver runs changes
+(#358).
+
+**The validation layer's UpdateAfterBind objections are excused where the
+device earns them.** Mesa's pvr on a BeaglePlay and VeriSilicon's driver on
+the i.MX 8M Plus report every UpdateAfterBind descriptor limit as 0, and the
+layer then calls any pipeline layout with a binding an error, though nothing
+here makes a set that updates after binding. Where a device reports such a
+limit below the ordinary one beside it, a validated context keeps that
+message as a warning that begins "[not an error here: " and the reason.
+Every other error, on those devices too, is still one (#359, #336).
+
+**The Adreno 640's GLES packing note is a warning.** Its GLES driver sends
+"Packing allocations for resource %p", a performance note, at high severity,
+and a validated context fails on any high-severity message. From that
+renderer, with that text, source and type, it is kept as a warning that
+begins the same way, with the reason. Each backend's log names that
+beginning as `EXCUSED` (#361).
+
 ## 0.6.3 — 2026-12-02
 
 Four merges past 0.6.2, each closing an issue the review of fl-engine's move
