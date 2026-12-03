@@ -1,7 +1,7 @@
 //! Textures an application describes: mip chains, cube maps, array layers,
 //! depth and stencil, and attachments that live only for a pass.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ash::vk;
@@ -207,35 +207,95 @@ pub struct Texture {
     /// `None` only once destroyed.
     memory: Option<Memory>,
     pub(crate) desc: TextureDescriptor,
-    /// The layout the whole image is in. One layout for every level and
-    /// layer: nothing here needs two at once, and one is what a later
-    /// transition can be told to come from.
+    /// The layout the whole image is in, and which of its levels and
+    /// slices have been written. One layout for every level and layer:
+    /// nothing here needs two at once, and one is what a later transition
+    /// can be told to come from.
     pub(crate) layout: Layout,
     /// The recordings that attached or sampled it and are not over.
     pub(crate) users: super::program::Users,
 }
 
-/// The layout a texture is tracked as being in.
+/// The layout a texture is tracked as being in, and which of its levels
+/// and slices hold something: one bit each, set by a write, a copy into it
+/// or a pass that stores to it, and never cleared while the texture lives.
 ///
 /// Shared, so that a recording can keep hold of it: a recording moves the
-/// tracked layout as it records transitions, and one that is given up has
-/// to put it back, whether or not the texture is still around to be told.
+/// tracked layout and sets bits as it records, and one that is given up has
+/// to put both back, whether or not the texture is still around to be told.
 #[derive(Debug, Clone)]
-pub(crate) struct Layout(Arc<AtomicI32>);
+pub(crate) struct Layout(Arc<Tracked>);
+
+#[derive(Debug)]
+struct Tracked {
+    layout: AtomicI32,
+    /// Level `l`, slice `s` is bit `l * slices + s`.
+    written: Box<[AtomicU64]>,
+    slices: u32,
+}
+
+/// What a [`Layout`] held, to be put back.
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    layout: vk::ImageLayout,
+    written: Vec<u64>,
+}
 
 impl Layout {
-    fn new() -> Self {
-        Self(Arc::new(AtomicI32::new(
-            vk::ImageLayout::UNDEFINED.as_raw(),
-        )))
+    fn new(levels: u32, slices: u32) -> Self {
+        let bits = levels as usize * slices as usize;
+        Self(Arc::new(Tracked {
+            layout: AtomicI32::new(vk::ImageLayout::UNDEFINED.as_raw()),
+            written: (0..bits.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            slices,
+        }))
     }
 
     pub(crate) fn get(&self) -> vk::ImageLayout {
-        vk::ImageLayout::from_raw(self.0.load(Ordering::Relaxed))
+        vk::ImageLayout::from_raw(self.0.layout.load(Ordering::Relaxed))
     }
 
     pub(crate) fn set(&self, layout: vk::ImageLayout) {
-        self.0.store(layout.as_raw(), Ordering::Relaxed);
+        self.0.layout.store(layout.as_raw(), Ordering::Relaxed);
+    }
+
+    /// The word and the bit of `level`, `slice`, which the caller has
+    /// checked the texture has.
+    fn bit(&self, level: u32, slice: u32) -> (usize, u64) {
+        let index = level as usize * self.0.slices as usize + slice as usize;
+        (index / 64, 1 << (index % 64))
+    }
+
+    /// Whether anything has written `level`, `slice`.
+    pub(crate) fn written(&self, level: u32, slice: u32) -> bool {
+        let (word, bit) = self.bit(level, slice);
+        self.0.written[word].load(Ordering::Relaxed) & bit != 0
+    }
+
+    /// `level`, `slice` has been written, or will have been once what is
+    /// being recorded runs.
+    pub(crate) fn mark_written(&self, level: u32, slice: u32) {
+        let (word, bit) = self.bit(level, slice);
+        self.0.written[word].fetch_or(bit, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            layout: self.get(),
+            written: self
+                .0
+                .written
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn restore(&self, snapshot: &Snapshot) {
+        self.set(snapshot.layout);
+        for (word, held) in self.0.written.iter().zip(&snapshot.written) {
+            word.store(*held, Ordering::Relaxed);
+        }
     }
 
     /// Whether this is the same texture's layout as `other`.
@@ -465,7 +525,7 @@ impl VulkanContext {
             image,
             memory: Some(memory),
             desc: *desc,
-            layout: Layout::new(),
+            layout: Layout::new(desc.mip_levels, desc.slice_count()),
             users: super::program::Users::default(),
         })
     }
@@ -676,6 +736,7 @@ impl VulkanContext {
                     .adopted
                     .push(super::pass::Work::submitted(serial, cmd, fence));
                 self.gpu_destroy_buffer(staging);
+                texture.layout.mark_written(level, slice);
                 Ok(())
             }
             Err(e) => {
@@ -689,10 +750,9 @@ impl VulkanContext {
 
     /// Read one level of one slice back, rows from the top.
     ///
-    /// Waits for the device, up to [`super::RETIRE_TIMEOUT`]. A level or
-    /// slice that nothing has written, of a texture where another has been,
-    /// reads as whatever its memory holds: what has been written is known
-    /// per texture, not per level.
+    /// Waits for the device, up to [`super::RETIRE_TIMEOUT`]. Refused when
+    /// nothing has written that level and slice: written by
+    /// [`Self::gpu_write_texture`], copied into, or stored to by a pass.
     pub fn gpu_read_texture(
         &mut self,
         texture: &Texture,
@@ -701,9 +761,9 @@ impl VulkanContext {
     ) -> Result<Vec<u8>> {
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
-        if texture.layout.get() == vk::ImageLayout::UNDEFINED {
+        if !texture.layout.written(level, slice) {
             return Err(Error::Unsupported(
-                "reading a texture nothing has written; its contents are undefined",
+                "reading a level or slice nothing has written; its contents are undefined",
             ));
         }
         let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;

@@ -4118,3 +4118,191 @@ fn color_attachments_blend_differently_only_where_the_device_can() {
         made.destroy(&mut ctx);
     }
 }
+
+/// What has been written is known for each level and slice: a read, a copy
+/// out or a load of one nothing has written is refused by name, where
+/// another of the same texture has been. Each way of writing one marks it
+/// and no other -- a write, a copy in, a pass that stores, a resolve -- and
+/// a recording given up marks nothing.
+#[test]
+fn a_level_or_slice_nothing_has_written_is_refused_where_another_has_been() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    for mut ctx in contexts() {
+        let texture = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                render_target: true,
+                mip_levels: 2,
+                layers: 2,
+                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+            })
+            .unwrap();
+        let other = target(&mut ctx, SIZE, SIZE);
+        let written = |ctx: &mut Validated, texture: &Texture, level: u32, slice: u32| match ctx
+            .gpu_read_texture(texture, level, slice)
+        {
+            Ok(_) => true,
+            Err(Error::Unsupported(_)) => false,
+            Err(e) => panic!("level {level}, slice {slice}: {e}"),
+        };
+        let all = [(0, 0), (0, 1), (1, 0), (1, 1)];
+        let only = |ctx: &mut Validated, marked: &[(u32, u32)], what: &str| {
+            for (level, slice) in all {
+                assert_eq!(
+                    written(ctx, &texture, level, slice),
+                    marked.contains(&(level, slice)),
+                    "after {what}: level {level}, slice {slice}"
+                );
+            }
+        };
+        only(&mut ctx, &[], "nothing");
+
+        // A write.
+        ctx.gpu_write_texture(&texture, 0, 0, &[40u8; (SIZE * SIZE * 4) as usize])
+            .unwrap();
+        only(&mut ctx, &[(0, 0)], "a write");
+
+        // Copies out of one nothing has written, and a load of it.
+        let half = SIZE / 2;
+        let buffer = buffer_of(&mut ctx, &vec![60u8; (half * half * 4) as usize]);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        assert!(matches!(
+            ctx.gpu_copy_texture_to_buffer(
+                &mut encoder,
+                &texture,
+                TextureRegion::whole(&texture, 1, 1),
+                &buffer,
+                0
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            ctx.gpu_copy_texture_to_texture(
+                &mut encoder,
+                &texture,
+                TextureRegion::whole(&texture, 0, 1),
+                &other,
+                TextureRegion::whole(&other, 0, 0)
+            ),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment {
+                        level: 1,
+                        slice: 1,
+                        load: LoadAction::Load,
+                        ..ColorAttachment::cleared(&texture, BLUE)
+                    }],
+                    depth_stencil: None,
+                },
+            ),
+            Err(Error::Unsupported(_))
+        ));
+
+        // A copy in, of part of a level, which counts for the level.
+        ctx.gpu_copy_buffer_to_texture(
+            &mut encoder,
+            &buffer,
+            0,
+            &texture,
+            TextureRegion {
+                width: half / 2,
+                height: half / 2,
+                ..TextureRegion::whole(&texture, 1, 0)
+            },
+        )
+        .unwrap();
+        // A pass that stores to a slice, and one that does not to another.
+        for (slice, store) in [(1, StoreAction::Store), (0, StoreAction::DontCare)] {
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment {
+                        level: 1,
+                        slice,
+                        store,
+                        ..ColorAttachment::cleared(&texture, RED)
+                    }],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+        }
+        // A copy from a texture to another.
+        ctx.gpu_copy_texture_to_texture(
+            &mut encoder,
+            &texture,
+            TextureRegion::whole(&texture, 0, 0),
+            &other,
+            TextureRegion::whole(&other, 0, 0),
+        )
+        .unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        only(&mut ctx, &[(0, 0), (1, 0), (1, 1)], "a copy in and a pass");
+        assert_eq!(
+            ctx.gpu_read_texture(&texture, 1, 1).unwrap()[..4],
+            bytes_of(RED)
+        );
+        assert_eq!(ctx.gpu_read_texture(&other, 0, 0).unwrap()[..4], [40; 4]);
+
+        // Given up: the slice it stored to is as unwritten as it was.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment {
+                    slice: 1,
+                    ..ColorAttachment::cleared(&texture, GREEN)
+                }],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_discard(encoder);
+        only(&mut ctx, &[(0, 0), (1, 0), (1, 1)], "a pass given up");
+
+        // A resolve writes its target and not the multisampled texture,
+        // which keeps nothing.
+        if ctx.capabilities().sample_counts.supports(4) {
+            let samples = ctx
+                .gpu_create_texture(&TextureDescriptor {
+                    storage: StorageMode::DeviceTransient,
+                    sample_count: 4,
+                    ty: TextureType::Texture2DMultisample,
+                    render_target: true,
+                    shader_read: false,
+                    ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+                })
+                .unwrap();
+            let resolved = target(&mut ctx, SIZE, SIZE);
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment {
+                        resolve: Some(&resolved),
+                        store: StoreAction::MultisampleResolve,
+                        ..ColorAttachment::cleared(&samples, GREEN)
+                    }],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+            ctx.gpu_submit(encoder).unwrap();
+            assert!(written(&mut ctx, &resolved, 0, 0), "the resolve's target");
+            ctx.gpu_destroy_texture(resolved);
+            ctx.gpu_destroy_texture(samples);
+        } else {
+            eprintln!("skipping the resolve: no four-sample attachments");
+        }
+
+        ctx.gpu_destroy_buffer(buffer);
+        ctx.gpu_destroy_texture(other);
+        ctx.gpu_destroy_texture(texture);
+    }
+}

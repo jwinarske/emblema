@@ -10,7 +10,7 @@ use super::program::{descriptor_type, AttachmentKey, BindingKind, PassKey, Pipel
 use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
-use super::texture::{Layout, TextureType};
+use super::texture::{Layout, Snapshot, TextureType};
 use super::{Buffer, Program, Texture};
 use crate::resource::backend_err;
 use crate::VulkanContext;
@@ -198,10 +198,11 @@ pub(crate) struct Work {
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     pools: Vec<vk::DescriptorPool>,
-    /// The layout each texture was tracked in before this recording first
-    /// moved it. A recording that never reaches the queue puts them back:
-    /// the transitions it recorded did not happen.
-    layouts: Vec<(Layout, vk::ImageLayout)>,
+    /// What each texture was tracked as before this recording first moved
+    /// it: its layout and what of it had been written. A recording that
+    /// never reaches the queue puts them back: what it recorded did not
+    /// happen.
+    layouts: Vec<(Layout, Snapshot)>,
     /// Signals when the device has finished it. `None` while recording.
     fence: Option<vk::Fence>,
     /// Whether a pass was open when it was dropped, so that the command
@@ -294,7 +295,7 @@ impl Encoder {
             .iter()
             .any(|(layout, _)| layout.same(&texture.layout))
         {
-            let before = texture.layout.get();
+            let before = texture.layout.snapshot();
             self.work_mut()
                 .layouts
                 .push((texture.layout.clone(), before));
@@ -515,13 +516,15 @@ impl VulkanContext {
                 Ok(())
             }
         };
-        let loadable = |texture: &Texture, load: LoadAction| {
+        // Called once the level and slice are known to be the texture's.
+        let loadable = |texture: &Texture, level: u32, slice: u32, load: LoadAction| {
             if load == LoadAction::Load
-                && (texture.layout.get() == vk::ImageLayout::UNDEFINED
+                && (!texture.layout.written(level, slice)
                     || texture.desc.storage == super::StorageMode::DeviceTransient)
             {
                 Err(Error::Unsupported(
-                    "loading an attachment that holds nothing: never written, or transient",
+                    "loading an attachment that holds nothing: a level or slice never \
+                     written, or transient",
                 ))
             } else {
                 Ok(())
@@ -544,7 +547,7 @@ impl VulkanContext {
             }
             same_shape(desc.level_extent(color.level), desc.sample_count)?;
             once(color.texture)?;
-            loadable(color.texture, color.load)?;
+            loadable(color.texture, color.level, color.slice, color.load)?;
             if color.load == LoadAction::Load
                 && (color.level, color.slice) != (0, 0)
                 && !self.capabilities().gpu.subresource_load
@@ -603,8 +606,8 @@ impl VulkanContext {
             }
             same_shape(desc.level_extent(0), desc.sample_count)?;
             once(depth.texture)?;
-            loadable(depth.texture, depth.depth_load)?;
-            loadable(depth.texture, depth.stencil_load)?;
+            loadable(depth.texture, 0, 0, depth.depth_load)?;
+            loadable(depth.texture, 0, 0, depth.stencil_load)?;
             if desc.storage == super::StorageMode::DeviceTransient
                 && (depth.depth_store.stores() || depth.stencil_store.stores())
             {
@@ -779,6 +782,22 @@ impl VulkanContext {
         unsafe {
             device.cmd_begin_render_pass(encoder.work().cmd, &begin, vk::SubpassContents::INLINE)
         };
+        // What the pass will have stored, each touched above and so put
+        // back if the recording is given up. Depth and stencil are one
+        // attachment and count as written if either is kept.
+        for color in &target.colors {
+            if color.store.stores() {
+                color.texture.layout.mark_written(color.level, color.slice);
+            }
+            if let (Some(resolve), true) = (color.resolve, color.store.resolves()) {
+                resolve.layout.mark_written(0, 0);
+            }
+        }
+        if let Some(depth) = &target.depth_stencil {
+            if depth.depth_store.stores() || depth.stencil_store.stores() {
+                depth.texture.layout.mark_written(0, 0);
+            }
+        }
 
         encoder.pass = Some(ActivePass {
             render_pass,
@@ -1557,7 +1576,7 @@ impl VulkanContext {
             let _ = device.end_command_buffer(work.cmd);
         }
         for (layout, before) in &work.layouts {
-            layout.set(*before);
+            layout.restore(before);
         }
         self.finish_work(work);
     }
