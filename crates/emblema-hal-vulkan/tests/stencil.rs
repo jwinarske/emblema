@@ -8,6 +8,8 @@
 //! picture or none at all. The layer names them, so every test asserts the log
 //! is clean and not merely that the result looked right.
 
+mod common;
+
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Extent2D, Material, PassDescriptor, PixelFormat,
     Scissor, TextureDescriptor,
@@ -30,7 +32,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

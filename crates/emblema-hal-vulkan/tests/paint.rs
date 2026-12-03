@@ -4,6 +4,8 @@
 //! that a color supplied per draw arrives intact, and that a second draw can
 //! add to a target instead of replacing it.
 
+mod common;
+
 use emblema_hal::{BlendMode, Extent2D, Material, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanTexture};
 
@@ -17,7 +19,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

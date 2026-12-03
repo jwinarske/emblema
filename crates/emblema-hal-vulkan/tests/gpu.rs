@@ -5,6 +5,8 @@
 
 #![cfg(feature = "gpu")]
 
+mod common;
+
 use emblema_hal::Error;
 use emblema_hal_vulkan::gpu::{PixelFormat, StorageMode, TextureDescriptor, TextureType};
 use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
@@ -22,7 +24,7 @@ fn contexts() -> Vec<Validated> {
                 ..Default::default()
             }) {
                 Ok(ctx) => all.push(ctx),
-                Err(e) => eprintln!("skipping {device:?}: {e}"),
+                Err(e) => common::unmade(device, e),
             }
         }
     }

@@ -8,6 +8,8 @@
 //! the two passes are compatible, and a mismatch there is a picture, or a
 //! validation error, rather than a failure to build.
 
+mod common;
+
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Extent2D, Material, MaterialVariant, PassDescriptor,
     PixelFormat, ShaderVariant, TextureDescriptor,
@@ -28,7 +30,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

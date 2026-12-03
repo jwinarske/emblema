@@ -6,6 +6,8 @@
 //! trade-off, so most of these tests render the same scene both ways and
 //! compare the results directly.
 
+mod common;
+
 use emblema_hal::{
     Batch, BlendMode, Extent2D, Material, PassDescriptor, PixelFormat, TextureDescriptor,
 };
@@ -22,7 +24,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

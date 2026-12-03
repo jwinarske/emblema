@@ -7,6 +7,8 @@
 //! is a full frame of latency rather than a correctness problem — the kind of
 //! regression that is easy to introduce and hard to notice.
 
+mod common;
+
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Extent2D, HalFence, Material, PassDescriptor,
     PixelFormat,
@@ -25,7 +27,7 @@ fn context() -> Option<VulkanContext> {
     }) {
         Ok(ctx) => Some(ctx),
         Err(e) => {
-            eprintln!("skipping: no usable Vulkan device ({e})");
+            common::unmade(DevicePreference::Auto, e);
             None
         }
     }

@@ -18,6 +18,8 @@
 //! Raspberry Pi 5's v3d -- see `docs/on-a-board.md` -- and the control below is what says which
 //! situation the run is in, rather than leaving a green result to be misread as a proof.
 
+mod common;
+
 use ash::vk;
 use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
 use emblema_hal_vulkan::{DevicePreference, Validated};
@@ -174,7 +176,7 @@ fn every_device() -> Vec<(usize, Validated)> {
         }
     }
     if found.is_empty() {
-        eprintln!("skipping: no usable Vulkan device");
+        common::no_vulkan("no device at any index");
     }
     found
 }
