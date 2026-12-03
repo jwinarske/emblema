@@ -4453,9 +4453,20 @@ fn a_stencil_write_mask_is_refused_where_every_bit_is_written() {
 /// order or built into the pipeline; each face's operations it honors. A
 /// back face that keeps the value writes nothing whatever its mask, and a
 /// front face's mask alone is the device's to honor, so both are drawn with.
+///
+/// Not on a device that writes every bit whatever the mask: there the masks
+/// drawn with here, 4 on both faces and 4 on a front over a back that keeps,
+/// are refused for that first, and nothing here could tell the two refusals
+/// apart. `a_stencil_write_mask_is_refused_where_every_bit_is_written` is the
+/// test of that one. The check is the same code on every device, so where
+/// this test skips it has run elsewhere.
 #[test]
 fn a_back_face_s_own_stencil_write_mask_is_refused_where_the_front_s_is_used() {
     for mut ctx in contexts() {
+        if !ctx.gpu_limits().stencil_write_mask {
+            eprintln!("skipping: this device writes every stencil bit whatever the mask");
+            continue;
+        }
         ctx.gpu_withhold_stencil_write_mask_per_face();
         assert!(!ctx.gpu_limits().stencil_write_mask_per_face);
         let quad = full(0.5, RED);
