@@ -33,10 +33,59 @@ pub enum ValidationSeverity {
 #[derive(Debug, Default)]
 pub struct ValidationLog {
     messages: Mutex<Vec<ValidationMessage>>,
+    /// Why the layer's objections to UpdateAfterBind limits are not this
+    /// renderer's errors on this device, where they are not; see
+    /// [`Self::excuse_update_after_bind`].
+    update_after_bind: std::sync::OnceLock<&'static str>,
 }
 
+/// What a layer error that is not this renderer's on its device begins
+/// with, kept as a warning: an objection to a pipeline layout against an
+/// UpdateAfterBind limit, on a device that reports those limits below the
+/// ordinary ones and offers no descriptor indexing (#336). It says why
+/// wherever it is read.
+pub const EXCUSED: &str = "[not an error here: ";
+
 impl ValidationLog {
+    /// Take the layer's objections to a pipeline layout against an
+    /// UpdateAfterBind limit to be the device's doing, giving `why`.
+    ///
+    /// For a device that reports those limits below the ordinary ones they
+    /// stand beside, while not offering descriptor indexing at all: Mesa's
+    /// `pvr` and VeriSilicon's driver report every one as 0, and the layer
+    /// then refuses any layout with a binding, though nothing here makes a
+    /// set that updates after binding. Such a message is kept, as a warning
+    /// whose text begins with [`EXCUSED`] and the reason; an objection to
+    /// an ordinary limit, or anything else, is still an error.
+    ///
+    /// Set by the context from what the device reports, not by a caller.
+    /// Whether the driver or the layer reads the specification wrongly is
+    /// open; either way the draws are right.
+    pub(crate) fn excuse_update_after_bind(&self, why: &'static str) {
+        let _ = self.update_after_bind.set(why);
+    }
+
+    /// The message as it is kept: set aside if it is one of those.
+    fn excused(&self, message: ValidationMessage) -> ValidationMessage {
+        let Some(why) = self.update_after_bind.get() else {
+            return message;
+        };
+        if message.severity == ValidationSeverity::Error
+            && message.id.starts_with("VUID-VkPipelineLayoutCreateInfo-")
+            && message.message.contains("UpdateAfterBind")
+        {
+            ValidationMessage {
+                severity: ValidationSeverity::Warning,
+                message: format!("{EXCUSED}{why}] {}", message.message),
+                ..message
+            }
+        } else {
+            message
+        }
+    }
+
     pub fn record(&self, message: ValidationMessage) {
+        let message = self.excused(message);
         // A poisoned lock means a previous callback panicked. Dropping the
         // message is better than panicking again inside a driver callback,
         // where unwinding across the FFI boundary is undefined.
@@ -270,6 +319,54 @@ impl Drop for Validated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn error(id: &str, message: &str) -> ValidationMessage {
+        ValidationMessage {
+            severity: ValidationSeverity::Error,
+            id: id.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Where the device reports the limits below the ordinary ones, the
+    /// layer's objection to one is kept as a warning saying why, and
+    /// nothing else is: not an objection to an ordinary limit, not another
+    /// structure's, and not any of them on a device that does not.
+    #[test]
+    fn only_an_update_after_bind_objection_is_excused_and_only_where_the_device_earns_it() {
+        let ours = error(
+            "VUID-VkPipelineLayoutCreateInfo-descriptorType-03022",
+            "max per-stage sampler bindings count (1) exceeds device \
+             maxPerStageDescriptorUpdateAfterBindSamplers limit (0).",
+        );
+        let ordinary = error(
+            "VUID-VkPipelineLayoutCreateInfo-descriptorType-00287",
+            "max per-stage sampler bindings count (17) exceeds device \
+             maxPerStageDescriptorSamplers limit (16).",
+        );
+        let elsewhere = error(
+            "VUID-VkDescriptorSetLayoutCreateInfo-flags-03000",
+            "UpdateAfterBind named, on another structure.",
+        );
+
+        let log = ValidationLog::default();
+        log.record(ours.clone());
+        assert_eq!(log.errors().len(), 1, "excused with no reason given");
+
+        let log = ValidationLog::default();
+        log.excuse_update_after_bind("the device reports them as 0");
+        log.record(ours);
+        assert!(log.is_clean());
+        let kept = log.messages();
+        assert_eq!(kept.len(), 1, "kept, not dropped");
+        assert_eq!(kept[0].severity, ValidationSeverity::Warning);
+        assert!(kept[0]
+            .message
+            .starts_with("[not an error here: the device reports them as 0] max per-stage"));
+        log.record(ordinary);
+        log.record(elsewhere);
+        assert_eq!(log.errors().len(), 2);
+    }
 
     #[test]
     fn a_log_with_only_warnings_is_still_clean() {
