@@ -151,6 +151,20 @@ impl SwapchainTarget {
         extent: Extent2D,
         mode: PresentMode,
     ) -> Result<Self> {
+        // Both asked before either loader is used: a function of an extension
+        // the instance or the device was made without is `ash`'s stub, which
+        // aborts the process instead of returning. A device that renders and
+        // cannot present has no swapchain extension, and is a normal thing.
+        if !ctx.has_instance_extension(crate::SURFACE) {
+            return Err(Error::Unsupported(
+                "a swapchain; the instance was made without VK_KHR_surface",
+            ));
+        }
+        if !ctx.has_extension(crate::SWAPCHAIN) {
+            return Err(Error::Unsupported(
+                "a swapchain; this device was made without VK_KHR_swapchain",
+            ));
+        }
         let surface_loader = ash::khr::surface::Instance::new(ctx.raw_entry(), ctx.raw_instance());
         let loader = ash::khr::swapchain::Device::new(ctx.raw_instance(), ctx.raw_device());
 

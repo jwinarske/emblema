@@ -582,3 +582,45 @@ fn a_frame_with_layers_can_be_presented() {
         );
     });
 }
+
+/// Each extension asked for before a function of it is called.
+///
+/// Found on an i.MX 8M Plus, whose VeriSilicon driver offers no headless
+/// surface: the instance was made without it, `create_headless_surface` called
+/// it anyway, and the stub `ash` leaves in its place panicked inside a
+/// function that cannot unwind. The process aborted, where the documentation
+/// promised `Unsupported`. Every Mesa driver offers the extension, so nothing
+/// here had met an instance without it.
+///
+/// Forgetting the extension on an instance that has it is the same question
+/// asked of a machine that has every driver this suite runs on. A null
+/// surface is passed where one is needed: each is refused before it is read.
+#[test]
+fn a_surface_function_the_instance_was_made_without_is_refused_not_called() {
+    let Some((mut ctx, surface)) = setup() else {
+        return;
+    };
+    unsafe { destroy_surface(&ctx, surface) };
+
+    ctx.forget_instance_extension_for_test("VK_EXT_headless_surface");
+    assert!(matches!(
+        create_headless_surface(&ctx),
+        Err(emblema_hal::Error::Unsupported(_))
+    ));
+
+    ctx.forget_instance_extension_for_test("VK_KHR_surface");
+    assert!(matches!(
+        SwapchainTarget::new(
+            &mut ctx,
+            ash::vk::SurfaceKHR::null(),
+            SIZE,
+            PresentMode::Fifo
+        ),
+        Err(emblema_hal::Error::Unsupported(_))
+    ));
+    // Nothing to destroy, and nothing called to destroy it with.
+    unsafe { destroy_surface(&ctx, ash::vk::SurfaceKHR::null()) };
+
+    let errors = ctx.validation_messages();
+    assert!(errors.is_empty(), "validation: {errors:?}");
+}
