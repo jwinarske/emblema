@@ -4014,8 +4014,12 @@ fn the_limits_given_are_the_device_s() {
             ctx.raw_instance()
                 .get_physical_device_properties(ctx.raw_physical_device())
         };
-        // VeriSilicon's, by its Khronos vendor id, is the one that does not.
-        assert_eq!(limits.stencil_write_mask, properties.vendor_id != 0x10002);
+        // VeriSilicon's on the GC7000UL, up to driver 6.4.11, is the one
+        // that does not; no other Vivante GPU is.
+        let gc7000ul_up_to_6_4_11 = properties.vendor_id == 0x10002
+            && properties.device_id == 0x7000_6204
+            && properties.driver_version <= (6 << 22) | (4 << 12) | 11;
+        assert_eq!(limits.stencil_write_mask, !gc7000ul_up_to_6_4_11);
         // Qualcomm's on an Adreno 640, up to driver 512.649.0, is the one
         // whose faces share the front's write mask; no other Adreno is.
         let adreno_640_up_to_512_649 = properties.vendor_id == 0x5143

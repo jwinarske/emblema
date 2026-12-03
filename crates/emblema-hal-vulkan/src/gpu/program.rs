@@ -210,7 +210,8 @@ pub struct Limits {
     /// Whether a stencil write mask keeps bits from being written. Where it
     /// does not, a draw that would write stencil through a mask without
     /// every one of its eight bits is refused: the device would write them
-    /// all. VeriSilicon's driver is such a device.
+    /// all. VeriSilicon's driver on the GC7000UL, up to 6.4.11, is such a
+    /// device; no other Vivante GPU is taken to be one.
     pub stencil_write_mask: bool,
     /// Whether each face's stencil write mask is its own. Where it is not,
     /// a draw whose back face would write stencil through a mask other than

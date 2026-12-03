@@ -510,13 +510,22 @@ fn loads_the_base_subresource_only(
 /// or built into the pipeline. The compare mask and the reference are
 /// honored. The validation layer says nothing.
 ///
-/// Named by its vendor id, which Khronos registered for VeriSilicon and
-/// which a 1.0 query reads. Not by its driver id: this driver reports
-/// `DRIVER_ID_MESA_RADV`, Mesa's AMD driver, under the driver name
-/// `VERISILICON`.
+/// Named by vendor, device and driver version together, all of which a 1.0
+/// query reads, so that no other Vivante GPU, and no later driver for this
+/// one, is taken to have it without having been measured. Earlier drivers
+/// for the same GPU are taken to share it: a refusal where the draw would
+/// have worked costs a clear error, and a draw accepted where it does not
+/// costs a wrong picture. A later driver that still has it fails
+/// `a_stencil_mask_is_the_draw_s_and_makes_no_pipeline`, which says so.
+///
+/// Not by the driver id: this driver reports `DRIVER_ID_MESA_RADV`, Mesa's
+/// AMD driver, under the driver name `VERISILICON`. Nor by the device
+/// name, which is "VeriSilicon " and nothing more.
 #[cfg(feature = "gpu")]
 fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
     device.vendor_id == VENDOR_ID_VSI
+        && device.device_id == DEVICE_ID_GC7000UL
+        && device.driver_version <= GC7000UL_IGNORES_WRITE_MASKS_UP_TO
 }
 
 /// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
@@ -611,6 +620,16 @@ fn reports_update_after_bind_below_ordinary(
     .iter()
     .any(|(after_bind, ordinary)| after_bind < ordinary)
 }
+/// The i.MX 8M Plus's GC7000UL, as VeriSilicon's driver reports it: the
+/// chip and its revision, 0x6204.
+#[cfg(feature = "gpu")]
+const DEVICE_ID_GC7000UL: u32 = 0x7000_6204;
+
+/// The latest of VeriSilicon's GC7000UL drivers measured to ignore stencil
+/// write masks: 6.4.11 (6.4.11.p2.745085), which it encodes as
+/// `VK_MAKE_VERSION(6, 4, 11)`.
+#[cfg(feature = "gpu")]
+const GC7000UL_IGNORES_WRITE_MASKS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
 
 /// Whether this driver writes both faces' stencil through the front face's
 /// write mask.
