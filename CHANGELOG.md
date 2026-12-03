@@ -7,6 +7,47 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.6.3 — 2026-12-02
+
+Four merges past 0.6.2, each closing an issue the review of fl-engine's move
+to 0.6.2 or a board run raised: #349, #350, #351 and #352. Two fields of
+`gpu::Limits` are new, behind the `gpu` feature; nothing is removed, and the
+2D renderer draws what it drew. Two things a caller of 0.6.2 could do are
+now refused, and each was undefined before: blending a pass's color
+attachments differently on a device that cannot, and reading a level or
+slice nothing has written.
+
+**Color attachments blend differently where the device can.** A
+`DrawState` has a blend entry for each color attachment, and Vulkan takes
+entries that differ only with `independentBlend`, which the device was never
+made with: a pass of two attachments with one blended and one not was
+invalid usage nothing refused. A state with fewer entries than the pass has
+attachments is padded with the default, so a caller reached it without
+meaning to. The feature is enabled where the device has it, and
+`Limits::independent_blend` says so; where it is not, a draw whose entries
+differ, those left at the default counted, is refused with
+`Error::Unsupported` (#347).
+
+**The largest a pass may be, for a caller to ask.** `gpu_begin_pass`
+refused a pass past the device's framebuffer limits, and `gpu::Limits` gave
+the viewport's and not these. `Limits::max_framebuffer_dimensions` gives
+them, and the function's documentation says it refuses such a size (#348).
+
+**What has been written is known for each level and slice.** A read, a copy
+out or a load of a level was refused only if nothing had written the
+texture at all; once anything had, every other level and slice read as
+whatever its memory held. Each is now refused by name until a write, a copy
+into any part of it, a pass that stores to it or a resolve has reached it.
+Sampling is still checked for the texture alone, since a binding is a view
+of every level (#333).
+
+**A Vulkan test suite that can make no context fails.** Every device test
+skipped when it could not make a context, so a suite whose every context
+failed passed having run nothing, as on an RK3588 whose validation layer
+would not load. The default device not being there is now a failure that
+says why; `EMBLEMA_NO_VULKAN=1` says a machine has no Vulkan and turns them
+back into skips. Nothing published changes (#331).
+
 ## 0.6.2 — 2026-12-02
 
 One merge past 0.6.1, #344, again for fl-engine's Flutter GPU: fewer
