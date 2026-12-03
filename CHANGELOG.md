@@ -9,8 +9,8 @@ Dates are the day a version reached crates.io.
 
 ## 0.6.4 — 2026-12-03
 
-Eight merges past 0.6.3: #355 to #362. One is new API that fl-engine's
-`Texture.asImage` needs; the other seven come from running 0.6.3 on two
+Nine merges past 0.6.3: #355 to #362, and #365. One is new API that
+fl-engine's `Texture.asImage` needs; the others come from running 0.6.3 on two
 boards, an i.MX 8M Plus (VeriSilicon GC7000UL) and an SA8155P (Qualcomm
 Adreno 640). One method and two fields of `gpu::Limits` are new, behind the
 `gpu` feature; `VulkanContext::has_instance_extension` beside
@@ -55,7 +55,8 @@ through a mask holding back any of the eight bits is refused with
 nothing and is drawn with. `Limits::stencil_write_mask` says which devices.
 The device is named by vendor, device id and driver version together, so no
 other Vivante GPU and no later driver is taken to have the fault without
-having been measured (#357, #362).
+having been measured (#357, #362). The test of each face's own mask, which
+draws through a partial one, skips there and says so (#365).
 
 **A back face's own stencil write mask is refused on the Adreno 640.**
 Qualcomm's Vulkan driver 512.649.0 for it writes both faces' stencil through
