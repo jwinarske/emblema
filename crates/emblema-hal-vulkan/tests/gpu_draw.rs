@@ -3713,7 +3713,14 @@ fn a_stencil_mask_is_the_draw_s_and_makes_no_pipeline() {
                 texel(&pixels, SIZE, 12, 8) == bytes_of(RED),
             )
         };
-        if masks {
+        // A device that uses the front face's mask for both refuses these
+        // draws, which `a_back_face_s_own_stencil_write_mask_is_refused_where_the_front_s_is_used`
+        // checks.
+        let per_face = ctx.gpu_limits().stencil_write_mask_per_face;
+        if masks && !per_face {
+            eprintln!("skipping: this device writes both faces' stencil through the front's mask");
+        }
+        if masks && per_face {
             let (four, one) = (holds(&mut ctx, 4), holds(&mut ctx, 1));
             assert!(
                 (four, one) == ((true, false), (false, true))
@@ -4009,6 +4016,15 @@ fn the_limits_given_are_the_device_s() {
         };
         // VeriSilicon's, by its Khronos vendor id, is the one that does not.
         assert_eq!(limits.stencil_write_mask, properties.vendor_id != 0x10002);
+        // Qualcomm's on an Adreno 640, up to driver 512.649.0, is the one
+        // whose faces share the front's write mask; no other Adreno is.
+        let adreno_640_up_to_512_649 = properties.vendor_id == 0x5143
+            && properties.device_id == 0x0604_0001
+            && properties.driver_version <= (512 << 22) | (649 << 12);
+        assert_eq!(
+            limits.stencil_write_mask_per_face,
+            !adreno_640_up_to_512_649
+        );
     }
 }
 
@@ -4414,6 +4430,112 @@ fn a_stencil_write_mask_is_refused_where_every_bit_is_written() {
         }
         // The two refused made no pipeline; the three accepted, one each,
         // their operations being three.
+        assert_eq!(ctx.gpu_pipeline_count(), pipelines + 3);
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(depth);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A back face writing stencil through a mask other than the front face's
+/// is refused where the device uses the front's for both, and nothing else
+/// about stencil is.
+///
+/// Found on an SA8155P, whose Adreno 640 driver wrote both faces of a quad
+/// wound each way through the front's mask, set while recording in either
+/// order or built into the pipeline; each face's operations it honors. A
+/// back face that keeps the value writes nothing whatever its mask, and a
+/// front face's mask alone is the device's to honor, so both are drawn with.
+#[test]
+fn a_back_face_s_own_stencil_write_mask_is_refused_where_the_front_s_is_used() {
+    for mut ctx in contexts() {
+        ctx.gpu_withhold_stencil_write_mask_per_face();
+        assert!(!ctx.gpu_limits().stencil_write_mask_per_face);
+        let quad = full(0.5, RED);
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let vertices = buffer_of(&mut ctx, &quad);
+        let faces = |front: u32, back: u32, back_op: StencilOperation| {
+            let mut state = DrawState::default();
+            state.stencil_front.depth_stencil_pass = StencilOperation::SetToReferenceValue;
+            state.stencil_front.write_mask = front;
+            state.stencil_back.depth_stencil_pass = back_op;
+            state.stencil_back.write_mask = back;
+            state
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .unwrap();
+        let pipelines = ctx.gpu_pipeline_count();
+        for (state, accepted, what) in [
+            (
+                faces(4, 1, StencilOperation::SetToReferenceValue),
+                false,
+                "a back mask of 1 under a front mask of 4",
+            ),
+            (
+                faces(!0, 0, StencilOperation::IncrementClamp),
+                false,
+                "a back mask of none under a front mask of every bit",
+            ),
+            (
+                faces(4, 4, StencilOperation::SetToReferenceValue),
+                true,
+                "the same mask on both",
+            ),
+            (
+                faces(0xff, !0, StencilOperation::Invert),
+                true,
+                "masks that differ only past the eighth bit",
+            ),
+            (
+                faces(4, 1, StencilOperation::Keep),
+                true,
+                "a mask of its own on a back face that keeps",
+            ),
+        ] {
+            let drawn = ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 5,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            );
+            if accepted {
+                drawn.unwrap_or_else(|e| panic!("{what} was refused: {e}"));
+            } else {
+                assert!(
+                    matches!(drawn, Err(Error::Unsupported(_))),
+                    "{what} was accepted"
+                );
+            }
+        }
+        // The two refused made no pipeline; the three accepted, one each,
+        // their back faces' operations being three.
         assert_eq!(ctx.gpu_pipeline_count(), pipelines + 3);
         ctx.gpu_end_pass(&mut encoder).unwrap();
         ctx.gpu_submit(encoder).unwrap();

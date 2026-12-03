@@ -941,6 +941,15 @@ impl VulkanContext {
                  this device writes every bit whatever the mask",
             ));
         }
+        if !self.stencil_write_mask_per_face
+            && pass.depth_stencil
+            && draw.state.writes_back_stencil_through_its_own_mask()
+        {
+            return Err(Error::Unsupported(
+                "a back face that writes stencil through a mask other than the \
+                 front face's; this device writes both through the front's",
+            ));
+        }
         let end = u64::from(draw.first) + u64::from(draw.count);
 
         if draw.vertex_buffers.len() != program.layout.buffers.len() {
@@ -1133,8 +1142,11 @@ impl VulkanContext {
     /// pass's color attachments would blend differently on a device that
     /// cannot ([`Limits::independent_blend`](super::Limits)), or when it
     /// would write stencil through a mask on a device that writes every bit
-    /// ([`Limits::stencil_write_mask`](super::Limits)). A draw of nothing is
-    /// accepted and records nothing.
+    /// ([`Limits::stencil_write_mask`](super::Limits)), or when its back face
+    /// would write stencil through a mask other than the front face's on a
+    /// device that uses the front's for both
+    /// ([`Limits::stencil_write_mask_per_face`](super::Limits)). A draw of
+    /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         let Some(pass) = &encoder.pass else {
             return Err(Error::Unsupported("a draw outside a pass"));

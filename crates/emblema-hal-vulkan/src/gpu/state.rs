@@ -275,6 +275,17 @@ impl Default for StencilFace {
 }
 
 impl StencilFace {
+    /// Whether any outcome of the test changes the stencil value.
+    fn writes(self) -> bool {
+        [
+            self.stencil_failure,
+            self.depth_failure,
+            self.depth_stencil_pass,
+        ]
+        .iter()
+        .any(|op| *op != StencilOperation::Keep)
+    }
+
     pub(crate) fn vk(self) -> vk::StencilOpState {
         vk::StencilOpState {
             fail_op: self.stencil_failure.vk(),
@@ -330,24 +341,26 @@ impl Default for DrawState {
 }
 
 impl DrawState {
-    /// Whether either face tests or changes the stencil value.
     /// Whether a face writes stencil through a mask that holds back some of
     /// its eight bits: one that a device that writes them all would draw
     /// wrong. A face that keeps the value on every outcome writes nothing,
     /// whatever its mask.
     pub(crate) fn writes_stencil_through_a_mask(&self) -> bool {
-        [self.stencil_front, self.stencil_back].iter().any(|face| {
-            face.write_mask & 0xff != 0xff
-                && [
-                    face.stencil_failure,
-                    face.depth_failure,
-                    face.depth_stencil_pass,
-                ]
-                .iter()
-                .any(|op| *op != StencilOperation::Keep)
-        })
+        [self.stencil_front, self.stencil_back]
+            .iter()
+            .any(|face| face.write_mask & 0xff != 0xff && face.writes())
     }
 
+    /// Whether the back face writes stencil through a mask whose eight bits
+    /// are not the front face's: one that a device using the front's mask
+    /// for both would draw wrong. A back face that keeps the value on every
+    /// outcome writes nothing, whatever its mask.
+    pub(crate) fn writes_back_stencil_through_its_own_mask(&self) -> bool {
+        self.stencil_back.writes()
+            && self.stencil_back.write_mask & 0xff != self.stencil_front.write_mask & 0xff
+    }
+
+    /// Whether either face tests or changes the stencil value.
     pub(crate) fn uses_stencil(&self) -> bool {
         let default = StencilFace::default();
         self.stencil_front != default || self.stencil_back != default
