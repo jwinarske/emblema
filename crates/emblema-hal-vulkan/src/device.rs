@@ -670,6 +670,8 @@ pub struct VulkanContext {
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
     enabled_extensions: HashSet<String>,
+    /// The instance extensions the instance was made with.
+    instance_extensions: HashSet<String>,
     /// What `gpu` keeps between draws.
     #[cfg(feature = "gpu")]
     pub(crate) gpu: crate::gpu::State,
@@ -766,6 +768,10 @@ impl VulkanContext {
             }
         }
         let ext_ptrs: Vec<*const c_char> = instance_extensions.iter().map(|s| s.as_ptr()).collect();
+        let instance_extensions_enabled: HashSet<String> = instance_extensions
+            .iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
 
         // Synchronization validation, which the layer does not do by default.
         // Core validation checks that each call is well formed; this checks
@@ -828,6 +834,7 @@ impl VulkanContext {
         Self::finish(
             entry,
             instance,
+            instance_extensions_enabled,
             physical_device,
             debug_messenger,
             validation_log,
@@ -843,6 +850,7 @@ impl VulkanContext {
     fn finish(
         entry: ash::Entry,
         instance: ash::Instance,
+        instance_extensions_enabled: HashSet<String>,
         physical_device: vk::PhysicalDevice,
         debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
         validation_log: Arc<ValidationLog>,
@@ -1097,6 +1105,7 @@ impl VulkanContext {
             kept_color: crate::kept::Kept::default(),
             kept_stencil: crate::kept::Kept::default(),
             enabled_extensions: enabled,
+            instance_extensions: instance_extensions_enabled,
             #[cfg(feature = "gpu")]
             gpu: crate::gpu::State::default(),
             #[cfg(feature = "gpu")]
@@ -1378,6 +1387,25 @@ impl VulkanContext {
     /// Whether a device extension was enabled at device creation.
     pub fn has_extension(&self, name: &str) -> bool {
         self.enabled_extensions.contains(name)
+    }
+
+    /// Whether an instance extension was enabled at instance creation.
+    ///
+    /// The surface extensions are enabled wherever the loader offers them
+    /// ([`surface_extensions`]), so this is how a presentation target finds
+    /// out which it got before it asks for a function one of them adds. An
+    /// extension the instance was made without has no functions to call:
+    /// `ash` fills each with a stub that panics where nothing can unwind,
+    /// and the process aborts.
+    pub fn has_instance_extension(&self, name: &str) -> bool {
+        self.instance_extensions.contains(name)
+    }
+
+    /// Forget that an instance extension was enabled, so that what is
+    /// refused without it can be checked on a machine that has it.
+    #[doc(hidden)]
+    pub fn forget_instance_extension_for_test(&mut self, name: &str) {
+        self.instance_extensions.remove(name);
     }
 
     /// Whether the device has what `VK_KHR_maintenance1` adds: from 1.1,
