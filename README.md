@@ -325,11 +325,7 @@ where parity is partial and how it is verified.
 
 ## Releases
 
-**The prepared release is `0.6.3`, and until it is pushed the dependency in
-the quick start will not resolve.** `cargo xtask release` prints the order it
-goes up in and what each step needs.
-
-`emblema 0.6.2` is on crates.io, as are the thirteen crates it is assembled
+`emblema 0.6.3` is on crates.io, as are the thirteen crates it is assembled
 from. [`CHANGELOG.md`](https://github.com/jwinarske/emblema/blob/main/CHANGELOG.md) says what changed since `0.2.0`, the
 first release under this name.
 
