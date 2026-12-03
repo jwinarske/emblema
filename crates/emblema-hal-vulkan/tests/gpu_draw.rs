@@ -3642,17 +3642,26 @@ fn a_stencil_mask_is_the_draw_s_and_makes_no_pipeline() {
                 )
             };
 
+        // A device that writes every bit whatever the mask refuses these
+        // draws, which `a_stencil_write_mask_is_refused_where_every_bit_is_written`
+        // checks; the read mask below is honored everywhere.
+        let masks = ctx.gpu_limits().stencil_write_mask;
+        if !masks {
+            eprintln!("skipping: this device writes every stencil bit whatever the mask");
+        }
         // The write mask: of the 5 that is written only its 4 lands, so
         // what is marked equals 4 and not 5.
         let wrote_four = with(&mark, !0, 4);
-        assert_eq!(
-            marked_then_asked(&mut ctx, wrote_four.clone(), only_marked.clone(), 4),
-            (true, false)
-        );
-        assert_eq!(
-            marked_then_asked(&mut ctx, wrote_four, only_marked.clone(), 5),
-            (false, false)
-        );
+        if masks {
+            assert_eq!(
+                marked_then_asked(&mut ctx, wrote_four.clone(), only_marked.clone(), 4),
+                (true, false)
+            );
+            assert_eq!(
+                marked_then_asked(&mut ctx, wrote_four, only_marked.clone(), 5),
+                (false, false)
+            );
+        }
         // The read mask: 5 is marked, and through a mask of 1 it equals 1,
         // where the cleared 0 beside it does not.
         assert_eq!(
@@ -3704,13 +3713,15 @@ fn a_stencil_mask_is_the_draw_s_and_makes_no_pipeline() {
                 texel(&pixels, SIZE, 12, 8) == bytes_of(RED),
             )
         };
-        let (four, one) = (holds(&mut ctx, 4), holds(&mut ctx, 1));
-        assert!(
-            (four, one) == ((true, false), (false, true))
-                || (four, one) == ((false, true), (true, false)),
-            "one half holds 4 and the other 1: {four:?} {one:?}"
-        );
-        assert_eq!(holds(&mut ctx, 5), (false, false), "neither holds all of 5");
+        if masks {
+            let (four, one) = (holds(&mut ctx, 4), holds(&mut ctx, 1));
+            assert!(
+                (four, one) == ((true, false), (false, true))
+                    || (four, one) == ((false, true), (true, false)),
+                "one half holds 4 and the other 1: {four:?} {one:?}"
+            );
+            assert_eq!(holds(&mut ctx, 5), (false, false), "neither holds all of 5");
+        }
 
         // And eight masks are one pipeline.
         let made = flat(&mut ctx);
@@ -3992,6 +4003,12 @@ fn the_limits_given_are_the_device_s() {
                 .get_physical_device_features(ctx.raw_physical_device())
         };
         assert_eq!(limits.independent_blend, features.independent_blend != 0);
+        let properties = unsafe {
+            ctx.raw_instance()
+                .get_physical_device_properties(ctx.raw_physical_device())
+        };
+        // VeriSilicon's, by its Khronos vendor id, is the one that does not.
+        assert_eq!(limits.stencil_write_mask, properties.vendor_id != 0x10002);
     }
 }
 
@@ -4304,5 +4321,105 @@ fn a_level_or_slice_nothing_has_written_is_refused_where_another_has_been() {
         ctx.gpu_destroy_buffer(buffer);
         ctx.gpu_destroy_texture(other);
         ctx.gpu_destroy_texture(texture);
+    }
+}
+
+/// A stencil write mask holding back some of the eight bits is refused
+/// where the device writes them all, and nothing else about stencil is.
+///
+/// Found on an i.MX 8M Plus, whose VeriSilicon driver wrote a reference of
+/// 5 whole through masks of 4, 1 and 0, set while recording or built into
+/// the pipeline; the compare mask and the reference it honors. A mask that
+/// holds bits back on a face whose every outcome keeps the value writes
+/// nothing, and is drawn with.
+#[test]
+fn a_stencil_write_mask_is_refused_where_every_bit_is_written() {
+    for mut ctx in contexts() {
+        ctx.gpu_withhold_stencil_write_mask();
+        assert!(!ctx.gpu_limits().stencil_write_mask);
+        let quad = full(0.5, RED);
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let vertices = buffer_of(&mut ctx, &quad);
+        let face = |write_mask: u32, op: StencilOperation| {
+            let mut state = DrawState::default();
+            state.stencil_front.depth_stencil_pass = op;
+            state.stencil_front.write_mask = write_mask;
+            state.stencil_back = state.stencil_front;
+            state
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .unwrap();
+        let pipelines = ctx.gpu_pipeline_count();
+        for (state, accepted, what) in [
+            (
+                face(4, StencilOperation::SetToReferenceValue),
+                false,
+                "a mask of 4",
+            ),
+            (
+                face(0, StencilOperation::IncrementClamp),
+                false,
+                "a mask of none",
+            ),
+            (
+                face(0xff, StencilOperation::SetToReferenceValue),
+                true,
+                "all eight bits",
+            ),
+            (face(!0, StencilOperation::Invert), true, "every bit"),
+            (
+                face(4, StencilOperation::Keep),
+                true,
+                "a mask on a face that keeps",
+            ),
+        ] {
+            let drawn = ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 5,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            );
+            if accepted {
+                drawn.unwrap_or_else(|e| panic!("{what} was refused: {e}"));
+            } else {
+                assert!(
+                    matches!(drawn, Err(Error::Unsupported(_))),
+                    "{what} was accepted"
+                );
+            }
+        }
+        // The two refused made no pipeline; the three accepted, one each,
+        // their operations being three.
+        assert_eq!(ctx.gpu_pipeline_count(), pipelines + 3);
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(depth);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
     }
 }

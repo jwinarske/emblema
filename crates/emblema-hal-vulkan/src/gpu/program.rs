@@ -207,6 +207,11 @@ pub struct Limits {
     /// `independentBlend` feature, enabled where the device has it. Without
     /// it, a draw whose blend entries are not all the same is refused.
     pub independent_blend: bool,
+    /// Whether a stencil write mask keeps bits from being written. Where it
+    /// does not, a draw that would write stencil through a mask without
+    /// every one of its eight bits is refused: the device would write them
+    /// all. VeriSilicon's driver is such a device.
+    pub stencil_write_mask: bool,
 }
 
 /// A vertex and fragment pair and the layout of what they read, as
@@ -761,6 +766,14 @@ impl VulkanContext {
         self.independent_blend = false;
     }
 
+    /// Takes the device to be one that writes every stencil bit whatever
+    /// the mask, for a test of what is refused then on a device that does
+    /// not.
+    #[doc(hidden)]
+    pub fn gpu_withhold_stencil_write_mask(&mut self) {
+        self.stencil_write_mask = false;
+    }
+
     /// What the device takes of what a caller of this module decides,
     /// read once when the context was made.
     pub fn gpu_limits(&self) -> Limits {
@@ -777,6 +790,7 @@ impl VulkanContext {
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_pipelines_per_program: self.gpu.most_pipelines() as u32,
             independent_blend: self.independent_blend,
+            stencil_write_mask: self.stencil_write_mask,
         }
     }
 

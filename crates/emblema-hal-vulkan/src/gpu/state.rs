@@ -331,6 +331,23 @@ impl Default for DrawState {
 
 impl DrawState {
     /// Whether either face tests or changes the stencil value.
+    /// Whether a face writes stencil through a mask that holds back some of
+    /// its eight bits: one that a device that writes them all would draw
+    /// wrong. A face that keeps the value on every outcome writes nothing,
+    /// whatever its mask.
+    pub(crate) fn writes_stencil_through_a_mask(&self) -> bool {
+        [self.stencil_front, self.stencil_back].iter().any(|face| {
+            face.write_mask & 0xff != 0xff
+                && [
+                    face.stencil_failure,
+                    face.depth_failure,
+                    face.depth_stencil_pass,
+                ]
+                .iter()
+                .any(|op| *op != StencilOperation::Keep)
+        })
+    }
+
     pub(crate) fn uses_stencil(&self) -> bool {
         let default = StencilFace::default();
         self.stencil_front != default || self.stencil_back != default

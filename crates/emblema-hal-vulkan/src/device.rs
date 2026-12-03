@@ -502,6 +502,27 @@ fn loads_the_base_subresource_only(
     driver.driver_id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA
 }
 
+/// Whether this driver writes every bit of stencil whatever the write mask.
+///
+/// VeriSilicon's own (measured on an i.MX 8M Plus's GC7000UL, driver
+/// 6.4.11.p2.745085, Vulkan 1.3.0): a write mask of 4, of 1 and of 0 each
+/// wrote the whole reference of 5, whether the mask was set while recording
+/// or built into the pipeline. The compare mask and the reference are
+/// honored. The validation layer says nothing.
+///
+/// Named by its vendor id, which Khronos registered for VeriSilicon and
+/// which a 1.0 query reads. Not by its driver id: this driver reports
+/// `DRIVER_ID_MESA_RADV`, Mesa's AMD driver, under the driver name
+/// `VERISILICON`.
+#[cfg(feature = "gpu")]
+fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_VSI
+}
+
+/// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
+#[cfg(feature = "gpu")]
+const VENDOR_ID_VSI: u32 = 0x10002;
+
 /// Mesa's vendor id, which its drivers report where there is no PCI vendor.
 const VENDOR_ID_MESA: u32 = 0x10005;
 
@@ -678,6 +699,9 @@ pub struct VulkanContext {
     /// The device was made with `independentBlend`.
     #[cfg(feature = "gpu")]
     pub(crate) independent_blend: bool,
+    /// A stencil write mask is honored; see [`ignores_stencil_write_masks`].
+    #[cfg(feature = "gpu")]
+    pub(crate) stencil_write_mask: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     instance: ash::Instance,
@@ -930,6 +954,10 @@ impl VulkanContext {
         let independent_blend = cfg!(feature = "gpu")
             && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
                 == vk::TRUE;
+        #[cfg(feature = "gpu")]
+        let stencil_write_mask = !ignores_stencil_write_masks(&unsafe {
+            instance.get_physical_device_properties(physical_device)
+        });
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -1110,6 +1138,8 @@ impl VulkanContext {
             gpu: crate::gpu::State::default(),
             #[cfg(feature = "gpu")]
             independent_blend,
+            #[cfg(feature = "gpu")]
+            stencil_write_mask,
             api_version: api,
             instance,
             _entry: entry,
