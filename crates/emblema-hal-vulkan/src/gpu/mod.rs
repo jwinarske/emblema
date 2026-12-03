@@ -23,6 +23,14 @@
 //! it should be an exception it can read, not a device fault that takes the
 //! display down with it.
 //!
+//! What has been written is checked the same way, for each level and slice
+//! of a texture: a read, a copy out or a load of one that nothing has
+//! written is refused, where another of the same texture has been. A level
+//! is written whole by a write, a pass that stores to it, or a copy into any
+//! part of it. Sampling is the exception, checked for the texture alone:
+//! a binding is a view of every level, and which a shader reads is the
+//! shader's.
+//!
 //! Behind the `gpu` feature. The API is new and is expected to move while
 //! the layer above it is written.
 

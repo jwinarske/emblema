@@ -214,6 +214,7 @@ impl VulkanContext {
             );
         }
         self.gpu_transition(cmd, texture, rest_layout(texture));
+        texture.layout.mark_written(region.level, region.slice);
         Ok(())
     }
 
@@ -225,11 +226,9 @@ impl VulkanContext {
     /// [`Self::gpu_read_buffer`]; until then those bytes of the buffer can
     /// be neither read nor written, since they are the device's to fill.
     /// Refused when the region is not inside the texture, the bytes are not
-    /// inside the buffer, or nothing has written or drawn the texture.
-    ///
-    /// What "written" means is per texture, not per level: a level or slice
-    /// of a texture that nothing has written, where another has been, is
-    /// copied as whatever its memory holds.
+    /// inside the buffer, or nothing has written or drawn the region's
+    /// level and slice. Written is per level and slice, not per texel: a
+    /// copy into part of one counts for all of it.
     pub fn gpu_copy_texture_to_buffer(
         &mut self,
         encoder: &mut Encoder,
@@ -240,9 +239,9 @@ impl VulkanContext {
     ) -> Result<()> {
         let size = texture.check_region(&region)?;
         self.check_copy_buffer(encoder, buffer, offset, size, texture)?;
-        if texture.layout.get() == vk::ImageLayout::UNDEFINED {
+        if !texture.layout.written(region.level, region.slice) {
             return Err(Error::Unsupported(
-                "copying from a texture nothing has written; its contents are undefined",
+                "copying from a level or slice nothing has written; its contents are undefined",
             ));
         }
         encoder.touch(texture);
@@ -310,7 +309,8 @@ impl VulkanContext {
     ///
     /// Outside a pass. Refused when either region is not inside its
     /// texture, the two differ in size or the textures in format, they are
-    /// one texture, or nothing has written or drawn the source.
+    /// one texture, or nothing has written or drawn the source region's
+    /// level and slice.
     pub fn gpu_copy_texture_to_texture(
         &mut self,
         encoder: &mut Encoder,
@@ -337,9 +337,12 @@ impl VulkanContext {
         if source.image == destination.image {
             return Err(Error::Unsupported("a texture copied to itself"));
         }
-        if source.layout.get() == vk::ImageLayout::UNDEFINED {
+        if !source
+            .layout
+            .written(source_region.level, source_region.slice)
+        {
             return Err(Error::Unsupported(
-                "copying from a texture nothing has written; its contents are undefined",
+                "copying from a level or slice nothing has written; its contents are undefined",
             ));
         }
         encoder.touch(source);
@@ -367,6 +370,9 @@ impl VulkanContext {
         }
         self.gpu_transition(cmd, source, rest_layout(source));
         self.gpu_transition(cmd, destination, rest_layout(destination));
+        destination
+            .layout
+            .mark_written(destination_region.level, destination_region.slice);
         Ok(())
     }
 }
