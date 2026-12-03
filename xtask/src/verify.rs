@@ -129,9 +129,11 @@ pub fn run_with_env(extra: &[String], env: &[(&str, String)]) -> Outcome {
     //
     // `gpu` is off by default for a different reason, that its API is new, and
     // is turned on here for the same one: its tests run nowhere otherwise.
+    // On the facade as well as the backend: a test of a `gpu` texture drawn
+    // by the renderer is the facade's, behind the facade's feature.
     command
         .arg("--features")
-        .arg("emblema-present-drm/gbm,emblema-hal-vulkan/gpu");
+        .arg("emblema-present-drm/gbm,emblema-hal-vulkan/gpu,emblema/gpu");
     // Every target runs even after one fails, because this is a census: a run
     // that stops at the first failing binary reports the skips of the targets
     // it reached and says nothing about the rest, which is the same partial

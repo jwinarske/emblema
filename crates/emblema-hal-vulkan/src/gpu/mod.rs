@@ -37,6 +37,7 @@
 mod buffer;
 mod copy;
 mod format;
+mod image;
 mod pass;
 mod program;
 mod shader;

@@ -102,6 +102,20 @@ impl VulkanTexture {
         self.layout.get()
     }
 
+    /// Refuses a copy to or from an image that is another module's texture,
+    /// lent to be sampled.
+    ///
+    /// Its owner tracks the layout it is in, and a copy here would leave it
+    /// in another that only this handle knew of.
+    fn check_not_lent(&self) -> Result<()> {
+        if matches!(self.memory, TextureMemory::Borrowed) && self.usage.sampled {
+            return Err(Error::Unsupported(
+                "writing or reading back an image lent to be sampled",
+            ));
+        }
+        Ok(())
+    }
+
     /// Record a layout change made by an operation outside this module.
     pub(crate) fn set_layout(&self, layout: vk::ImageLayout) {
         self.layout.set(layout);
@@ -337,6 +351,7 @@ impl VulkanContext {
     /// pixels onto the device is not — without this an image shader would have
     /// nothing to sample but what the renderer itself drew.
     pub fn write_texture(&mut self, texture: &mut VulkanTexture, pixels: &[u8]) -> Result<()> {
+        texture.check_not_lent()?;
         let size = texture.byte_size();
         if pixels.len() as u64 != size {
             return Err(Error::Backend {
@@ -433,6 +448,7 @@ impl VulkanContext {
     }
 
     pub fn read_texture(&mut self, texture: &mut VulkanTexture) -> Result<Vec<u8>> {
+        texture.check_not_lent()?;
         let size = texture.byte_size();
         let device = self.raw_device().clone();
 
