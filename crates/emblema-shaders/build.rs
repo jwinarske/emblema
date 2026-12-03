@@ -239,7 +239,18 @@ fn variant_label(variant: SolidVariant) -> String {
 }
 
 fn spirv(module: &naga::Module, info: &naga::valid::ModuleInfo, path: &Path) -> Vec<u32> {
-    let options = naga::back::spv::Options::default();
+    // naga's defaults but for one: no `OpName` on the varyings. The
+    // specification gives a name no meaning, and Adreno's compiler takes
+    // one to be a symbol. Qualcomm's Vulkan 1.1.128 on an SA8155P stops
+    // linking on an assertion that a global is not already in its symbol
+    // map -- this source names an input and an output `uv`, and another
+    // pair `tint` -- and every pipeline the 2D renderer made there failed
+    // with `ERROR_UNKNOWN`. naga's own documentation of the flag says some
+    // drivers treat it as semantic.
+    let mut options = naga::back::spv::Options::default();
+    options
+        .flags
+        .remove(naga::back::spv::WriterFlags::LABEL_VARYINGS);
     naga::back::spv::write_vec(module, info, &options, None)
         .unwrap_or_else(|e| panic!("spirv for {}: {e}", path.display()))
 }
