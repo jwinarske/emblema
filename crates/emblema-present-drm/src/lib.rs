@@ -113,7 +113,10 @@
 //! import call. That shape exists now: `DrmScanoutTarget::with_gbm`, behind the
 //! `gbm` feature, has GBM allocate on the display's device and the renderer
 //! import it. It is how a Pi 4 drives its DSI panel, which is where 0.4.0's fix
-//! to it was found. It is the caller's choice; `new` does not fall back to it.
+//! to it was found. It is the caller's choice; `new` does not fall back to it,
+//! but it reports the display declining the memory as `Error::Unsupported`
+//! rather than as the raw errno, and gives back whatever of the ring it had
+//! built, so a caller can go on to `with_gbm`.
 //!
 //! The tests take `EMBLEMA_DRM_CARD` for this reason: a board with more than
 //! one display controller otherwise gets whichever `/dev/dri` lists first,

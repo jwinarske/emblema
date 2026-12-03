@@ -55,6 +55,8 @@ struct RecordedCommit {
 struct Recording {
     commits: Vec<RecordedCommit>,
     imported: Vec<FbHandle>,
+    /// The layout of each import, in the same order.
+    layouts: Vec<Modifier>,
     released: Vec<FbHandle>,
     waits: usize,
     mode_sets: usize,
@@ -75,6 +77,10 @@ struct FakeOutput {
     /// When true, a commit immediately queues its own flip completion, which is
     /// what a display doing its job looks like.
     auto_flip: bool,
+    /// How many imports succeed before the rest are declined, as a display
+    /// that cannot scan out the renderer's memory declines them. `None`
+    /// declines none.
+    imports_before_declining: Option<usize>,
 }
 
 impl FakeOutput {
@@ -89,6 +95,7 @@ impl FakeOutput {
                 log: Arc::clone(&log),
                 pending: Vec::new(),
                 auto_flip: true,
+                imports_before_declining: None,
             },
             log,
         )
@@ -134,9 +141,19 @@ impl ScanoutOutput for FakeOutput {
             buffer.modifier
         );
 
+        let mut log = self.log.lock().unwrap();
+        if self
+            .imports_before_declining
+            .is_some_and(|n| log.imported.len() >= n)
+        {
+            return Err(emblema_hal::Error::Unsupported(
+                "this stand-in declines the memory",
+            ));
+        }
         let fb = FbHandle(self.next_fb);
         self.next_fb += 1;
-        self.log.lock().unwrap().imported.push(fb);
+        log.imported.push(fb);
+        log.layouts.push(buffer.modifier);
         Ok(fb)
     }
 
@@ -475,19 +492,27 @@ fn negotiation_against_a_real_plane_agrees_on_a_layout() {
     let agreed = emblema_present::negotiate::negotiate(&render, &scanout, &preferred)
         .expect("the render device and this plane share no layout at all");
 
-    // Agreeing linear is a valid outcome and a slow one, and on hardware where
-    // both sides advertise tiled layouts it means the modifier lists were
-    // intersected wrongly rather than that nothing better existed.
-    let both_have_tiled = render
+    // Agreeing linear is a valid outcome and a slow one. Where both sides
+    // advertise the same tiled layout for one of the preferred formats, it
+    // means the modifier lists were intersected wrongly rather than that
+    // nothing better existed. Tiled layouts on both sides are not enough: a
+    // Pi 4's v3d renders Broadcom's UIF and its vc4 scans out T-tiled and
+    // SAND, so the one layout they share is linear.
+    let shared_tiled: Vec<_> = preferred
         .iter()
-        .any(|s| s.modifiers.iter().any(|m| !m.is_linear()))
-        && scanout
-            .iter()
-            .any(|s| s.modifiers.iter().any(|m| !m.is_linear()));
-    if both_have_tiled {
+        .filter_map(|fourcc| {
+            let theirs = scanout.iter().find(|s| s.fourcc == *fourcc)?;
+            let ours = render.iter().find(|s| s.fourcc == *fourcc)?;
+            ours.modifiers
+                .iter()
+                .find(|m| !m.is_linear() && theirs.modifiers.contains(m))
+                .map(|m| (*fourcc, *m))
+        })
+        .collect();
+    if !shared_tiled.is_empty() {
         assert!(
             !agreed.is_linear(),
-            "both sides advertise tiled layouts and negotiation settled for linear: {agreed:?}"
+            "both sides advertise {shared_tiled:?} and negotiation settled for linear: {agreed:?}"
         );
     }
     assert_validation_clean(&ctx);
@@ -568,6 +593,90 @@ fn a_frame_with_layers_reaches_the_scanout_buffer() {
     target.destroy(&mut ctx);
     assert_eq!(log.lock().unwrap().released.len(), 3, "framebuffers leaked");
     assert_validation_clean(&ctx);
+}
+
+/// A display that declines the renderer's memory part way through the ring
+/// is told so, and is left holding nothing.
+///
+/// A caller that meets that refusal goes on to the GBM path, so whatever the
+/// ring had imported before it must be given back rather than held until the
+/// output is dropped.
+#[test]
+fn a_ring_the_display_declines_part_way_is_given_back() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut output, log) = FakeOutput::new(display_formats(&ctx));
+    output.imports_before_declining = Some(1);
+    match DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3) {
+        Ok(_) => panic!("a ring built though the display declined its second buffer"),
+        Err(emblema_hal::Error::Unsupported(_)) => {}
+        Err(e) => panic!("the refusal was reported as something else: {e}"),
+    }
+    let recording = log.lock().unwrap();
+    assert_eq!(recording.imported.len(), 1);
+    assert_eq!(
+        recording.released, recording.imported,
+        "the framebuffer imported before the refusal was not given back"
+    );
+    drop(recording);
+    assert_validation_clean(&ctx);
+}
+
+/// A resize builds the ring again at the layout negotiated at the start.
+///
+/// The display here advertises only the renderer's tiled layouts, so a ring
+/// rebuilt at any other layout is one it never offered to scan out, which a
+/// real display refuses at the import. A renderer with no tiled layout has
+/// nothing to show this with.
+#[test]
+fn a_resize_keeps_the_negotiated_layout() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let tiled: Vec<FormatModifierSet> = display_formats(&ctx)
+        .into_iter()
+        .map(|set| FormatModifierSet {
+            modifiers: set
+                .modifiers
+                .into_iter()
+                .filter(|m| !m.is_linear())
+                .collect(),
+            ..set
+        })
+        .filter(|set| !set.modifiers.is_empty())
+        .collect();
+    if tiled.is_empty() {
+        eprintln!("skipping: this renderer advertises no tiled layout");
+        return;
+    }
+    let (output, log) = FakeOutput::new(tiled);
+    let mut target = match DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2) {
+        Ok(target) => target,
+        Err(e) => {
+            eprintln!("skipping: no preferred format among the tiled ones ({e})");
+            return;
+        }
+    };
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("a frame at the first size");
+    let negotiated = log.lock().unwrap().layouts[0];
+    assert!(!negotiated.is_linear());
+
+    target
+        .reconfigure(&mut ctx, MODES[1].extent)
+        .expect("a resize");
+    frame(&mut ctx, &mut target, &batch).expect("a frame at the second size");
+
+    let layouts = log.lock().unwrap().layouts.clone();
+    assert!(layouts.len() > 2, "the resize imported no new ring");
+    assert!(
+        layouts.iter().all(|m| *m == negotiated),
+        "a resize changed the ring's layout: {layouts:?}"
+    );
+    target.destroy(&mut ctx);
 }
 
 /// A storm of resizes, which is the shape a single reconfigure cannot answer.
