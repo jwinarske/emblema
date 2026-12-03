@@ -523,6 +523,95 @@ fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
 #[cfg(feature = "gpu")]
 const VENDOR_ID_VSI: u32 = 0x10002;
 
+/// Whether the device reports an UpdateAfterBind descriptor limit below the
+/// ordinary limit it stands beside.
+///
+/// Each counts descriptors in sets made with or without the update-after-
+/// bind flag, and the validation layer checks a pipeline layout against
+/// both. Mesa's `pvr` on a BeaglePlay and VeriSilicon's driver on an i.MX
+/// 8M Plus report every one as 0 and offer no descriptor indexing, so the
+/// layer refuses any layout with a binding (#336). A device that offers the
+/// feature reports half a million or more. Read with a 1.2 query; below
+/// 1.2 the limits are not read and nothing is excused.
+fn reports_update_after_bind_below_ordinary(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    api: ApiVersion,
+    limits: &vk::PhysicalDeviceLimits,
+) -> bool {
+    if api < ApiVersion::V1_2 {
+        return false;
+    }
+    let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut indexing);
+    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) };
+    let i = indexing;
+    [
+        (
+            i.max_per_stage_descriptor_update_after_bind_samplers,
+            limits.max_per_stage_descriptor_samplers,
+        ),
+        (
+            i.max_per_stage_descriptor_update_after_bind_uniform_buffers,
+            limits.max_per_stage_descriptor_uniform_buffers,
+        ),
+        (
+            i.max_per_stage_descriptor_update_after_bind_storage_buffers,
+            limits.max_per_stage_descriptor_storage_buffers,
+        ),
+        (
+            i.max_per_stage_descriptor_update_after_bind_sampled_images,
+            limits.max_per_stage_descriptor_sampled_images,
+        ),
+        (
+            i.max_per_stage_descriptor_update_after_bind_storage_images,
+            limits.max_per_stage_descriptor_storage_images,
+        ),
+        (
+            i.max_per_stage_descriptor_update_after_bind_input_attachments,
+            limits.max_per_stage_descriptor_input_attachments,
+        ),
+        (
+            i.max_per_stage_update_after_bind_resources,
+            limits.max_per_stage_resources,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_samplers,
+            limits.max_descriptor_set_samplers,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_uniform_buffers,
+            limits.max_descriptor_set_uniform_buffers,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_uniform_buffers_dynamic,
+            limits.max_descriptor_set_uniform_buffers_dynamic,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_storage_buffers,
+            limits.max_descriptor_set_storage_buffers,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_storage_buffers_dynamic,
+            limits.max_descriptor_set_storage_buffers_dynamic,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_sampled_images,
+            limits.max_descriptor_set_sampled_images,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_storage_images,
+            limits.max_descriptor_set_storage_images,
+        ),
+        (
+            i.max_descriptor_set_update_after_bind_input_attachments,
+            limits.max_descriptor_set_input_attachments,
+        ),
+    ]
+    .iter()
+    .any(|(after_bind, ordinary)| after_bind < ordinary)
+}
+
 /// Mesa's vendor id, which its drivers report where there is no PCI vendor.
 const VENDOR_ID_MESA: u32 = 0x10005;
 
@@ -1107,6 +1196,13 @@ impl VulkanContext {
             .map_err(|e| backend_err("create_command_pool", e))?;
 
         let limits = unsafe { instance.get_physical_device_properties(physical_device) }.limits;
+        if reports_update_after_bind_below_ordinary(&instance, physical_device, api, &limits) {
+            validation_log.excuse_update_after_bind(
+                "this device reports an UpdateAfterBind limit below its ordinary \
+                 counterpart and offers no descriptor indexing; nothing here updates \
+                 a set after binding",
+            );
+        }
 
         Ok(Self {
             debug_messenger,
