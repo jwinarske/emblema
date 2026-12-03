@@ -14,6 +14,7 @@ use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Extent2D, Material, MaterialVariant, PassDescriptor,
     PixelFormat, ShaderVariant, TextureDescriptor,
 };
+use emblema_hal_vulkan::validation::EXCUSED;
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, ValidationSeverity, VulkanContext};
 
 const SIZE: Extent2D = Extent2D::new(32, 32);
@@ -326,12 +327,16 @@ fn an_unusable_sample_count_is_refused_and_builds_nothing() {
     assert_eq!(ctx.pipeline_count(), 0);
 }
 
-/// No validation message at or above a warning, the context's whole life.
+/// No validation message at or above a warning, the context's whole life,
+/// leaving out the layer errors the context excuses on this device (#336).
+/// Those are kept as warnings that begin with [`EXCUSED`] and say why, and
+/// they come from the device's reported limits, not from anything here.
 fn assert_clean(ctx: &VulkanContext) {
     let bad: Vec<_> = ctx
         .validation_messages()
         .into_iter()
         .filter(|m| m.severity >= ValidationSeverity::Warning)
+        .filter(|m| !m.message.starts_with(EXCUSED))
         .collect();
     assert!(bad.is_empty(), "validation: {bad:?}");
 }
