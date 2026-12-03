@@ -57,6 +57,61 @@ impl DebugSeverity {
     }
 }
 
+/// What begins a message that is kept, at warning severity, in place of
+/// the error the driver called it, followed by why and a closing `]`.
+pub const EXCUSED: &str = "[not an error here: ";
+
+/// The Adreno 640's renderer string, all of it.
+const ADRENO_640: &str = "Adreno (TM) 640";
+
+/// The one message Qualcomm's driver on the Adreno 640 files as an error
+/// that is not one, word for word: its `%p` is never filled in.
+const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
+
+/// A driver message as it is kept.
+///
+/// As the driver gave it, but for one. Qualcomm's GLES driver on the Adreno
+/// 640 (measured on an SA8155P, compiler E031.40.08.02, whose `GL_VERSION`
+/// is "OpenGL ES 3.2 " and names no driver version) reports "Packing
+/// allocations for resource %p" at high severity, from
+/// `GL_DEBUG_SOURCE_OTHER` with `GL_DEBUG_TYPE_PERFORMANCE`. A performance
+/// note is not an API error or undefined behavior, which is what high
+/// severity is for; every catalog scene drawn there drew right with it. It
+/// is kept, as a warning whose text begins with [`EXCUSED`].
+///
+/// Only there: the renderer must be that one exactly, so no other Adreno
+/// is taken to have it without having been measured, and the message must
+/// be that one from that source with that type. Anything else at high
+/// severity, from this driver too, is still an error.
+fn kept(
+    adreno_640: bool,
+    source: u32,
+    kind: u32,
+    id: u32,
+    severity: u32,
+    text: &str,
+) -> DebugMessage {
+    if adreno_640
+        && source == glow::DEBUG_SOURCE_OTHER
+        && kind == glow::DEBUG_TYPE_PERFORMANCE
+        && severity == glow::DEBUG_SEVERITY_HIGH
+        && text == ADRENO_640_PACKING
+    {
+        return DebugMessage {
+            severity: DebugSeverity::Warning,
+            id,
+            message: format!(
+                "{EXCUSED}a performance note the Adreno 640's driver files at high severity] {text}"
+            ),
+        };
+    }
+    DebugMessage {
+        severity: DebugSeverity::from_gl(severity),
+        id,
+        message: text.to_string(),
+    }
+}
+
 /// Messages collected from the driver for the lifetime of a context.
 #[derive(Debug, Default)]
 pub struct DebugLog {
@@ -114,12 +169,10 @@ pub unsafe fn install(gl: &mut glow::Context, log: Arc<DebugLog>) -> bool {
         // Everything, then let the log filter. Asking the driver to drop
         // categories here would mean deciding what matters before seeing it.
         gl.debug_message_control(glow::DONT_CARE, glow::DONT_CARE, glow::DONT_CARE, &[], true);
-        gl.debug_message_callback(move |_source, _kind, id, severity, text| {
-            log.record(DebugMessage {
-                severity: DebugSeverity::from_gl(severity),
-                id,
-                message: text.to_string(),
-            });
+        // Read once here, so the callback compares a flag and not a string.
+        let adreno_640 = gl.get_parameter_string(glow::RENDERER) == ADRENO_640;
+        gl.debug_message_callback(move |source, kind, id, severity, text| {
+            log.record(kept(adreno_640, source, kind, id, severity, text));
         });
         true
     }
@@ -221,6 +274,36 @@ impl Drop for Validated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_adreno_640_s_packing_note_is_excused_and_only_there() {
+        let (other, perf, high) = (
+            glow::DEBUG_SOURCE_OTHER,
+            glow::DEBUG_TYPE_PERFORMANCE,
+            glow::DEBUG_SEVERITY_HIGH,
+        );
+        let excused = kept(true, other, perf, 0x7fff_ffff, high, ADRENO_640_PACKING);
+        assert_eq!(excused.severity, DebugSeverity::Warning);
+        assert!(excused.message.starts_with(EXCUSED));
+        assert!(excused.message.ends_with(ADRENO_640_PACKING));
+        assert_eq!(excused.id, 0x7fff_ffff);
+        // Anywhere else, or anything else, is what the driver said.
+        for (adreno_640, source, kind, text) in [
+            (false, other, perf, ADRENO_640_PACKING),
+            (true, glow::DEBUG_SOURCE_API, perf, ADRENO_640_PACKING),
+            (true, other, glow::DEBUG_TYPE_ERROR, ADRENO_640_PACKING),
+            (true, other, perf, "Packing allocations for resource 0x1234"),
+            (true, other, perf, "GL_INVALID_OPERATION"),
+        ] {
+            let message = kept(adreno_640, source, kind, 1, high, text);
+            assert_eq!(message.severity, DebugSeverity::Error, "{text}");
+            assert_eq!(message.message, text);
+        }
+        // And a lower severity is not raised.
+        let medium = kept(true, other, perf, 1, glow::DEBUG_SEVERITY_MEDIUM, "x");
+        assert_eq!(medium.severity, DebugSeverity::Warning);
+        assert_eq!(medium.message, "x");
+    }
 
     #[test]
     fn severity_maps_the_way_the_vulkan_side_does() {
