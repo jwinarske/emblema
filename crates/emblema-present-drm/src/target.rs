@@ -72,6 +72,11 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// Which slot the caller is currently drawing into.
     acquired: Option<usize>,
     format: PixelFormat,
+    /// The format code negotiated when the target was built, which each
+    /// buffer is given to the display under. The renderer's export names the
+    /// one its pixel format has, `AR24` for `XR24` too, and a plane that takes
+    /// only the opaque code refuses that.
+    fourcc: emblema_hal::Fourcc,
     /// The layout negotiated when the target was built, which a resize builds
     /// the ring at again. Unused by a GBM ring, which asks GBM afresh.
     modifier: emblema_hal::Modifier,
@@ -136,6 +141,7 @@ where
             slots: Vec::with_capacity(depth),
             acquired: None,
             format,
+            fourcc: chosen.fourcc,
             modifier: chosen.modifier,
             extent,
             mode_set: false,
@@ -204,6 +210,7 @@ where
             slots: Vec::with_capacity(depth),
             acquired: None,
             format,
+            fourcc: chosen.fourcc,
             modifier: chosen.modifier,
             extent,
             mode_set: false,
@@ -265,7 +272,7 @@ where
                 self.output.import_dmabuf(DmaBufPlanes {
                     #[cfg(unix)]
                     planes: exported.planes,
-                    fourcc: exported.fourcc,
+                    fourcc: self.fourcc,
                     modifier: exported.modifier,
                     extent: self.extent,
                 })
