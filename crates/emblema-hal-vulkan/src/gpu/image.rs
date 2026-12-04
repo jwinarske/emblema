@@ -61,6 +61,7 @@ impl VulkanContext {
     /// has where each has been written, and the first alone otherwise.
     pub fn gpu_texture_image(&self, texture: &Texture) -> Result<VulkanTexture> {
         self.alive()?;
+        self.owns(texture)?;
         let desc = texture.descriptor();
         if desc.ty != TextureType::Texture2D || desc.sample_count != 1 || desc.layers != 1 {
             return Err(Error::Unsupported(
@@ -97,6 +98,7 @@ impl VulkanContext {
         }
         let every_level = (0..desc.mip_levels).all(|level| texture.layout.written(level, 0));
         Ok(VulkanTexture {
+            generation: Some(self.generation.clone()),
             image: texture.image,
             memory: TextureMemory::Borrowed,
             extent: Extent2D::new(desc.width, desc.height),

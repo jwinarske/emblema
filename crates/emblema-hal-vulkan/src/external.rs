@@ -378,6 +378,7 @@ impl VulkanContext {
         }
 
         Ok(VulkanTexture {
+            generation: Some(self.generation.clone()),
             image,
             memory: TextureMemory::Dedicated(memory),
             extent,
@@ -689,6 +690,7 @@ impl VulkanContext {
         }
 
         Ok(VulkanTexture {
+            generation: Some(self.generation.clone()),
             image: vk_image,
             memory: TextureMemory::Dedicated(memory),
             extent,
@@ -721,6 +723,7 @@ impl VulkanContext {
     /// The layout the driver actually chose for an exportable image.
     pub fn texture_modifier(&self, texture: &VulkanTexture) -> Result<Modifier> {
         self.alive()?;
+        self.owns(texture)?;
         if !texture.usage.scanout {
             return Err(Error::Unsupported(
                 "only an exportable image has a negotiated modifier",
@@ -752,6 +755,7 @@ impl VulkanContext {
         texture: &VulkanTexture,
     ) -> Result<emblema_hal::ExternalImageDesc> {
         self.alive()?;
+        self.owns(texture)?;
         use std::os::fd::FromRawFd;
 
         if !texture.usage.scanout {

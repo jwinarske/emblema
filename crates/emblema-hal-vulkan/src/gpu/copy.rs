@@ -174,6 +174,9 @@ impl VulkanContext {
         region: TextureRegion,
     ) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
+        self.owns(buffer)?;
+        self.owns(texture)?;
         let size = texture.check_region(&region)?;
         // Into a compressed texture: whole blocks, or the whole level. A
         // block cut short by the level's edge can be copied out, and is
@@ -239,6 +242,9 @@ impl VulkanContext {
         offset: u64,
     ) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
+        self.owns(texture)?;
+        self.owns(buffer)?;
         let size = texture.check_region(&region)?;
         self.check_copy_buffer(encoder, buffer, offset, size, texture)?;
         if !texture.layout.written(region.level, region.slice) {
@@ -322,6 +328,9 @@ impl VulkanContext {
         destination_region: TextureRegion,
     ) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
+        self.owns(source)?;
+        self.owns(destination)?;
         if encoder.in_pass() {
             return Err(Error::Unsupported("a copy inside a pass"));
         }

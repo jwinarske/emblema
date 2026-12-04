@@ -16,6 +16,7 @@ mod compiled;
 pub mod device;
 pub mod external;
 pub mod fence;
+pub(crate) mod generation;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hal;
@@ -28,7 +29,9 @@ pub mod stencil;
 pub mod validation;
 
 pub use compiled::PIPELINE_CACHE_LIMIT;
-pub use device::{ApiVersion, ContextConfig, DevicePreference, FrameSync, VulkanContext};
+pub use device::{
+    ApiVersion, ContextConfig, DevicePreference, DeviceToken, FrameSync, VulkanContext,
+};
 pub use fence::VulkanFence;
 pub use hal::VulkanHal;
 pub use resource::VulkanTexture;

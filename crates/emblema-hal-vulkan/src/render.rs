@@ -293,6 +293,7 @@ impl VulkanContext {
         clear: Option<[f32; 4]>,
     ) -> Result<()> {
         self.alive()?;
+        self.owns(&*target)?;
         let mut batch = Batch::new();
         batch.push(vertices, indices, material, blend)?;
         self.submit_batch(
@@ -314,6 +315,7 @@ impl VulkanContext {
         pass: PassDescriptor,
     ) -> Result<()> {
         self.alive()?;
+        self.owns(&*target)?;
         self.submit_batch_textured(target, batch, pass, &[])
     }
 
@@ -327,6 +329,11 @@ impl VulkanContext {
         textures: &[&VulkanTexture],
     ) -> Result<()> {
         self.alive()?;
+        self.owns(&*target)?;
+        for texture in textures {
+            self.owns(*texture)?;
+        }
+        self.release_retired();
         let format = vk_format(target.format());
         let clear = pass.clear;
 
@@ -747,6 +754,7 @@ impl VulkanContext {
         pass: PassDescriptor,
     ) -> Result<crate::fence::VulkanFence> {
         self.alive()?;
+        self.owns(&*target)?;
         self.submit_batch_deferred_synchronized(target, batch, pass, &[], Default::default())
     }
 
@@ -771,6 +779,11 @@ impl VulkanContext {
         sync: crate::device::FrameSync<'_>,
     ) -> Result<crate::fence::VulkanFence> {
         self.alive()?;
+        self.owns(&*target)?;
+        for texture in textures {
+            self.owns(*texture)?;
+        }
+        self.release_retired();
         if !pass.samples.is_power_of_two() {
             return Err(Error::Unsupported("sample count is not a power of two"));
         }
@@ -858,6 +871,19 @@ impl VulkanContext {
 
     /// Release a deferred submission once its work has completed.
     pub fn retire_fence(&mut self, mut fence: crate::fence::VulkanFence) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&fence) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).retire_fence(fence);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         // Waits for the submission, then releases what it held -- in that
         // order, since the buffers are what the submission was reading.
         fence.retire();

@@ -34,6 +34,8 @@ pub struct Shader {
     pub(crate) module: vk::ShaderModule,
     pub(crate) stage: ShaderStage,
     pub(crate) entry: CString,
+    /// The device that made it; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 impl Shader {
@@ -116,6 +118,7 @@ impl VulkanContext {
         let module = unsafe { self.raw_device().create_shader_module(&info, None) }
             .map_err(|e| backend_err("create_shader_module", e))?;
         Ok(Shader {
+            generation: self.generation.clone(),
             module,
             stage,
             entry,
@@ -127,6 +130,19 @@ impl VulkanContext {
     /// A pipeline already built from it does not need it again; a program
     /// that may still build one does, so its programs go first.
     pub fn gpu_destroy_shader(&mut self, shader: Shader) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&shader) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).gpu_destroy_shader(shader);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         // SAFETY: the caller has given it up, and pipelines keep nothing of
         // a module once they are built.
         unsafe { self.raw_device().destroy_shader_module(shader.module, None) };

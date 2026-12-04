@@ -145,6 +145,53 @@ pub struct ContextConfig {
     pub max_api_version: Option<ApiVersion>,
 }
 
+/// Names one device of a context's, as [`VulkanContext::recover`] replaces it.
+///
+/// For what a caller builds on the device itself rather than from the
+/// context's handles -- a presenter's swapchain and semaphores -- and so has
+/// to tell for itself whether the device is still the one it built on, and
+/// to release what it made through that device after a recovery. Holding one
+/// keeps a replaced device from being destroyed, as a handle does.
+#[derive(Clone)]
+pub struct DeviceToken(crate::generation::Tag);
+
+impl PartialEq for DeviceToken {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DeviceToken {}
+
+impl std::fmt::Debug for DeviceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeviceToken({})", self.0.number)
+    }
+}
+
+/// Which device made a handle; see `VulkanContext::maker`.
+pub(crate) enum Maker {
+    /// This context's own device, or no device here at all.
+    This,
+    /// A device lost and replaced, held in `retired` at this index.
+    Retired(usize),
+    /// Another context's, which this one has no business destroying.
+    Other,
+}
+
+/// What a context's device is made with, beyond the instance it is made on.
+///
+/// Kept so that [`VulkanContext::recover`] makes the same device again: the
+/// same capabilities withheld, the same robustness, the same version cap and
+/// the same memory blocks.
+#[derive(Debug, Clone, Copy)]
+struct Recipe {
+    withheld: emblema_hal::Withheld,
+    robust_buffer_access: bool,
+    instance_version: ApiVersion,
+    blocks: emblema_hal::MemoryBlocks,
+}
+
 /// Instance extensions a presentation target may need.
 ///
 /// `VK_KHR_surface` first because every other one depends on it. The platform
@@ -873,6 +920,19 @@ pub struct VulkanContext {
     /// context is not `Sync`, so that this flag is not one more reason for it
     /// not to be; a load costs the same.
     lost: std::sync::atomic::AtomicBool,
+    /// The device's tag, which every handle made from it carries; see
+    /// `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
+    /// What the device was made with, to make it again; see
+    /// [`Self::recover`].
+    recipe: Recipe,
+    /// Whether dropping this context destroys the instance and the debug
+    /// messenger. Not for a retired device's context, whose instance is the
+    /// one the context that replaced it goes on using.
+    owns_instance: bool,
+    /// Devices lost and replaced by [`Self::recover`], each kept until no
+    /// handle made from it is left; see `crate::generation`.
+    retired: Vec<VulkanContext>,
     instance: ash::Instance,
     _entry: ash::Entry,
 }
@@ -1019,7 +1079,14 @@ impl VulkanContext {
         {
             Ok(pd) => pd,
             Err(e) => {
-                unsafe { instance.destroy_instance(None) };
+                // SAFETY: nothing else was made from the instance. The
+                // messenger goes first, as in `Drop`.
+                unsafe {
+                    if let Some((loader, messenger)) = &debug_messenger {
+                        loader.destroy_debug_utils_messenger(*messenger, None);
+                    }
+                    instance.destroy_instance(None);
+                }
                 return Err(e);
             }
         };
@@ -1027,36 +1094,60 @@ impl VulkanContext {
         Self::finish(
             entry,
             instance,
+            true,
             instance_extensions_enabled,
             physical_device,
             debug_messenger,
             validation_log,
             sync_validation_available,
-            config.withheld,
-            config.robust_buffer_access,
-            instance_version,
-            blocks,
+            Recipe {
+                withheld: config.withheld,
+                robust_buffer_access: config.robust_buffer_access,
+                instance_version,
+                blocks,
+            },
         )
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Make the device, on an instance that already exists.
+    ///
+    /// `owns_instance` says whether a failure here destroys the instance too:
+    /// a new context's does, and a recovering one's must not, since the
+    /// instance is the one the context goes on using.
     fn finish(
         entry: ash::Entry,
         instance: ash::Instance,
+        owns_instance: bool,
         instance_extensions_enabled: HashSet<String>,
         physical_device: vk::PhysicalDevice,
         debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
         validation_log: Arc<ValidationLog>,
         sync_validation: bool,
-        withheld: emblema_hal::Withheld,
-        robust_buffer_access: bool,
-        instance_version: ApiVersion,
-        blocks: emblema_hal::MemoryBlocks,
+        recipe: Recipe,
     ) -> Result<Self> {
+        let Recipe {
+            withheld,
+            robust_buffer_access,
+            instance_version,
+            blocks,
+        } = recipe;
+        let release_instance = || {
+            if owns_instance {
+                // SAFETY: nothing made from it outlives this failure. The
+                // messenger goes first, as in `Drop`.
+                unsafe {
+                    if let Some((loader, messenger)) = &debug_messenger {
+                        loader.destroy_debug_utils_messenger(*messenger, None);
+                    }
+                    instance.destroy_instance(None);
+                }
+            }
+        };
         let mut available = match device_extensions(&instance, physical_device) {
             Ok(set) => set,
             Err(e) => {
-                unsafe { instance.destroy_instance(None) };
+                release_instance();
                 return Err(e);
             }
         };
@@ -1139,7 +1230,7 @@ impl VulkanContext {
         let queue_family_index = match select_queue_family(&instance, physical_device) {
             Ok(i) => i,
             Err(e) => {
-                unsafe { instance.destroy_instance(None) };
+                release_instance();
                 return Err(e);
             }
         };
@@ -1216,7 +1307,7 @@ impl VulkanContext {
         let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
             Ok(d) => d,
             Err(e) => {
-                unsafe { instance.destroy_instance(None) };
+                release_instance();
                 return Err(backend_err("create_device", e));
             }
         };
@@ -1272,13 +1363,33 @@ impl VulkanContext {
             .map_err(|e| Error::Backend {
                 backend: "vulkan",
                 detail: format!("allocator: {e}"),
-            })?;
+            });
+        // Failing from here on used to drop the device unmade and the instance
+        // with it. A recovering context retries on the same instance, so what
+        // a failed attempt made has to go.
+        let allocator = match allocator {
+            Ok(allocator) => allocator,
+            Err(e) => {
+                // SAFETY: nothing was made from it.
+                unsafe { device.destroy_device(None) };
+                release_instance();
+                return Err(e);
+            }
+        };
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let command_pool = unsafe { device.create_command_pool(&pool_info, None) }
-            .map_err(|e| backend_err("create_command_pool", e))?;
+        let command_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(e) => {
+                drop(allocator);
+                // SAFETY: the allocator, all that was made from it, is gone.
+                unsafe { device.destroy_device(None) };
+                release_instance();
+                return Err(backend_err("create_command_pool", e));
+            }
+        };
 
         let limits = unsafe { instance.get_physical_device_properties(physical_device) }.limits;
         if reports_update_after_bind_below_ordinary(&instance, physical_device, api, &limits) {
@@ -1325,7 +1436,11 @@ impl VulkanContext {
             #[cfg(feature = "gpu")]
             stencil_write_mask_per_face,
             api_version: api,
+            recipe,
+            owns_instance,
+            retired: Vec::new(),
             lost: std::sync::atomic::AtomicBool::new(false),
+            generation: crate::generation::first(),
             instance,
             _entry: entry,
         })
@@ -1380,6 +1495,193 @@ impl VulkanContext {
         // result is ignored: a loss is what is being recorded, and a device
         // that answers with one has nothing running.
         let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    /// Make the device again, after a loss, and go on drawing.
+    ///
+    /// The new device is made on the same physical device, with the same
+    /// configuration, on the instance this context already has -- so a
+    /// surface made from the instance survives. What the context made for
+    /// itself is made again as it is needed: pipelines, descriptor layouts,
+    /// samplers, the placeholder. Programs registered with
+    /// [`Self::register_program`] keep their names. The driver's pipeline
+    /// cache is carried over where the lost device still gives it up, which
+    /// it should, since it is host memory; where it does not, pipelines are
+    /// compiled again.
+    ///
+    /// What the caller made from the lost device is not made again. Every
+    /// texture, fence, imported image and `gpu` object from before is refused
+    /// by every call that would use it, with [`Error::DeviceLost`], and is
+    /// still the caller's to destroy, which goes to the lost device that made
+    /// it. That device is kept until nothing of it is left, then destroyed;
+    /// [`Self::retired_devices`] says how many are still held. An image
+    /// wrapped with [`crate::VulkanTexture::wrap_image`] carries no device and
+    /// is not refused: the caller that wrapped it knows which device it came
+    /// from.
+    ///
+    /// A presenter's swapchain was made on the lost device too, and is refused
+    /// after this as the caller's handles are: destroy the presenter and make
+    /// it again on the same surface. Anything the caller made itself from
+    /// [`Self::raw_device`] is the caller's to account for.
+    ///
+    /// Until the caller has destroyed what it made before, the lost device's
+    /// memory is still held, beside the new device's, and
+    /// [`Self::memory_used`] counts only the new one's. On a board with little
+    /// to spare, destroy the old handles before recovering, which a lost
+    /// context allows, rather than after.
+    ///
+    /// A context that is not lost is marked lost first, which waits for its
+    /// device to be idle; see [`Self::mark_lost`]. On failure the context is
+    /// lost either way, and recovering can be tried again.
+    pub fn recover(&mut self) -> Result<()> {
+        self.mark_lost();
+        let cache = self.pipeline_cache_data().ok();
+        let mut next = Self::finish(
+            self._entry.clone(),
+            self.instance.clone(),
+            false,
+            self.instance_extensions.clone(),
+            self.physical_device,
+            None,
+            self.validation_log.clone(),
+            self.sync_validation,
+            self.recipe,
+        )?;
+        next.generation = crate::generation::after(&self.generation);
+        // Best effort: a cache the new device refuses costs compile time, not
+        // correctness, and `load_pipeline_cache` checks the header itself.
+        if let Some(data) = cache {
+            let _ = next.load_pipeline_cache(&data);
+        }
+        next.runtime_programs = self.runtime_programs.clone();
+
+        let mut old = std::mem::replace(self, next);
+        // The instance and its messenger stay with the context the caller
+        // holds; the retired device's context gives them up.
+        std::mem::swap(&mut self.owns_instance, &mut old.owns_instance);
+        self.debug_messenger = old.debug_messenger.take();
+        self.retired = std::mem::take(&mut old.retired);
+        old.release_held();
+        self.retired.push(old);
+        self.prune_retired();
+        Ok(())
+    }
+
+    /// The device this context has now; see [`DeviceToken`].
+    pub fn device_token(&self) -> DeviceToken {
+        DeviceToken(self.generation.clone())
+    }
+
+    /// Whether `token` names this context's device now, which after a
+    /// [`Self::recover`] it does not for a token taken before.
+    pub fn has_device(&self, token: &DeviceToken) -> bool {
+        Arc::ptr_eq(&token.0, &self.generation)
+    }
+
+    /// The device `token` names, and its queue: this context's own, or one a
+    /// recovery replaced and that something still holds.
+    ///
+    /// For releasing what was made on a replaced device through that device.
+    /// `None` only for a token from another context.
+    pub fn device_by_token(&self, token: &DeviceToken) -> Option<(&ash::Device, vk::Queue)> {
+        if Arc::ptr_eq(&token.0, &self.generation) {
+            return Some((&self.device, self.queue));
+        }
+        self.retired
+            .iter()
+            .find(|r| Arc::ptr_eq(&token.0, &r.generation))
+            .map(|r| (&r.device, r.queue))
+    }
+
+    /// Wrap an image this backend did not create, as made on this context's
+    /// device.
+    ///
+    /// [`crate::VulkanTexture::wrap_image`], but carrying this device's tag, so the
+    /// image is refused after a [`Self::recover`] as a texture made here is. A
+    /// swapchain image is the case: the swapchain was made on this device and
+    /// is gone with it. Destroying the result releases nothing, as there.
+    pub fn wrap_image(
+        &self,
+        image: vk::Image,
+        extent: emblema_hal::Extent2D,
+        format: emblema_hal::PixelFormat,
+        layout: vk::ImageLayout,
+    ) -> crate::resource::VulkanTexture {
+        let mut texture = crate::resource::VulkanTexture::wrap_image(image, extent, format, layout);
+        texture.generation = Some(self.generation.clone());
+        texture
+    }
+
+    /// How many lost devices this context still holds, for handles of theirs
+    /// not yet destroyed.
+    ///
+    /// Zero once the caller has destroyed everything it made before each
+    /// recovery. A count that never falls is handles leaked: each keeps its
+    /// device, and that device's memory, until the context goes.
+    pub fn retired_devices(&self) -> usize {
+        self.retired.len()
+    }
+
+    /// Which device made `handle`: this one, a retired one, or neither.
+    pub(crate) fn maker(&self, handle: &(impl crate::generation::Tagged + ?Sized)) -> Maker {
+        let Some(tag) = handle.generation() else {
+            return Maker::This;
+        };
+        if Arc::ptr_eq(tag, &self.generation) {
+            return Maker::This;
+        }
+        match self
+            .retired
+            .iter()
+            .position(|r| Arc::ptr_eq(&r.generation, tag))
+        {
+            Some(index) => Maker::Retired(index),
+            None => Maker::Other,
+        }
+    }
+
+    /// A retired device's context, to release a handle of its own.
+    pub(crate) fn retired_mut(&mut self, index: usize) -> &mut VulkanContext {
+        &mut self.retired[index]
+    }
+
+    /// Release what a context holds of its own device's, so that a retired
+    /// one counts only the caller's handles.
+    fn release_held(&mut self) {
+        if let Some(texture) = self.placeholder.take() {
+            self.destroy_texture(texture);
+        }
+        self.release_pass_buffers();
+    }
+
+    /// Destroy each retired device nothing of the caller's is left of.
+    ///
+    /// Every release this context makes does this, and so does the start of
+    /// each frame, so a caller needs it only after letting go of the last
+    /// thing of a lost device's without releasing it through the context --
+    /// a [`DeviceToken`] dropped, a `gpu` recording dropped unsubmitted -- and
+    /// wanting the device's memory back before the next frame. Free when
+    /// nothing is retired.
+    pub fn release_retired(&mut self) {
+        if !self.retired.is_empty() {
+            self.prune_retired();
+        }
+    }
+
+    /// [`Self::release_retired`], unconditionally.
+    ///
+    /// The tag a handle carries is shared, so a retired context's own clone
+    /// being the only one left is the count reaching zero. What the retired
+    /// context had pooled is released first, and a `gpu` recording dropped
+    /// without being submitted is collected, so neither counts.
+    pub(crate) fn prune_retired(&mut self) {
+        for retired in &mut self.retired {
+            retired.release_pass_buffers();
+            #[cfg(feature = "gpu")]
+            retired.gpu_reap();
+        }
+        self.retired
+            .retain(|retired| Arc::strong_count(&retired.generation) > 1);
     }
 
     /// Refuse a call that would reach a lost device.
@@ -1886,6 +2188,7 @@ impl VulkanContext {
             view,
             semaphore,
             loader,
+            self.generation.clone(),
         ))
     }
 
@@ -2037,6 +2340,10 @@ impl VulkanContext {
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        // Retired devices first: they were made on this context's instance,
+        // which goes at the end of this. Whatever handles of theirs a caller
+        // never destroyed go with them, as a live device's do with it.
+        drop(std::mem::take(&mut self.retired));
         // The allocator must free its memory while the device is still alive,
         // so it is dropped explicitly before anything else is destroyed.
         self.pipelines.destroy(&self.device);
@@ -2091,11 +2398,16 @@ impl Drop for VulkanContext {
         unsafe {
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
-            // Before the instance, and before the log the callback points at.
-            if let Some((loader, messenger)) = self.debug_messenger.take() {
-                loader.destroy_debug_utils_messenger(messenger, None);
+            // A retired device's context made neither of these; the context
+            // that replaced it has them.
+            if self.owns_instance {
+                // Before the instance, and before the log the callback points
+                // at.
+                if let Some((loader, messenger)) = self.debug_messenger.take() {
+                    loader.destroy_debug_utils_messenger(messenger, None);
+                }
+                self.instance.destroy_instance(None);
             }
-            self.instance.destroy_instance(None);
         }
     }
 }

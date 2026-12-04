@@ -227,3 +227,186 @@ fn marking_a_context_lost_leaves_every_other_context_alone() {
     assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
     other.destroy_texture(made);
 }
+
+/// Red over the whole of `made`, read back.
+fn draw_red(ctx: &mut VulkanContext, made: &mut VulkanTexture) -> emblema_hal::Result<Vec<u8>> {
+    ctx.submit_batch(made, &scene(), PassDescriptor::clear([0.0; 4]))?;
+    ctx.read_texture(made)
+}
+
+#[test]
+fn a_recovered_context_draws() {
+    let Some(mut ctx) = context() else { return };
+    ctx.mark_lost();
+    ctx.recover().expect("recovered");
+    assert!(!ctx.is_lost(), "a recovered context is not lost");
+    let mut made = target(&mut ctx);
+    let pixels = draw_red(&mut ctx, &mut made).expect("a recovered context draws");
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    ctx.destroy_texture(made);
+    // Nothing of the caller's was left from before, so nothing was kept.
+    assert_eq!(ctx.retired_devices(), 0);
+}
+
+#[test]
+fn a_handle_from_before_a_recovery_is_refused_and_still_destroyed() {
+    let Some(mut ctx) = context() else { return };
+    let mut old = target(&mut ctx);
+    ctx.recover()
+        .expect("recovered, from a context not yet lost");
+    assert_eq!(
+        ctx.retired_devices(),
+        1,
+        "the lost device is kept for the texture made on it"
+    );
+
+    // Refused wherever it would be used on the new device.
+    is_lost(ctx.write_texture(&mut old, &[0; 32 * 32 * 4]), "writing it");
+    is_lost(ctx.read_texture(&mut old), "reading it back");
+    is_lost(draw_red(&mut ctx, &mut old), "drawing into it");
+    let mut fresh = target(&mut ctx);
+    is_lost(
+        ctx.submit_batch_textured(
+            &mut fresh,
+            &scene(),
+            PassDescriptor::clear([0.0; 4]),
+            &[&old],
+        ),
+        "sampling it",
+    );
+
+    // Destroyed by the device that made it, which then goes too. The
+    // validation layer, watching both devices, sees each object freed by its
+    // own device and nothing outliving the device that made it.
+    ctx.destroy_texture(old);
+    assert_eq!(
+        ctx.retired_devices(),
+        0,
+        "released once nothing of it is left"
+    );
+    let pixels = draw_red(&mut ctx, &mut fresh).expect("the new device draws");
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    ctx.destroy_texture(fresh);
+}
+
+#[test]
+fn a_submission_in_flight_at_the_loss_is_retired_after_recovery() {
+    let Some(mut ctx) = context() else { return };
+    let mut old = target(&mut ctx);
+    let fence = ctx
+        .submit_batch_deferred(&mut old, &scene(), PassDescriptor::clear([0.0; 4]))
+        .expect("deferred submit");
+    ctx.mark_lost();
+    ctx.recover().expect("recovered");
+    // The fence, the texture, and the pass buffers the submission held all
+    // belong to the lost device, and are released by it.
+    ctx.retire_fence(fence);
+    assert_eq!(ctx.retired_devices(), 1, "the texture still holds it");
+    ctx.destroy_texture(old);
+    assert_eq!(ctx.retired_devices(), 0);
+}
+
+#[test]
+fn a_registered_program_keeps_its_name_through_a_recovery() {
+    let Some(mut ctx) = context() else { return };
+    let id = ctx
+        .register_program(&emblema_hal::RuntimeProgram {
+            spirv: emblema_shaders::EFFECT_SPV.to_vec(),
+            glsl_es: emblema_shaders::EFFECT_FS_GLSL.to_string(),
+        })
+        .expect("registered");
+    ctx.recover().expect("recovered");
+
+    let mut uniforms = vec![0.0; emblema_hal::RUNTIME_FLOATS];
+    uniforms[0..4].copy_from_slice(&[1.0, 0.0, 0.0, 1.0]);
+    uniforms[4..8].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+    uniforms[20] = 0.25;
+    let mut batch = Batch::new();
+    batch
+        .push(
+            &FULL,
+            &QUAD,
+            Material::Runtime {
+                program: id,
+                uniforms,
+                to_local: [
+                    1.0, 0.0, 0.0, 0.0, //
+                    0.0, 1.0, 0.0, 0.0, //
+                    0.0, 0.0, 1.0, 0.0,
+                ],
+                textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                sampling: emblema_hal::Sampling::Linear,
+            },
+            BlendMode::Src,
+        )
+        .expect("push");
+    let mut made = target(&mut ctx);
+    ctx.submit_batch(&mut made, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("the program draws on the new device");
+    let pixels = ctx.read_texture(&mut made).expect("readback");
+    // Left of the program's threshold, at a quarter of the width: its first
+    // color, which no material here would draw from these uniforms.
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    ctx.destroy_texture(made);
+}
+
+#[test]
+fn handles_from_two_recoveries_back_are_each_released_by_their_own_device() {
+    let Some(mut ctx) = context() else { return };
+    let first = target(&mut ctx);
+    ctx.recover().expect("first recovery");
+    let second = target(&mut ctx);
+    ctx.recover().expect("second recovery");
+    assert_eq!(ctx.retired_devices(), 2);
+    ctx.destroy_texture(first);
+    assert_eq!(
+        ctx.retired_devices(),
+        1,
+        "the first device goes, the second stays"
+    );
+    ctx.destroy_texture(second);
+    assert_eq!(ctx.retired_devices(), 0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_module_handles_from_before_a_recovery_are_refused_and_released() {
+    use emblema_hal_vulkan::gpu::{PixelFormat, StorageMode, TextureDescriptor};
+
+    let Some(mut ctx) = context() else { return };
+    let mut buffer = ctx
+        .gpu_create_buffer(StorageMode::HostVisible, 64)
+        .expect("buffer");
+    let desc = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 4, 4);
+    let texture = ctx.gpu_create_texture(&desc).expect("texture");
+    let encoder = ctx.gpu_begin().expect("encoder");
+    let submission = ctx.gpu_submit_deferred(encoder).expect("submitted");
+    let open = ctx.gpu_begin().expect("a recording left open");
+    ctx.recover().expect("recovered");
+
+    is_lost(
+        ctx.gpu_write_buffer(&mut buffer, 0, &[0; 16]),
+        "writing a buffer",
+    );
+    is_lost(ctx.gpu_read_texture(&texture, 0, 0), "reading a texture");
+    is_lost(
+        ctx.gpu_wait(&submission, Duration::ZERO),
+        "asking after a submission",
+    );
+    is_lost(ctx.gpu_submit(open), "submitting a recording");
+
+    // A fresh one works beside them.
+    let mut fresh = ctx
+        .gpu_create_buffer(StorageMode::HostVisible, 16)
+        .expect("a buffer on the new device");
+    ctx.gpu_write_buffer(&mut fresh, 0, &[7; 16])
+        .expect("written on the new device");
+    assert_eq!(ctx.gpu_read_buffer(&fresh, 0, 16).unwrap(), vec![7; 16]);
+
+    is_lost(ctx.gpu_retire(submission), "retiring a submission");
+    ctx.gpu_destroy_buffer(buffer);
+    assert_eq!(ctx.retired_devices(), 1, "the texture still holds it");
+    ctx.gpu_destroy_texture(texture);
+    assert_eq!(ctx.retired_devices(), 0);
+    ctx.gpu_destroy_buffer(fresh);
+}

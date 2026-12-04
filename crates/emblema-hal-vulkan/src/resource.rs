@@ -44,6 +44,10 @@ pub struct VulkanTexture {
     pub(crate) usage: TextureUsage,
     /// How many mip levels the image was allocated with, the image included.
     pub(crate) mip_levels: u32,
+    /// The device that made it, or `None` for an image wrapped with
+    /// [`Self::wrap_image`], which no device here made and whose device the
+    /// caller answers for.
+    pub(crate) generation: Option<crate::generation::Tag>,
 }
 
 /// Where a texture's memory came from.
@@ -93,6 +97,7 @@ impl VulkanTexture {
                 sampled: false,
                 ..TextureUsage::default()
             },
+            generation: None,
         }
     }
 
@@ -252,6 +257,7 @@ impl VulkanContext {
             .map_err(|e| backend_err("bind_image_memory", e))?;
 
         Ok(VulkanTexture {
+            generation: Some(self.generation.clone()),
             image,
             memory: TextureMemory::Pooled(allocation),
             extent: desc.extent,
@@ -265,6 +271,19 @@ impl VulkanContext {
 
     /// Release a texture and its memory.
     pub fn destroy_texture(&mut self, texture: VulkanTexture) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&texture) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).destroy_texture(texture);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         // Freeing has to match how the memory was obtained, or the pool is told
         // about an allocation it never made.
         match texture.memory {
@@ -295,6 +314,7 @@ impl VulkanContext {
     /// target that would have to reach into a texture's internals.
     pub fn transition_for_present(&mut self, texture: &VulkanTexture) -> Result<()> {
         self.alive()?;
+        self.owns(texture)?;
         if texture.layout() == vk::ImageLayout::PRESENT_SRC_KHR {
             return Ok(());
         }
@@ -313,6 +333,7 @@ impl VulkanContext {
     /// its caller.
     pub fn clear_texture(&mut self, texture: &mut VulkanTexture, color: [f32; 4]) -> Result<()> {
         self.alive()?;
+        self.owns(&*texture)?;
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
 
@@ -354,6 +375,7 @@ impl VulkanContext {
     /// nothing to sample but what the renderer itself drew.
     pub fn write_texture(&mut self, texture: &mut VulkanTexture, pixels: &[u8]) -> Result<()> {
         self.alive()?;
+        self.owns(&*texture)?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
         if pixels.len() as u64 != size {
@@ -446,6 +468,7 @@ impl VulkanContext {
 
     pub fn read_texture(&mut self, texture: &mut VulkanTexture) -> Result<Vec<u8>> {
         self.alive()?;
+        self.owns(&*texture)?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
         let device = self.raw_device().clone();

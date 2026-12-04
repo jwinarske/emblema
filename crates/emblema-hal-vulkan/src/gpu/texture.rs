@@ -214,6 +214,8 @@ pub struct Texture {
     pub(crate) layout: Layout,
     /// The recordings that attached or sampled it and are not over.
     pub(crate) users: super::program::Users,
+    /// The device that made it; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 /// The layout a texture is tracked as being in, and which of its levels
@@ -523,6 +525,7 @@ impl VulkanContext {
             }
         };
         Ok(Texture {
+            generation: self.generation.clone(),
             image,
             memory: Some(memory),
             desc: *desc,
@@ -688,6 +691,7 @@ impl VulkanContext {
         bytes: &[u8],
     ) -> Result<()> {
         self.alive()?;
+        self.owns(texture)?;
         self.gpu_reap();
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
@@ -762,6 +766,7 @@ impl VulkanContext {
         slice: u32,
     ) -> Result<Vec<u8>> {
         self.alive()?;
+        self.owns(texture)?;
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
         if !texture.layout.written(level, slice) {
@@ -842,6 +847,19 @@ impl VulkanContext {
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
     pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&texture) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).gpu_destroy_texture(texture);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         self.gpu_reap();
         let Some(memory) = texture.memory.take() else {
             return;

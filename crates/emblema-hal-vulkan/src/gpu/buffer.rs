@@ -32,6 +32,8 @@ pub struct Buffer {
     /// destination of a copy from a texture. Until one is over, those bytes
     /// are neither what the buffer held nor yet what it will hold.
     pub(crate) written: super::program::Ranges,
+    /// The device that made it; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 impl Buffer {
@@ -162,6 +164,7 @@ impl VulkanContext {
             return Err(backend_err("bind_buffer_memory", e));
         }
         Ok(Buffer {
+            generation: self.generation.clone(),
             buffer,
             allocation: Some(allocation),
             size,
@@ -191,6 +194,7 @@ impl VulkanContext {
         bytes: &[u8],
     ) -> Result<()> {
         self.alive()?;
+        self.owns(buffer)?;
         buffer.check_range("a buffer write's end", offset, bytes.len() as u64)?;
         // In range of the buffer, which was allocated, so it fits a usize.
         let start = offset as usize;
@@ -242,6 +246,7 @@ impl VulkanContext {
     /// will put there, and nothing about them would say so.
     pub fn gpu_read_buffer(&self, buffer: &Buffer, offset: u64, length: u64) -> Result<Vec<u8>> {
         self.alive()?;
+        self.owns(buffer)?;
         buffer.check_range("a buffer read's end", offset, length)?;
         if length > 0 && buffer.written.overlaps(&self.gpu, offset, offset + length) {
             return Err(Error::Unsupported(
@@ -257,6 +262,19 @@ impl VulkanContext {
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
     pub fn gpu_destroy_buffer(&mut self, mut buffer: Buffer) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&buffer) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).gpu_destroy_buffer(buffer);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         // What the device has finished since is over, and no reason to keep
         // this.
         self.gpu_reap();

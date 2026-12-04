@@ -2127,6 +2127,49 @@ common on ARM, where the GPU is a render-only node and the display controller
 is a separate KMS device — scanout buffers are allocated with modifiers both
 devices accept. This negotiation is a first-class code path, not an edge case.
 
+#### A lost device
+
+A GPU reset loses the device: a shader that never ends, which a caller's own
+`gpu` module shader can be, and the kernel driver's watchdog resets the GPU.
+Vulkan says so with `VK_ERROR_DEVICE_LOST`, and every object made from the
+device is invalid from then on. A display that has to stay up -- an IVI
+homescreen -- has to come back from that rather than end with it (#375).
+
+The context records the loss where it arrives: a queue submission or a fence
+wait, its own or a presenter's (`mark_lost`). From then on each of its calls
+that would use the device returns `Error::DeviceLost` at once, rather than
+each asking a driver that will not answer. What releases still releases:
+destroying, retiring a fence or a submission.
+
+`recover()` makes the device again on the same physical device, with the same
+configuration, on the same instance, so a caller's surface survives it. What
+the context made for itself comes back as it is needed; registered programs
+keep their names; the driver's pipeline cache is carried over where the lost
+device still gives it up, which costs only compile time where it does not.
+What the caller made does not come back, and could not be used if it did: an
+image on the lost device is not an image on the new one. That includes a
+presenter's swapchain, which refuses the recovered context and is made again
+on the surface it had.
+
+So every handle carries a tag naming the device that made it, shared rather
+than numbered. A handle whose tag is not the context's is refused wherever it
+would be used, and destroying it goes to the device that made it, which the
+context keeps, retired, for exactly that. Because the tag is shared it also
+counts: once the only holder of a retired device's tag is that device's own
+context, nothing of the caller's is left, and the device is destroyed. A
+caller therefore releases its old handles when it likes, in any order, and
+neither the old device outlives them all nor dies under one of them; destroying
+a lost device's objects through the new device's allocator, the alternative,
+frees memory that allocator never gave out. An image wrapped with
+`VulkanTexture::wrap_image` carries no tag: nothing here made it, and the
+caller knows which device it belongs to. The presenter wraps its swapchain
+images with the context's `wrap_image`, which tags them, and holds a
+`DeviceToken` for the semaphores and swapchain it made on the device itself.
+
+Two devices' memory is held together until the caller has released what it
+made on the lost one, so on a board with little to spare the order is
+release, then recover, which a lost context allows.
+
 ### GLES (`emblema-hal-gles`)
 
 GLES 3.0 floor via `glow`, with contexts from EGL in all configurations.
