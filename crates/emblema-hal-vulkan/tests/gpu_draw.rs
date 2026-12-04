@@ -558,7 +558,7 @@ fn a_draw_reading_instances_past_their_buffer_is_refused() {
                 },
             ),
             (
-                "an instance count that overflows",
+                "the most instances there can be",
                 Draw {
                     instance_count: u32::MAX,
                     ..indexed
@@ -631,6 +631,117 @@ fn depth_decides_which_draw_shows() {
             bytes_of(RED),
             "no depth attachment"
         );
+    }
+}
+
+/// Depth drawn at a level and a slice past the first, as a color
+/// attachment can be: a level the size of the color target is attached,
+/// the slice attached is the one tested and kept, and another slice of the
+/// same level is its own. Loading each slice back is checked where the
+/// driver loads the right one; elsewhere such a load is refused.
+#[test]
+fn a_pass_tests_depth_at_one_level_and_slice() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let format = depth_format(&ctx);
+        let depth = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                render_target: true,
+                shader_read: false,
+                mip_levels: 2,
+                layers: 2,
+                ..TextureDescriptor::sampled(format, SIZE * 2, SIZE * 2)
+            })
+            .expect("a depth texture of two levels and two layers");
+        let color = target(&mut ctx, SIZE, SIZE);
+        let near = buffer_of(&mut ctx, &full(0.25, GREEN));
+        let far = buffer_of(&mut ctx, &full(0.75, RED));
+        let between = buffer_of(&mut ctx, &full(0.5, GREEN));
+        let loads = ctx.capabilities().gpu.subresource_load;
+
+        // One pass over the color target and the depth at `level`, `slice`:
+        // cleared to the far plane or loaded, kept, and one draw tested
+        // against it. What shows in the middle.
+        let mut pass = |slice: u32, load: bool, vertices: &Buffer, write: bool| {
+            let state = DrawState {
+                depth_write: write,
+                depth_compare: CompareFunction::Less,
+                ..DrawState::default()
+            };
+            let mut encoder = ctx.gpu_begin().expect("an encoder");
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                    depth_stencil: Some(DepthStencilAttachment {
+                        level: 1,
+                        slice,
+                        depth_load: if load {
+                            LoadAction::Load
+                        } else {
+                            LoadAction::Clear
+                        },
+                        depth_store: StoreAction::Store,
+                        stencil_store: StoreAction::Store,
+                        ..DepthStencilAttachment::transient(&depth)
+                    }),
+                },
+            )
+            .expect("a pass at level 1");
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .expect("a draw");
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+            ctx.gpu_submit(encoder).expect("submitted");
+            let pixels = ctx.gpu_read_texture(&color, 0, 0).expect("read back");
+            texel(&pixels, SIZE, 8, 8)
+        };
+
+        // Slice 1 cleared, and the near draw written into it.
+        assert_eq!(pass(1, false, &near, true), bytes_of(GREEN), "slice 1");
+        // Slice 0 cleared: the far draw passes, as nothing nearer is there.
+        assert_eq!(pass(0, false, &far, true), bytes_of(RED), "slice 0");
+        if loads {
+            // Between the two: in front of slice 0's far depth and behind
+            // slice 1's near one. Had the passes shared a slice, or the base
+            // level been loaded, both would answer alike.
+            assert_eq!(
+                pass(1, true, &between, false),
+                bytes_of(BLUE),
+                "slice 1 kept the near depth"
+            );
+            assert_eq!(
+                pass(0, true, &between, false),
+                bytes_of(GREEN),
+                "slice 0 kept the far depth"
+            );
+        }
+
+        ctx.gpu_destroy_buffer(between);
+        ctx.gpu_destroy_buffer(far);
+        ctx.gpu_destroy_buffer(near);
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_texture(depth);
+        made.destroy(&mut ctx);
     }
 }
 
@@ -2175,6 +2286,26 @@ fn a_pass_that_is_not_one_is_refused() {
                 }),
             },
         );
+        refused(
+            "a depth level the texture lacks",
+            PassTarget {
+                colors: vec![cleared],
+                depth_stencil: Some(DepthStencilAttachment {
+                    level: 1,
+                    ..DepthStencilAttachment::transient(&depth)
+                }),
+            },
+        );
+        refused(
+            "a depth slice the texture lacks",
+            PassTarget {
+                colors: vec![cleared],
+                depth_stencil: Some(DepthStencilAttachment {
+                    slice: 1,
+                    ..DepthStencilAttachment::transient(&depth)
+                }),
+            },
+        );
 
         // A pass left open: the submission is refused, and what it held is
         // released, as the validation layer checks when the context goes.
@@ -2340,9 +2471,9 @@ fn a_shader_or_program_that_is_not_one_is_refused() {
 }
 
 /// On a driver that loads the wrong contents into an attachment that is not
-/// its texture's base level and first slice, such a load is refused, and
-/// everything short of it is not: a load of the base, and a clear of any
-/// level or slice. Withheld here, since the driver that has the defect is
+/// its texture's base level and first slice, such a load is refused, color
+/// or depth and stencil, and everything short of it is not: a load of the
+/// base, and a clear of any level or slice. Withheld here, since the driver that has the defect is
 /// Mesa's `pvr` and the refusal has to be tested where there is none.
 #[test]
 fn a_load_the_driver_would_get_wrong_is_refused() {
@@ -2405,6 +2536,63 @@ fn a_load_the_driver_would_get_wrong_is_refused() {
             bytes_of(BLUE)
         );
         ctx.gpu_destroy_texture(texture);
+
+        // The same of a depth and stencil attachment, for depth and for
+        // stencil, once each level and slice holds something: stored first,
+        // so that the refusal is this one and not that of loading nothing.
+        let format = depth_format(&ctx);
+        let depth = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                render_target: true,
+                shader_read: false,
+                mip_levels: 2,
+                layers: 2,
+                ..TextureDescriptor::sampled(format, 8, 8)
+            })
+            .unwrap();
+        let depth_pass = |level, slice, depth_load, stencil_load| PassTarget {
+            colors: Vec::new(),
+            depth_stencil: Some(DepthStencilAttachment {
+                level,
+                slice,
+                depth_load,
+                stencil_load,
+                depth_store: StoreAction::Store,
+                stencil_store: StoreAction::Store,
+                ..DepthStencilAttachment::transient(&depth)
+            }),
+        };
+        let clear = LoadAction::Clear;
+        let mut encoder = ctx.gpu_begin().unwrap();
+        for (level, slice) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            ctx.gpu_begin_pass(&mut encoder, &depth_pass(level, slice, clear, clear))
+                .expect("a clear of any level and slice");
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+        }
+        for (level, slice) in [(1, 0), (0, 1), (1, 1)] {
+            for (depth_load, stencil_load) in [(LoadAction::Load, clear), (clear, LoadAction::Load)]
+            {
+                assert!(
+                    matches!(
+                        ctx.gpu_begin_pass(
+                            &mut encoder,
+                            &depth_pass(level, slice, depth_load, stencil_load)
+                        ),
+                        Err(Error::Unsupported(why)) if why.contains("loads the base")
+                    ),
+                    "a depth {depth_load:?}, stencil {stencil_load:?} of level {level} \
+                     slice {slice}"
+                );
+            }
+        }
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &depth_pass(0, 0, LoadAction::Load, LoadAction::Load),
+        )
+        .expect("a depth and stencil load of the base level's first slice");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        ctx.gpu_destroy_texture(depth);
     }
 }
 

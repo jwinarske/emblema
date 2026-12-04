@@ -54,6 +54,10 @@ impl<'a> ColorAttachment<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct DepthStencilAttachment<'a> {
     pub texture: &'a Texture,
+    /// The level drawn into.
+    pub level: u32,
+    /// The slice drawn into: a cube face or an array layer.
+    pub slice: u32,
     pub depth_load: LoadAction,
     pub depth_store: StoreAction,
     pub depth_clear: f32,
@@ -63,11 +67,14 @@ pub struct DepthStencilAttachment<'a> {
 }
 
 impl<'a> DepthStencilAttachment<'a> {
-    /// Cleared to the far plane and to zero, and discarded when the pass
-    /// ends: what a pass that only needs depth while it draws wants.
+    /// The texture's base level, cleared to the far plane and to zero, and
+    /// discarded when the pass ends: what a pass that only needs depth while
+    /// it draws wants.
     pub fn transient(texture: &'a Texture) -> Self {
         Self {
             texture,
+            level: 0,
+            slice: 0,
             depth_load: LoadAction::Clear,
             depth_store: StoreAction::DontCare,
             depth_clear: 1.0,
@@ -173,6 +180,9 @@ pub struct Draw<'a> {
     pub stencil_reference: u32,
     pub first: u32,
     pub count: u32,
+    /// How many instances are drawn, from instance 0. A vertex buffer read
+    /// once an instance ([`VertexStep::Instance`]) has to hold this many
+    /// elements past its offset, indexed or not.
     pub instance_count: u32,
 }
 
@@ -564,10 +574,26 @@ impl VulkanContext {
                     "a depth clear value outside zero to one",
                 ));
             }
-            same_shape(desc.level_extent(0), desc.sample_count)?;
+            if depth.level >= desc.mip_levels || depth.slice >= desc.slice_count() {
+                return Err(Error::LimitExceeded {
+                    what: "a depth and stencil attachment's level or slice",
+                    requested: u64::from(depth.level.max(depth.slice)),
+                    limit: u64::from(desc.mip_levels.max(desc.slice_count()) - 1),
+                });
+            }
+            same_shape(desc.level_extent(depth.level), desc.sample_count)?;
             once(depth.texture)?;
-            loadable(depth.texture, 0, 0, depth.depth_load)?;
-            loadable(depth.texture, 0, 0, depth.stencil_load)?;
+            loadable(depth.texture, depth.level, depth.slice, depth.depth_load)?;
+            loadable(depth.texture, depth.level, depth.slice, depth.stencil_load)?;
+            if (depth.depth_load == LoadAction::Load || depth.stencil_load == LoadAction::Load)
+                && (depth.level, depth.slice) != (0, 0)
+                && !self.capabilities().gpu.subresource_load
+            {
+                return Err(Error::Unsupported(
+                    "loading an attachment that is not its texture's base level and first \
+                     slice; this driver loads the base into it instead",
+                ));
+            }
             if desc.storage == super::StorageMode::DeviceTransient
                 && (depth.depth_store.stores() || depth.stencil_store.stores())
             {
@@ -668,7 +694,12 @@ impl VulkanContext {
                 .iter()
                 .filter_map(|c| c.resolve.map(|r| (r, 0, 0))),
         );
-        attached.extend(target.depth_stencil.iter().map(|d| (d.texture, 0, 0)));
+        attached.extend(
+            target
+                .depth_stencil
+                .iter()
+                .map(|d| (d.texture, d.level, d.slice)),
+        );
 
         let mut views = Vec::with_capacity(attached.len());
         for (texture, level, slice) in &attached {
@@ -755,7 +786,7 @@ impl VulkanContext {
         }
         if let Some(depth) = &target.depth_stencil {
             if depth.depth_store.stores() || depth.stencil_store.stores() {
-                depth.texture.layout.mark_written(0, 0);
+                depth.texture.layout.mark_written(depth.level, depth.slice);
             }
         }
 
