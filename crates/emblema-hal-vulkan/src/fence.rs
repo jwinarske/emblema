@@ -80,6 +80,8 @@ pub struct VulkanFence {
     /// through a shared fence. Only its owner takes them out.
     pub(crate) pass_buffers: std::sync::Mutex<crate::render::PassBuffers>,
     retired: bool,
+    /// The device whose submission this is; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 impl VulkanFence {
@@ -93,8 +95,10 @@ impl VulkanFence {
         view: vk::ImageView,
         semaphore: Option<vk::Semaphore>,
         export: Option<ash::khr::external_semaphore_fd::Device>,
+        generation: crate::generation::Tag,
     ) -> Self {
         Self {
+            generation,
             device,
             fence,
             command_pool,

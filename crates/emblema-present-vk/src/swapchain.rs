@@ -35,7 +35,7 @@
 
 use ash::vk;
 use emblema_hal::{Error, Extent2D, HalFence, PixelFormat, Result, FRAME_WAIT_TIMEOUT};
-use emblema_hal_vulkan::{VulkanContext, VulkanFence, VulkanHal, VulkanTexture};
+use emblema_hal_vulkan::{DeviceToken, VulkanContext, VulkanFence, VulkanHal, VulkanTexture};
 use emblema_present::PresentTarget;
 
 /// How the presentation engine should pace frames.
@@ -104,6 +104,12 @@ struct FrameSlot {
 }
 
 /// A swapchain, its images, and the frame in flight.
+///
+/// Released with `destroy`, not by dropping it. That matters most after a
+/// [`VulkanContext::recover`]: what the target holds is all that keeps the
+/// lost device alive for its swapchain to be destroyed on, so a target dropped
+/// instead lets that device go with the swapchain still on it, and the
+/// surface stays taken by a swapchain nobody can destroy.
 pub struct SwapchainTarget {
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
@@ -118,6 +124,13 @@ pub struct SwapchainTarget {
     /// one signal.
     rendered: Vec<vk::Semaphore>,
     slots: Vec<FrameSlot>,
+    /// The device the swapchain, its loader and its semaphores were made on.
+    ///
+    /// Compared with the context's on every use, since a context recovered
+    /// after a loss has a new device and these are all the old one's; and
+    /// used to release them through the device that made them. Held, it keeps
+    /// that device from being destroyed before this target is.
+    device: DeviceToken,
     slot: usize,
     acquired: Option<Acquired>,
     extent: Extent2D,
@@ -212,6 +225,7 @@ impl SwapchainTarget {
             images: Vec::new(),
             rendered: Vec::new(),
             slots,
+            device: ctx.device_token(),
             slot: 0,
             acquired: None,
             extent: Extent2D::new(0, 0),
@@ -224,7 +238,11 @@ impl SwapchainTarget {
             stale: false,
         };
         if let Err(e) = target.rebuild(ctx, Some(extent)) {
-            target.release_slots(ctx);
+            // All of it, not only the slots: a rebuild can fail after making
+            // the swapchain, and one left behind keeps the surface, so the
+            // next target made on it -- which is how a caller comes back from
+            // a lost device -- would be refused.
+            target.destroy(ctx);
             return Err(e);
         }
         Ok(target)
@@ -376,9 +394,9 @@ impl SwapchainTarget {
             // Undefined is right: an image the engine has just handed over
             // holds nothing anybody may read, and every pass either clears it
             // or transitions from whatever it left behind.
-            .map(|image| {
-                VulkanTexture::wrap_image(image, extent, format, vk::ImageLayout::UNDEFINED)
-            })
+            // Wrapped as the context's device's, so that after a recovery
+            // they are refused like anything else that device made.
+            .map(|image| ctx.wrap_image(image, extent, format, vk::ImageLayout::UNDEFINED))
             .collect();
 
         self.rendered.clear();
@@ -397,6 +415,17 @@ impl SwapchainTarget {
         Ok(())
     }
 
+    /// Refuse a context whose device is lost, or is not the one this target
+    /// was made on: after a recovery, the swapchain belongs to a device the
+    /// context no longer has, and the target is destroyed and made again.
+    fn usable(&mut self, ctx: &VulkanContext) -> Result<()> {
+        if ctx.is_lost() || !ctx.has_device(&self.device) {
+            self.acquired = None;
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
+    }
+
     fn release_images(&mut self, ctx: &mut VulkanContext) {
         for texture in self.images.drain(..) {
             // Releases the wrapper and nothing else: the engine owns these.
@@ -404,8 +433,10 @@ impl SwapchainTarget {
         }
         // SAFETY: every submission that signaled one of these was waited on
         // by `drain_in_flight` before this runs.
-        for semaphore in self.rendered.drain(..) {
-            unsafe { ctx.raw_device().destroy_semaphore(semaphore, None) };
+        if let Some((device, _)) = ctx.device_by_token(&self.device) {
+            for semaphore in self.rendered.drain(..) {
+                unsafe { device.destroy_semaphore(semaphore, None) };
+            }
         }
         self.acquired = None;
     }
@@ -433,18 +464,24 @@ impl SwapchainTarget {
                 ctx.destroy_texture(layer);
             }
         }
-        // SAFETY: no other thread submits to this queue.
-        unsafe {
-            let _ = ctx.raw_device().queue_wait_idle(ctx.raw_queue());
+        // SAFETY: no other thread submits to this queue. The device that made
+        // this target's objects, which after a recovery is not the context's.
+        if let Some((device, queue)) = ctx.device_by_token(&self.device) {
+            unsafe {
+                let _ = device.queue_wait_idle(queue);
+            }
         }
     }
 
     fn release_slots(&mut self, ctx: &mut VulkanContext) {
         self.drain_in_flight(ctx);
+        let Some((device, _)) = ctx.device_by_token(&self.device) else {
+            return;
+        };
         for slot in self.slots.drain(..) {
             // SAFETY: nothing is waiting on these; every submission that used
             // one has completed.
-            unsafe { ctx.raw_device().destroy_semaphore(slot.acquired, None) };
+            unsafe { device.destroy_semaphore(slot.acquired, None) };
         }
     }
 
@@ -490,6 +527,9 @@ impl SwapchainTarget {
         recording: &emblema_core::Recording,
         images: &[&emblema_hal_vulkan::VulkanTexture],
     ) -> Result<()> {
+        // Before the layers are drawn, rather than after drawing them for a
+        // frame that cannot be presented.
+        self.usable(ctx)?;
         // The swapchain image is the root this frame lands in, so its format is
         // what a layer has to be able to hold.
         let transient = emblema_core::execute_layers::<emblema_hal_vulkan::VulkanHal>(
@@ -530,6 +570,7 @@ impl SwapchainTarget {
         pass: emblema_hal::PassDescriptor,
         textures: &[&emblema_hal_vulkan::VulkanTexture],
     ) -> Result<()> {
+        self.usable(ctx)?;
         let Some(acquired) = self.acquired.as_ref() else {
             return Err(Error::Unsupported("submit without a matching acquire"));
         };
@@ -573,10 +614,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         // First, before any refusal that would hide it: a frame acquired
         // before the loss can never be presented, and a caller told only
         // "one frame is already in flight" would retry for ever.
-        if ctx.is_lost() {
-            self.acquired = None;
-            return Err(Error::DeviceLost);
-        }
+        self.usable(ctx)?;
         if self.acquired.is_some() {
             return Err(Error::Unsupported(
                 "acquire without a matching present; one frame is already in flight",
@@ -669,10 +707,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     fn present(&mut self, ctx: &mut VulkanContext) -> Result<()> {
         // As in `acquire`, first: a frame whose drawing failed with the loss
         // was never submitted, and saying so would hide why.
-        if ctx.is_lost() {
-            self.acquired = None;
-            return Err(Error::DeviceLost);
-        }
+        self.usable(ctx)?;
         let Some((index, submitted)) = self
             .acquired
             .as_ref()
@@ -731,6 +766,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     }
 
     fn reconfigure(&mut self, ctx: &mut VulkanContext, extent: Extent2D) -> Result<()> {
+        self.usable(ctx)?;
         self.rebuild(ctx, Some(extent))
     }
 
@@ -745,6 +781,12 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
             }
         }
         // The surface is the caller's, and stays.
+        //
+        // Last, the token: what this held of a device a recovery replaced was
+        // all that kept it, and with the token gone it can go too.
+        let Self { device, .. } = self;
+        drop(device);
+        ctx.release_retired();
     }
 }
 

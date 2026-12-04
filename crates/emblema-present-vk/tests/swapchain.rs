@@ -223,6 +223,88 @@ fn a_loss_while_a_frame_is_acquired_is_reported_as_one() {
     });
 }
 
+/// One frame of solid color into `target`, presented.
+fn present_one(ctx: &mut VulkanContext, target: &mut SwapchainTarget) -> emblema_hal::Result<()> {
+    target.acquire(ctx)?;
+    let mut batch = Batch::new();
+    batch
+        .push(
+            &FULL,
+            &QUAD,
+            Material::solid([0.2, 0.6, 0.9, 1.0]),
+            BlendMode::Src,
+        )
+        .expect("push");
+    target.submit(ctx, &batch, PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]))?;
+    target.present(ctx)
+}
+
+#[test]
+fn a_swapchain_from_before_a_recovery_is_refused_then_made_again_on_the_surface() {
+    let Some((mut ctx, surface)) = setup() else {
+        return;
+    };
+    let mut old =
+        SwapchainTarget::new(&mut ctx, surface, SIZE, PresentMode::Fifo).expect("swapchain");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Frames in flight at the loss, as there would be.
+        for _ in 0..2 {
+            present_one(&mut ctx, &mut old).expect("a frame before the loss");
+        }
+        ctx.mark_lost();
+        ctx.recover().expect("recovered");
+        // The context is not lost, but the swapchain is the old device's.
+        let lost =
+            |result: emblema_hal::Result<()>| matches!(result, Err(emblema_hal::Error::DeviceLost));
+        // Refused at acquisition, before the old device's swapchain is asked
+        // for anything; and the frame's other steps, each on its own.
+        assert!(
+            lost(old.acquire(&mut ctx).map(|_| ())),
+            "acquiring from the old swapchain was not refused"
+        );
+        assert!(
+            lost(old.submit(
+                &mut ctx,
+                &Batch::new(),
+                PassDescriptor::clear([0.0, 0.0, 0.0, 1.0])
+            )),
+            "drawing was not refused"
+        );
+        assert!(lost(old.present(&mut ctx)), "presenting was not refused");
+        assert!(
+            lost(old.reconfigure(&mut ctx, SIZE)),
+            "rebuilding on the old surface binding was not refused"
+        );
+    }));
+    // Torn down through the device that made it, which the context keeps
+    // until then and releases after.
+    old.destroy(&mut ctx);
+    if let Err(payload) = outcome {
+        unsafe { destroy_surface(&ctx, surface) };
+        std::panic::resume_unwind(payload);
+    }
+    assert_eq!(
+        ctx.retired_devices(),
+        0,
+        "the old device outlived its swapchain"
+    );
+
+    // The surface survived: a swapchain made again on it presents.
+    let mut again = SwapchainTarget::new(&mut ctx, surface, SIZE, PresentMode::Fifo)
+        .expect("a swapchain on the recovered device");
+    let presented = present_one(&mut ctx, &mut again);
+    again.destroy(&mut ctx);
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+        .collect();
+    // SAFETY: both swapchains built on it have been destroyed.
+    unsafe { destroy_surface(&ctx, surface) };
+    presented.expect("a frame on the recovered device");
+    assert!(errors.is_empty(), "validation errors: {errors:?}");
+}
+
 #[test]
 fn the_images_are_cycled_rather_than_reused_immediately() {
     with_target(PresentMode::Fifo, |ctx, target| {

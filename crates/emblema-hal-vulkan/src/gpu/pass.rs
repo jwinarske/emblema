@@ -253,6 +253,8 @@ pub struct Encoder {
     /// for: draws that follow one another mostly ask for the same.
     last: Option<LastPipeline>,
     dropped: Dropped,
+    /// The device recording it; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 /// A draw's pipeline, and the key it is kept under.
@@ -352,6 +354,8 @@ pub struct Submission {
     /// `None` only once consumed.
     work: Option<Work>,
     dropped: Dropped,
+    /// The device it was submitted to; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 impl Drop for Submission {
@@ -421,6 +425,7 @@ impl VulkanContext {
     /// order to get wrong.
     pub fn gpu_begin(&mut self) -> Result<Encoder> {
         self.alive()?;
+        self.release_retired();
         self.gpu_reap();
         let Some(serial) = self.gpu.begin() else {
             return Err(Error::Unsupported(
@@ -435,6 +440,7 @@ impl VulkanContext {
             }
         };
         Ok(Encoder {
+            generation: self.generation.clone(),
             work: Some(Work {
                 serial,
                 cmd,
@@ -629,6 +635,16 @@ impl VulkanContext {
     /// [`Limits::max_framebuffer_dimensions`](super::Limits).
     pub fn gpu_begin_pass(&mut self, encoder: &mut Encoder, target: &PassTarget<'_>) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
+        for color in &target.colors {
+            self.owns(color.texture)?;
+            if let Some(resolve) = color.resolve {
+                self.owns(resolve)?;
+            }
+        }
+        if let Some(depth) = &target.depth_stencil {
+            self.owns(depth.texture)?;
+        }
         if encoder.pass.is_some() {
             return Err(Error::Unsupported("a pass begun inside another"));
         }
@@ -1154,6 +1170,20 @@ impl VulkanContext {
     /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
+        self.owns(draw.program)?;
+        for vertices in draw.vertex_buffers {
+            self.owns(vertices.buffer)?;
+        }
+        if let Some(indices) = &draw.indices {
+            self.owns(indices.buffer)?;
+        }
+        for uniform in draw.uniforms {
+            self.owns(uniform.buffer)?;
+        }
+        for texture in draw.textures {
+            self.owns(texture.texture)?;
+        }
         let Some(pass) = &encoder.pass else {
             return Err(Error::Unsupported("a draw outside a pass"));
         };
@@ -1473,6 +1503,7 @@ impl VulkanContext {
     /// End the open pass.
     pub fn gpu_end_pass(&mut self, encoder: &mut Encoder) -> Result<()> {
         self.alive()?;
+        self.owns(encoder)?;
         if encoder.pass.take().is_none() {
             return Err(Error::Unsupported("ending a pass that was not begun"));
         }
@@ -1493,6 +1524,7 @@ impl VulkanContext {
     /// A pass left open is an error, and the recording is given up.
     pub fn gpu_submit_deferred(&mut self, mut encoder: Encoder) -> Result<Submission> {
         self.alive()?;
+        self.owns(&encoder)?;
         self.gpu_reap();
         if encoder.pass.is_some() {
             self.gpu_discard(encoder);
@@ -1509,6 +1541,7 @@ impl VulkanContext {
                 work.layouts.clear();
                 self.gpu.submit(work.serial);
                 Ok(Submission {
+                    generation: self.generation.clone(),
                     work: Some(work),
                     dropped: self.gpu.dropped.clone(),
                 })
@@ -1525,6 +1558,7 @@ impl VulkanContext {
     /// `timeout` to find out. Zero asks without waiting.
     pub fn gpu_wait(&self, submission: &Submission, timeout: std::time::Duration) -> Result<bool> {
         self.alive()?;
+        self.owns(submission)?;
         let work = submission
             .work
             .as_ref()
@@ -1541,6 +1575,21 @@ impl VulkanContext {
     /// what it holds is kept until the device does finish it, and released
     /// then, by whatever is next asked of the context here.
     pub fn gpu_retire(&mut self, mut submission: Submission) -> Result<()> {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&submission) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                let result = self.retired_mut(index).gpu_retire(submission);
+                self.prune_retired();
+                return result;
+            }
+            // Another context's: not this one's to release, and dropping it
+            // hands its recording back to the context that made it.
+            crate::device::Maker::Other => {
+                return Err(Error::Unsupported("a submission another context made"))
+            }
+        }
         self.gpu_reap();
         let work = submission
             .work
@@ -1575,6 +1624,7 @@ impl VulkanContext {
     /// [`Self::gpu_submit_deferred`] and [`Self::gpu_retire`] in one.
     pub fn gpu_submit(&mut self, encoder: Encoder) -> Result<()> {
         self.alive()?;
+        self.owns(&encoder)?;
         let submission = self.gpu_submit_deferred(encoder)?;
         self.gpu_retire(submission)
     }
@@ -1586,6 +1636,19 @@ impl VulkanContext {
     /// destroyed while it was being recorded is released now unless
     /// something else unfinished uses it too.
     pub fn gpu_discard(&mut self, mut encoder: Encoder) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&encoder) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).gpu_discard(encoder);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         let mut work = encoder
             .work
             .take()

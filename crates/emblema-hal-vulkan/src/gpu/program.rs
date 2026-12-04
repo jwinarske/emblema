@@ -265,6 +265,8 @@ pub struct Program {
     pub(crate) bindings: Vec<Binding>,
     pub(crate) set_layout: vk::DescriptorSetLayout,
     pub(crate) pipeline_layout: vk::PipelineLayout,
+    /// The device that made it; see `crate::generation`.
+    pub(crate) generation: crate::generation::Tag,
 }
 
 impl Program {
@@ -825,6 +827,8 @@ impl VulkanContext {
         bindings: Vec<Binding>,
     ) -> Result<Program> {
         self.alive()?;
+        self.owns(vertex)?;
+        self.owns(fragment)?;
         if vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment {
             return Err(Error::Unsupported(
                 "a program whose shaders are not a vertex and a fragment stage, in that order",
@@ -903,6 +907,7 @@ impl VulkanContext {
         let id = self.gpu.next_program;
         self.gpu.next_program += 1;
         Ok(Program {
+            generation: self.generation.clone(),
             id,
             users: Users::default(),
             vertex: (vertex.module, vertex.entry.clone()),
@@ -920,6 +925,19 @@ impl VulkanContext {
     /// recording or submission that did is over otherwise. Either way no
     /// later draw can use it.
     pub fn gpu_destroy_program(&mut self, program: Program) {
+        // Released by the device that made it, which after a recovery is a
+        // retired one; see `crate::generation`.
+        match self.maker(&program) {
+            crate::device::Maker::This => self.release_retired(),
+            crate::device::Maker::Retired(index) => {
+                self.retired_mut(index).gpu_destroy_program(program);
+                self.prune_retired();
+                return;
+            }
+            // Another context's, which this one did not allocate and must not
+            // free; dropped as it is.
+            crate::device::Maker::Other => return,
+        }
         self.gpu_reap();
         let mut pipelines = Vec::new();
         self.gpu.pipelines.retain(|key, pipeline| {
