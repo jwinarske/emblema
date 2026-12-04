@@ -283,6 +283,7 @@ impl VulkanContext {
         format: PixelFormat,
         modifiers: &[Modifier],
     ) -> Result<VulkanTexture> {
+        self.alive()?;
         if !self.capabilities().dma_buf.can_allocate_scanout() {
             return Err(Error::Unsupported(
                 "exporting images requires dma-buf export and explicit modifiers",
@@ -416,6 +417,7 @@ impl VulkanContext {
         extent: Extent2D,
         format: PixelFormat,
     ) -> Result<VulkanTexture> {
+        self.alive()?;
         self.import_dma_buf(image, extent, format, Imported::RenderTarget)
     }
 
@@ -448,6 +450,7 @@ impl VulkanContext {
         extent: Extent2D,
         format: PixelFormat,
     ) -> Result<VulkanTexture> {
+        self.alive()?;
         self.import_dma_buf(image, extent, format, Imported::Sampled)
     }
 
@@ -717,6 +720,7 @@ impl VulkanContext {
 
     /// The layout the driver actually chose for an exportable image.
     pub fn texture_modifier(&self, texture: &VulkanTexture) -> Result<Modifier> {
+        self.alive()?;
         if !texture.usage.scanout {
             return Err(Error::Unsupported(
                 "only an exportable image has a negotiated modifier",
@@ -747,6 +751,7 @@ impl VulkanContext {
         &self,
         texture: &VulkanTexture,
     ) -> Result<emblema_hal::ExternalImageDesc> {
+        self.alive()?;
         use std::os::fd::FromRawFd;
 
         if !texture.usage.scanout {

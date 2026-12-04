@@ -173,6 +173,7 @@ impl VulkanContext {
     /// device does not support is refused here, as a pass at that count
     /// would be.
     pub fn prepare_pipelines(&mut self, format: PixelFormat, samples: u32) -> Result<()> {
+        self.alive()?;
         self.prepare(format, samples, ShaderVariant::CORE, true)
     }
 
@@ -199,6 +200,7 @@ impl VulkanContext {
         samples: u32,
         shader: ShaderVariant,
     ) -> Result<()> {
+        self.alive()?;
         if shader.material == MaterialVariant::Runtime {
             return Err(Error::Unsupported(
                 "a runtime program is built by the draw that names it",
@@ -290,6 +292,7 @@ impl VulkanContext {
         blend: BlendMode,
         clear: Option<[f32; 4]>,
     ) -> Result<()> {
+        self.alive()?;
         let mut batch = Batch::new();
         batch.push(vertices, indices, material, blend)?;
         self.submit_batch(
@@ -310,6 +313,7 @@ impl VulkanContext {
         batch: &Batch,
         pass: PassDescriptor,
     ) -> Result<()> {
+        self.alive()?;
         self.submit_batch_textured(target, batch, pass, &[])
     }
 
@@ -322,6 +326,7 @@ impl VulkanContext {
         pass: PassDescriptor,
         textures: &[&VulkanTexture],
     ) -> Result<()> {
+        self.alive()?;
         let format = vk_format(target.format());
         let clear = pass.clear;
 
@@ -741,6 +746,7 @@ impl VulkanContext {
         batch: &Batch,
         pass: PassDescriptor,
     ) -> Result<crate::fence::VulkanFence> {
+        self.alive()?;
         self.submit_batch_deferred_synchronized(target, batch, pass, &[], Default::default())
     }
 
@@ -764,6 +770,7 @@ impl VulkanContext {
         textures: &[&VulkanTexture],
         sync: crate::device::FrameSync<'_>,
     ) -> Result<crate::fence::VulkanFence> {
+        self.alive()?;
         if !pass.samples.is_power_of_two() {
             return Err(Error::Unsupported("sample count is not a power of two"));
         }

@@ -60,6 +60,7 @@ impl VulkanContext {
     /// no image of. It has every level the texture
     /// has where each has been written, and the first alone otherwise.
     pub fn gpu_texture_image(&self, texture: &Texture) -> Result<VulkanTexture> {
+        self.alive()?;
         let desc = texture.descriptor();
         if desc.ty != TextureType::Texture2D || desc.sample_count != 1 || desc.layers != 1 {
             return Err(Error::Unsupported(

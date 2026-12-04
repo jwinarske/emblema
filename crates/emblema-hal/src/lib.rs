@@ -354,6 +354,16 @@ pub trait HalContext {
 
     /// Release a deferred submission once its work has completed.
     fn retire_fence(&mut self, _fence: <Self::Hal as Hal>::Fence) {}
+
+    /// Whether the device behind this context has been lost.
+    ///
+    /// Once it has, this context's calls that would use the device return
+    /// [`Error::DeviceLost`] without trying, and destroying what was made
+    /// from it is all that is left to do. `false` for a backend that does not
+    /// track a loss, which is the default.
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// How a pass is configured, beyond the draws themselves.

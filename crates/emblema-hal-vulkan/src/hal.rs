@@ -142,4 +142,8 @@ impl HalContext for VulkanContext {
     fn retire_fence(&mut self, fence: VulkanFence) {
         VulkanContext::retire_fence(self, fence)
     }
+
+    fn is_lost(&self) -> bool {
+        VulkanContext::is_lost(self)
+    }
 }

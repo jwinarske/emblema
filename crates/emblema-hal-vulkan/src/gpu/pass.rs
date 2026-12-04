@@ -420,6 +420,7 @@ impl VulkanContext {
     /// order they were made; with one open at a time there is no other
     /// order to get wrong.
     pub fn gpu_begin(&mut self) -> Result<Encoder> {
+        self.alive()?;
         self.gpu_reap();
         let Some(serial) = self.gpu.begin() else {
             return Err(Error::Unsupported(
@@ -627,6 +628,7 @@ impl VulkanContext {
     /// whether or not the depth is cleared, or a size past
     /// [`Limits::max_framebuffer_dimensions`](super::Limits).
     pub fn gpu_begin_pass(&mut self, encoder: &mut Encoder, target: &PassTarget<'_>) -> Result<()> {
+        self.alive()?;
         if encoder.pass.is_some() {
             return Err(Error::Unsupported("a pass begun inside another"));
         }
@@ -1151,6 +1153,7 @@ impl VulkanContext {
     /// ([`Limits::stencil_write_mask_per_face`](super::Limits)). A draw of
     /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
+        self.alive()?;
         let Some(pass) = &encoder.pass else {
             return Err(Error::Unsupported("a draw outside a pass"));
         };
@@ -1469,6 +1472,7 @@ impl VulkanContext {
 
     /// End the open pass.
     pub fn gpu_end_pass(&mut self, encoder: &mut Encoder) -> Result<()> {
+        self.alive()?;
         if encoder.pass.take().is_none() {
             return Err(Error::Unsupported("ending a pass that was not begun"));
         }
@@ -1488,6 +1492,7 @@ impl VulkanContext {
     ///
     /// A pass left open is an error, and the recording is given up.
     pub fn gpu_submit_deferred(&mut self, mut encoder: Encoder) -> Result<Submission> {
+        self.alive()?;
         self.gpu_reap();
         if encoder.pass.is_some() {
             self.gpu_discard(encoder);
@@ -1519,6 +1524,7 @@ impl VulkanContext {
     /// Whether the device has finished `submission`, waiting up to
     /// `timeout` to find out. Zero asks without waiting.
     pub fn gpu_wait(&self, submission: &Submission, timeout: std::time::Duration) -> Result<bool> {
+        self.alive()?;
         let work = submission
             .work
             .as_ref()
@@ -1568,6 +1574,7 @@ impl VulkanContext {
     ///
     /// [`Self::gpu_submit_deferred`] and [`Self::gpu_retire`] in one.
     pub fn gpu_submit(&mut self, encoder: Encoder) -> Result<()> {
+        self.alive()?;
         let submission = self.gpu_submit_deferred(encoder)?;
         self.gpu_retire(submission)
     }

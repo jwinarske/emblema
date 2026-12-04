@@ -119,6 +119,7 @@ impl VulkanContext {
     /// Vulkan has no such buffer, and an application that asks for one has
     /// computed something wrong.
     pub fn gpu_create_buffer(&mut self, storage: StorageMode, size: u64) -> Result<Buffer> {
+        self.alive()?;
         if size == 0 {
             return Err(Error::Unsupported("a zero-sized buffer"));
         }
@@ -189,6 +190,7 @@ impl VulkanContext {
         offset: u64,
         bytes: &[u8],
     ) -> Result<()> {
+        self.alive()?;
         buffer.check_range("a buffer write's end", offset, bytes.len() as u64)?;
         // In range of the buffer, which was allocated, so it fits a usize.
         let start = offset as usize;
@@ -239,6 +241,7 @@ impl VulkanContext {
     /// yet: until its submission is retired they are not what the copy
     /// will put there, and nothing about them would say so.
     pub fn gpu_read_buffer(&self, buffer: &Buffer, offset: u64, length: u64) -> Result<Vec<u8>> {
+        self.alive()?;
         buffer.check_range("a buffer read's end", offset, length)?;
         if length > 0 && buffer.written.overlaps(&self.gpu, offset, offset + length) {
             return Err(Error::Unsupported(

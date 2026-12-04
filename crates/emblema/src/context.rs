@@ -97,6 +97,22 @@ impl Context {
         }
     }
 
+    /// Whether the GPU device behind this context has been lost, as a GPU
+    /// reset loses it.
+    ///
+    /// From then on every call that would draw, upload or read back returns
+    /// [`crate::Error::DeviceLost`] at once, and the images and surfaces made
+    /// from this context can only be destroyed. Only the Vulkan backend
+    /// tracks a loss; a GLES context always answers `false`.
+    pub fn is_lost(&self) -> bool {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => HalContext::is_lost(ctx),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => HalContext::is_lost(ctx),
+        }
+    }
+
     /// Create a surface to draw into.
     pub fn create_surface(&mut self, extent: Extent2D, format: PixelFormat) -> Result<Surface> {
         match self {
