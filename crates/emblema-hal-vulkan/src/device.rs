@@ -231,6 +231,7 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::DynamicRendering => &[ext::DYNAMIC_RENDERING],
         // A driver's defect, not an extension: the probe reports it.
         emblema_hal::Capability::SubresourceLoad => &[],
+        emblema_hal::Capability::ForeignAcquire => &[ext::QUEUE_FAMILY_FOREIGN],
     }
 }
 
@@ -240,6 +241,11 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
 /// reported through [`Capabilities`] rather than inferred from the backend.
 mod ext {
     pub const EXTERNAL_MEMORY_DMA_BUF: &str = "VK_EXT_external_memory_dma_buf";
+    /// The queue family that stands for every user of a dma-buf outside
+    /// Vulkan, which an imported frame is acquired from so that its contents
+    /// are kept. Without it the import still works, and the first transition
+    /// starts from `UNDEFINED`.
+    pub const QUEUE_FAMILY_FOREIGN: &str = "VK_EXT_queue_family_foreign";
     pub const EXTERNAL_MEMORY_FD: &str = "VK_KHR_external_memory_fd";
     pub const IMAGE_DRM_FORMAT_MODIFIER: &str = "VK_EXT_image_drm_format_modifier";
     pub const EXTERNAL_FENCE_FD: &str = "VK_KHR_external_fence_fd";
@@ -290,6 +296,7 @@ mod ext {
 /// PanVK on a Mali-G52 is such a device.
 const NEEDS_1_1: &[&str] = &[
     ext::EXTERNAL_MEMORY_DMA_BUF,
+    ext::QUEUE_FAMILY_FOREIGN,
     ext::EXTERNAL_MEMORY_FD,
     ext::IMAGE_DRM_FORMAT_MODIFIER,
     ext::IMAGE_FORMAT_LIST,
@@ -1048,6 +1055,7 @@ impl VulkanContext {
         // was not enabled costs a device recreation.
         let wanted = [
             ext::EXTERNAL_MEMORY_DMA_BUF,
+            ext::QUEUE_FAMILY_FOREIGN,
             ext::EXTERNAL_MEMORY_FD,
             ext::IMAGE_DRM_FORMAT_MODIFIER,
             ext::EXTERNAL_FENCE_FD,
@@ -1458,11 +1466,10 @@ impl VulkanContext {
 
             let device = self.device.clone();
             let cmd = self.begin_one_shot()?;
-            crate::resource::transition(
+            crate::resource::transition_texture(
                 &device,
                 cmd,
-                texture.raw_image(),
-                texture.layout(),
+                &texture,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
             if let Err(e) = self.submit_one_shot(cmd) {
@@ -2391,6 +2398,7 @@ fn detect_capabilities(
             // over. See `external::query_format_modifiers`.
             export: fd && dma_buf && !exportable_formats.is_empty(),
             modifiers,
+            foreign_acquire: fd && dma_buf && enabled.contains(ext::QUEUE_FAMILY_FOREIGN),
         },
         sync: SyncSupport {
             // Export comes from a semaphore, not a fence: exporting a SYNC_FD

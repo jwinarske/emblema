@@ -382,6 +382,7 @@ impl VulkanContext {
             extent,
             format,
             layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
+            acquire: std::cell::Cell::new(None),
             // An exportable image is scanned out, not sampled, and a modifier
             // negotiated with another device says nothing about a chain.
             mip_levels: 1,
@@ -427,13 +428,17 @@ impl VulkanContext {
     /// sample it, and creating the image anyway is undefined rather than an
     /// error. The image is never rendered into here.
     ///
-    /// The contents are the producer's and are kept. The image starts out
-    /// `PREINITIALIZED` as far as the barriers are concerned, so the first
-    /// move into a shader-readable layout keeps what the buffer holds rather
-    /// than discarding it as `UNDEFINED` would allow. Later frames the
-    /// producer writes into the same buffer are read through the same image,
-    /// with no ownership transfer from the foreign queue: right for linear
-    /// and for uncompressed layouts, which is what a software rasterizer, a
+    /// The contents are the producer's and are kept. An external image must
+    /// be created `UNDEFINED`, and a transition out of `UNDEFINED` may
+    /// discard what it holds, so the first transition is instead an
+    /// ownership acquire from `VK_QUEUE_FAMILY_FOREIGN_EXT`, which is what
+    /// keeps them. A device without `VK_EXT_queue_family_foreign` transitions
+    /// from `UNDEFINED`, which keeps them on every driver measured and
+    /// promises nothing.
+    ///
+    /// Later frames the producer writes into the same buffer are read
+    /// through the same image, with no further acquire: right for linear and
+    /// for uncompressed layouts, which is what a software rasterizer, a
     /// camera and a decoder hand over. Whoever produces the frame finishes it
     /// before handing it over; nothing here waits for it.
     #[cfg(unix)]
@@ -473,6 +478,7 @@ impl VulkanContext {
         // one the import is silently wrong. So the layout is read back below
         // and the import refused where it disagrees.
         let plain_linear = !self.capabilities().dma_buf.modifiers;
+        let foreign = self.capabilities().dma_buf.foreign_acquire;
         if plain_linear && image.modifier != Modifier::LINEAR {
             return Err(Error::Unsupported(
                 "importing a tiled dma-buf requires explicit format modifiers",
@@ -684,9 +690,13 @@ impl VulkanContext {
             memory: TextureMemory::Dedicated(memory),
             extent,
             format,
-            layout: std::cell::Cell::new(match imported {
-                Imported::RenderTarget => vk::ImageLayout::UNDEFINED,
-                Imported::Sampled => vk::ImageLayout::PREINITIALIZED,
+            // Created `UNDEFINED`, as an external image has to be, and
+            // recorded so. A sampled import owes a foreign acquire instead
+            // where the device can make one; a render target is drawn over.
+            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
+            acquire: std::cell::Cell::new(match imported {
+                Imported::Sampled if foreign => Some(self.queue_family_index()),
+                _ => None,
             }),
             mip_levels: 1,
             usage: match imported {

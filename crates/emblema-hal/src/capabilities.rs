@@ -57,11 +57,13 @@ pub enum Capability {
     DynamicRendering,
     /// [`GpuSupport::subresource_load`].
     SubresourceLoad,
+    /// [`DmaBufSupport::foreign_acquire`].
+    ForeignAcquire,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -74,6 +76,7 @@ impl Capability {
         Self::PipelineRobustness,
         Self::DynamicRendering,
         Self::SubresourceLoad,
+        Self::ForeignAcquire,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -91,6 +94,7 @@ impl Capability {
             Self::PipelineRobustness => 1 << 9,
             Self::DynamicRendering => 1 << 10,
             Self::SubresourceLoad => 1 << 11,
+            Self::ForeignAcquire => 1 << 12,
         }
     }
 }
@@ -177,6 +181,7 @@ impl Withheld {
                 Capability::PipelineRobustness => capabilities.gpu.pipeline_robustness = false,
                 Capability::DynamicRendering => capabilities.gpu.dynamic_rendering = false,
                 Capability::SubresourceLoad => capabilities.gpu.subresource_load = false,
+                Capability::ForeignAcquire => capabilities.dma_buf.foreign_acquire = false,
             }
         }
     }
@@ -261,6 +266,14 @@ pub struct DmaBufSupport {
     /// up whatever bandwidth a vendor tiled or compressed layout would have
     /// saved.
     pub modifiers: bool,
+    /// An imported frame is acquired from the foreign queue, which is what
+    /// the specification says keeps the contents another producer left in
+    /// it.
+    ///
+    /// Without this an import still works, and its first transition starts
+    /// from a layout that lets the driver discard the frame: none measured
+    /// does, for linear and uncompressed buffers, and nothing promises it.
+    pub foreign_acquire: bool,
 }
 
 impl DmaBufSupport {
@@ -570,6 +583,7 @@ mod tests {
                 import: true,
                 export: true,
                 modifiers: true,
+                foreign_acquire: true,
             },
             sync: SyncSupport {
                 export_sync_file: true,
@@ -705,6 +719,20 @@ mod tests {
             assert!(caps.advanced_blend && caps.float_render_targets);
             assert_eq!(caps.rgba32_float, Float32Support::ALL, "{capability:?}");
         }
+
+        // The foreign acquire clears its own field of the dma-buf support,
+        // and leaves import, export and modifiers as they were.
+        let mut caps = full();
+        Withheld::of(Capability::ForeignAcquire).apply_to(&mut caps);
+        assert_eq!(
+            caps.dma_buf,
+            DmaBufSupport {
+                foreign_acquire: false,
+                ..full().dma_buf
+            }
+        );
+        assert_eq!(caps.gpu, FULL_GPU);
+        assert!(caps.advanced_blend && caps.float_render_targets);
     }
 
     /// A device with every GPU feature, for the test above.
@@ -789,6 +817,7 @@ mod tests {
         all.apply_to(&mut caps);
         assert_eq!(caps.rgba32_float, Float32Support::default());
         assert_eq!(caps.r32_float, Float32Support::default());
+        assert!(!caps.dma_buf.foreign_acquire);
 
         assert!(
             !caps.advanced_blend && !caps.float_render_targets,
@@ -919,6 +948,7 @@ mod tests {
             import: true,
             export: true,
             modifiers: true,
+            foreign_acquire: true,
         };
         assert!(full.can_allocate_scanout());
 
@@ -940,6 +970,7 @@ mod tests {
                 import: true,
                 export: false,
                 modifiers: false,
+                foreign_acquire: false,
             },
             ..Default::default()
         };
@@ -954,6 +985,7 @@ mod tests {
                 import: true,
                 export: true,
                 modifiers: true,
+                foreign_acquire: true,
             },
             sync: SyncSupport::default(),
             ..Default::default()

@@ -385,6 +385,140 @@ fn an_exported_dma_buf_can_be_imported_and_rendered_into() {
     ctx.destroy_texture(source);
 }
 
+/// An imported frame sampled rather than drawn into: what a camera, a
+/// decoder or another renderer hands over, and what has to survive the
+/// import.
+///
+/// The image an import creates is `UNDEFINED`, as an external image has to
+/// be, and this once recorded it as `PREINITIALIZED`. The first transition
+/// then named a layout the image was never in, which the validation layer
+/// refuses (`VUID-VkImageMemoryBarrier-oldLayout-01197`) and every pixel
+/// check passed straight through, since the drivers kept the bytes anyway.
+#[test]
+fn an_exported_dma_buf_can_be_imported_to_be_sampled() {
+    // With the foreign acquire where the device offers it, and again built
+    // without it: the path a device lacking `VK_EXT_queue_family_foreign`
+    // takes, which no device on the bench does.
+    for withheld in [
+        emblema_hal::Withheld::none(),
+        emblema_hal::Withheld::of(emblema_hal::Capability::ForeignAcquire),
+    ] {
+        sample_an_import(withheld);
+    }
+}
+
+/// One run of the test above, on a device built without `withheld`. Not a
+/// test itself, so the lint that keeps `panic!` out of library code reaches
+/// it; it fails the test that calls it the way an assertion does.
+#[allow(clippy::panic)]
+fn sample_an_import(withheld: emblema_hal::Withheld) {
+    let mut ctx = match VulkanContext::with_config(ContextConfig {
+        device: DevicePreference::Auto,
+        validation: true,
+        withheld,
+        ..Default::default()
+    }) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            common::unmade(DevicePreference::Auto, e);
+            return;
+        }
+    };
+    if !exportable(&ctx) {
+        return;
+    }
+    if !ctx.capabilities().dma_buf.import {
+        eprintln!("skipping: this device cannot import a dma-buf");
+        return;
+    }
+    let foreign = ctx.capabilities().dma_buf.foreign_acquire;
+    if withheld.is_empty() {
+        assert_eq!(
+            foreign,
+            ctx.has_extension("VK_EXT_queue_family_foreign"),
+            "the capability and the extension disagree"
+        );
+    } else {
+        assert!(!foreign, "a withheld foreign acquire is still reported");
+        assert!(
+            !ctx.has_extension("VK_EXT_queue_family_foreign"),
+            "a withheld foreign acquire still has its extension enabled"
+        );
+    }
+    eprintln!("foreign acquire: {foreign}");
+
+    let extent = Extent2D::new(32, 32);
+    let mut source = match ctx.create_exportable_texture(
+        extent,
+        PixelFormat::Bgra8Unorm,
+        &[emblema_hal::Modifier::LINEAR],
+    ) {
+        Ok(texture) => texture,
+        Err(e) => {
+            eprintln!("skipping: no linear exportable image ({e})");
+            return;
+        }
+    };
+    let mut batch = emblema_hal::Batch::new();
+    batch
+        .push(
+            &[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+            &[0, 1, 2, 0, 2, 3],
+            Material::solid([0.0, 1.0, 0.0, 1.0]),
+            BlendMode::Src,
+        )
+        .expect("push");
+    ctx.submit_batch(
+        &mut source,
+        &batch,
+        PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]),
+    )
+    .expect("draw the frame to hand over");
+    let described = ctx.export_texture(&source).expect("export");
+
+    let mut imported = match ctx.import_sampled_texture(described, extent, PixelFormat::Bgra8Unorm)
+    {
+        Ok(texture) => texture,
+        Err(emblema_hal::Error::Unsupported(why)) => {
+            eprintln!("skipping: {why}");
+            ctx.destroy_texture(source);
+            return;
+        }
+        Err(e) => {
+            // Said rather than swallowed: a device that exports but refuses
+            // its own export is a finding, not a capability gap.
+            ctx.destroy_texture(source);
+            panic!("importing this device's own export to sample was refused: {e}");
+        }
+    };
+
+    // Read back through the imported image: its first transition, the one
+    // the layout record decides, and the frame it has to have kept.
+    let pixels = ctx.read_texture(&mut imported).expect("readback");
+    let wrong = pixels
+        .chunks_exact(4)
+        .filter(|texel| *texel != [0u8, 255, 0, 255])
+        .count();
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+        .collect();
+    ctx.destroy_texture(imported);
+    ctx.destroy_texture(source);
+    assert_eq!(
+        wrong,
+        0,
+        "{wrong} of {} texels lost the frame they were imported with \
+         (foreign acquire: {foreign})",
+        pixels.len() / 4
+    );
+    assert!(
+        errors.is_empty(),
+        "validation errors (foreign acquire: {foreign}): {errors:?}"
+    );
+}
+
 /// The round trip at the layout the device chooses for itself.
 ///
 /// The test above forces LINEAR, and had to: left to choose, RADV picks an AMD

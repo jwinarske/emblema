@@ -32,6 +32,15 @@ pub struct VulkanTexture {
     /// to make and record. Requiring a unique borrow for that would mean a
     /// batch could sample only one texture at a time.
     pub(crate) layout: std::cell::Cell<vk::ImageLayout>,
+    /// The queue family to acquire the image into from
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT`, at its first transition; `None` once
+    /// that is recorded, and for every image this device made.
+    ///
+    /// A dma-buf imported to be sampled holds another producer's frame. An
+    /// external image must be created `UNDEFINED`, and a transition out of
+    /// `UNDEFINED` may discard what it holds; an ownership acquire from the
+    /// foreign queue is what the specification says keeps it.
+    pub(crate) acquire: std::cell::Cell<Option<u32>>,
     pub(crate) usage: TextureUsage,
     /// How many mip levels the image was allocated with, the image included.
     pub(crate) mip_levels: u32,
@@ -75,6 +84,7 @@ impl VulkanTexture {
             extent,
             format,
             layout: std::cell::Cell::new(layout),
+            acquire: std::cell::Cell::new(None),
             // A swapchain image is one level. Nothing here allocated it, so
             // nothing here may claim it holds more than it was handed.
             mip_levels: 1,
@@ -246,6 +256,7 @@ impl VulkanContext {
             extent: desc.extent,
             format: desc.format,
             layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
+            acquire: std::cell::Cell::new(None),
             usage: desc.usage,
             mip_levels: desc.mip_levels.max(1),
         })
@@ -287,13 +298,7 @@ impl VulkanContext {
         }
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
-        transition(
-            &device,
-            cmd,
-            texture.raw_image(),
-            texture.layout(),
-            vk::ImageLayout::PRESENT_SRC_KHR,
-        );
+        transition_texture(&device, cmd, texture, vk::ImageLayout::PRESENT_SRC_KHR);
         self.submit_one_shot(cmd)?;
         texture.set_layout(vk::ImageLayout::PRESENT_SRC_KHR);
         Ok(())
@@ -308,13 +313,7 @@ impl VulkanContext {
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
 
-        transition(
-            &device,
-            cmd,
-            texture.image,
-            texture.layout.get(),
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
+        transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
         let clear = vk::ClearColorValue { float32: color };
         // The count rather than `REMAINING_MIP_LEVELS`, which means the same
@@ -404,13 +403,7 @@ impl VulkanContext {
 
         let outcome = staged.and_then(|()| {
             let cmd = self.begin_one_shot()?;
-            transition(
-                &device,
-                cmd,
-                texture.image,
-                texture.layout.get(),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            );
+            transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -478,13 +471,7 @@ impl VulkanContext {
             .map_err(|e| backend_err("bind_buffer_memory", e))?;
 
         let cmd = self.begin_one_shot()?;
-        transition(
-            &device,
-            cmd,
-            texture.image,
-            texture.layout.get(),
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        );
+        transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let region = vk::BufferImageCopy::default()
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
@@ -649,6 +636,64 @@ fn generate_mipmaps(device: &ash::Device, cmd: vk::CommandBuffer, texture: &Vulk
             level,
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        );
+    }
+}
+
+/// Record `texture`'s move to `to`: the foreign acquire it is owed, if it
+/// is owed one, and otherwise an ordinary transition from where it is.
+///
+/// Does not record the new layout; each caller does, as it did before.
+pub(crate) fn transition_texture(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    texture: &VulkanTexture,
+    to: vk::ImageLayout,
+) {
+    match texture.acquire.take() {
+        Some(family) => acquire_from_foreign(device, cmd, texture.image, family, to),
+        None => transition(device, cmd, texture.image, texture.layout(), to),
+    }
+}
+
+/// Acquire an imported image from the foreign queue into `family`, moving
+/// it to `to`.
+///
+/// `GENERAL` is the layout the producer is taken to have left it in, which
+/// is what a dma-buf's other users assume and what makes the contents
+/// defined on this side; the release half belongs to the producer, so its
+/// access mask is ignored and nothing before this needs waiting for.
+fn acquire_from_foreign(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    family: u32,
+    to: vk::ImageLayout,
+) {
+    let (dst_stage, dst_access) = destination_scope(to);
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(to)
+        .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+        .dst_queue_family_index(family)
+        .image(image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+        )
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(dst_access);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
         );
     }
 }
