@@ -1,15 +1,17 @@
 //! Programs: a vertex and fragment pair with the layout of what they read,
 //! and the pipelines built from one as draws ask for them.
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use emblema_hal::{Error, Result};
 
-use super::state::{DrawState, PolygonMode, SamplerDescriptor};
+use super::state::{ColorBlend, DrawState, PolygonMode, SamplerDescriptor, StencilFace};
 use super::Shader;
 use super::ShaderStage;
 use crate::resource::backend_err;
@@ -261,7 +263,11 @@ impl Program {
 pub(crate) const MAX_PIPELINES_PER_PROGRAM: usize = 1024;
 
 /// What a pipeline is built for, and kept under.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Compared and hashed as its [`KeyView`] is, so that a draw finds its
+/// pipeline by a view of its own state, and copies that state only when a
+/// pipeline is built (#341).
+#[derive(Debug, Clone)]
 pub(crate) struct PipelineKey {
     pub(crate) program: u64,
     /// Which passes it draws in ([`PassKey::class`]): a pipeline built for
@@ -272,6 +278,224 @@ pub(crate) struct PipelineKey {
     /// With `blend` already one entry per color attachment, and the
     /// stencil masks left out.
     pub(crate) state: DrawState,
+}
+
+impl PipelineKey {
+    pub(crate) fn view(&self) -> KeyView<'_> {
+        KeyView {
+            program: self.program,
+            class: self.class,
+            state: &self.state,
+            colors: self.state.blend.len(),
+        }
+    }
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.view().same(&other.view())
+    }
+}
+
+impl Eq for PipelineKey {}
+
+impl Hash for PipelineKey {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        self.view().hash_into(hasher);
+    }
+}
+
+/// A [`PipelineKey`] that borrows a draw's state as the draw gave it: the
+/// key's state is this one with `blend` cut or padded with the default to
+/// `colors` entries, and the stencil masks left out. Two views are the same,
+/// and hash the same, when the keys made of them would be.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KeyView<'a> {
+    pub(crate) program: u64,
+    pub(crate) class: u32,
+    pub(crate) state: &'a DrawState,
+    /// The color attachments of the pass.
+    pub(crate) colors: usize,
+}
+
+impl KeyView<'_> {
+    /// The blend entry for one color attachment, the default where the
+    /// state has none.
+    fn blend(&self, index: usize) -> ColorBlend {
+        self.state.blend.get(index).copied().unwrap_or_default()
+    }
+
+    fn blends(&self) -> impl Iterator<Item = ColorBlend> + '_ {
+        (0..self.colors).map(|index| self.blend(index))
+    }
+
+    pub(crate) fn same(&self, other: &KeyView<'_>) -> bool {
+        let (a, b) = (self.state, other.state);
+        self.program == other.program
+            && self.class == other.class
+            && self.colors == other.colors
+            && a.primitive == b.primitive
+            && a.polygon_mode == b.polygon_mode
+            && a.cull_mode == b.cull_mode
+            && a.winding == b.winding
+            && a.depth_write == b.depth_write
+            && a.depth_compare == b.depth_compare
+            && unmasked(a.stencil_front) == unmasked(b.stencil_front)
+            && unmasked(a.stencil_back) == unmasked(b.stencil_back)
+            && self.blends().eq(other.blends())
+    }
+
+    fn hash_into<H: Hasher>(&self, hasher: &mut H) {
+        let state = self.state;
+        self.program.hash(hasher);
+        self.class.hash(hasher);
+        self.colors.hash(hasher);
+        state.primitive.hash(hasher);
+        state.polygon_mode.hash(hasher);
+        state.cull_mode.hash(hasher);
+        state.winding.hash(hasher);
+        state.depth_write.hash(hasher);
+        state.depth_compare.hash(hasher);
+        unmasked(state.stencil_front).hash(hasher);
+        unmasked(state.stencil_back).hash(hasher);
+        for blend in self.blends() {
+            blend.hash(hasher);
+        }
+    }
+
+    /// The key this is a view of.
+    pub(crate) fn to_key(&self) -> PipelineKey {
+        let mut key = PipelineKey {
+            program: self.program,
+            class: self.class,
+            state: DrawState::default(),
+        };
+        self.write_to(&mut key);
+        key
+    }
+
+    /// Makes `key` the key this is a view of, keeping its blend entries'
+    /// memory, so that a key held from one draw to the next is not made
+    /// anew for each.
+    pub(crate) fn write_to(&self, key: &mut PipelineKey) {
+        let (from, to) = (self.state, &mut key.state);
+        key.program = self.program;
+        key.class = self.class;
+        to.primitive = from.primitive;
+        to.polygon_mode = from.polygon_mode;
+        to.cull_mode = from.cull_mode;
+        to.winding = from.winding;
+        to.depth_write = from.depth_write;
+        to.depth_compare = from.depth_compare;
+        to.stencil_front = unmasked(from.stencil_front);
+        to.stencil_back = unmasked(from.stencil_back);
+        to.blend.clear();
+        to.blend.extend(self.blends());
+    }
+}
+
+/// A stencil face with its masks left out: they are set as a draw is
+/// recorded, and are no part of a pipeline.
+fn unmasked(face: StencilFace) -> StencilFace {
+    let masks = StencilFace::default();
+    StencilFace {
+        read_mask: masks.read_mask,
+        write_mask: masks.write_mask,
+        ..face
+    }
+}
+
+/// The hasher of the pipeline table: a multiply and rotate per word, where
+/// the standard one runs SipHash over the twenty or so small fields of a
+/// key, which was most of what a draw that changes state spent finding its
+/// pipeline (#341). Keys are the program's caller's own states, at most
+/// [`MAX_PIPELINES_PER_PROGRAM`] a program, so there is no one to choose
+/// keys that collide; and those that do are told apart by comparing them.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct KeyHasher(u64);
+
+impl KeyHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        // The multiply leaves its best bits at the top; the table takes the
+        // bucket from the bottom.
+        self.0.rotate_left(26)
+    }
+}
+
+/// The pipeline table, by key.
+pub(crate) type Pipelines =
+    HashMap<PipelineKey, vk::Pipeline, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// A key or a view of one, as the pipeline table is looked in by.
+pub(crate) trait AsKeyView {
+    fn key_view(&self) -> KeyView<'_>;
+}
+
+impl AsKeyView for PipelineKey {
+    fn key_view(&self) -> KeyView<'_> {
+        self.view()
+    }
+}
+
+impl AsKeyView for KeyView<'_> {
+    fn key_view(&self) -> KeyView<'_> {
+        *self
+    }
+}
+
+impl PartialEq for dyn AsKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_view().same(&other.key_view())
+    }
+}
+
+impl Eq for dyn AsKeyView + '_ {}
+
+impl Hash for dyn AsKeyView + '_ {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        self.key_view().hash_into(hasher);
+    }
+}
+
+// A key is found by a view of it: both compare and hash as the view does.
+impl<'a> Borrow<dyn AsKeyView + 'a> for PipelineKey {
+    fn borrow(&self) -> &(dyn AsKeyView + 'a) {
+        self
+    }
 }
 
 /// What two render passes must share for a pipeline built for one to be
@@ -326,7 +550,7 @@ pub(crate) struct PassKey {
 pub(crate) struct State {
     next_program: u64,
     pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
-    pub(crate) pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    pub(crate) pipelines: Pipelines,
     /// A number for each class of pass met, by which a pipeline's key and
     /// a pass name it.
     classes: HashMap<PassClass, u32>,
@@ -843,7 +1067,7 @@ impl VulkanContext {
     pub(crate) fn gpu_build_pipeline(
         &mut self,
         program: &Program,
-        key: &PipelineKey,
+        key: PipelineKey,
         passed: (vk::RenderPass, u32, bool),
     ) -> Result<vk::Pipeline> {
         let (render_pass, samples, has_depth_stencil) = passed;
@@ -995,8 +1219,8 @@ impl VulkanContext {
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
         }
         .map_err(|(_, e)| backend_err("create_graphics_pipelines", e))?[0];
-        self.gpu.pipelines.insert(key.clone(), pipeline);
         *self.gpu.kept_pipelines.entry(key.program).or_insert(0) += 1;
+        self.gpu.pipelines.insert(key, pipeline);
         Ok(pipeline)
     }
 }
@@ -1097,5 +1321,154 @@ mod tests {
             stride: 4
         })));
         assert!(VertexLayout::default().check().is_ok());
+    }
+
+    fn hash_of(view: &dyn AsKeyView) -> u64 {
+        let mut hasher = KeyHasher::default();
+        view.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn view(state: &DrawState, colors: usize) -> KeyView<'_> {
+        KeyView {
+            program: 7,
+            class: 3,
+            state,
+            colors,
+        }
+    }
+
+    /// A draw's state and the key made of it are one key: blend entries the
+    /// pass has no attachment for, or left out where it has, and the
+    /// stencil masks are no part of it.
+    #[test]
+    fn a_view_is_the_key_made_of_it() {
+        let blend = ColorBlend {
+            enabled: true,
+            ..ColorBlend::default()
+        };
+        let mut state = DrawState {
+            blend: vec![blend, ColorBlend::default(), blend],
+            depth_write: true,
+            ..DrawState::default()
+        };
+        state.stencil_front.write_mask = 0x0f;
+        state.stencil_back.read_mask = 0xf0;
+        let mut table = Pipelines::default();
+        let vk_pipeline = |raw| <vk::Pipeline as vk::Handle>::from_raw(raw);
+        for colors in 0..4 {
+            let drawn = view(&state, colors);
+            let key = drawn.to_key();
+            assert_eq!(key.state.blend.len(), colors);
+            assert_eq!(key.state.stencil_front, unmasked(state.stencil_front));
+            assert_eq!(
+                key.state.stencil_front.write_mask,
+                StencilFace::default().write_mask
+            );
+            assert!(key.view().same(&drawn) && drawn.same(&key.view()));
+            assert_eq!(hash_of(&key), hash_of(&drawn));
+            table.insert(key, vk_pipeline(colors as u64 + 1));
+        }
+        // A key for each count of color attachments, each found by a view.
+        assert_eq!(table.len(), 4);
+        let mut masked = state.clone();
+        masked.stencil_front.write_mask = 0x01;
+        masked.blend.truncate(1);
+        for colors in 0..2 {
+            let found = table.get(&view(&masked, colors) as &dyn AsKeyView);
+            assert_eq!(found, Some(&vk_pipeline(colors as u64 + 1)));
+        }
+        // Past the first entry, `masked` leaves out what `state` enables.
+        let third = table.get(&view(&masked, 3) as &dyn AsKeyView);
+        assert_eq!(third, None);
+    }
+
+    /// Whatever a pipeline is built for tells two keys apart.
+    #[test]
+    fn a_view_differs_by_what_a_pipeline_is_built_for() {
+        let state = DrawState {
+            blend: vec![ColorBlend::default()],
+            ..DrawState::default()
+        };
+        let base = view(&state, 1);
+        let changed: Vec<DrawState> = vec![
+            DrawState {
+                primitive: super::super::state::PrimitiveType::Line,
+                ..state.clone()
+            },
+            DrawState {
+                polygon_mode: PolygonMode::Line,
+                ..state.clone()
+            },
+            DrawState {
+                cull_mode: super::super::state::CullMode::BackFace,
+                ..state.clone()
+            },
+            DrawState {
+                winding: super::super::state::WindingOrder::CounterClockwise,
+                ..state.clone()
+            },
+            DrawState {
+                depth_write: true,
+                ..state.clone()
+            },
+            DrawState {
+                depth_compare: super::super::state::CompareFunction::Less,
+                ..state.clone()
+            },
+            DrawState {
+                blend: vec![ColorBlend {
+                    enabled: true,
+                    ..ColorBlend::default()
+                }],
+                ..state.clone()
+            },
+            DrawState {
+                stencil_front: StencilFace {
+                    compare: super::super::state::CompareFunction::Equal,
+                    ..StencilFace::default()
+                },
+                ..state.clone()
+            },
+            DrawState {
+                stencil_back: StencilFace {
+                    compare: super::super::state::CompareFunction::Equal,
+                    ..StencilFace::default()
+                },
+                ..state.clone()
+            },
+        ];
+        for other in &changed {
+            assert!(!base.same(&view(other, 1)), "{other:?}");
+        }
+        let elsewhere = [
+            KeyView { program: 8, ..base },
+            KeyView { class: 4, ..base },
+            KeyView { colors: 2, ..base },
+        ];
+        for other in &elsewhere {
+            assert!(!base.same(other) && !other.same(&base));
+        }
+    }
+
+    /// A key written over from a view is the key made of it, whatever it
+    /// held before.
+    #[test]
+    fn a_key_written_over_is_made_anew() {
+        let wide = DrawState {
+            blend: vec![ColorBlend::default(); 4],
+            depth_write: true,
+            ..DrawState::default()
+        };
+        let narrow = DrawState::default();
+        let mut key = view(&wide, 4).to_key();
+        let made = KeyView {
+            program: 9,
+            ..view(&narrow, 2)
+        };
+        made.write_to(&mut key);
+        assert_eq!(key, made.to_key());
+        assert!(!key.state.depth_write);
+        assert_eq!((key.program, key.class, key.state.blend.len()), (9, 3, 2));
     }
 }

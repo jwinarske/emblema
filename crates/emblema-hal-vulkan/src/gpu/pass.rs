@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use ash::vk;
 use emblema_hal::{Error, Result};
 
-use super::program::{descriptor_type, AttachmentKey, BindingKind, PassKey, PipelineKey};
+use super::program::{
+    descriptor_type, AsKeyView, AttachmentKey, BindingKind, KeyView, PassKey, PipelineKey,
+};
 use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
@@ -242,12 +244,9 @@ pub struct Encoder {
     dropped: Dropped,
 }
 
-/// A draw's pipeline, and everything that chose it.
+/// A draw's pipeline, and the key it is kept under.
 struct LastPipeline {
-    program: u64,
-    class: u32,
-    /// As a key has it ([`key_state`]).
-    state: DrawState,
+    key: PipelineKey,
     pipeline: vk::Pipeline,
 }
 
@@ -365,51 +364,11 @@ impl std::fmt::Debug for Submission {
 /// ten seconds tells them apart without making either wait for the other.
 pub const RETIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The state a pipeline is kept under for a draw's: one blend entry per
-/// color attachment, whatever the caller gave, and the stencil masks left
-/// out, since they are set as the draw is recorded.
-fn key_state(state: &DrawState, colors: usize) -> DrawState {
-    let mut key = state.clone();
-    key.blend.resize(colors, Default::default());
-    key.stencil_front = unmasked(state.stencil_front);
-    key.stencil_back = unmasked(state.stencil_back);
-    key
-}
-
-/// A stencil face with its masks left out.
-fn unmasked(face: super::state::StencilFace) -> super::state::StencilFace {
-    let masks = super::state::StencilFace::default();
-    super::state::StencilFace {
-        read_mask: masks.read_mask,
-        write_mask: masks.write_mask,
-        ..face
-    }
-}
-
 /// Whether a pass's `colors` color attachments all blend the same way with
 /// `blend`, one with no entry being at the default.
 fn blends_alike(blend: &[super::state::ColorBlend], colors: usize) -> bool {
     let entry = |index: usize| blend.get(index).copied().unwrap_or_default();
     (1..colors).all(|index| entry(index) == entry(0))
-}
-
-/// Whether `key` is what [`key_state`] makes of `state` for a pass of
-/// `colors` color attachments, without making it.
-fn is_key_of(key: &DrawState, state: &DrawState, colors: usize) -> bool {
-    key.primitive == state.primitive
-        && key.polygon_mode == state.polygon_mode
-        && key.cull_mode == state.cull_mode
-        && key.winding == state.winding
-        && key.depth_write == state.depth_write
-        && key.depth_compare == state.depth_compare
-        && key.stencil_front == unmasked(state.stencil_front)
-        && key.stencil_back == unmasked(state.stencil_back)
-        && key.blend.len() == colors
-        && key
-            .blend
-            .iter()
-            .enumerate()
-            .all(|(index, blend)| *blend == state.blend.get(index).copied().unwrap_or_default())
 }
 
 /// Sets a pool is made to hold. A pool that runs out is followed by another.
@@ -1193,44 +1152,36 @@ impl VulkanContext {
         }
 
         // The pipeline of the draw before, where this one asks for the
-        // same: a comparison, where a key is a copy of the state and a
-        // look-up of it. The stencil masks are not asked of, being the
-        // draw's own, so a draw that differs from the last by a mask is
-        // the same to this.
-        let (program, class) = (draw.program.id, pass.class);
+        // same, and otherwise the one kept for it: both found by a view of
+        // the draw's state, which is copied only to build a pipeline. The
+        // stencil masks are no part of a key, being the draw's own, so a
+        // draw that differs from the last by a mask is the same to this.
+        let view = KeyView {
+            program: draw.program.id,
+            class: pass.class,
+            state: draw.state,
+            colors: pass.colors,
+        };
         let pipeline = match &mut encoder.last {
-            Some(last)
-                if last.program == program
-                    && last.class == class
-                    && is_key_of(&last.state, draw.state, pass.colors) =>
-            {
-                last.pipeline
-            }
+            Some(last) if last.key.view().same(&view) => last.pipeline,
             last => {
-                let key = PipelineKey {
-                    program,
-                    class,
-                    state: key_state(draw.state, pass.colors),
-                };
-                let passed = (pass.render_pass, pass.samples, pass.depth_stencil);
-                let pipeline = match self.gpu.pipelines.get(&key) {
-                    Some(pipeline) => *pipeline,
-                    None => self.gpu_build_pipeline(draw.program, &key, passed)?,
+                let kept = self.gpu.pipelines.get(&view as &dyn AsKeyView).copied();
+                let pipeline = match kept {
+                    Some(pipeline) => pipeline,
+                    None => {
+                        let passed = (pass.render_pass, pass.samples, pass.depth_stencil);
+                        self.gpu_build_pipeline(draw.program, view.to_key(), passed)?
+                    }
                 };
                 match last {
-                    // Its blend entries' memory is taken over, where there
-                    // is some.
+                    // Its blend entries' memory is kept.
                     Some(last) => {
-                        last.program = program;
-                        last.class = class;
-                        last.state = key.state;
+                        view.write_to(&mut last.key);
                         last.pipeline = pipeline;
                     }
                     None => {
                         *last = Some(LastPipeline {
-                            program,
-                            class,
-                            state: key.state,
+                            key: view.to_key(),
                             pipeline,
                         });
                     }
