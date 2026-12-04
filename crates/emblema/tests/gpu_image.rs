@@ -245,9 +245,10 @@ fn a_texture_a_pass_drew_is_drawn_as_the_pass_left_it() {
         return;
     };
     let target = vulkan(&mut ctx)
-        .gpu_create_texture(&TextureDescriptor {
-            render_target: true,
-            ..sampled(GpuFormat::R8G8B8A8Unorm)
+        .gpu_create_texture(&{
+            let mut d = sampled(GpuFormat::R8G8B8A8Unorm);
+            d.render_target = true;
+            d
         })
         .expect("a target");
     let cleared = |ctx: &mut Context, color: [f32; 4]| {
@@ -334,9 +335,10 @@ fn a_texture_is_drawn_from_the_levels_that_were_written() {
     };
     let format = GpuFormat::R8G8B8A8Unorm;
     let texture = vulkan(&mut ctx)
-        .gpu_create_texture(&TextureDescriptor {
-            mip_levels: 2,
-            ..sampled(format)
+        .gpu_create_texture(&{
+            let mut d = sampled(format);
+            d.mip_levels = 2;
+            d
         })
         .expect("a texture of two levels");
     let solid = |color: [f32; 4], side: u32| texel(format, color).repeat((side * side) as usize);
@@ -390,29 +392,32 @@ fn a_texture_the_renderer_cannot_sample_is_refused() {
     refused("a texture nothing has written", sampled(rgba), false);
     refused(
         "a texture no shader reads",
-        TextureDescriptor {
-            render_target: true,
-            shader_read: false,
-            ..sampled(rgba)
+        {
+            let mut d = sampled(rgba);
+            d.render_target = true;
+            d.shader_read = false;
+            d
         },
         false,
     );
     refused(
         "a texture of four samples",
-        TextureDescriptor {
-            storage: StorageMode::DevicePrivate,
-            sample_count: 4,
-            ty: TextureType::Texture2DMultisample,
-            render_target: true,
-            ..sampled(rgba)
+        {
+            let mut d = sampled(rgba);
+            d.storage = StorageMode::DevicePrivate;
+            d.sample_count = 4;
+            d.ty = TextureType::Texture2DMultisample;
+            d.render_target = true;
+            d
         },
         false,
     );
     refused(
         "a cube",
-        TextureDescriptor {
-            ty: TextureType::Cube,
-            ..sampled(rgba)
+        {
+            let mut d = sampled(rgba);
+            d.ty = TextureType::Cube;
+            d
         },
         true,
     );

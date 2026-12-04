@@ -508,21 +508,21 @@ fn probe_gpu_features(
             enabled.contains(ext::DYNAMIC_RENDERING)
                 && dynamic_rendering.dynamic_rendering == vk::TRUE
         };
-    emblema_hal::GpuSupport {
-        extended_dynamic_state,
-        extended_dynamic_state2,
-        dynamic_rendering,
-        subresource_load: !withheld.contains(Capability::SubresourceLoad)
-            && !loads_the_base_subresource_only(instance, physical_device, api),
-        push_descriptor: enabled.contains(ext::PUSH_DESCRIPTOR),
-        fill_mode_non_solid: core.fill_mode_non_solid == vk::TRUE
-            && !withheld.contains(emblema_hal::Capability::FillModeNonSolid),
-        pipeline_robustness: enabled.contains(ext::PIPELINE_ROBUSTNESS)
-            && robustness.pipeline_robustness == vk::TRUE,
-        robust_buffer_access: robust_buffer_access && core.robust_buffer_access == vk::TRUE,
-        lazily_allocated_memory: false,
-        min_uniform_buffer_offset_alignment: 0,
-    }
+    // Field by field from the default: the type is non-exhaustive, and a
+    // field added to it reads as unsupported here until this sets it.
+    let mut gpu = emblema_hal::GpuSupport::default();
+    gpu.extended_dynamic_state = extended_dynamic_state;
+    gpu.extended_dynamic_state2 = extended_dynamic_state2;
+    gpu.dynamic_rendering = dynamic_rendering;
+    gpu.subresource_load = !withheld.contains(Capability::SubresourceLoad)
+        && !loads_the_base_subresource_only(instance, physical_device, api);
+    gpu.push_descriptor = enabled.contains(ext::PUSH_DESCRIPTOR);
+    gpu.fill_mode_non_solid = core.fill_mode_non_solid == vk::TRUE
+        && !withheld.contains(emblema_hal::Capability::FillModeNonSolid);
+    gpu.pipeline_robustness =
+        enabled.contains(ext::PIPELINE_ROBUSTNESS) && robustness.pipeline_robustness == vk::TRUE;
+    gpu.robust_buffer_access = robust_buffer_access && core.robust_buffer_access == vk::TRUE;
+    gpu
 }
 
 /// Whether this driver loads the wrong contents into an attachment that is
@@ -2780,14 +2780,10 @@ fn detect_capabilities(
         t.property_flags
             .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
     });
-    let gpu = emblema_hal::GpuSupport {
-        lazily_allocated_memory,
-        min_uniform_buffer_offset_alignment: u32::try_from(
-            limits.min_uniform_buffer_offset_alignment,
-        )
-        .unwrap_or(u32::MAX),
-        ..gpu
-    };
+    let mut gpu = gpu;
+    gpu.lazily_allocated_memory = lazily_allocated_memory;
+    gpu.min_uniform_buffer_offset_alignment =
+        u32::try_from(limits.min_uniform_buffer_offset_alignment).unwrap_or(u32::MAX);
 
     Capabilities {
         gpu,

@@ -784,31 +784,37 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             );
         }
         let expected = match capability {
-            Capability::ExtendedDynamicState => emblema_hal::GpuSupport {
-                extended_dynamic_state: false,
-                extended_dynamic_state2: false,
-                ..full
-            },
-            Capability::ExtendedDynamicState2 => emblema_hal::GpuSupport {
-                extended_dynamic_state2: false,
-                ..full
-            },
-            Capability::PushDescriptor => emblema_hal::GpuSupport {
-                push_descriptor: false,
-                ..full
-            },
-            Capability::PipelineRobustness => emblema_hal::GpuSupport {
-                pipeline_robustness: false,
-                ..full
-            },
-            Capability::SubresourceLoad => emblema_hal::GpuSupport {
-                subresource_load: false,
-                ..full
-            },
-            _ => emblema_hal::GpuSupport {
-                fill_mode_non_solid: false,
-                ..full
-            },
+            Capability::ExtendedDynamicState => {
+                let mut g = full;
+                g.extended_dynamic_state = false;
+                g.extended_dynamic_state2 = false;
+                g
+            }
+            Capability::ExtendedDynamicState2 => {
+                let mut g = full;
+                g.extended_dynamic_state2 = false;
+                g
+            }
+            Capability::PushDescriptor => {
+                let mut g = full;
+                g.push_descriptor = false;
+                g
+            }
+            Capability::PipelineRobustness => {
+                let mut g = full;
+                g.pipeline_robustness = false;
+                g
+            }
+            Capability::SubresourceLoad => {
+                let mut g = full;
+                g.subresource_load = false;
+                g
+            }
+            _ => {
+                let mut g = full;
+                g.fill_mode_non_solid = false;
+                g
+            }
         };
         assert_eq!(gpu, expected, "{capability:?}");
     }

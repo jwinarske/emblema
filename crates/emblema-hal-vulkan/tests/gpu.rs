@@ -112,11 +112,12 @@ fn each_level_and_slice_of_a_texture_holds_its_own_bytes() {
             (TextureType::Texture2D, 3, 3),
             (TextureType::Cube, 1, 6),
         ] {
-            let desc = TextureDescriptor {
-                ty,
-                layers,
-                mip_levels: 4,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 16, 16)
+            let desc = {
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 16, 16);
+                d.ty = ty;
+                d.layers = layers;
+                d.mip_levels = 4;
+                d
             };
             let texture = ctx.gpu_create_texture(&desc).expect("a texture");
             assert_eq!(texture.descriptor().slice_count(), slices);
@@ -194,9 +195,10 @@ fn every_format_the_device_samples_round_trips() {
 #[test]
 fn a_texture_copy_outside_the_texture_is_refused() {
     for mut ctx in contexts() {
-        let desc = TextureDescriptor {
-            mip_levels: 2,
-            ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 4, 4)
+        let desc = {
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 4, 4);
+            d.mip_levels = 2;
+            d
         };
         let texture = ctx.gpu_create_texture(&desc).unwrap();
         // Nothing written yet: there is nothing defined to read.
@@ -234,9 +236,10 @@ fn a_texture_copy_outside_the_texture_is_refused() {
             Err(Error::LimitExceeded { .. })
         ));
         // A rule about the descriptor's own numbers, refused the same way.
-        let no_levels = TextureDescriptor {
-            mip_levels: 0,
-            ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 4, 4)
+        let no_levels = {
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 4, 4);
+            d.mip_levels = 0;
+            d
         };
         assert!(ctx.gpu_create_texture(&no_levels).is_err());
     }
@@ -253,17 +256,18 @@ fn attachments_are_made_and_transient_ones_are_lazy_where_they_can_be() {
         let name = ctx.capabilities().device_name.clone();
         let lazy = ctx.capabilities().gpu.lazily_allocated_memory;
         let before = ctx.memory_used();
-        let attachment = |format, storage, samples| TextureDescriptor {
-            storage,
-            sample_count: samples,
-            ty: if samples == 4 {
+        let attachment = |format, storage, samples| {
+            let mut d = TextureDescriptor::sampled(format, 64, 64);
+            d.storage = storage;
+            d.sample_count = samples;
+            d.ty = if samples == 4 {
                 TextureType::Texture2DMultisample
             } else {
                 TextureType::Texture2D
-            },
-            render_target: true,
-            shader_read: false,
-            ..TextureDescriptor::sampled(format, 64, 64)
+            };
+            d.render_target = true;
+            d.shader_read = false;
+            d
         };
 
         let depth_format = [PixelFormat::D24UnormS8Uint, PixelFormat::D32FloatS8Uint]
