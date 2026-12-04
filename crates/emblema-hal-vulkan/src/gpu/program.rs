@@ -75,11 +75,33 @@ pub struct VertexAttribute {
     pub offset: u32,
 }
 
-/// One vertex buffer slot: the bytes from one vertex to the next.
+/// How often a vertex buffer moves on to its next element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VertexStep {
+    /// Once a vertex: the buffer is read at the vertex index.
+    #[default]
+    Vertex,
+    /// Once an instance: every vertex of an instance reads the same element,
+    /// at the instance index. Flutter GPU's `VertexStepMode.instance`.
+    Instance,
+}
+
+impl VertexStep {
+    const fn vk(self) -> vk::VertexInputRate {
+        match self {
+            Self::Vertex => vk::VertexInputRate::VERTEX,
+            Self::Instance => vk::VertexInputRate::INSTANCE,
+        }
+    }
+}
+
+/// One vertex buffer slot: the bytes from one element to the next, and
+/// whether an element is a vertex's or an instance's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VertexBufferLayout {
     pub binding: u32,
     pub stride: u32,
+    pub step: VertexStep,
 }
 
 /// What a program's vertex stage reads, and from where.
@@ -154,10 +176,12 @@ impl VertexLayout {
 
     /// The stride of the buffer at `binding`, if the layout has one.
     pub fn stride(&self, binding: u32) -> Option<u32> {
-        self.buffers
-            .iter()
-            .find(|b| b.binding == binding)
-            .map(|b| b.stride)
+        self.buffer(binding).map(|b| b.stride)
+    }
+
+    /// The buffer at `binding`, if the layout has one.
+    pub fn buffer(&self, binding: u32) -> Option<VertexBufferLayout> {
+        self.buffers.iter().find(|b| b.binding == binding).copied()
     }
 }
 
@@ -1114,7 +1138,7 @@ impl VulkanContext {
                 vk::VertexInputBindingDescription::default()
                     .binding(b.binding)
                     .stride(b.stride)
-                    .input_rate(vk::VertexInputRate::VERTEX)
+                    .input_rate(b.step.vk())
             })
             .collect();
         let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = program
@@ -1246,6 +1270,7 @@ mod tests {
             buffers: vec![VertexBufferLayout {
                 binding: 0,
                 stride: 4096,
+                step: VertexStep::Vertex,
             }],
             attributes: vec![VertexAttribute {
                 location: 0,
@@ -1280,6 +1305,7 @@ mod tests {
             buffers: vec![VertexBufferLayout {
                 binding: 0,
                 stride: 20,
+                step: VertexStep::Vertex,
             }],
             attributes: vec![
                 VertexAttribute {
@@ -1318,7 +1344,8 @@ mod tests {
         assert!(refused(|l| l.buffers[0].stride = 0));
         assert!(refused(|l| l.buffers.push(VertexBufferLayout {
             binding: 0,
-            stride: 4
+            stride: 4,
+            step: VertexStep::Vertex,
         })));
         assert!(VertexLayout::default().check().is_ok());
     }

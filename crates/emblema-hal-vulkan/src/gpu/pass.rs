@@ -8,6 +8,7 @@ use emblema_hal::{Error, Result};
 
 use super::program::{
     descriptor_type, AsKeyView, AttachmentKey, BindingKind, KeyView, PassKey, PipelineKey,
+    VertexStep,
 };
 use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
@@ -917,7 +918,7 @@ impl VulkanContext {
             ));
         }
         for (index, bound) in draw.vertex_buffers.iter().enumerate() {
-            let Some(stride) = program.layout.stride(bound.binding) else {
+            let Some(layout) = program.layout.buffer(bound.binding) else {
                 return Err(Error::Unsupported(
                     "a vertex buffer for a slot the program does not have",
                 ));
@@ -928,18 +929,30 @@ impl VulkanContext {
             {
                 return Err(Error::Unsupported("a vertex buffer slot bound twice"));
             }
-            // With indices, which vertices are read is in the index data,
-            // and the pipeline's robust access is what bounds it. Without,
-            // it is `first` to `end`, and those must be in the buffer.
-            let needed = if draw.indices.is_some() {
-                0
-            } else {
-                end.saturating_mul(u64::from(stride))
+            // A buffer read once an instance is read at instances 0 to
+            // `instance_count`, indexed or not. One read once a vertex,
+            // with indices, is read where the index data says, and the
+            // pipeline's robust access is what bounds it; without, it is
+            // `first` to `end`, and those must be in the buffer.
+            let stride = u64::from(layout.stride);
+            let (needed, what) = match layout.step {
+                VertexStep::Instance => (
+                    u64::from(draw.instance_count).saturating_mul(stride),
+                    "the instances a draw reads, which must be inside their buffer",
+                ),
+                VertexStep::Vertex if draw.indices.is_some() => (
+                    0,
+                    "the vertices a draw reads, which must be inside their buffer",
+                ),
+                VertexStep::Vertex => (
+                    end.saturating_mul(stride),
+                    "the vertices a draw reads, which must be inside their buffer",
+                ),
             };
             let available = bound.buffer.size().checked_sub(bound.offset);
             if available.is_none_or(|available| needed > available) {
                 return Err(Error::LimitExceeded {
-                    what: "the vertices a draw reads, which must be inside its buffer",
+                    what,
                     requested: bound.offset.saturating_add(needed),
                     limit: bound.buffer.size(),
                 });
@@ -1121,12 +1134,19 @@ impl VulkanContext {
         let end = u64::from(draw.first) + u64::from(draw.count);
         draw.program.users.mark(serial);
         for bound in draw.vertex_buffers {
-            let stride = u64::from(draw.program.layout.stride(bound.binding).unwrap_or(0));
-            let (start, end) = match &draw.indices {
+            let layout = draw.program.layout.buffer(bound.binding);
+            let stride = u64::from(layout.map_or(0, |b| b.stride));
+            let step = layout.map_or(VertexStep::Vertex, |b| b.step);
+            let (start, end) = match (step, &draw.indices) {
+                // Instances 0 to `instance_count`, whatever the indices.
+                (VertexStep::Instance, _) => (
+                    bound.offset,
+                    bound.offset + u64::from(draw.instance_count) * stride,
+                ),
                 // Which vertices are read is in the index data: all of it
                 // from the offset on.
-                Some(_) => (bound.offset, bound.buffer.size()),
-                None => (
+                (VertexStep::Vertex, Some(_)) => (bound.offset, bound.buffer.size()),
+                (VertexStep::Vertex, None) => (
                     bound.offset + u64::from(draw.first) * stride,
                     bound.offset + end * stride,
                 ),
