@@ -275,6 +275,17 @@ impl GlesContext {
         // caller clipped away and look like nothing at all.
         batch.check_clip_depth()?;
         let placeholder = self.placeholder_texture()?;
+        // Only made for a batch with a draw that asks for it, which only a
+        // caller's program can: see `Material::binds_nearest_sampler`.
+        let nearest_sampler = if batch
+            .draws()
+            .iter()
+            .any(|draw| draw.material.binds_nearest_sampler())
+        {
+            Some(self.nearest_sampler()?)
+        } else {
+            None
+        };
         if !pass.samples.is_power_of_two() {
             return Err(Error::Unsupported("sample count is not a power of two"));
         }
@@ -474,6 +485,9 @@ impl GlesContext {
             let mut bound_program: Option<(Option<u32>, ShaderVariant, bool)> = None;
             let mut stencil_state: Option<ClipState> = None;
             let mut bound_texture: Option<[Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES]> = None;
+            // Unknown at the start, so the first draw states it either way
+            // rather than inheriting whatever a previous pass left bound.
+            let mut bound_sampler: Option<bool> = None;
             for (index, draw) in batch.draws().iter().enumerate() {
                 // The mode the blend unit applies: a draw that reads its
                 // destination has blended in the shader and replaces.
@@ -560,6 +574,16 @@ impl GlesContext {
                     gl.active_texture(glow::TEXTURE0);
                     bound_texture = Some(wanted);
                 }
+                // The nearest sampler over every unit the layout has, or none,
+                // which leaves each texture reading through its own filter.
+                let wanted = draw.material.binds_nearest_sampler();
+                if bound_sampler != Some(wanted) {
+                    let sampler = if wanted { nearest_sampler } else { None };
+                    for unit in 0..emblema_hal::MAX_EFFECT_TEXTURES as u32 {
+                        gl.bind_sampler(unit, sampler);
+                    }
+                    bound_sampler = Some(wanted);
+                }
 
                 // Which program, which variant of the built-in one, and which
                 // of its two forms. An advanced equation needs the qualified
@@ -634,6 +658,13 @@ impl GlesContext {
             gl.disable(glow::STENCIL_TEST);
             gl.color_mask(true, true, true, true);
             gl.bind_vertex_array(None);
+            // As global as the rest: a sampler left bound would override the
+            // filter of whatever the next pass reads through that unit.
+            if bound_sampler == Some(true) {
+                for unit in 0..emblema_hal::MAX_EFFECT_TEXTURES as u32 {
+                    gl.bind_sampler(unit, None);
+                }
+            }
             detach_stencil(gl, render_fbo, stencil);
             resolve_and_unbind(gl, &multisample, target, extent);
             if let Some(ms) = multisample {

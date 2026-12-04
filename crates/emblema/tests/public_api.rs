@@ -9173,7 +9173,11 @@ fn a_runtime_effect_can_filter_what_was_drawn_rather_than_fill_it() {
     let tint = |r: f32, g: f32, b: f32| {
         let mut uniforms = vec![0.0; RUNTIME_FLOATS];
         uniforms[0..4].copy_from_slice(&[r, g, b, 1.0]);
-        ImageFilter::Runtime { program, uniforms }
+        ImageFilter::Runtime {
+            program,
+            uniforms,
+            sampling: Sampling::Nearest,
+        }
     };
 
     let shot = |ctx: &mut Context, filter: ImageFilter| {

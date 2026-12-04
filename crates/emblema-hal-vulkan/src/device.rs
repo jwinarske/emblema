@@ -832,6 +832,10 @@ pub struct VulkanContext {
     /// float image the device cannot filter: made on first use, as the
     /// linear one is.
     nearest_sampler: Option<vk::Sampler>,
+    /// The base-level nearest sampler a caller's program asking for nearest
+    /// reads binds: see `sampling::create_base_nearest_sampler`. Made on first
+    /// use.
+    base_nearest_sampler: Option<vk::Sampler>,
     placeholder: Option<crate::resource::VulkanTexture>,
     /// Pool, view and set for the placeholder, owned by the context rather than
     /// by a submission so that a deferred submission may use it: a per-
@@ -1298,6 +1302,7 @@ impl VulkanContext {
             limits,
             sampler: None,
             nearest_sampler: None,
+            base_nearest_sampler: None,
             placeholder: None,
             placeholder_binding: None,
             kept_color: crate::kept::Kept::default(),
@@ -1446,6 +1451,15 @@ impl VulkanContext {
             )?);
         }
         Ok(self.nearest_sampler.expect("just created"))
+    }
+
+    pub(crate) fn base_nearest_sampler(&mut self) -> Result<vk::Sampler> {
+        if let Some(sampler) = self.base_nearest_sampler {
+            return Ok(sampler);
+        }
+        let sampler = crate::sampling::create_base_nearest_sampler(&self.device)?;
+        self.base_nearest_sampler = Some(sampler);
+        Ok(sampler)
     }
 
     /// A one-pixel opaque white texture, bound where a draw samples nothing.
@@ -1969,6 +1983,9 @@ impl Drop for VulkanContext {
                 self.device.destroy_sampler(sampler, None);
             }
             if let Some(sampler) = self.nearest_sampler.take() {
+                self.device.destroy_sampler(sampler, None);
+            }
+            if let Some(sampler) = self.base_nearest_sampler.take() {
                 self.device.destroy_sampler(sampler, None);
             }
             // Both layouts, and they are separate fields because they are

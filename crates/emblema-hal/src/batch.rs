@@ -1312,6 +1312,7 @@ mod tests {
             uniforms: uniforms.clone(),
             to_local,
             textures: [None; crate::MAX_EFFECT_TEXTURES],
+            sampling: crate::Sampling::Linear,
         });
         draw.opacity = 0.5;
         draw.paint_at_texture_coords = true;
@@ -1328,6 +1329,7 @@ mod tests {
             uniforms,
             to_local: [0.0; 12],
             textures: [None; crate::MAX_EFFECT_TEXTURES],
+            sampling: crate::Sampling::Linear,
         })
     }
 

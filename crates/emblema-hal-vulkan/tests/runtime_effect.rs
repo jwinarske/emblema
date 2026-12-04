@@ -92,6 +92,7 @@ fn a_registered_program_draws_its_own_picture() {
             uniforms: uniforms([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0),
             to_local: NO_MAPPING,
             textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+            sampling: emblema_hal::Sampling::Linear,
         },
     );
     assert_eq!(pixel(&pixels, 4, 16), [255, 0, 0, 255], "left of the split");
@@ -114,6 +115,7 @@ fn the_uniforms_a_caller_packed_are_the_ones_the_program_reads() {
                 uniforms: uniforms([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], threshold),
                 to_local: NO_MAPPING,
                 textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                sampling: emblema_hal::Sampling::Linear,
             },
         )
     };
@@ -144,6 +146,7 @@ fn a_program_nobody_registered_is_refused_rather_than_drawn() {
                 uniforms: uniforms([1.0; 4], [0.0; 4], 0.0),
                 to_local: NO_MAPPING,
                 textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                sampling: emblema_hal::Sampling::Linear,
             },
             BlendMode::Src,
         )
@@ -177,6 +180,7 @@ fn a_built_in_material_still_draws_beside_a_registered_one() {
                 uniforms: uniforms([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0),
                 to_local: NO_MAPPING,
                 textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                sampling: emblema_hal::Sampling::Linear,
             },
             BlendMode::Src,
         )
@@ -259,6 +263,7 @@ fn an_effect_reads_the_texture_the_draw_named() {
                 uniforms,
                 to_local: NO_MAPPING,
                 textures: [Some(0), None, None, None],
+                sampling: emblema_hal::Sampling::Linear,
             },
             BlendMode::Src,
         )
@@ -306,6 +311,7 @@ fn an_effect_naming_no_texture_reads_the_placeholder_rather_than_failing() {
             uniforms,
             to_local: NO_MAPPING,
             textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+            sampling: emblema_hal::Sampling::Linear,
         },
     );
     assert_eq!(
