@@ -2170,6 +2170,54 @@ Two devices' memory is held together until the caller has released what it
 made on the lost one, so on a board with little to spare the order is
 release, then recover, which a lost context allows.
 
+`emblema::Context` carries the same three -- `mark_lost`, `recover`,
+`retired_devices`. `HalContext` carries `mark_lost` and `recover`, and
+`recoveries`, a count of them, with defaults that track nothing, so code
+written over either backend, the scanout target's, can use them. A GLES context ignores a mark and refuses to recover by name: it does
+not track a loss, and saying it recovered would be saying it made something
+again that it did not.
+
+A fence's wait reaches the device without its context, so a loss it sees is
+known to whoever waited and to nobody else. The scanout target passes one it
+sees on to the context -- but only from a fence of the context's device now.
+A target notes the recovery count its ring was made at; a fence from a ring
+made before a recovery answers for the replaced device, and passing that on
+would mark the new one lost, with every other target on it. Until
+`DrmScanoutTarget::recover` makes the ring again, the target refuses frames
+with `DeviceLost` though the context is not lost. Its own `wait_for_rendering`
+has no context to pass a loss to, and says so; the caller does.
+
+The scanout target answers the question a swapchain does not have to: what
+the display shows meanwhile. A frame presented once the loss is known is
+dropped, not committed, so the display goes on showing the one before. Known
+is the limit: a frame normally goes out with its fence and nothing waits on
+it, so the frame in flight when the reset comes is committed, and shows what
+the reset left of it. `DrmScanoutTarget::recover`, after the context's, builds the ring
+again on the new device, at the depth, format and layout it had, and leaves
+the mode alone. A rebuild that fails leaves no ring, and a frame is refused at
+once rather than waited on; recovering again builds at the old depth. The buffer the display may be showing -- the last one flipped
+to, and the one committed after it if its flip has not been reported -- keeps
+its framebuffer, which holds the memory for the display alone, and is released
+at the first flip that shows something else. The texture over it is the lost
+device's, and is destroyed at the recovery like the rest, so the lost device
+goes with the old ring. Releasing the framebuffer instead would turn the
+plane off, and a reset would be a black screen until the next frame; keeping it
+makes the reset a held frame. What that frame shows is whatever was drawn when
+the reset came: the commit carried the frame's fence, and a reset signals it.
+
+A driver does not have to report a reset as a loss, and the one on the
+RK3566 does not. `crates/emblema-hal-vulkan/tests/gpu_reset.rs`, which runs only
+with `EMBLEMA_RESET_THE_GPU=1`, submits a draw whose shader never ends. On a
+Mali-G52 with PanVK from Mesa main (27.0.0-devel, 3cab3758) under the Radxa
+6.1 kernel, panfrost's watchdog resets the GPU half a second in, and the
+fence signals with no error: the draw is done, as far as anything here can
+tell, and its work is gone. The context is not lost, so nothing recovers, and
+nothing has to -- it draws on, through the `gpu` module and the renderer, and
+the display has one wrong frame. A recovery made after by hand takes about
+225 ms there, and the device it makes draws. So the recovery path is for a
+driver that says so, and the reset that one does not report is survived
+without it.
+
 ### GLES (`emblema-hal-gles`)
 
 GLES 3.0 floor via `glow`, with contexts from EGL in all configurations.
@@ -3844,7 +3892,7 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-fifty-two tests in all: twelve taking DRM master, fifteen against the stand-in,
+fifty-eight tests in all: twelve taking DRM master, twenty-one against the stand-in,
 five over the `IN_FORMATS` parser and twenty unit. That is what it has, which
 is a different claim from what a board ran -- the figures for that are dated,
 in `docs/on-a-board.md`. They skip

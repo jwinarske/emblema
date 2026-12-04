@@ -48,6 +48,20 @@ struct Slot<H: Hal> {
     retained: Vec<H::Texture>,
 }
 
+/// A buffer of a ring that [`DrmScanoutTarget::recover`] replaced, kept
+/// because the display may still be showing it.
+///
+/// Only its framebuffer and, on the GBM path, its allocation: the texture
+/// was the lost device's and is destroyed at the recovery. The framebuffer
+/// holds the memory for the display on its own, so the last good frame stays
+/// on screen through the reset rather than the plane going dark, until a
+/// flip to a buffer of the new ring replaces it.
+struct Held {
+    fb: FbHandle,
+    #[cfg(feature = "gbm")]
+    _gbm: Option<crate::gbm::Allocated>,
+}
+
 /// What a GBM-allocated ring needs to allocate again.
 ///
 /// Separate from the target's other fields so that the whole GBM path is one
@@ -109,6 +123,15 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// A test that deliberately never flips wants to find that out quickly, and
     /// would otherwise spend the whole timeout proving something it arranged.
     flip_timeout: std::time::Duration,
+    /// Buffers of the ring a recovery replaced that the display may still be
+    /// showing, released at the first flip that shows something else.
+    held: Vec<Held>,
+    /// How many buffers the ring holds, kept so that a ring rebuilt after
+    /// one that failed part-way is as deep as the one it replaces.
+    depth: usize,
+    /// The context's recovery count when the ring was made. A different
+    /// count now means the ring is from a device since replaced.
+    made_at: u64,
 }
 
 impl<H: Hal, O: ScanoutOutput> DrmScanoutTarget<H, O>
@@ -148,10 +171,13 @@ where
             flip_pending: false,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
+            held: Vec::new(),
+            depth: depth.max(2),
+            made_at: ctx.recoveries(),
             #[cfg(feature = "gbm")]
             gbm: None,
         };
-        if let Err(e) = target.build_ring(ctx, depth.max(2), &candidates) {
+        if let Err(e) = target.build_ring(ctx, target.depth, &candidates) {
             // What was built before the refusal is given back, so a caller
             // that goes on to the GBM path is not left paying for a ring it
             // cannot use.
@@ -217,12 +243,15 @@ where
             flip_pending: false,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
+            held: Vec::new(),
+            depth: depth.max(2),
+            made_at: ctx.recoveries(),
             gbm: Some(GbmRing {
                 allocator,
                 fourcc: chosen.fourcc,
             }),
         };
-        if let Err(e) = target.build_ring_from_gbm(ctx, depth.max(2)) {
+        if let Err(e) = target.build_ring_from_gbm(ctx, target.depth) {
             target.release(ctx);
             return Err(e);
         }
@@ -392,6 +421,17 @@ where
                             slot.on_screen = false;
                         }
                     }
+                    // A buffer kept through a recovery goes once the display
+                    // shows another; the one it shows now, if it is one of
+                    // them, stays until the next flip.
+                    let output = &mut self.output;
+                    self.held.retain(|held| {
+                        let showing = held.fb == fb;
+                        if !showing {
+                            output.release_framebuffer(held.fb);
+                        }
+                        showing
+                    });
                     self.flip_pending = false;
                 }
                 OutputEvent::Reconfigured => reconfigured = true,
@@ -432,7 +472,7 @@ where
     }
 
     /// Index of a slot that is neither on screen nor still being rendered into.
-    fn free_slot(&mut self, ctx: &mut H::Context) -> Option<usize> {
+    fn free_slot(&mut self, ctx: &mut H::Context) -> Result<Option<usize>> {
         for i in 0..self.slots.len() {
             if self.slots[i].on_screen {
                 continue;
@@ -440,8 +480,11 @@ where
             // A slot whose previous submission has not completed is not free
             // either: drawing into it would race the GPU still reading it.
             if let Some(fence) = &self.slots[i].fence {
-                match fence.is_signaled() {
+                match noticed(ctx, self.made_at, fence.is_signaled()) {
                     Ok(true) => {}
+                    // A lost device is the one answer that never becomes a
+                    // free slot by waiting, so it is said at once.
+                    Err(Error::DeviceLost) => return Err(Error::DeviceLost),
                     _ => continue,
                 }
             }
@@ -451,9 +494,9 @@ where
             for layer in std::mem::take(&mut self.slots[i].retained) {
                 ctx.destroy_texture(layer);
             }
-            return Some(i);
+            return Ok(Some(i));
         }
-        None
+        Ok(None)
     }
 
     /// A slot that has left the screen but whose rendering is still in flight.
@@ -480,6 +523,10 @@ where
     }
 
     fn acquire(&mut self, ctx: &mut H::Context) -> Result<&mut H::Texture> {
+        // Nothing drawn on a lost device reaches the display, so the frame is
+        // refused before a slot is taken, and the display keeps the last one
+        // it was given.
+        self.usable(ctx)?;
         if let Some(index) = self.acquired {
             return Ok(&mut self.slots[index].texture);
         }
@@ -497,7 +544,7 @@ where
             if self.drain_events(events) {
                 return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
             }
-            if let Some(index) = self.free_slot(ctx) {
+            if let Some(index) = self.free_slot(ctx)? {
                 self.acquired = Some(index);
                 return Ok(&mut self.slots[index].texture);
             }
@@ -518,7 +565,7 @@ where
                     // the full five seconds here and then reporting the slot
                     // would blame the display for a GPU that stopped.
                     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if !fence.wait(remaining)? {
+                    if !noticed(ctx, self.made_at, fence.wait(remaining))? {
                         return Err(Error::Timeout {
                             what: "a fence to signal before its frame slot could be reused",
                         });
@@ -537,6 +584,14 @@ where
         let Some(index) = self.acquired.take() else {
             return Err(Error::Unsupported("present without a matching acquire"));
         };
+        // A frame on a device known to be lost is dropped rather than
+        // committed, and the display goes on showing the one before. Known:
+        // a loss nothing has waited on yet is not, and its frame goes out
+        // with its fence, to show whatever the reset left of it.
+        if let Err(e) = self.usable(ctx) {
+            self.acquired = Some(index);
+            return Err(e);
+        }
 
         // Waited for before the fence is taken out of its slot, not after. A
         // failure here leaves the slot holding its fence, so teardown can still
@@ -587,7 +642,7 @@ where
                         // without a fence, and the count is what says how often
                         // a frame paid for it.
                         self.cpu_waits += 1;
-                        f.wait(FRAME_WAIT_TIMEOUT).err()
+                        noticed(ctx, self.made_at, f.wait(FRAME_WAIT_TIMEOUT)).err()
                     }
                 }
             }
@@ -611,7 +666,6 @@ where
         self.mode_set = true;
         self.slots[index].on_screen = true;
         self.slots[index].fence = fence;
-        let _ = ctx;
         Ok(())
     }
 
@@ -641,7 +695,7 @@ where
             ))?;
         self.output.set_mode(wanted)?;
 
-        let depth = self.slots.len().max(2);
+        let depth = self.depth;
         // The layout negotiated at the start, not linear: the display and the
         // renderer agreed on it for this format, and a new size changes
         // neither.
@@ -658,9 +712,14 @@ where
         // storm found in the first place.
         #[cfg(feature = "gbm")]
         if self.gbm.is_some() {
-            return self.build_ring_from_gbm(ctx, depth);
+            self.build_ring_from_gbm(ctx, depth)?;
+            self.made_at = ctx.recoveries();
+            return Ok(());
         }
-        self.build_ring(ctx, depth, &modifiers)
+        self.build_ring(ctx, depth, &modifiers)?;
+        // Made now, so on the context's device now, whatever it was before.
+        self.made_at = ctx.recoveries();
+        Ok(())
     }
 
     fn destroy(mut self, ctx: &mut H::Context) {
@@ -687,7 +746,119 @@ where
             self.output.release_framebuffer(slot.fb);
             ctx.destroy_texture(slot.texture);
         }
+        for held in self.held.drain(..) {
+            self.output.release_framebuffer(held.fb);
+        }
         self.acquired = None;
+    }
+
+    /// Build the ring again on a context's new device, after
+    /// [`HalContext::recover`], and keep the display showing the last frame
+    /// it was given until a new one replaces it.
+    ///
+    /// The ring's buffers were made on the lost device, and the target
+    /// refuses every frame afterwards with [`Error::DeviceLost`], though the
+    /// context is no longer lost, until this has made them again. This destroys
+    /// them, through the lost device, and makes as many again on the new one,
+    /// at the same size, format and layout. The output is not touched: its
+    /// mode stays set, and the next frame is an ordinary flip.
+    ///
+    /// The buffer the display is showing is the exception. Its framebuffer is
+    /// kept, holding its memory for the display alone, so the screen keeps
+    /// the last good frame through the reset rather than going dark, and is
+    /// released at the first flip to a buffer of the new ring. A frame the
+    /// display was handed before the loss but had not flipped to is kept the
+    /// same way. What it shows is whatever the GPU had drawn of it when the
+    /// reset came, which the display's fence wait cannot undo.
+    ///
+    /// Call it once the context has recovered, and before the next acquire.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeviceLost`] if the context is still lost: recover it first.
+    /// Whatever making the ring reports otherwise, which leaves the target
+    /// with no ring and the last frame still held. A frame is refused until
+    /// recovering again succeeds, at the depth the ring had; destroying the
+    /// target releases what is held.
+    pub fn recover(&mut self, ctx: &mut H::Context) -> Result<()> {
+        if ctx.is_lost() {
+            return Err(Error::DeviceLost);
+        }
+        let depth = self.depth;
+        for mut slot in self.slots.drain(..) {
+            // The lost device was waited idle when it was marked lost, so
+            // this does not block. A target recovered on a context that never
+            // was lost still has its frames in flight, and waits for them as
+            // a release does.
+            if let Some(fence) = slot.fence.take() {
+                let _ = fence.wait(FRAME_WAIT_TIMEOUT);
+                ctx.retire_fence(fence);
+            }
+            for layer in std::mem::take(&mut slot.retained) {
+                ctx.destroy_texture(layer);
+            }
+            ctx.destroy_texture(slot.texture);
+            if slot.on_screen {
+                self.held.push(Held {
+                    fb: slot.fb,
+                    #[cfg(feature = "gbm")]
+                    _gbm: slot._gbm,
+                });
+            } else {
+                self.output.release_framebuffer(slot.fb);
+            }
+        }
+        self.acquired = None;
+
+        let modifiers = [self.modifier];
+        #[cfg(feature = "gbm")]
+        let built = if self.gbm.is_some() {
+            self.build_ring_from_gbm(ctx, depth)
+        } else {
+            self.build_ring(ctx, depth, &modifiers)
+        };
+        #[cfg(not(feature = "gbm"))]
+        let built = self.build_ring(ctx, depth, &modifiers);
+        if let Err(e) = built {
+            // Nothing of the part-built ring was submitted to or shown, so
+            // there is nothing to wait for; what is held stays held.
+            for slot in self.slots.drain(..) {
+                self.output.release_framebuffer(slot.fb);
+                ctx.destroy_texture(slot.texture);
+            }
+            return Err(e);
+        }
+        self.made_at = ctx.recoveries();
+        Ok(())
+    }
+
+    /// Whether a frame may go through this target now.
+    ///
+    /// Not on a lost context; not with a ring made on a device a recovery
+    /// has since replaced, which [`Self::recover`] makes again; and not with
+    /// no ring, which a rebuild that failed leaves -- refused at once, rather
+    /// than waited on for a slot that cannot come free.
+    fn usable(&self, ctx: &H::Context) -> Result<()> {
+        if ctx.is_lost() {
+            return Err(Error::DeviceLost);
+        }
+        // Before the device check: a recovery that failed leaves the ring
+        // both empty and from before, and empty is what says what happened.
+        if self.slots.is_empty() {
+            return Err(Error::Unsupported(
+                "this target has no ring, since a rebuild failed; recover it again or destroy it",
+            ));
+        }
+        if self.made_at != ctx.recoveries() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
+    }
+
+    /// How many framebuffers a [`Self::recover`] kept for the display that
+    /// it has not flipped its way past yet.
+    pub fn held_framebuffers(&self) -> usize {
+        self.held.len()
     }
 
     /// How long a committed flip may take before the display is called stopped.
@@ -738,6 +909,7 @@ where
         let Some(index) = self.acquired else {
             return Err(Error::Unsupported("no frame is currently acquired"));
         };
+        self.usable(ctx)?;
         if recording.root().batch.is_empty() {
             // A frame that draws nothing is a clear, and a clear has no
             // deferred form: it is waited for, and the commit carries no
@@ -773,7 +945,9 @@ where
     /// # Errors
     ///
     /// [`Error::Timeout`] if a frame is still drawing after the standard
-    /// frame-loop wait, and whatever waiting on a fence reports.
+    /// frame-loop wait, and whatever waiting on a fence reports. That
+    /// includes [`Error::DeviceLost`], which this cannot record on the
+    /// context, having none: pass it on with [`HalContext::mark_lost`].
     pub fn wait_for_rendering(&self) -> Result<()> {
         for slot in &self.slots {
             if let Some(fence) = &slot.fence {
@@ -786,6 +960,23 @@ where
         }
         Ok(())
     }
+}
+
+/// Pass `result` on, recording a lost device on the context first.
+///
+/// A fence's wait reaches the device without going through its context, so a
+/// loss it sees would otherwise be known only to the caller that got the
+/// error, and the context would go on reaching the lost device call by call.
+///
+/// Only a fence of the context's device now: `made_at` is the recovery count
+/// the ring was made at, and a fence from a ring made before a recovery
+/// answers for the device that recovery replaced. Passing that on would mark
+/// the new device lost -- and every other target on the context with it.
+fn noticed<C: HalContext, T>(ctx: &C, made_at: u64, result: Result<T>) -> Result<T> {
+    if matches!(result, Err(Error::DeviceLost)) && made_at == ctx.recoveries() {
+        ctx.mark_lost();
+    }
+    result
 }
 
 /// Map a scanout format code onto the renderer's format.

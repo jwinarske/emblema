@@ -146,4 +146,16 @@ impl HalContext for VulkanContext {
     fn is_lost(&self) -> bool {
         VulkanContext::is_lost(self)
     }
+
+    fn mark_lost(&self) {
+        VulkanContext::mark_lost(self);
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        VulkanContext::recover(self)
+    }
+
+    fn recoveries(&self) -> u64 {
+        VulkanContext::recoveries(self)
+    }
 }
