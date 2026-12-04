@@ -2471,9 +2471,9 @@ fn a_shader_or_program_that_is_not_one_is_refused() {
 }
 
 /// On a driver that loads the wrong contents into an attachment that is not
-/// its texture's base level and first slice, such a load is refused, and
-/// everything short of it is not: a load of the base, and a clear of any
-/// level or slice. Withheld here, since the driver that has the defect is
+/// its texture's base level and first slice, such a load is refused, color
+/// or depth and stencil, and everything short of it is not: a load of the
+/// base, and a clear of any level or slice. Withheld here, since the driver that has the defect is
 /// Mesa's `pvr` and the refusal has to be tested where there is none.
 #[test]
 fn a_load_the_driver_would_get_wrong_is_refused() {
@@ -2536,6 +2536,63 @@ fn a_load_the_driver_would_get_wrong_is_refused() {
             bytes_of(BLUE)
         );
         ctx.gpu_destroy_texture(texture);
+
+        // The same of a depth and stencil attachment, for depth and for
+        // stencil, once each level and slice holds something: stored first,
+        // so that the refusal is this one and not that of loading nothing.
+        let format = depth_format(&ctx);
+        let depth = ctx
+            .gpu_create_texture(&TextureDescriptor {
+                render_target: true,
+                shader_read: false,
+                mip_levels: 2,
+                layers: 2,
+                ..TextureDescriptor::sampled(format, 8, 8)
+            })
+            .unwrap();
+        let depth_pass = |level, slice, depth_load, stencil_load| PassTarget {
+            colors: Vec::new(),
+            depth_stencil: Some(DepthStencilAttachment {
+                level,
+                slice,
+                depth_load,
+                stencil_load,
+                depth_store: StoreAction::Store,
+                stencil_store: StoreAction::Store,
+                ..DepthStencilAttachment::transient(&depth)
+            }),
+        };
+        let clear = LoadAction::Clear;
+        let mut encoder = ctx.gpu_begin().unwrap();
+        for (level, slice) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            ctx.gpu_begin_pass(&mut encoder, &depth_pass(level, slice, clear, clear))
+                .expect("a clear of any level and slice");
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+        }
+        for (level, slice) in [(1, 0), (0, 1), (1, 1)] {
+            for (depth_load, stencil_load) in [(LoadAction::Load, clear), (clear, LoadAction::Load)]
+            {
+                assert!(
+                    matches!(
+                        ctx.gpu_begin_pass(
+                            &mut encoder,
+                            &depth_pass(level, slice, depth_load, stencil_load)
+                        ),
+                        Err(Error::Unsupported(why)) if why.contains("loads the base")
+                    ),
+                    "a depth {depth_load:?}, stencil {stencil_load:?} of level {level} \
+                     slice {slice}"
+                );
+            }
+        }
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &depth_pass(0, 0, LoadAction::Load, LoadAction::Load),
+        )
+        .expect("a depth and stencil load of the base level's first slice");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+        ctx.gpu_destroy_texture(depth);
     }
 }
 
