@@ -175,6 +175,14 @@ pub struct GlesContext {
     /// rather than transparent so that binding it in place of a real texture
     /// shows up as a blank shape rather than as nothing at all.
     placeholder: Option<glow::Texture>,
+    /// A sampler object reading the nearest texel, bound over a caller's
+    /// program that asked for nearest reads of its textures.
+    ///
+    /// A sampler object rather than the textures' own parameters, because a
+    /// bound sampler overrides those for as long as it is bound and leaves
+    /// them alone: the same texture read through a linear draw a moment later
+    /// needs nothing restored. Created on first use, like the placeholder.
+    nearest_sampler: Option<glow::Sampler>,
     /// Driver diagnostics, where debug output was asked for and available.
     debug: Option<std::sync::Arc<crate::debug::DebugLog>>,
 }
@@ -440,6 +448,7 @@ impl GlesContext {
             runtime_programs: Vec::new(),
             runtime_sources: Vec::new(),
             placeholder: None,
+            nearest_sampler: None,
             debug,
         })
     }
@@ -540,6 +549,34 @@ impl GlesContext {
         };
         self.placeholder = Some(texture);
         Ok(texture)
+    }
+
+    /// The sampler object [`Self::nearest_sampler`] holds, made on first use.
+    ///
+    /// Clamped at the edges, as every texture here is, so that binding it
+    /// changes how reads fall between texels and nothing else. Its minifying
+    /// filter reads the base level only, which is Impeller's nearest
+    /// (`MipFilter::kBase`).
+    pub(crate) fn nearest_sampler(&mut self) -> Result<glow::Sampler> {
+        if let Some(sampler) = self.nearest_sampler {
+            return Ok(sampler);
+        }
+        let gl = self.raw_gl();
+        // SAFETY: a context is current; sampler objects are core in ES 3.0,
+        // the floor this backend targets.
+        let sampler = unsafe {
+            let sampler = gl
+                .create_sampler()
+                .map_err(|e| crate::render::gl_err("create_sampler", &e))?;
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.sampler_parameter_i32(sampler, axis, glow::CLAMP_TO_EDGE as i32);
+            }
+            sampler
+        };
+        self.nearest_sampler = Some(sampler);
+        Ok(sampler)
     }
 
     /// Link a caller's fragment program and return the name for it.
@@ -678,6 +715,9 @@ impl Drop for GlesContext {
             // worth being able to state without an exception in it.
             if let Some(texture) = self.placeholder.take() {
                 self.gl.delete_texture(texture);
+            }
+            if let Some(sampler) = self.nearest_sampler.take() {
+                self.gl.delete_sampler(sampler);
             }
         }
         // Unbind before destroying, or the driver keeps the context alive and

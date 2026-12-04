@@ -795,6 +795,20 @@ pub enum Material {
         /// nothing, against a second set and a second layout for the draws that
         /// want more than one.
         textures: [Option<u32>; MAX_EFFECT_TEXTURES],
+        /// How the sampler bound beside those textures reads between texels,
+        /// which is all a program's own reads can be told: where it reads is
+        /// the program's.
+        ///
+        /// [`Sampling::Nearest`] binds a sampler that reads the nearest texel
+        /// of the base level, as Impeller's nearest does. Every other mode
+        /// binds the linear one, which also filters between mip levels where a
+        /// texture has them. That follows Impeller's mapping, in which
+        /// `medium` and `high` are both linear between levels since a sampler
+        /// has no bicubic, except for `low`: Impeller's reads the base level
+        /// only, and this one does not, which shows only in a program reading
+        /// a mipmapped texture smaller than it is. A filter's input has no mip
+        /// levels. See [`Self::binds_nearest_sampler`].
+        sampling: Sampling,
     },
     /// A texture, sampled at coordinates the vertices carry.
     ///
@@ -1291,6 +1305,24 @@ impl Material {
                 slots
             }
         }
+    }
+
+    /// Whether a backend binds the nearest sampler for this draw's textures
+    /// rather than the linear one.
+    ///
+    /// Only for a caller's program asking for [`Sampling::Nearest`]. Every
+    /// material of this renderer's own reads through the linear sampler and
+    /// does its nearest, bicubic and mipmapped reads in the shader, and a
+    /// backend binds the nearest sampler regardless for a format it cannot
+    /// filter ([`crate::Capabilities::samples_nearest`]).
+    pub fn binds_nearest_sampler(&self) -> bool {
+        matches!(
+            self,
+            Self::Runtime {
+                sampling: Sampling::Nearest,
+                ..
+            }
+        )
     }
 
     pub fn texture_slot(&self) -> Option<u32> {

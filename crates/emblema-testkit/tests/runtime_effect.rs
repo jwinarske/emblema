@@ -61,6 +61,7 @@ where
                 uniforms: uniforms(0.25),
                 to_local: NO_MAPPING,
                 textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                sampling: emblema_hal::Sampling::Linear,
             },
             BlendMode::Src,
         )
@@ -155,6 +156,7 @@ where
                     uniforms: wide(2.0, far, [1.0, 0.0, 0.0, 1.0]),
                     to_local: NO_MAPPING,
                     textures: [None; emblema_hal::MAX_EFFECT_TEXTURES],
+                    sampling: emblema_hal::Sampling::Linear,
                 },
                 BlendMode::Src,
             )
@@ -210,6 +212,136 @@ fn an_effect_reads_every_float_of_the_effect_block_on_both_backends() {
             pixel(pixels, 24, 16),
             [255, 255, 0, 255],
             "{backend}: the second draw's"
+        );
+    }
+}
+
+/// Two draws of one program over the same two-texel texture, magnified across
+/// the target: the half from clip y -1 to 0 asking for nearest reads, the
+/// other for linear ones. Read back, the first is rows sixteen and down and the
+/// second rows up to fifteen, on both backends.
+///
+/// One batch, so the two share every texture slot and differ only in the
+/// sampler -- which on Vulkan is a second descriptor set for the same images,
+/// and on GLES a sampler object bound for one draw and unbound for the next.
+fn render_sampled<H: Hal>(ctx: &mut H::Context, id: u32) -> Vec<u8>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let mut source = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(2, 1),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("source");
+    ctx.write_texture(&mut source, &[255, 0, 0, 255, 0, 0, 255, 255])
+        .expect("upload");
+    // Opaque white, so the picture is the texture's own.
+    let mut tint = vec![0.0; emblema_hal::RUNTIME_FLOATS];
+    tint[0..4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+
+    let near = [[-1.0, -1.0], [1.0, -1.0], [1.0, 0.0], [-1.0, 0.0]];
+    let far = [[-1.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 1.0]];
+    let mut batch = Batch::new();
+    // Nearest first, so the linear draw after it shows the sampler was put
+    // back rather than left bound.
+    for (quad, sampling) in [
+        (near, emblema_hal::Sampling::Nearest),
+        (far, emblema_hal::Sampling::Linear),
+    ] {
+        batch
+            .push(
+                &quad,
+                &QUAD,
+                Material::Runtime {
+                    program: id,
+                    uniforms: tint.clone(),
+                    to_local: NO_MAPPING,
+                    textures: [Some(0), None, None, None],
+                    sampling,
+                },
+                BlendMode::Src,
+            )
+            .expect("push");
+    }
+    let mut target = ctx
+        .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
+        .expect("target");
+    ctx.submit_batch_textured(
+        &mut target,
+        &batch,
+        PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]),
+        &[&source],
+    )
+    .expect("submit");
+    let pixels = ctx.read_texture(&mut target).expect("readback");
+    ctx.destroy_texture(target);
+    ctx.destroy_texture(source);
+    pixels
+}
+
+fn image_program() -> RuntimeProgram {
+    RuntimeProgram {
+        spirv: emblema_shaders::EFFECT_IMAGE_SPV.to_vec(),
+        glsl_es: emblema_shaders::EFFECT_IMAGE_FS_GLSL.to_string(),
+    }
+}
+
+#[test]
+fn a_program_reads_its_texture_through_the_sampling_it_asked_for() {
+    // The program maps the target across the texture, so its two texels are
+    // magnified sixteen times and the middle of the target falls between
+    // them. Nearest reads one texel or the other there; linear blends them.
+    let mut pictures: Vec<(&str, Vec<u8>)> = Vec::new();
+    if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
+        let id = ctx
+            .register_program(&image_program())
+            .expect("register on vulkan");
+        pictures.push(("vulkan", render_sampled::<VulkanHal>(&mut ctx, id)));
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        let id = ctx
+            .register_program(&image_program())
+            .expect("register on gles");
+        pictures.push(("gles", render_sampled::<GlesHal>(&mut ctx, id)));
+    }
+    if pictures.is_empty() {
+        eprintln!("skipping: no backend available");
+        return;
+    }
+    for (backend, pixels) in &pictures {
+        let red = |x, y| pixel(pixels, x, y)[0];
+        // Either side of the middle, where linear has blended well away from
+        // both texels and nearest has not blended at all.
+        assert_eq!(red(13, 24), 255, "{backend}: nearest, left of the middle");
+        assert_eq!(red(18, 24), 0, "{backend}: nearest, right of it");
+        for x in [13, 18] {
+            assert!(
+                (40..=215).contains(&red(x, 8)),
+                "{backend}: linear blends the two texels at {x}, read {}",
+                red(x, 8)
+            );
+        }
+    }
+    // Exactly alike where nothing was filtered. Where it was, a byte apart is
+    // each driver's own rounding of the same blend: lavapipe and Panfrost's GL
+    // disagree by one in a few texels of the linear half.
+    if let [(_, a), (_, b)] = pictures.as_slice() {
+        let half = (SIZE.width * SIZE.height * 2) as usize;
+        assert_eq!(
+            a[half..],
+            b[half..],
+            "the two backends read the nearest half differently"
+        );
+        let apart = a[..half]
+            .iter()
+            .zip(&b[..half])
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            apart <= 2,
+            "the two backends blended the linear half {apart} apart"
         );
     }
 }

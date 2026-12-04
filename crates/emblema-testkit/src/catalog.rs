@@ -9733,6 +9733,7 @@ fn runtime_effect() -> Vec<Scene> {
             .with_image_filter(ImageFilter::Runtime {
                 program: 2,
                 uniforms: crate::fixture::tint_uniforms([0.2, 0.9, 0.5, 1.0]),
+                sampling: Sampling::Linear,
             })
             .with_transform(Transform {
                 rotate: std::f32::consts::FRAC_PI_4,
@@ -9847,6 +9848,7 @@ fn runtime_effect() -> Vec<Scene> {
             .with_image_filter(ImageFilter::Runtime {
                 program: 2,
                 uniforms: crate::fixture::tint_uniforms([1.0, 0.45, 0.1, 1.0]),
+                sampling: Sampling::Linear,
             })],
         ),
         // The same program composed with a blur, both ways round. Upstream
@@ -9868,6 +9870,7 @@ fn runtime_effect() -> Vec<Scene> {
                 ImageFilter::Runtime {
                     program: 2,
                     uniforms: crate::fixture::tint_uniforms([0.2, 0.9, 0.5, 1.0]),
+                    sampling: Sampling::Linear,
                 },
                 ImageFilter::blur(7.0),
             ))],
@@ -9887,6 +9890,7 @@ fn runtime_effect() -> Vec<Scene> {
                 ImageFilter::Runtime {
                     program: 2,
                     uniforms: crate::fixture::tint_uniforms([0.2, 0.9, 0.5, 1.0]),
+                    sampling: Sampling::Linear,
                 },
             ))],
         ),
@@ -10045,6 +10049,7 @@ fn backdrops() -> Vec<Scene> {
     let tint = || ImageFilter::Runtime {
         program: 2,
         uniforms: crate::fixture::tint_uniforms([1.0, 0.5, 0.2, 1.0]),
+        sampling: Sampling::Linear,
     };
     let plate = |name: &'static str, backdrop: ImageFilter, bounds: Option<[f32; 4]>| {
         Scene::tree(

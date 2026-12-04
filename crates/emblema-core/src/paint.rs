@@ -332,7 +332,20 @@ pub enum ImageFilter {
     /// paint: in the effect block, the first 52 also in the material block,
     /// which a program replaces the shader of. `RUNTIME_FLOATS` is the bound
     /// and anything past it is dropped.
-    Runtime { program: u32, uniforms: Vec<f32> },
+    ///
+    /// `sampling` is how the program's reads of its input fall between
+    /// texels: `dart:ui`'s `filterQuality` argument, whose default there is
+    /// `FilterQuality.none`, [`Sampling::Nearest`]. Nearest binds a sampler
+    /// that reads the nearest texel; every other mode binds the linear one,
+    /// which is Impeller's mapping, since a sampler has no bicubic and the
+    /// input has no mip levels. A program reading at its own fragment's
+    /// position reads texel centers and sees no difference; one reading
+    /// anywhere else does.
+    Runtime {
+        program: u32,
+        uniforms: Vec<f32>,
+        sampling: Sampling,
+    },
     /// Filter with `inner`, then filter that result with `outer`.
     ///
     /// `ImageFilter.compose`, and the reason this type is not `Copy`: a filter

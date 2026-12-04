@@ -79,6 +79,25 @@ pub fn image_binding(index: usize) -> u32 {
 /// A sampler filtering by `filter`: linear for every draw but one sampling
 /// an image the device cannot filter, which gets nearest throughout.
 pub fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sampler> {
+    create_sampler_to(device, filter, vk::LOD_CLAMP_NONE)
+}
+
+/// The sampler a caller's program asking for nearest reads binds: the nearest
+/// texel of the base level, and no other level.
+///
+/// Impeller's nearest (`MipFilter::kBase`), and what the GLES backend's
+/// sampler object does with a minifying filter of `NEAREST`. The context's
+/// other nearest sampler cannot serve, since it exists for formats the device
+/// cannot filter and reads through their whole chain.
+pub fn create_base_nearest_sampler(device: &ash::Device) -> Result<vk::Sampler> {
+    create_sampler_to(device, vk::Filter::NEAREST, 0.0)
+}
+
+fn create_sampler_to(
+    device: &ash::Device,
+    filter: vk::Filter,
+    max_lod: f32,
+) -> Result<vk::Sampler> {
     let mipmap = if filter == vk::Filter::LINEAR {
         vk::SamplerMipmapMode::LINEAR
     } else {
@@ -94,8 +113,9 @@ pub fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sa
         .mipmap_mode(mipmap)
         // Without this the maximum level of detail defaults to zero and the
         // sampler clamps every read back to the largest level, which looks
-        // exactly like a chain that was never generated.
-        .max_lod(vk::LOD_CLAMP_NONE)
+        // exactly like a chain that was never generated. Zero only for the
+        // sampler that means to read the base level alone.
+        .max_lod(max_lod)
         // Clamped in the sampler and wrapped in the shader; see the module
         // note. Clamping here means a repeat's seam interpolates between the
         // texels the shader's own coordinate names, rather than across the
@@ -123,10 +143,11 @@ pub struct Bindings {
     /// at once, and a caller's program may read several. Ordinary draws all
     /// have one-element tuples, so this is the same table it was with one more
     /// dimension nobody but a runtime program uses.
-    sets: Vec<(
-        [Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES],
-        vk::DescriptorSet,
-    )>,
+    ///
+    /// Keyed on the sampler as well, since the set holds that too: a program
+    /// asking for nearest reads its textures through a different set from a
+    /// draw naming the same ones through the linear sampler.
+    sets: Vec<(SetKey, vk::DescriptorSet)>,
     /// Owned by the context and outliving any one submission, which is what
     /// lets a deferred submission use it: its descriptor pool would otherwise
     /// have to survive until a fence the caller retires whenever it likes.
@@ -149,16 +170,14 @@ impl Bindings {
     /// A material naming no texture gets the placeholder, which is why this
     /// cannot fail: the table was checked to cover every slot when it was
     /// built.
-    pub fn set_for(
-        &self,
-        slots: [Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES],
-    ) -> vk::DescriptorSet {
-        if slots.iter().all(Option::is_none) {
+    pub fn set_for(&self, draw: &emblema_hal::BatchDraw) -> vk::DescriptorSet {
+        let key = SetKey::of(draw);
+        if key.slots.iter().all(Option::is_none) {
             return self.placeholder;
         }
         self.sets
             .iter()
-            .find(|(held, _)| *held == slots)
+            .find(|(held, _)| *held == key)
             .map(|(_, set)| *set)
             // Every tuple a draw asks for was collected before the sets were
             // built, so this cannot miss. The placeholder is the answer that
@@ -272,6 +291,23 @@ pub fn create_placeholder_binding(
     Ok((pool, view, set))
 }
 
+/// What a descriptor set answers to: the images it holds, and whether the
+/// sampler beside them is the nearest one a caller's program asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SetKey {
+    slots: [Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES],
+    nearest: bool,
+}
+
+impl SetKey {
+    fn of(draw: &emblema_hal::BatchDraw) -> Self {
+        Self {
+            slots: draw.texture_slots(),
+            nearest: draw.material.binds_nearest_sampler(),
+        }
+    }
+}
+
 /// Build the bindings a batch needs from the table it was given.
 pub fn build(
     ctx: &mut VulkanContext,
@@ -305,9 +341,21 @@ pub fn build(
     // cannot filter binds the nearest sampler, which is valid for it where the
     // linear one is not. The images it shares the set with are read at the
     // nearest texel too, which a program sampling data alongside them wants.
+    //
+    // And where a caller's program asked for nearest reads, which is the one
+    // material that can: see `Material::binds_nearest_sampler`.
     let caps = ctx.capabilities().clone();
+    let asked = batch
+        .draws()
+        .iter()
+        .any(|draw| draw.material.binds_nearest_sampler());
     let nearest = if textures.iter().any(|t| caps.samples_nearest(t.format())) {
         Some(ctx.nearest_sampler()?)
+    } else {
+        None
+    };
+    let base_nearest = if asked {
+        Some(ctx.base_nearest_sampler()?)
     } else {
         None
     };
@@ -317,14 +365,14 @@ pub fn build(
     // one-element tuple, so a batch that samples nothing but images has one per
     // image exactly as it did; a batch with a program reading two contributes
     // that pair as well.
-    let mut tuples: Vec<[Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES]> = Vec::new();
+    let mut tuples: Vec<SetKey> = Vec::new();
     for draw in batch.draws() {
-        let slots = draw.texture_slots();
-        if slots.iter().all(Option::is_none) {
+        let key = SetKey::of(draw);
+        if key.slots.iter().all(Option::is_none) {
             continue;
         }
-        if !tuples.contains(&slots) {
-            tuples.push(slots);
+        if !tuples.contains(&key) {
+            tuples.push(key);
         }
     }
     if tuples.is_empty() {
@@ -405,8 +453,9 @@ pub fn build(
     // the branch reading it. The context's placeholder view is what goes there
     // -- the same one-pixel white texture a solid fill binds.
     let blank = ctx.placeholder_view()?;
-    for (index, tuple) in tuples.iter().enumerate() {
+    for (index, key) in tuples.iter().enumerate() {
         let set = raw_sets[index];
+        let tuple = &key.slots;
         let mut image_infos = Vec::with_capacity(emblema_hal::MAX_EFFECT_TEXTURES);
         for slot in tuple.iter() {
             let view = match slot {
@@ -421,8 +470,11 @@ pub fn build(
             .iter()
             .flatten()
             .any(|slot| caps.samples_nearest(textures[*slot as usize].format()));
-        let chosen = match nearest {
-            Some(nearest) if unfilterable => nearest,
+        // A program's own choice first: its base-level nearest is valid for an
+        // unfilterable format as well, since it does not filter.
+        let chosen = match (base_nearest, nearest) {
+            (Some(base), _) if key.nearest => base,
+            (_, Some(nearest)) if unfilterable => nearest,
             _ => sampler,
         };
         let sampler_info = [vk::DescriptorImageInfo::default().sampler(chosen)];
@@ -448,7 +500,7 @@ pub fn build(
         // submission that reads them, and every binding written is one the
         // layout declares.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
-        bindings.sets.push((*tuple, set));
+        bindings.sets.push((*key, set));
     }
 
     Ok(bindings)

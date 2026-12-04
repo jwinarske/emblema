@@ -2844,6 +2844,7 @@ impl Canvas {
                     }
                     bound
                 },
+                sampling: Sampling::Linear,
             },
             Shader::Image {
                 slot,
@@ -3062,7 +3063,12 @@ impl Canvas {
     /// compositions was then refused as unimplemented, having been assembled
     /// out of nothing but implemented filters.
     fn filter_layer(&self, filter: &ImageFilter) -> Option<(Layer, Option<ImageFilter>)> {
-        if let ImageFilter::Runtime { program, uniforms } = filter {
+        if let ImageFilter::Runtime {
+            program,
+            uniforms,
+            sampling,
+        } = filter
+        {
             // The layer itself is plain: what makes it a filter is the pass run
             // over it at restore, which needs the program and cannot get it
             // from a `Copy` layer.
@@ -3071,6 +3077,7 @@ impl Canvas {
                 Some(ImageFilter::Runtime {
                     program: *program,
                     uniforms: uniforms.clone(),
+                    sampling: *sampling,
                 }),
             ));
         }
@@ -6021,9 +6028,11 @@ impl Canvas {
                 Morphology::erode(*radius_x, *radius_y),
                 basis,
             ),
-            ImageFilter::Runtime { program, uniforms } => {
-                self.runtime_pass(source, target, *program, uniforms)
-            }
+            ImageFilter::Runtime {
+                program,
+                uniforms,
+                sampling,
+            } => self.runtime_pass(source, target, *program, uniforms, *sampling),
             ImageFilter::Color(recolor) => self.recolor_pass(source, target, *recolor),
             ImageFilter::Compose { outer, inner } => {
                 let inner = self.filter_passes(source, target, inner, basis)?;
@@ -6111,6 +6120,7 @@ impl Canvas {
         target: Target,
         program: u32,
         uniforms: &[f32],
+        sampling: Sampling,
     ) -> usize {
         let mut textures = [None; emblema_hal::MAX_EFFECT_TEXTURES];
         textures[0] = Some(0);
@@ -6131,6 +6141,7 @@ impl Canvas {
                 uniforms: uniforms.to_vec(),
                 to_local,
                 textures,
+                sampling,
             },
         )
     }
@@ -7411,6 +7422,48 @@ mod tests {
         );
     }
 
+    /// A program filtering a layer reads its input through the sampling the
+    /// filter asked for, and only that draw does.
+    ///
+    /// The material is where a backend learns which sampler to bind, so this is
+    /// the whole of the canvas's part: what the sampler then does is the
+    /// backends' and is tested on both of them in the testkit.
+    #[test]
+    fn a_program_filtering_a_layer_carries_the_sampling_it_was_given() {
+        for sampling in [Sampling::Nearest, Sampling::Linear, Sampling::Mipmap] {
+            let mut canvas = canvas();
+            canvas
+                .save_layer_filtered(
+                    Layer::opacity(1.0),
+                    None,
+                    &ImageFilter::Runtime {
+                        program: 0,
+                        uniforms: vec![0.0; 4],
+                        sampling,
+                    },
+                )
+                .expect("the layer");
+            canvas
+                .draw_rect(
+                    Rect::new(16.0, 16.0, 48.0, 48.0),
+                    &Paint::fill(Color::srgb(0.2, 0.4, 0.6, 1.0)),
+                )
+                .expect("the content");
+            canvas.restore();
+            let recording = canvas.finish();
+            let carried: Vec<Sampling> = recording
+                .passes
+                .iter()
+                .flat_map(|pass| pass.batch.draws())
+                .filter_map(|draw| match draw.material {
+                    Material::Runtime { sampling, .. } => Some(sampling),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(carried, [sampling], "one program draw, with {sampling:?}");
+        }
+    }
+
     /// A caller's program filtering a backdrop is handed the whole parent, not
     /// the part of it under the clip.
     ///
@@ -7448,6 +7501,7 @@ mod tests {
         let program = ImageFilter::Runtime {
             program: 0,
             uniforms: vec![0.0; 4],
+            sampling: Sampling::Nearest,
         };
         assert_eq!(
             program_pass(program.clone()),
