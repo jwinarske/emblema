@@ -180,6 +180,9 @@ pub struct Draw<'a> {
     pub stencil_reference: u32,
     pub first: u32,
     pub count: u32,
+    /// How many instances are drawn, from instance 0. A vertex buffer read
+    /// once an instance ([`VertexStep::Instance`]) has to hold this many
+    /// elements past its offset, indexed or not.
     pub instance_count: u32,
 }
 

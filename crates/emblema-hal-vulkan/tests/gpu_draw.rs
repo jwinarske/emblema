@@ -558,7 +558,7 @@ fn a_draw_reading_instances_past_their_buffer_is_refused() {
                 },
             ),
             (
-                "an instance count that overflows",
+                "the most instances there can be",
                 Draw {
                     instance_count: u32::MAX,
                     ..indexed
