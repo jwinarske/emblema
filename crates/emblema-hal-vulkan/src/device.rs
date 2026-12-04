@@ -862,6 +862,13 @@ pub struct VulkanContext {
     pub(crate) stencil_write_mask_per_face: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
+    /// Whether the device has been lost; see [`Self::is_lost`].
+    ///
+    /// Set through `&self`, since the calls that find a loss include ones
+    /// taking it. Atomic rather than a `Cell`, which would serve while the
+    /// context is not `Sync`, so that this flag is not one more reason for it
+    /// not to be; a load costs the same.
+    lost: std::sync::atomic::AtomicBool,
     instance: ash::Instance,
     _entry: ash::Entry,
 }
@@ -1313,9 +1320,82 @@ impl VulkanContext {
             #[cfg(feature = "gpu")]
             stencil_write_mask_per_face,
             api_version: api,
+            lost: std::sync::atomic::AtomicBool::new(false),
             instance,
             _entry: entry,
         })
+    }
+
+    /// Whether the device has been lost.
+    ///
+    /// A device is lost when the driver says so -- after a GPU reset, most
+    /// often a shader that never finished -- and is never found again: every
+    /// object made from it is invalid, and nothing more can be done with it
+    /// but destroy them. From the first [`Error::DeviceLost`] this context
+    /// returns, each of its calls that would use the device returns it again
+    /// without asking the driver, so nothing waits on hardware that will not
+    /// answer. Destroying still works, and is what a caller does next, as do
+    /// retiring a fence or a submission, which release what they held, and
+    /// [`Self::pipeline_cache_data`], which reads what the driver already has.
+    ///
+    /// A [`crate::VulkanFence`] holds the device itself and does not see the
+    /// mark: waiting on one asks the driver, which answers a lost device
+    /// with [`Error::DeviceLost`] or, where this context only marked it
+    /// lost, with the truth.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record that the device has been lost, where the loss was seen
+    /// somewhere this context could not see it.
+    ///
+    /// A presenter's own `vkQueuePresentKHR`, a fence the caller waited on
+    /// directly, or a test making a loss that no driver will make on demand.
+    /// After this, the context behaves exactly as it does after finding the
+    /// loss itself; see [`Self::is_lost`]. There is no way back short of
+    /// making the device again.
+    ///
+    /// The first time, it waits for the device to be idle. On a device that
+    /// really is lost the wait returns -- the specification requires that of
+    /// every wait on a lost device -- since nothing will run again; on one
+    /// that is not -- a test, or a loss reported in error --
+    /// work already submitted is still running, and destroying what it uses,
+    /// which a caller does next, would be destroying it under the device.
+    /// Waiting makes "a lost device has finished everything" true either way.
+    ///
+    /// The wait needs the queue to itself. Nothing in this crate uses it from
+    /// another thread, but [`Self::raw_queue`] is public: a caller submitting
+    /// on it from a thread of its own must not do so while this runs.
+    pub fn mark_lost(&self) {
+        if self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: the context is not `Sync`, so no other call of its can be
+        // using the queue, which this needs externally synchronized. The
+        // result is ignored: a loss is what is being recorded, and a device
+        // that answers with one has nothing running.
+        let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    /// Refuse a call that would reach a lost device.
+    pub(crate) fn alive(&self) -> Result<()> {
+        if self.is_lost() {
+            Err(Error::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A driver's error as this context's, recording a loss on the way.
+    ///
+    /// For the calls through which a loss arrives: a queue submission and a
+    /// fence wait. Every other driver call maps through `backend_err`, which
+    /// names a loss the same way and leaves the recording to these.
+    pub(crate) fn driver_err(&self, what: &str, e: vk::Result) -> Error {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_lost();
+        }
+        backend_err(what, e)
     }
 
     pub fn capabilities(&self) -> &Capabilities {
@@ -1366,6 +1446,7 @@ impl VulkanContext {
     /// a sample count that only a draw knows, so the payload is kept and the
     /// pipelines appear as the combinations actually used do.
     pub fn register_program(&mut self, program: &emblema_hal::RuntimeProgram) -> Result<u32> {
+        self.alive()?;
         if program.spirv.is_empty() {
             return Err(emblema_hal::Error::Unsupported(
                 "a runtime program needs a SPIR-V fragment module for this backend",
@@ -1777,7 +1858,7 @@ impl VulkanContext {
                 }
                 self.device.destroy_fence(fence, None);
             }
-            return Err(backend_err("queue_submit", e));
+            return Err(self.driver_err("queue_submit", e));
         }
 
         let loader = can_export
@@ -1827,10 +1908,7 @@ impl VulkanContext {
         if let Err(e) = unsafe { self.device.queue_submit(self.queue, &[submit], fence) } {
             // SAFETY: nothing was submitted, so nothing will signal it.
             unsafe { self.device.destroy_fence(fence, None) };
-            return Err(match e {
-                vk::Result::ERROR_DEVICE_LOST => Error::DeviceLost,
-                other => backend_err("queue_submit", other),
-            });
+            return Err(self.driver_err("queue_submit", e));
         }
         Ok(fence)
     }
@@ -1843,12 +1921,15 @@ impl VulkanContext {
         fence: vk::Fence,
         timeout: std::time::Duration,
     ) -> Result<bool> {
+        // A lost device has finished everything it will ever finish, so the
+        // answer is the loss, now, rather than a wait on the driver -- which
+        // is what lets a caller release a submission straight after one.
+        self.alive()?;
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         match unsafe { self.device.wait_for_fences(&[fence], true, nanos) } {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
-            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
-            Err(e) => Err(backend_err("wait_for_fences", e)),
+            Err(e) => Err(self.driver_err("wait_for_fences", e)),
         }
     }
 
@@ -1900,11 +1981,10 @@ impl VulkanContext {
                         vk::Result::TIMEOUT => Error::Timeout {
                             what: "a fence to signal",
                         },
-                        vk::Result::ERROR_DEVICE_LOST => Error::DeviceLost,
-                        other => backend_err("wait_for_fences", other),
+                        other => self.driver_err("wait_for_fences", other),
                     })
             },
-            Err(e) => Err(backend_err("queue_submit", e)),
+            Err(e) => Err(self.driver_err("queue_submit", e)),
         };
 
         unsafe { self.device.destroy_fence(fence, None) };

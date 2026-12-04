@@ -386,6 +386,7 @@ impl VulkanContext {
     /// ([`Self::gpu_format_support`]). Its contents are undefined until
     /// written or drawn.
     pub fn gpu_create_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture> {
+        self.alive()?;
         desc.check_shape()?;
         let limits = *self.limits();
         let max_side = match desc.ty {
@@ -686,6 +687,7 @@ impl VulkanContext {
         slice: u32,
         bytes: &[u8],
     ) -> Result<()> {
+        self.alive()?;
         self.gpu_reap();
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
@@ -759,6 +761,7 @@ impl VulkanContext {
         level: u32,
         slice: u32,
     ) -> Result<Vec<u8>> {
+        self.alive()?;
         let (extent, size) = texture.check_slice(level, slice)?;
         self.check_not_recording(texture)?;
         if !texture.layout.written(level, slice) {

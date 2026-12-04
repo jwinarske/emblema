@@ -187,6 +187,7 @@ impl VulkanContext {
     /// its external half would hand back a blank image that silently is not
     /// the caller's buffer.
     pub fn create_texture(&mut self, desc: &TextureDescriptor) -> Result<VulkanTexture> {
+        self.alive()?;
         if desc.is_external() {
             return Err(Error::Unsupported("external image import"));
         }
@@ -293,6 +294,7 @@ impl VulkanContext {
     /// everything else that knows about layouts, instead of in a presentation
     /// target that would have to reach into a texture's internals.
     pub fn transition_for_present(&mut self, texture: &VulkanTexture) -> Result<()> {
+        self.alive()?;
         if texture.layout() == vk::ImageLayout::PRESENT_SRC_KHR {
             return Ok(());
         }
@@ -310,6 +312,7 @@ impl VulkanContext {
     /// does not exist yet; doing it here would be an abstraction guessing at
     /// its caller.
     pub fn clear_texture(&mut self, texture: &mut VulkanTexture, color: [f32; 4]) -> Result<()> {
+        self.alive()?;
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
 
@@ -350,6 +353,7 @@ impl VulkanContext {
     /// pixels onto the device is not — without this an image shader would have
     /// nothing to sample but what the renderer itself drew.
     pub fn write_texture(&mut self, texture: &mut VulkanTexture, pixels: &[u8]) -> Result<()> {
+        self.alive()?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
         if pixels.len() as u64 != size {
@@ -441,6 +445,7 @@ impl VulkanContext {
     }
 
     pub fn read_texture(&mut self, texture: &mut VulkanTexture) -> Result<Vec<u8>> {
+        self.alive()?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
         let device = self.raw_device().clone();
@@ -845,6 +850,13 @@ fn sample_count_flags(count: u32) -> vk::SampleCountFlags {
 }
 
 pub(crate) fn backend_err(what: &str, e: vk::Result) -> Error {
+    // Named for what it is wherever it arrives, so a caller can tell a lost
+    // device from every other failure without reading the detail. Recording
+    // it on the context is `VulkanContext::driver_err`'s, at the calls a loss
+    // arrives through.
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        return Error::DeviceLost;
+    }
     Error::Backend {
         backend: "vulkan",
         detail: format!("{what}: {e:?}"),
@@ -919,5 +931,25 @@ mod barrier_tests {
         let (stage, access) = source_scope(vk::ImageLayout::UNDEFINED);
         assert_eq!(stage, vk::PipelineStageFlags::TOP_OF_PIPE);
         assert!(access.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    /// A loss is named as one from every driver call, not only from the few
+    /// the context watches for it, so a caller can tell it from any other
+    /// failure without reading the detail.
+    #[test]
+    fn a_lost_device_is_named_as_one_wherever_it_arrives() {
+        assert!(matches!(
+            backend_err("create_buffer", vk::Result::ERROR_DEVICE_LOST),
+            Error::DeviceLost
+        ));
+        assert!(matches!(
+            backend_err("create_buffer", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            Error::Backend { .. }
+        ));
     }
 }

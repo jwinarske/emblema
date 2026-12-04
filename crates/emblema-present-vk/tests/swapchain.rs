@@ -159,6 +159,71 @@ fn acquiring_and_presenting_advances_the_frame_count() {
 }
 
 #[test]
+fn a_lost_device_refuses_the_next_frame_and_still_tears_down() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        // Frames in flight at the loss: their fences and semaphores are what
+        // teardown has to release, and what the validation layer, still on,
+        // checks were released properly.
+        for _ in 0..2 {
+            target.acquire(ctx).expect("acquire");
+            let mut batch = Batch::new();
+            batch
+                .push(
+                    &FULL,
+                    &QUAD,
+                    Material::solid([0.2, 0.6, 0.9, 1.0]),
+                    BlendMode::Src,
+                )
+                .expect("push");
+            target
+                .submit(ctx, &batch, PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]))
+                .expect("submit");
+            target.present(ctx).expect("present");
+        }
+        ctx.mark_lost();
+        for attempt in 0..2 {
+            assert!(
+                matches!(target.acquire(ctx), Err(emblema_hal::Error::DeviceLost)),
+                "acquisition {attempt} after a loss was not refused as one"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_loss_while_a_frame_is_acquired_is_reported_as_one() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        // Lost between acquiring and drawing: the draw is refused with the
+        // loss, and so is presenting the frame it never drew and acquiring
+        // the next -- rather than "not drawn" and "already in flight", which
+        // a caller waiting for the loss would retry for ever.
+        target.acquire(ctx).expect("acquire");
+        ctx.mark_lost();
+        let mut batch = Batch::new();
+        batch
+            .push(
+                &FULL,
+                &QUAD,
+                Material::solid([0.2, 0.6, 0.9, 1.0]),
+                BlendMode::Src,
+            )
+            .expect("push");
+        let lost =
+            |result: emblema_hal::Result<()>| matches!(result, Err(emblema_hal::Error::DeviceLost));
+        assert!(lost(target.submit(
+            ctx,
+            &batch,
+            PassDescriptor::clear([0.0, 0.0, 0.0, 1.0])
+        )));
+        assert!(lost(target.present(ctx)), "presenting after the loss");
+        assert!(
+            lost(target.acquire(ctx).map(|_| ())),
+            "acquiring after the loss"
+        );
+    });
+}
+
+#[test]
 fn the_images_are_cycled_rather_than_reused_immediately() {
     with_target(PresentMode::Fifo, |ctx, target| {
         // A swapchain that handed back the same image every time would let a

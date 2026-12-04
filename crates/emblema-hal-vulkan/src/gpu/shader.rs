@@ -107,6 +107,7 @@ impl VulkanContext {
         words: &[u32],
         entry: &str,
     ) -> Result<Shader> {
+        self.alive()?;
         check_spirv(words, stage, entry)?;
         let entry = CString::new(entry)
             .map_err(|_| Error::Unsupported("an entry point name with a NUL in it"))?;

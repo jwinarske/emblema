@@ -146,6 +146,7 @@ impl HalFence for VulkanFence {
         // retire is the only thing that destroys it and consumes the value.
         match unsafe { self.device.get_fence_status(self.fence) } {
             Ok(signaled) => Ok(signaled),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
             Err(e) => Err(Error::Backend {
                 backend: "vulkan",
                 detail: format!("get_fence_status: {e:?}"),
@@ -185,9 +186,12 @@ impl HalFence for VulkanFence {
             .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         // SAFETY: the semaphore was created with a matching export handle type
         // and has a pending signal operation from the submission.
-        let raw = unsafe { loader.get_semaphore_fd(&info) }.map_err(|e| Error::Backend {
-            backend: "vulkan",
-            detail: format!("get_semaphore_fd: {e:?}"),
+        let raw = unsafe { loader.get_semaphore_fd(&info) }.map_err(|e| match e {
+            vk::Result::ERROR_DEVICE_LOST => Error::DeviceLost,
+            e => Error::Backend {
+                backend: "vulkan",
+                detail: format!("get_semaphore_fd: {e:?}"),
+            },
         })?;
 
         // A sync_file export returns -1 when the work has already completed:

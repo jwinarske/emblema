@@ -570,6 +570,13 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     }
 
     fn acquire(&mut self, ctx: &mut VulkanContext) -> Result<&mut VulkanTexture> {
+        // First, before any refusal that would hide it: a frame acquired
+        // before the loss can never be presented, and a caller told only
+        // "one frame is already in flight" would retry for ever.
+        if ctx.is_lost() {
+            self.acquired = None;
+            return Err(Error::DeviceLost);
+        }
         if self.acquired.is_some() {
             return Err(Error::Unsupported(
                 "acquire without a matching present; one frame is already in flight",
@@ -586,7 +593,32 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         let slot = self.slot;
         if let Some(fence) = self.slots[slot].in_flight.take() {
             self.cpu_waits += 1;
-            fence.wait(FRAME_WAIT_TIMEOUT)?;
+            match fence.wait(FRAME_WAIT_TIMEOUT) {
+                Ok(true) => {}
+                // A frame two frames old not finished in that long is a hang
+                // (see `FRAME_WAIT_TIMEOUT`), and waiting on with no bound,
+                // as releasing it would, is what a caller that never blocks
+                // cannot have. It stays, to be waited on again next time.
+                Ok(false) => {
+                    self.slots[slot].in_flight = Some(fence);
+                    return Err(Error::Timeout {
+                        what: "the frame last drawn into this slot to finish",
+                    });
+                }
+                // Over, in the only sense a lost device has: its objects can
+                // be destroyed, and are, rather than dropped with the frame.
+                Err(Error::DeviceLost) => {
+                    ctx.mark_lost();
+                    ctx.retire_fence(fence);
+                    return Err(Error::DeviceLost);
+                }
+                // Not known to be over, so kept where the next acquisition
+                // waits on it again, rather than dropped and leaked.
+                Err(e) => {
+                    self.slots[slot].in_flight = Some(fence);
+                    return Err(e);
+                }
+            }
             ctx.retire_fence(fence);
         }
         // Whatever that frame composited is finished with, and this is the
@@ -626,7 +658,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
                     self.rebuild(ctx, None)?;
                 }
-                Err(e) => return Err(backend_err("acquire_next_image", e)),
+                Err(e) => return Err(driver_err(ctx, "acquire_next_image", e)),
             }
         }
         Err(Error::Unsupported(
@@ -635,6 +667,12 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     }
 
     fn present(&mut self, ctx: &mut VulkanContext) -> Result<()> {
+        // As in `acquire`, first: a frame whose drawing failed with the loss
+        // was never submitted, and saying so would hide why.
+        if ctx.is_lost() {
+            self.acquired = None;
+            return Err(Error::DeviceLost);
+        }
         let Some((index, submitted)) = self
             .acquired
             .as_ref()
@@ -688,7 +726,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 self.stale = true;
                 Ok(())
             }
-            Err(e) => Err(backend_err("queue_present", e)),
+            Err(e) => Err(driver_err(ctx, "queue_present", e)),
         }
     }
 
@@ -811,7 +849,24 @@ fn choose_composite_alpha(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Comp
     vk::CompositeAlphaFlagsKHR::OPAQUE
 }
 
+/// A driver's error from the swapchain's own calls, telling the context
+/// where it is a loss: acquisition and presentation go to the driver through
+/// this target's loader rather than the context, so the context would not
+/// otherwise know.
+fn driver_err(ctx: &VulkanContext, what: &str, e: vk::Result) -> Error {
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        ctx.mark_lost();
+        return Error::DeviceLost;
+    }
+    backend_err(what, e)
+}
+
 fn backend_err(what: &str, e: vk::Result) -> Error {
+    // Named as what it is from the calls that have no context to tell, as the
+    // context's own `backend_err` does.
+    if e == vk::Result::ERROR_DEVICE_LOST {
+        return Error::DeviceLost;
+    }
     Error::Backend {
         backend: "vulkan",
         detail: format!("{what}: {e:?}"),

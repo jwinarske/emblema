@@ -78,6 +78,7 @@ impl VulkanContext {
     /// Whatever making the context's own cache reports, which is not about
     /// the bytes.
     pub fn load_pipeline_cache(&mut self, data: &[u8]) -> Result<bool> {
+        self.alive()?;
         // SAFETY: the physical device is the context's own.
         let properties = unsafe {
             self.raw_instance()

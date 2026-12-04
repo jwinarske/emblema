@@ -824,6 +824,7 @@ impl VulkanContext {
         layout: VertexLayout,
         bindings: Vec<Binding>,
     ) -> Result<Program> {
+        self.alive()?;
         if vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment {
             return Err(Error::Unsupported(
                 "a program whose shaders are not a vertex and a fragment stage, in that order",
