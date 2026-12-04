@@ -769,8 +769,11 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             &["VK_EXT_pipeline_robustness"][..],
         ),
         (Capability::SubresourceLoad, &[][..]),
+        (Capability::SamplerAnisotropy, &[][..]),
     ] {
-        if capability == Capability::PipelineRobustness && !full.pipeline_robustness {
+        if (capability == Capability::PipelineRobustness && !full.pipeline_robustness)
+            || (capability == Capability::SamplerAnisotropy && full.max_sampler_anisotropy == 0)
+        {
             eprintln!("skipping {capability:?}: the software device lacks it");
             continue;
         }
@@ -808,6 +811,11 @@ fn withholding_a_gpu_feature_leaves_it_out_of_the_device() {
             Capability::SubresourceLoad => {
                 let mut g = full;
                 g.subresource_load = false;
+                g
+            }
+            Capability::SamplerAnisotropy => {
+                let mut g = full;
+                g.max_sampler_anisotropy = 0;
                 g
             }
             _ => {

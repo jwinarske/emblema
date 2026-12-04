@@ -380,6 +380,12 @@ pub struct SamplerDescriptor {
     pub mip_filter: MipFilter,
     pub width_address_mode: SamplerAddressMode,
     pub height_address_mode: SamplerAddressMode,
+    /// The most texels along a line of anisotropy a sample may take, as
+    /// `GpuSupport::max_sampler_anisotropy` counts them. 1, the default, is
+    /// no anisotropic filtering, as is 0. A sampler asking for more than the
+    /// device's limit, or for any on a device without the feature, is refused
+    /// with `Error::LimitExceeded` by every draw that binds it.
+    pub max_anisotropy: u32,
 }
 
 impl Default for SamplerDescriptor {
@@ -390,6 +396,7 @@ impl Default for SamplerDescriptor {
             mip_filter: MipFilter::Nearest,
             width_address_mode: SamplerAddressMode::ClampToEdge,
             height_address_mode: SamplerAddressMode::ClampToEdge,
+            max_anisotropy: 1,
         }
     }
 }

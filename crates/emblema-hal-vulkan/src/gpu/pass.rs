@@ -1108,6 +1108,18 @@ impl VulkanContext {
                     "a linear filter on a format this device samples only at the nearest texel",
                 ));
             }
+            // 0 and 1 both mean none. Past the limit, which is 0 where the
+            // feature was not enabled, it is refused rather than clamped: a
+            // caller asking for more than it was told is there has a bug to
+            // hear about.
+            let limit = self.capabilities().gpu.max_sampler_anisotropy;
+            if bound.sampler.max_anisotropy > 1 && bound.sampler.max_anisotropy > limit {
+                return Err(Error::LimitExceeded {
+                    what: "sampler anisotropy",
+                    requested: u64::from(bound.sampler.max_anisotropy),
+                    limit: u64::from(limit.max(1)),
+                });
+            }
         }
 
         if let Some(viewport) = &draw.viewport {
@@ -1166,7 +1178,9 @@ impl VulkanContext {
     /// ([`Limits::stencil_write_mask`](super::Limits)), or when its back face
     /// would write stencil through a mask other than the front face's on a
     /// device that uses the front's for both
-    /// ([`Limits::stencil_write_mask_per_face`](super::Limits)). A draw of
+    /// ([`Limits::stencil_write_mask_per_face`](super::Limits)), or when a
+    /// texture's sampler asks for more anisotropy than the device has
+    /// ([`emblema_hal::GpuSupport::max_sampler_anisotropy`]). A draw of
     /// nothing is accepted and records nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         self.alive()?;
