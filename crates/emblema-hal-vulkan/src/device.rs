@@ -231,6 +231,7 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::DynamicRendering => &[ext::DYNAMIC_RENDERING],
         // A driver's defect, not an extension: the probe reports it.
         emblema_hal::Capability::SubresourceLoad => &[],
+        emblema_hal::Capability::ForeignAcquire => &[ext::QUEUE_FAMILY_FOREIGN],
     }
 }
 
@@ -2397,6 +2398,7 @@ fn detect_capabilities(
             // over. See `external::query_format_modifiers`.
             export: fd && dma_buf && !exportable_formats.is_empty(),
             modifiers,
+            foreign_acquire: fd && dma_buf && enabled.contains(ext::QUEUE_FAMILY_FOREIGN),
         },
         sync: SyncSupport {
             // Export comes from a semaphore, not a fence: exporting a SYNC_FD

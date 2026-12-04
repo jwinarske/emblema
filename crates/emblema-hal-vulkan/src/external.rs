@@ -478,7 +478,7 @@ impl VulkanContext {
         // one the import is silently wrong. So the layout is read back below
         // and the import refused where it disagrees.
         let plain_linear = !self.capabilities().dma_buf.modifiers;
-        let foreign = self.has_extension("VK_EXT_queue_family_foreign");
+        let foreign = self.capabilities().dma_buf.foreign_acquire;
         if plain_linear && image.modifier != Modifier::LINEAR {
             return Err(Error::Unsupported(
                 "importing a tiled dma-buf requires explicit format modifiers",

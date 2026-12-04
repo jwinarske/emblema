@@ -82,7 +82,10 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         | emblema_hal::Capability::FillModeNonSolid
         | emblema_hal::Capability::PipelineRobustness
         | emblema_hal::Capability::DynamicRendering
-        | emblema_hal::Capability::SubresourceLoad => &[],
+        | emblema_hal::Capability::SubresourceLoad
+        // Vulkan's ownership transfer; an EGL image has no queue to acquire
+        // from, so there is nothing to withhold.
+        | emblema_hal::Capability::ForeignAcquire => &[],
     }
 }
 
