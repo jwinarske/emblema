@@ -101,6 +101,7 @@ impl VulkanContext {
             extent: Extent2D::new(desc.width, desc.height),
             format,
             layout: std::cell::Cell::new(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            acquire: std::cell::Cell::new(None),
             usage: TextureUsage {
                 sampled: true,
                 ..TextureUsage::default()

@@ -385,6 +385,96 @@ fn an_exported_dma_buf_can_be_imported_and_rendered_into() {
     ctx.destroy_texture(source);
 }
 
+/// An imported frame sampled rather than drawn into: what a camera, a
+/// decoder or another renderer hands over, and what has to survive the
+/// import.
+///
+/// The image an import creates is `UNDEFINED`, as an external image has to
+/// be, and this once recorded it as `PREINITIALIZED`. The first transition
+/// then named a layout the image was never in, which the validation layer
+/// refuses (`VUID-VkImageMemoryBarrier-oldLayout-01197`) and every pixel
+/// check passed straight through, since the drivers kept the bytes anyway.
+#[test]
+fn an_exported_dma_buf_can_be_imported_to_be_sampled() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    if !ctx.capabilities().dma_buf.import {
+        eprintln!("skipping: this device cannot import a dma-buf");
+        return;
+    }
+    let extent = Extent2D::new(32, 32);
+    let mut source = match ctx.create_exportable_texture(
+        extent,
+        PixelFormat::Bgra8Unorm,
+        &[emblema_hal::Modifier::LINEAR],
+    ) {
+        Ok(texture) => texture,
+        Err(e) => {
+            eprintln!("skipping: no linear exportable image ({e})");
+            return;
+        }
+    };
+    let mut batch = emblema_hal::Batch::new();
+    batch
+        .push(
+            &[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+            &[0, 1, 2, 0, 2, 3],
+            Material::solid([0.0, 1.0, 0.0, 1.0]),
+            BlendMode::Src,
+        )
+        .expect("push");
+    ctx.submit_batch(
+        &mut source,
+        &batch,
+        PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]),
+    )
+    .expect("draw the frame to hand over");
+    let described = ctx.export_texture(&source).expect("export");
+
+    let mut imported = match ctx.import_sampled_texture(described, extent, PixelFormat::Bgra8Unorm)
+    {
+        Ok(texture) => texture,
+        Err(emblema_hal::Error::Unsupported(why)) => {
+            eprintln!("skipping: {why}");
+            ctx.destroy_texture(source);
+            return;
+        }
+        Err(e) => {
+            ctx.destroy_texture(source);
+            panic!("importing this device's own export to sample was refused: {e}");
+        }
+    };
+    eprintln!(
+        "foreign acquire: {}",
+        ctx.has_extension("VK_EXT_queue_family_foreign")
+    );
+
+    // Read back through the imported image: its first transition, the one
+    // the layout record decides, and the frame it has to have kept.
+    let pixels = ctx.read_texture(&mut imported).expect("readback");
+    let wrong = pixels
+        .chunks_exact(4)
+        .filter(|texel| *texel != [0u8, 255, 0, 255])
+        .count();
+    assert_eq!(
+        wrong,
+        0,
+        "{wrong} of {} texels lost the frame they were imported with",
+        pixels.len() / 4
+    );
+
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+        .collect();
+    ctx.destroy_texture(imported);
+    ctx.destroy_texture(source);
+    assert!(errors.is_empty(), "validation errors: {errors:?}");
+}
+
 /// The round trip at the layout the device chooses for itself.
 ///
 /// The test above forces LINEAR, and had to: left to choose, RADV picks an AMD

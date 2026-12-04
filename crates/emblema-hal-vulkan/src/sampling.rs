@@ -467,11 +467,10 @@ pub fn transition_for_sampling(
     textures: &[&VulkanTexture],
 ) {
     for texture in textures {
-        crate::resource::transition(
+        crate::resource::transition_texture(
             device,
             cmd,
-            texture.raw_image(),
-            texture.layout(),
+            texture,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         );
         texture.set_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
