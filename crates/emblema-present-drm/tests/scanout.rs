@@ -57,6 +57,8 @@ struct Recording {
     imported: Vec<FbHandle>,
     /// The layout of each import, in the same order.
     layouts: Vec<Modifier>,
+    /// The format code of each import, in the same order.
+    fourccs: Vec<Fourcc>,
     released: Vec<FbHandle>,
     waits: usize,
     mode_sets: usize,
@@ -154,6 +156,7 @@ impl ScanoutOutput for FakeOutput {
         self.next_fb += 1;
         log.imported.push(fb);
         log.layouts.push(buffer.modifier);
+        log.fourccs.push(buffer.fourcc);
         Ok(fb)
     }
 
@@ -677,6 +680,47 @@ fn a_resize_keeps_the_negotiated_layout() {
         "a resize changed the ring's layout: {layouts:?}"
     );
     target.destroy(&mut ctx);
+}
+
+/// A display that offers only the opaque codes, as the RK3566's plane offers
+/// `XR24` and not `AR24`, is given every buffer under the code it offers,
+/// before a resize and after. The renderer draws the same bytes into either;
+/// what it exports names the code with alpha, which this display, like the
+/// real one, would refuse.
+#[test]
+fn a_display_offering_only_opaque_codes_is_given_them() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let opaque: Vec<FormatModifierSet> = display_formats(&ctx)
+        .into_iter()
+        .filter(|set| set.fourcc == Fourcc::XRGB8888 || set.fourcc == Fourcc::XBGR8888)
+        .collect();
+    if opaque.is_empty() {
+        eprintln!("skipping: this renderer exports no eight-bit color");
+        return;
+    }
+    let (output, log) = FakeOutput::new(opaque.clone());
+    let mut target = DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2)
+        .expect("a target on the opaque codes");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("a frame");
+    target
+        .reconfigure(&mut ctx, MODES[1].extent)
+        .expect("a resize");
+    frame(&mut ctx, &mut target, &batch).expect("a frame after the resize");
+
+    let fourccs = log.lock().unwrap().fourccs.clone();
+    assert!(fourccs.len() > 2, "the resize imported no new ring");
+    assert!(
+        fourccs
+            .iter()
+            .all(|f| opaque.iter().any(|set| set.fourcc == *f)),
+        "a buffer went to the display under a code it never offered: {fourccs:?}"
+    );
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
 }
 
 /// A storm of resizes, which is the shape a single reconfigure cannot answer.

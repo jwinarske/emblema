@@ -17,7 +17,7 @@ use crate::device::VulkanContext;
 use crate::resource::{backend_err, vk_format, TextureMemory, VulkanTexture};
 use ash::vk;
 use emblema_hal::{
-    Error, Extent2D, FormatModifierSet, Modifier, PixelFormat, Result, TextureUsage,
+    Error, Extent2D, FormatModifierSet, Fourcc, Modifier, PixelFormat, Result, TextureUsage,
 };
 
 /// Ask the device which layouts it can use for a format.
@@ -867,12 +867,68 @@ pub fn render_formats(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Vec<FormatModifierSet> {
-    [
+    let rendered: Vec<FormatModifierSet> = [
         PixelFormat::Bgra8Unorm,
         PixelFormat::Rgba8Unorm,
         PixelFormat::Rgb10A2Unorm,
     ]
     .into_iter()
     .filter_map(|format| query_format_modifiers(instance, physical_device, format))
-    .collect()
+    .collect();
+    with_opaque_twins(rendered)
+}
+
+/// The sets given, each eight-bit one with alpha followed by its opaque
+/// twin at the same layouts.
+///
+/// `XR24` is `AR24` with the alpha byte left unread, the same bytes in the
+/// same place, and so for `XB24` and `AB24`: what is drawn into one is the
+/// other. A display plane often offers only the opaque code (the RK3566's
+/// offers `XR24` and not `AR24`), and a render side that named only the code
+/// with alpha shared nothing with it.
+fn with_opaque_twins(sets: Vec<FormatModifierSet>) -> Vec<FormatModifierSet> {
+    let mut all = Vec::with_capacity(sets.len() * 2);
+    for set in sets {
+        let twin = match set.fourcc {
+            f if f == Fourcc::ARGB8888 => Some(Fourcc::XRGB8888),
+            f if f == Fourcc::ABGR8888 => Some(Fourcc::XBGR8888),
+            _ => None,
+        };
+        let twin = twin.map(|fourcc| FormatModifierSet::new(fourcc, set.modifiers.clone()));
+        all.push(set);
+        all.extend(twin);
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each eight-bit code with alpha is followed by its opaque twin at the
+    /// same layouts; the ten-bit code, already opaque, has none added.
+    #[test]
+    fn an_opaque_twin_follows_each_eight_bit_code_with_alpha() {
+        let tiled = Modifier(0x0800_0000_0000_0062);
+        let layouts = vec![tiled, Modifier::LINEAR];
+        let sets = with_opaque_twins(vec![
+            FormatModifierSet::new(Fourcc::ARGB8888, layouts.clone()),
+            FormatModifierSet::new(Fourcc::ABGR8888, vec![Modifier::LINEAR]),
+            FormatModifierSet::new(Fourcc::XBGR2101010, layouts.clone()),
+        ]);
+        let codes: Vec<Fourcc> = sets.iter().map(|set| set.fourcc).collect();
+        assert_eq!(
+            codes,
+            [
+                Fourcc::ARGB8888,
+                Fourcc::XRGB8888,
+                Fourcc::ABGR8888,
+                Fourcc::XBGR8888,
+                Fourcc::XBGR2101010,
+            ]
+        );
+        assert_eq!(sets[0].modifiers, sets[1].modifiers);
+        assert_eq!(sets[2].modifiers, sets[3].modifiers);
+        assert!(with_opaque_twins(Vec::new()).is_empty());
+    }
 }
