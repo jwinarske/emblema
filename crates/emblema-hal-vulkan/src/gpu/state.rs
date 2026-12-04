@@ -368,7 +368,12 @@ impl DrawState {
 }
 
 /// How a texture is sampled, with `flutter_gpu`'s defaults.
+///
+/// Non-exhaustive, so that a field can be added in a minor release -- an
+/// anisotropy level (#334). Outside this crate it is built from
+/// [`Default::default`], with the fields wanted then set on the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct SamplerDescriptor {
     pub min_filter: MinMagFilter,
     pub mag_filter: MinMagFilter,

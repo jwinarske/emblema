@@ -201,9 +201,10 @@ fn full(z: f32, color: [f32; 4]) -> Vec<u8> {
 /// A color target that is also sampled, so that it can be read back and
 /// drawn with.
 fn target(ctx: &mut Validated, width: u32, height: u32) -> Texture {
-    ctx.gpu_create_texture(&TextureDescriptor {
-        render_target: true,
-        ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, width, height)
+    ctx.gpu_create_texture(&{
+        let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, width, height);
+        d.render_target = true;
+        d
     })
     .expect("a color target")
 }
@@ -218,17 +219,18 @@ fn depth_format(ctx: &Validated) -> PixelFormat {
 
 fn depth_target(ctx: &mut Validated, width: u32, height: u32, samples: u32) -> Texture {
     let format = depth_format(ctx);
-    ctx.gpu_create_texture(&TextureDescriptor {
-        storage: StorageMode::DeviceTransient,
-        sample_count: samples,
-        ty: if samples == 4 {
+    ctx.gpu_create_texture(&{
+        let mut d = TextureDescriptor::sampled(format, width, height);
+        d.storage = StorageMode::DeviceTransient;
+        d.sample_count = samples;
+        d.ty = if samples == 4 {
             TextureType::Texture2DMultisample
         } else {
             TextureType::Texture2D
-        },
-        render_target: true,
-        shader_read: false,
-        ..TextureDescriptor::sampled(format, width, height)
+        };
+        d.render_target = true;
+        d.shader_read = false;
+        d
     })
     .expect("a depth target")
 }
@@ -645,12 +647,13 @@ fn a_pass_tests_depth_at_one_level_and_slice() {
         let made = flat(&mut ctx);
         let format = depth_format(&ctx);
         let depth = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                render_target: true,
-                shader_read: false,
-                mip_levels: 2,
-                layers: 2,
-                ..TextureDescriptor::sampled(format, SIZE * 2, SIZE * 2)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(format, SIZE * 2, SIZE * 2);
+                d.render_target = true;
+                d.shader_read = false;
+                d.mip_levels = 2;
+                d.layers = 2;
+                d
             })
             .expect("a depth texture of two levels and two layers");
         let color = target(&mut ctx, SIZE, SIZE);
@@ -1238,11 +1241,12 @@ fn a_pass_draws_into_one_level_or_face_and_the_next_pass_samples_it() {
         let flat = flat(&mut ctx);
         let textured = textured(&mut ctx);
         let cube = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                ty: TextureType::Cube,
-                render_target: true,
-                mip_levels: 2,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8);
+                d.ty = TextureType::Cube;
+                d.render_target = true;
+                d.mip_levels = 2;
+                d
             })
             .unwrap();
         // Every face of both levels holds something before the pass, so a
@@ -1432,13 +1436,14 @@ fn a_multisampled_pass_resolves_its_edges() {
         }
         let made = flat(&mut ctx);
         let samples = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                storage: StorageMode::DeviceTransient,
-                sample_count: 4,
-                ty: TextureType::Texture2DMultisample,
-                render_target: true,
-                shader_read: false,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+                d.storage = StorageMode::DeviceTransient;
+                d.sample_count = 4;
+                d.ty = TextureType::Texture2DMultisample;
+                d.render_target = true;
+                d.shader_read = false;
+                d
             })
             .expect("a multisampled target");
         let resolved = target(&mut ctx, SIZE, SIZE);
@@ -2488,11 +2493,12 @@ fn a_load_the_driver_would_get_wrong_is_refused() {
         };
         assert!(!ctx.capabilities().gpu.subresource_load);
         let texture = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                render_target: true,
-                mip_levels: 2,
-                layers: 2,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 8, 8);
+                d.render_target = true;
+                d.mip_levels = 2;
+                d.layers = 2;
+                d
             })
             .unwrap();
         for level in 0..2 {
@@ -2542,12 +2548,13 @@ fn a_load_the_driver_would_get_wrong_is_refused() {
         // so that the refusal is this one and not that of loading nothing.
         let format = depth_format(&ctx);
         let depth = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                render_target: true,
-                shader_read: false,
-                mip_levels: 2,
-                layers: 2,
-                ..TextureDescriptor::sampled(format, 8, 8)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(format, 8, 8);
+                d.render_target = true;
+                d.shader_read = false;
+                d.mip_levels = 2;
+                d.layers = 2;
+                d
             })
             .unwrap();
         let depth_pass = |level, slice, depth_load, stencil_load| PassTarget {
@@ -3325,10 +3332,11 @@ fn copies_move_what_they_name_and_nothing_else() {
             ))
             .unwrap();
         let destination = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                mip_levels: 2,
-                layers: 3,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 16, 16)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 16, 16);
+                d.mip_levels = 2;
+                d.layers = 3;
+                d
             })
             .unwrap();
         ctx.gpu_write_texture(&source, 0, 0, &[9u8; 8 * 8 * 4])
@@ -3774,10 +3782,11 @@ fn copies_of_blocks_of_stencil_and_through_a_private_buffer() {
 
         // Stencil: one byte a texel, at an offset that is a multiple of
         // four.
-        let stencil = ctx.gpu_create_texture(&TextureDescriptor {
-            render_target: true,
-            shader_read: false,
-            ..TextureDescriptor::sampled(PixelFormat::S8Uint, 4, 4)
+        let stencil = ctx.gpu_create_texture(&{
+            let mut d = TextureDescriptor::sampled(PixelFormat::S8Uint, 4, 4);
+            d.render_target = true;
+            d.shader_read = false;
+            d
         });
         match stencil {
             Ok(stencil) => {
@@ -4606,11 +4615,12 @@ fn a_level_or_slice_nothing_has_written_is_refused_where_another_has_been() {
     use emblema_hal_vulkan::gpu::TextureRegion;
     for mut ctx in contexts() {
         let texture = ctx
-            .gpu_create_texture(&TextureDescriptor {
-                render_target: true,
-                mip_levels: 2,
-                layers: 2,
-                ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+                d.render_target = true;
+                d.mip_levels = 2;
+                d.layers = 2;
+                d
             })
             .unwrap();
         let other = target(&mut ctx, SIZE, SIZE);
@@ -4746,13 +4756,14 @@ fn a_level_or_slice_nothing_has_written_is_refused_where_another_has_been() {
         // which keeps nothing.
         if ctx.capabilities().sample_counts.supports(4) {
             let samples = ctx
-                .gpu_create_texture(&TextureDescriptor {
-                    storage: StorageMode::DeviceTransient,
-                    sample_count: 4,
-                    ty: TextureType::Texture2DMultisample,
-                    render_target: true,
-                    shader_read: false,
-                    ..TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE)
+                .gpu_create_texture(&{
+                    let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+                    d.storage = StorageMode::DeviceTransient;
+                    d.sample_count = 4;
+                    d.ty = TextureType::Texture2DMultisample;
+                    d.render_target = true;
+                    d.shader_read = false;
+                    d
                 })
                 .unwrap();
             let resolved = target(&mut ctx, SIZE, SIZE);

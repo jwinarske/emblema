@@ -297,7 +297,13 @@ impl DmaBufSupport {
 /// keyed by the state instead, and without push descriptors a set comes from
 /// a pool. So a device with none of these is still usable, and every field is
 /// false on GLES, which has no such caller.
+///
+/// Non-exhaustive, so that what a device offers can grow in a minor release
+/// -- sampler anisotropy and texture arrays are next (#334). Outside this
+/// crate it is built from [`Default::default`], everything unsupported, with
+/// the fields wanted then set on the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct GpuSupport {
     /// `VK_EXT_extended_dynamic_state` is enabled with its feature: cull mode,
     /// front face, depth test, write and compare, stencil test and ops, and

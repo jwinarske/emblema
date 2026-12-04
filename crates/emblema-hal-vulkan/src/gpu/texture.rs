@@ -14,7 +14,12 @@ use crate::resource::{backend_err, WithDetail};
 use crate::VulkanContext;
 
 /// A texture's shape, as `flutter_gpu`'s `TextureType`.
+///
+/// Non-exhaustive, so that a shape can be added -- an array marked as one
+/// whatever its layer count (#334) -- in a minor release. A `match` outside
+/// this crate needs a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TextureType {
     /// Two dimensions, one sample, one or more array layers.
     Texture2D,
@@ -41,7 +46,24 @@ impl TextureType {
 }
 
 /// What a texture is to be, as the arguments `flutter_gpu` makes one with.
+///
+/// Non-exhaustive, so that a field can be added in a minor release. Outside
+/// this crate it is built from [`Self::sampled`], with any other field then
+/// set on the result, since every field is public:
+///
+/// ```
+/// use emblema_hal_vulkan::gpu::{PixelFormat, StorageMode, TextureDescriptor, TextureType};
+///
+/// let mut desc = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 256, 256);
+/// desc.storage = StorageMode::DeviceTransient;
+/// desc.ty = TextureType::Texture2DMultisample;
+/// desc.sample_count = 4;
+/// desc.render_target = true;
+/// desc.shader_read = false;
+/// assert_eq!(desc.mip_levels, 1);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TextureDescriptor {
     pub storage: StorageMode,
     pub format: PixelFormat,
@@ -63,7 +85,9 @@ pub struct TextureDescriptor {
 }
 
 impl TextureDescriptor {
-    /// A sampled 2D texture of one level and one layer.
+    /// A sampled 2D texture of one level and one layer, in device-private
+    /// memory: the start every other descriptor is built from outside this
+    /// crate.
     pub const fn sampled(format: PixelFormat, width: u32, height: u32) -> Self {
         Self {
             storage: StorageMode::DevicePrivate,
