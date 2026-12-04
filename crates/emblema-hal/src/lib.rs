@@ -364,6 +364,44 @@ pub trait HalContext {
     fn is_lost(&self) -> bool {
         false
     }
+
+    /// Record that the device behind this context has been lost, where the
+    /// loss was seen somewhere the context was not: a fence's wait, which
+    /// reaches the device without going through it.
+    ///
+    /// From then on [`Self::is_lost`] answers `true` and this context's calls
+    /// refuse with [`Error::DeviceLost`]. A backend that does not track a loss
+    /// ignores it, which is the default.
+    fn mark_lost(&self) {}
+
+    /// Make the device again after a loss, on the same physical device and
+    /// with the same configuration, and go on drawing.
+    ///
+    /// What the caller made from the lost device is refused afterwards and is
+    /// still the caller's to destroy; see the backend's own `recover` for the
+    /// whole of what survives. The default refuses: a backend that does not
+    /// track a loss cannot recover from one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] from a backend that cannot recover, which
+    /// changes nothing. Otherwise whatever making the device again reports,
+    /// and then the context is lost, and recovering can be tried again.
+    fn recover(&mut self) -> Result<()> {
+        Err(Error::Unsupported(
+            "this backend cannot make its device again after a loss",
+        ))
+    }
+
+    /// How many times [`Self::recover`] has made this context's device
+    /// again; zero for a backend that cannot.
+    ///
+    /// What something made from the context notes, to know later that what
+    /// it made is from a device since replaced, and so is refused: a scanout
+    /// target's ring.
+    fn recoveries(&self) -> u64 {
+        0
+    }
 }
 
 /// How a pass is configured, beyond the draws themselves.

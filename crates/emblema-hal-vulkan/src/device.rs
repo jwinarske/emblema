@@ -1586,6 +1586,16 @@ impl VulkanContext {
         Ok(())
     }
 
+    /// How many times this context has made its device again: zero until
+    /// the first [`Self::recover`].
+    ///
+    /// For a presenter generic over the HAL, which has no [`DeviceToken`]:
+    /// one that notes this when it makes its buffers knows, by a different
+    /// count later, that they were made on a device since replaced.
+    pub fn recoveries(&self) -> u64 {
+        self.generation.number
+    }
+
     /// The device this context has now; see [`DeviceToken`].
     pub fn device_token(&self) -> DeviceToken {
         DeviceToken(self.generation.clone())

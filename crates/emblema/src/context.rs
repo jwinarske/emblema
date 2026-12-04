@@ -113,6 +113,80 @@ impl Context {
         }
     }
 
+    /// Record that the device behind this context has been lost, where the
+    /// loss was seen outside it: a fence of the caller's that answered with
+    /// [`crate::Error::DeviceLost`].
+    ///
+    /// From then on [`Context::is_lost`] answers `true` and every call that
+    /// would reach the device refuses at once. A Vulkan context waits for its
+    /// device to be idle the first time, so that what the caller destroys
+    /// next is no longer in use; a GLES context does not track a loss and
+    /// ignores this.
+    pub fn mark_lost(&self) {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => HalContext::mark_lost(ctx),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => HalContext::mark_lost(ctx),
+        }
+    }
+
+    /// Make the device again after a loss and go on drawing, as an IVI
+    /// display must through a GPU reset.
+    ///
+    /// The new device is made on the same physical device with the same
+    /// configuration. What the context made for itself comes back as it is
+    /// needed, and programs registered with [`Context::register_program`]
+    /// keep their indices, so a recording that names one still draws it.
+    ///
+    /// What the caller made before is not made again. Every [`Surface`] and
+    /// [`Image`] from before the loss, and every fence, is refused with
+    /// [`crate::Error::DeviceLost`] by every call that would use it, and is
+    /// still the caller's to destroy: [`Context::destroy_surface`] and
+    /// [`Context::destroy_image`] release it through the lost device that made
+    /// it, which is kept until nothing of it is left. Make each one again
+    /// here, and upload what was in it again. A presenter is the same: a
+    /// swapchain is destroyed and made again on its surface, and a scanout
+    /// target (the `drm` feature) is given `DrmScanoutTarget::recover`, which keeps
+    /// the last frame on the display until a new one replaces it.
+    ///
+    /// Until those old handles are destroyed, the lost device's memory is
+    /// held beside the new device's. On a board with little to spare,
+    /// destroy them before recovering, which a lost context allows.
+    ///
+    /// A Vulkan context that is not lost is marked lost first.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Unsupported`] on GLES, which does not track a loss,
+    /// and changes nothing. On Vulkan, whatever making the device again
+    /// reports, and then the context is lost, and recovering can be tried
+    /// again.
+    pub fn recover(&mut self) -> Result<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => HalContext::recover(ctx),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => HalContext::recover(ctx),
+        }
+    }
+
+    /// How many lost devices this context still holds, for handles of theirs
+    /// the caller has not destroyed yet.
+    ///
+    /// Zero once everything made before each [`Context::recover`] is
+    /// destroyed. A count that never falls is handles leaked: each keeps its
+    /// device, and that device's memory, for as long as the context lives.
+    /// Always zero on GLES.
+    pub fn retired_devices(&self) -> usize {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.retired_devices(),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => 0,
+        }
+    }
+
     /// Create a surface to draw into.
     pub fn create_surface(&mut self, extent: Extent2D, format: PixelFormat) -> Result<Surface> {
         match self {

@@ -875,3 +875,290 @@ fn a_size_no_mode_offers_is_refused_and_the_target_survives() {
     target.destroy(&mut ctx);
     assert_validation_clean(&ctx);
 }
+
+/// Whether `result` is the refusal a lost device gets.
+// A test helper, and a panic is how a test fails; the lint is for code that
+// ships, which it cannot tell this from outside a `#[test]` function.
+#[allow(clippy::panic)]
+fn is_lost<T>(result: Result<T>, what: &str) {
+    match result {
+        Err(emblema_hal::Error::DeviceLost) => {}
+        Err(e) => panic!("{what}: refused with {e} rather than as lost"),
+        Ok(_) => panic!("{what}: went ahead on a lost device"),
+    }
+}
+
+#[test]
+fn a_lost_device_drops_the_frame_and_commits_nothing() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("a frame before the loss");
+
+    // A frame drawn and then lost before it was presented is dropped, so
+    // the display goes on showing the last one rather than a half-drawn one.
+    let image = target.acquire(&mut ctx).expect("acquire");
+    let fence = ctx
+        .submit_batch_deferred(image, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("submit");
+    target.set_frame_fence(fence).expect("fence");
+    ctx.mark_lost();
+    is_lost(
+        target.present(&mut ctx),
+        "presenting a frame from a lost device",
+    );
+    is_lost(target.acquire(&mut ctx), "acquiring on a lost device");
+    assert_eq!(
+        log.lock().unwrap().commits.len(),
+        1,
+        "a frame from the lost device reached the display"
+    );
+
+    // Still the caller's to destroy, which goes through the lost device.
+    target.destroy(&mut ctx);
+    assert_eq!(log.lock().unwrap().released.len(), 3, "framebuffers leaked");
+}
+
+#[test]
+fn a_recovered_target_shows_the_last_frame_until_a_new_one_replaces_it() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    for _ in 0..3 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame before the loss");
+    }
+    // The last frame's flip was committed and has not been reported yet, so
+    // the display may be showing it or the one before: both are kept.
+    let (showing, old) = {
+        let recorded = log.lock().unwrap();
+        let n = recorded.commits.len();
+        let showing = [recorded.commits[n - 2].fb, recorded.commits[n - 1].fb];
+        (showing, recorded.imported.clone())
+    };
+
+    ctx.mark_lost();
+    is_lost(target.recover(&mut ctx), "recovering the target first");
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+
+    // The ring is made again on the new device, at its depth, and the old
+    // buffers are released -- all but those the display may be showing,
+    // which stay until a new frame replaces them.
+    assert_eq!(target.ring_depth(), 3);
+    assert_eq!(target.held_framebuffers(), 2);
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.imported.len(), 6, "a new ring of three");
+        for fb in &showing {
+            assert!(
+                !recorded.released.contains(fb),
+                "the frame on screen went dark"
+            );
+        }
+        for fb in old.iter().filter(|fb| !showing.contains(fb)) {
+            assert!(recorded.released.contains(fb), "{fb:?} was leaked");
+        }
+    }
+    // What the lost device made is gone, so the device is too.
+    assert_eq!(ctx.retired_devices(), 0, "the lost device is still held");
+
+    // The first frame after is an ordinary flip on a buffer of the new ring.
+    // Its acquire took the report of the last old flip, so the older of the
+    // two held goes; the one on screen until this flip lands stays.
+    frame(&mut ctx, &mut target, &batch).expect("the first frame after recovery");
+    assert_eq!(target.held_framebuffers(), 1);
+    {
+        let recorded = log.lock().unwrap();
+        assert!(
+            recorded.released.contains(&showing[0]),
+            "the replaced frame was kept"
+        );
+        assert!(
+            !recorded.released.contains(&showing[1]),
+            "the frame on screen was released before a new one replaced it"
+        );
+    }
+    // The next takes the report of that flip, and the last held one goes.
+    frame(&mut ctx, &mut target, &batch).expect("a second frame after recovery");
+    {
+        let recorded = log.lock().unwrap();
+        let after = &recorded.commits[3..];
+        assert!(
+            after.iter().all(|c| !old.contains(&c.fb)),
+            "an old buffer was committed"
+        );
+        assert!(
+            after.iter().all(|c| !c.allow_modeset),
+            "the mode was set again"
+        );
+        for fb in &showing {
+            assert!(recorded.released.contains(fb), "a held frame was leaked");
+        }
+    }
+    assert_eq!(target.held_framebuffers(), 0);
+
+    target.destroy(&mut ctx);
+    let recorded = log.lock().unwrap();
+    assert_eq!(
+        recorded.released.len(),
+        recorded.imported.len(),
+        "framebuffers leaked"
+    );
+    drop(recorded);
+    assert_validation_clean(&ctx);
+}
+
+#[test]
+fn a_target_destroyed_while_holding_a_frame_releases_it() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("scanout target");
+    frame(&mut ctx, &mut target, &scene()).expect("frame");
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+    assert_eq!(target.held_framebuffers(), 1);
+
+    target.destroy(&mut ctx);
+    let recorded = log.lock().unwrap();
+    assert_eq!(
+        recorded.released.len(),
+        recorded.imported.len(),
+        "framebuffers leaked"
+    );
+    drop(recorded);
+    assert_eq!(ctx.retired_devices(), 0);
+    assert_validation_clean(&ctx);
+}
+
+#[test]
+fn a_ring_from_before_a_recovery_is_refused_until_the_target_recovers() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("scanout target");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("a frame before the loss");
+
+    // The context recovers and the target has not yet: its ring is the lost
+    // device's. A frame is refused as lost, without reaching a fence of the
+    // old ring -- whose answer is for the old device, and must not mark the
+    // new one lost.
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+    is_lost(
+        target.acquire(&mut ctx),
+        "acquiring from a ring made before",
+    );
+    assert!(
+        !ctx.is_lost(),
+        "the target marked the recovered context lost"
+    );
+    assert_eq!(log.lock().unwrap().commits.len(), 1);
+
+    target.recover(&mut ctx).expect("recover the target");
+    frame(&mut ctx, &mut target, &batch).expect("a frame once the target recovered");
+    target.destroy(&mut ctx);
+    assert_eq!(ctx.retired_devices(), 0);
+    assert_validation_clean(&ctx);
+}
+
+#[test]
+fn a_frame_refused_as_lost_stays_acquired_and_refused() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("scanout target");
+    target.acquire(&mut ctx).expect("acquire");
+    ctx.mark_lost();
+    // Refused as lost both times: the frame is still the one acquired, not
+    // a present without an acquire.
+    is_lost(target.present(&mut ctx), "presenting on a lost device");
+    is_lost(target.present(&mut ctx), "presenting it again");
+    assert!(log.lock().unwrap().commits.is_empty());
+    target.destroy(&mut ctx);
+}
+
+#[test]
+fn a_recovery_the_display_declines_leaves_no_ring_and_the_last_frame_held() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut output, log) = FakeOutput::new(display_formats(&ctx));
+    // The first ring's three and one more; the rest are declined, so the
+    // recovery builds one buffer and fails at the second.
+    output.imports_before_declining = Some(4);
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    frame(&mut ctx, &mut target, &scene()).expect("a frame before the loss");
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+
+    assert!(
+        target.recover(&mut ctx).is_err(),
+        "the display declined the ring"
+    );
+    // The part-built ring is given back; the frame on screen is not.
+    assert_eq!(target.ring_depth(), 0);
+    assert_eq!(target.held_framebuffers(), 1);
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.imported.len(), 4);
+        assert!(
+            recorded.released.contains(&recorded.imported[3]),
+            "the part-built ring leaked"
+        );
+        assert!(
+            !recorded.released.contains(&recorded.commits[0].fb),
+            "the frame on screen went dark"
+        );
+    }
+    assert_eq!(
+        ctx.retired_devices(),
+        0,
+        "the lost device outlived its ring"
+    );
+
+    // With no ring, a frame is refused at once rather than waited on for a
+    // slot that cannot come free.
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        target.acquire(&mut ctx),
+        Err(emblema_hal::Error::Unsupported(_))
+    ));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "acquire waited"
+    );
+
+    target.destroy(&mut ctx);
+    let recorded = log.lock().unwrap();
+    assert_eq!(
+        recorded.released.len(),
+        recorded.imported.len(),
+        "framebuffers leaked"
+    );
+    drop(recorded);
+    assert_validation_clean(&ctx);
+}
