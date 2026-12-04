@@ -59,11 +59,13 @@ pub enum Capability {
     SubresourceLoad,
     /// [`DmaBufSupport::foreign_acquire`].
     ForeignAcquire,
+    /// [`GpuSupport::max_sampler_anisotropy`].
+    SamplerAnisotropy,
 }
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 14] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -77,6 +79,7 @@ impl Capability {
         Self::DynamicRendering,
         Self::SubresourceLoad,
         Self::ForeignAcquire,
+        Self::SamplerAnisotropy,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -95,6 +98,7 @@ impl Capability {
             Self::DynamicRendering => 1 << 10,
             Self::SubresourceLoad => 1 << 11,
             Self::ForeignAcquire => 1 << 12,
+            Self::SamplerAnisotropy => 1 << 13,
         }
     }
 }
@@ -182,6 +186,7 @@ impl Withheld {
                 Capability::DynamicRendering => capabilities.gpu.dynamic_rendering = false,
                 Capability::SubresourceLoad => capabilities.gpu.subresource_load = false,
                 Capability::ForeignAcquire => capabilities.dma_buf.foreign_acquire = false,
+                Capability::SamplerAnisotropy => capabilities.gpu.max_sampler_anisotropy = 0,
             }
         }
     }
@@ -299,7 +304,7 @@ impl DmaBufSupport {
 /// false on GLES, which has no such caller.
 ///
 /// Non-exhaustive, so that what a device offers can grow in a minor release
-/// -- sampler anisotropy and texture arrays are next (#334). Outside this
+/// -- texture arrays are next (#379). Outside this
 /// crate it is built from [`Default::default`], everything unsupported, with
 /// the fields wanted then set on the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -353,6 +358,14 @@ pub struct GpuSupport {
     pub lazily_allocated_memory: bool,
     /// The alignment a uniform buffer range's offset must have, in bytes.
     pub min_uniform_buffer_offset_alignment: u32,
+    /// The most anisotropy a sampler may ask for, as a whole number: the
+    /// device's `maxSamplerAnisotropy` limit, rounded down, with the
+    /// `samplerAnisotropy` feature enabled. 0 where the feature is not, as on
+    /// GLES, and then a sampler is filtered without it.
+    ///
+    /// `flutter_gpu`'s `GpuContext.maxSamplerAnisotropy`, which is 1 for
+    /// a device with none.
+    pub max_sampler_anisotropy: u32,
 }
 
 /// Whether GPU completion can be handed to another component as a fence.
@@ -718,6 +731,13 @@ mod tests {
                     ..FULL_GPU
                 },
             ),
+            (
+                Capability::SamplerAnisotropy,
+                GpuSupport {
+                    max_sampler_anisotropy: 0,
+                    ..FULL_GPU
+                },
+            ),
         ] {
             let mut caps = full();
             Withheld::of(capability).apply_to(&mut caps);
@@ -753,6 +773,7 @@ mod tests {
         robust_buffer_access: true,
         lazily_allocated_memory: true,
         min_uniform_buffer_offset_alignment: 256,
+        max_sampler_anisotropy: 16,
     };
 
     /// What follows from a device that renders to the 32-bit float formats

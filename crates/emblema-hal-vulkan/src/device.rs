@@ -278,6 +278,8 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::DynamicRendering => &[ext::DYNAMIC_RENDERING],
         // A driver's defect, not an extension: the probe reports it.
         emblema_hal::Capability::SubresourceLoad => &[],
+        // A core feature, as non-solid fill is: the probe leaves it out.
+        emblema_hal::Capability::SamplerAnisotropy => &[],
         emblema_hal::Capability::ForeignAcquire => &[ext::QUEUE_FAMILY_FOREIGN],
     }
 }
@@ -522,6 +524,22 @@ fn probe_gpu_features(
     gpu.pipeline_robustness =
         enabled.contains(ext::PIPELINE_ROBUSTNESS) && robustness.pipeline_robustness == vk::TRUE;
     gpu.robust_buffer_access = robust_buffer_access && core.robust_buffer_access == vk::TRUE;
+    if core.sampler_anisotropy == vk::TRUE && !withheld.contains(Capability::SamplerAnisotropy) {
+        // SAFETY: `physical_device` came from this instance.
+        let limit = unsafe { instance.get_physical_device_properties(physical_device) }
+            .limits
+            .max_sampler_anisotropy;
+        // Whole steps, as `flutter_gpu` counts them; the spec's minimum
+        // where the feature is supported is 16, and one less than 1 would
+        // be no anisotropy at all, so a driver reporting under 1 is held to 1.
+        // Held to 64, past any device's 16, so a driver reporting a huge or
+        // infinite limit cannot make a caller's arithmetic on it overflow.
+        gpu.max_sampler_anisotropy = if limit.is_finite() && limit >= 1.0 {
+            limit.min(64.0) as u32
+        } else {
+            1
+        };
+    }
     gpu
 }
 
@@ -1268,6 +1286,7 @@ impl VulkanContext {
         let core = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(gpu.robust_buffer_access)
             .fill_mode_non_solid(gpu.fill_mode_non_solid)
+            .sampler_anisotropy(gpu.max_sampler_anisotropy > 0)
             .independent_blend(independent_blend);
         let mut core_features = vk::PhysicalDeviceFeatures2::default().features(core);
         if device_1_1 {

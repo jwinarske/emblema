@@ -14,11 +14,12 @@ mod common;
 use emblema_hal::Error;
 use emblema_hal_vulkan::gpu::{
     Binding, BindingKind, Buffer, ColorAttachment, ColorBlend, CompareFunction, CullMode,
-    DepthStencilAttachment, Draw, DrawState, IndexBinding, IndexType, LoadAction, PassTarget,
-    PixelFormat, PolygonMode, Program, SamplerDescriptor, Scissor, Shader, ShaderStage,
-    StencilOperation, StorageMode, StoreAction, Texture, TextureBinding, TextureDescriptor,
-    TextureType, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayout,
-    VertexFormat, VertexLayout, VertexStep, Viewport, WindingOrder,
+    DepthStencilAttachment, Draw, DrawState, IndexBinding, IndexType, LoadAction, MinMagFilter,
+    MipFilter, PassTarget, PixelFormat, PolygonMode, Program, SamplerAddressMode,
+    SamplerDescriptor, Scissor, Shader, ShaderStage, StencilOperation, StorageMode, StoreAction,
+    Texture, TextureBinding, TextureDescriptor, TextureType, UniformBinding, VertexAttribute,
+    VertexBufferBinding, VertexBufferLayout, VertexFormat, VertexLayout, VertexStep, Viewport,
+    WindingOrder,
 };
 use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
 
@@ -5010,4 +5011,223 @@ fn a_back_face_s_own_stencil_write_mask_is_refused_where_the_front_s_is_used() {
         ctx.gpu_destroy_texture(color);
         made.destroy(&mut ctx);
     }
+}
+
+/// Each mip level of a 64-texel square in a color of its own, so the level a
+/// sample came from can be read back from its color.
+const LEVEL_COLORS: [[u8; 4]; 7] = [
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+    [255, 255, 0, 255],
+    [0, 255, 255, 255],
+    [255, 0, 255, 255],
+    [255, 255, 255, 255],
+];
+
+/// The level whose color `texel` is nearest.
+fn level_of(texel: [u8; 4]) -> usize {
+    let distance = |c: &[u8; 4]| -> u32 {
+        c.iter()
+            .zip(&texel)
+            .map(|(a, b)| u32::from(a.abs_diff(*b)))
+            .sum()
+    };
+    (0..LEVEL_COLORS.len())
+        .min_by_key(|&level| distance(&LEVEL_COLORS[level]))
+        .expect("levels")
+}
+
+/// The level a full-target quad samples from a mip chain in [`LEVEL_COLORS`]
+/// with `max_anisotropy`, where its coordinates run eight times as fast
+/// across as down: 32 texels a pixel across, 4 down.
+fn sampled_level(ctx: &mut Validated, max_anisotropy: u32) -> emblema_hal::Result<usize> {
+    let textured = textured(ctx);
+    let chain = ctx
+        .gpu_create_texture(&{
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 64, 64);
+            d.mip_levels = 7;
+            d
+        })
+        .expect("a mip chain");
+    for (level, color) in LEVEL_COLORS.iter().enumerate() {
+        let (w, h) = chain.descriptor().level_extent(level as u32);
+        let texels: Vec<u8> = color.repeat((w * h) as usize);
+        ctx.gpu_write_texture(&chain, level as u32, 0, &texels)
+            .expect("a level");
+    }
+    let made = target(ctx, SIZE, SIZE);
+    let quad = buffer_of(
+        ctx,
+        &floats(&[
+            -1.0, -1.0, 0.0, 0.0, //
+            1.0, -1.0, 8.0, 0.0, //
+            1.0, 1.0, 8.0, 1.0, //
+            -1.0, 1.0, 0.0, 1.0,
+        ]),
+    );
+    let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    let indices = buffer_of(ctx, &indices);
+    let block = buffer_of(ctx, &info([1.0; 4], [0.0, 0.0], [1.0, 1.0]));
+    // Linear within a level, the nearest level: each level is one color, so
+    // what comes back names the level and is not a blend of two.
+    let mut sampler = SamplerDescriptor::default();
+    sampler.min_filter = MinMagFilter::Linear;
+    sampler.mag_filter = MinMagFilter::Linear;
+    sampler.mip_filter = MipFilter::Nearest;
+    sampler.width_address_mode = SamplerAddressMode::Repeat;
+    sampler.max_anisotropy = max_anisotropy;
+    let state = DrawState::default();
+
+    let pipelines = ctx.gpu_pipeline_count();
+    let mut encoder = ctx.gpu_begin().expect("an encoder");
+    let drawn = ctx
+        .gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&made, [0.0; 4])],
+                depth_stencil: None,
+            },
+        )
+        .and_then(|()| {
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &textured.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &quad,
+                        offset: 0,
+                    }],
+                    indices: Some(IndexBinding {
+                        buffer: &indices,
+                        offset: 0,
+                        ty: IndexType::Int16,
+                    }),
+                    uniforms: &[UniformBinding {
+                        binding: 0,
+                        buffer: &block,
+                        offset: 0,
+                        length: 32,
+                    }],
+                    textures: &[TextureBinding {
+                        binding: 1,
+                        texture: &chain,
+                        sampler,
+                    }],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+        });
+    let result = match drawn {
+        Ok(()) => {
+            ctx.gpu_end_pass(&mut encoder).expect("end");
+            ctx.gpu_submit(encoder).expect("submit");
+            let pixels = ctx.gpu_read_texture(&made, 0, 0).expect("readback");
+            Ok(level_of(texel(&pixels, SIZE, SIZE / 2, SIZE / 2)))
+        }
+        Err(e) => {
+            // Refused with nothing done: no pipeline built for a draw that
+            // never happens, and the pass still open to end and submit.
+            assert_eq!(
+                ctx.gpu_pipeline_count(),
+                pipelines,
+                "a refused draw built a pipeline"
+            );
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ends");
+            ctx.gpu_submit(encoder).expect("and is submitted, empty");
+            Err(e)
+        }
+    };
+    for buffer in [quad, indices, block] {
+        ctx.gpu_destroy_buffer(buffer);
+    }
+    for texture in [chain, made] {
+        ctx.gpu_destroy_texture(texture);
+    }
+    textured.destroy(ctx);
+    result
+}
+
+/// With anisotropy, a footprint eight times as long as it is wide is
+/// sampled from the level its width needs, not its length: base level 5
+/// becomes level 2 at eight or more, and at most 4 at the least a device
+/// with the feature has. Without it, from level 5.
+///
+/// The spec leaves how anisotropic filtering approximates the footprint to
+/// the implementation, so the bounds are a level wide either way. A driver
+/// set to force anisotropy on every sampler -- a debug override, not a
+/// default -- fails the first assertion, and is saying so correctly.
+#[test]
+fn an_anisotropic_sampler_reads_a_stretched_footprint_from_a_finer_level() {
+    for mut ctx in contexts() {
+        let limit = ctx.capabilities().gpu.max_sampler_anisotropy;
+        let without = sampled_level(&mut ctx, 1).expect("a sampler without anisotropy");
+        assert!(
+            without >= 5,
+            "without anisotropy the long axis picks the level: got {without}"
+        );
+        if limit < 2 {
+            eprintln!("skipping the anisotropic draw: the device has none");
+            continue;
+        }
+        let with = sampled_level(&mut ctx, limit.min(16)).expect("an anisotropic sampler");
+        assert!(
+            with <= 4,
+            "at {} the short axis picks the level: got {with}",
+            limit.min(16)
+        );
+        // 0 is none as well.
+        assert_eq!(sampled_level(&mut ctx, 0).unwrap(), without);
+    }
+}
+
+/// More than the device allows is refused, by name, rather than clamped.
+#[test]
+fn a_sampler_past_the_devices_anisotropy_is_refused() {
+    for mut ctx in contexts() {
+        let limit = ctx.capabilities().gpu.max_sampler_anisotropy;
+        match sampled_level(&mut ctx, limit.max(1) + 1) {
+            Err(Error::LimitExceeded {
+                what: "sampler anisotropy",
+                requested,
+                ..
+            }) => assert_eq!(requested, u64::from(limit.max(1) + 1)),
+            other => panic!("one past {limit} was not refused: {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+/// A device made without the feature reports none and refuses any, and the
+/// validation layer sees no sampler ask for what the device lacks.
+#[test]
+fn a_device_without_anisotropy_refuses_any() {
+    // The default device, so a context that cannot be made is a failure
+    // where Vulkan is expected rather than a quiet skip.
+    let mut ctx = match Validated::without(
+        DevicePreference::Auto,
+        emblema_hal::Capability::SamplerAnisotropy,
+    ) {
+        Ok(ctx) => ctx,
+        Err(e) => return common::unmade(DevicePreference::Auto, e),
+    };
+    assert_eq!(ctx.capabilities().gpu.max_sampler_anisotropy, 0);
+    assert!(matches!(
+        sampled_level(&mut ctx, 2),
+        Err(Error::LimitExceeded {
+            what: "sampler anisotropy",
+            limit: 1,
+            ..
+        })
+    ));
+    assert!(sampled_level(&mut ctx, 1).unwrap() >= 5);
 }

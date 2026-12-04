@@ -1087,10 +1087,31 @@ impl VulkanContext {
     /// The sampler for `desc`, made the first time it is asked for and kept
     /// for the context.
     pub(crate) fn gpu_sampler(&mut self, desc: SamplerDescriptor) -> Result<vk::Sampler> {
+        // 0 and 1 are the same sampler, so one key for both.
+        let mut desc = desc;
+        desc.max_anisotropy = desc.max_anisotropy.max(1);
         if let Some(sampler) = self.gpu.samplers.get(&desc) {
             return Ok(*sampler);
         }
+        // `gpu_draw` refuses more than the device has before it comes here;
+        // checked again because the feature being off makes it invalid
+        // Vulkan, not only a broken promise.
+        let anisotropy = desc.max_anisotropy > 1;
+        let limit = self.capabilities().gpu.max_sampler_anisotropy;
+        if anisotropy && desc.max_anisotropy > limit {
+            return Err(Error::LimitExceeded {
+                what: "sampler anisotropy",
+                requested: u64::from(desc.max_anisotropy),
+                limit: u64::from(limit.max(1)),
+            });
+        }
         let info = vk::SamplerCreateInfo::default()
+            .anisotropy_enable(anisotropy)
+            .max_anisotropy(if anisotropy {
+                desc.max_anisotropy as f32
+            } else {
+                1.0
+            })
             .min_filter(desc.min_filter.vk())
             .mag_filter(desc.mag_filter.vk())
             .mipmap_mode(desc.mip_filter.vk())
