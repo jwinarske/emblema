@@ -18,7 +18,7 @@ use emblema_hal_vulkan::gpu::{
     PixelFormat, PolygonMode, Program, SamplerDescriptor, Scissor, Shader, ShaderStage,
     StencilOperation, StorageMode, StoreAction, Texture, TextureBinding, TextureDescriptor,
     TextureType, UniformBinding, VertexAttribute, VertexBufferBinding, VertexBufferLayout,
-    VertexFormat, VertexLayout, Viewport, WindingOrder,
+    VertexFormat, VertexLayout, VertexStep, Viewport, WindingOrder,
 };
 use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
 
@@ -104,6 +104,7 @@ fn flat(ctx: &mut Validated) -> Made {
             buffers: vec![VertexBufferLayout {
                 binding: 0,
                 stride: 28,
+                step: VertexStep::Vertex,
             }],
             attributes: vec![
                 VertexAttribute {
@@ -134,6 +135,7 @@ fn textured(ctx: &mut Validated) -> Made {
             buffers: vec![VertexBufferLayout {
                 binding: 0,
                 stride: 16,
+                step: VertexStep::Vertex,
             }],
             attributes: vec![
                 VertexAttribute {
@@ -346,6 +348,251 @@ fn a_draw_colors_what_it_covers_and_the_clear_shows_elsewhere() {
             "a destroyed program left a pipeline"
         );
         assert_eq!(ctx.memory_used(), before);
+    }
+}
+
+/// [`flat`]'s shaders with the position read once a vertex and the color
+/// once an instance, from two buffers.
+fn instanced(ctx: &mut Validated) -> Made {
+    make(
+        ctx,
+        include_bytes!("gpu_shaders/flat.vert.spv"),
+        include_bytes!("gpu_shaders/flat.frag.spv"),
+        VertexLayout {
+            buffers: vec![
+                VertexBufferLayout {
+                    binding: 0,
+                    stride: 12,
+                    step: VertexStep::Vertex,
+                },
+                VertexBufferLayout {
+                    binding: 1,
+                    stride: 16,
+                    step: VertexStep::Instance,
+                },
+            ],
+            attributes: vec![
+                VertexAttribute {
+                    location: 0,
+                    binding: 0,
+                    format: VertexFormat::Float3,
+                    offset: 0,
+                },
+                VertexAttribute {
+                    location: 1,
+                    binding: 1,
+                    format: VertexFormat::Float4,
+                    offset: 0,
+                },
+            ],
+        },
+        Vec::new(),
+    )
+}
+
+/// A buffer read once an instance gives every vertex of an instance the
+/// same element, and the next instance the next one: one instance of a
+/// covering quad shows the first color, and a second over it the second.
+/// Read once a vertex, the six vertices would take six colors where the
+/// buffer holds three, and the draw would be refused.
+#[test]
+fn a_buffer_read_once_an_instance_gives_each_instance_its_own_element() {
+    for mut ctx in contexts() {
+        let made = instanced(&mut ctx);
+        let corners: Vec<f32> = [
+            [-1.0, -1.0],
+            [1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, -1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+        ]
+        .iter()
+        .flat_map(|[x, y]| [*x, *y, 0.5])
+        .collect();
+        let positions = buffer_of(&mut ctx, &floats(&corners));
+        let colors = buffer_of(&mut ctx, &floats(&[RED, GREEN, BLUE].concat()));
+        let color = target(&mut ctx, SIZE, SIZE);
+        let state = DrawState::default();
+
+        for (instances, shown) in [(1, RED), (2, GREEN)] {
+            let mut encoder = ctx.gpu_begin().expect("an encoder");
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, [0.0; 4])],
+                    depth_stencil: None,
+                },
+            )
+            .expect("a pass");
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[
+                        VertexBufferBinding {
+                            binding: 0,
+                            buffer: &positions,
+                            offset: 0,
+                        },
+                        VertexBufferBinding {
+                            binding: 1,
+                            buffer: &colors,
+                            offset: 0,
+                        },
+                    ],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: instances,
+                },
+            )
+            .expect("an instanced draw");
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+            ctx.gpu_submit(encoder).expect("submitted");
+            let pixels = ctx.gpu_read_texture(&color, 0, 0).expect("read back");
+            for (x, y) in [(0, 0), (15, 0), (8, 8), (0, 15), (15, 15)] {
+                assert_eq!(
+                    texel(&pixels, SIZE, x, y),
+                    bytes_of(shown),
+                    "{instances} instance(s), at ({x}, {y})"
+                );
+            }
+        }
+
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_buffer(colors);
+        ctx.gpu_destroy_buffer(positions);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A buffer read once an instance is read `instance_count` times its
+/// stride from its offset, with indices or without, and a draw that would
+/// read past its end is refused naming the instances; one at the end
+/// exactly is drawn.
+#[test]
+fn a_draw_reading_instances_past_their_buffer_is_refused() {
+    for mut ctx in contexts() {
+        let made = instanced(&mut ctx);
+        let positions = buffer_of(&mut ctx, &floats(&[0.0; 18]));
+        // Three colors.
+        let colors = buffer_of(&mut ctx, &floats(&[0.0; 12]));
+        let indices = buffer_of(&mut ctx, &[0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0]);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let state = DrawState::default();
+        let bound = |offset| {
+            [
+                VertexBufferBinding {
+                    binding: 0,
+                    buffer: &positions,
+                    offset: 0,
+                },
+                VertexBufferBinding {
+                    binding: 1,
+                    buffer: &colors,
+                    offset,
+                },
+            ]
+        };
+        let at_start = bound(0);
+        let one_in = bound(16);
+        let draw = Draw {
+            program: &made.program,
+            state: &state,
+            vertex_buffers: &at_start,
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 6,
+            instance_count: 3,
+        };
+        let indexed = Draw {
+            indices: Some(IndexBinding {
+                buffer: &indices,
+                offset: 0,
+                ty: IndexType::Int16,
+            }),
+            ..draw
+        };
+
+        let mut encoder = ctx.gpu_begin().expect("an encoder");
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, [0.0; 4])],
+                depth_stencil: None,
+            },
+        )
+        .expect("a pass");
+        for (what, draw) in [
+            (
+                "a fourth instance",
+                Draw {
+                    instance_count: 4,
+                    ..draw
+                },
+            ),
+            (
+                "a fourth instance, indexed",
+                Draw {
+                    instance_count: 4,
+                    ..indexed
+                },
+            ),
+            (
+                "three instances from the second",
+                Draw {
+                    vertex_buffers: &one_in,
+                    ..draw
+                },
+            ),
+            (
+                "an instance count that overflows",
+                Draw {
+                    instance_count: u32::MAX,
+                    ..indexed
+                },
+            ),
+        ] {
+            match ctx.gpu_draw(&mut encoder, &draw) {
+                Err(Error::LimitExceeded { what: said, .. }) => {
+                    assert!(said.contains("instances"), "{what}: refused as {said}")
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        ctx.gpu_draw(&mut encoder, &draw)
+            .expect("three instances of three colors");
+        ctx.gpu_draw(&mut encoder, &indexed)
+            .expect("three instances of three colors, indexed");
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                vertex_buffers: &one_in,
+                instance_count: 2,
+                ..draw
+            },
+        )
+        .expect("two instances from the second color");
+        ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+        ctx.gpu_submit(encoder).expect("submitted");
+
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_buffer(indices);
+        ctx.gpu_destroy_buffer(colors);
+        ctx.gpu_destroy_buffer(positions);
+        made.destroy(&mut ctx);
     }
 }
 
@@ -1206,6 +1453,7 @@ fn a_lit_cube_shows_its_nearest_face() {
                 buffers: vec![VertexBufferLayout {
                     binding: 0,
                     stride: 24,
+                    step: VertexStep::Vertex,
                 }],
                 attributes: vec![
                     VertexAttribute {
@@ -2068,7 +2316,11 @@ fn a_shader_or_program_that_is_not_one_is_refused() {
         .limits;
         if let Some(stride) = limits.max_vertex_input_binding_stride.checked_add(1) {
             let layout = VertexLayout {
-                buffers: vec![VertexBufferLayout { binding: 0, stride }],
+                buffers: vec![VertexBufferLayout {
+                    binding: 0,
+                    stride,
+                    step: VertexStep::Vertex,
+                }],
                 attributes: vec![VertexAttribute {
                     location: 0,
                     binding: 0,
