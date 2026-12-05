@@ -1,0 +1,25 @@
+; A sampler2DArray at binding 1, put in set 1 by a decoration group. For
+; the module reader's unit test; never drawn with.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %grp DescriptorSet 1
+        %grp = OpDecorationGroup
+               OpGroupDecorate %grp %tex
+               OpDecorate %tex Binding 1
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+      %v4 = OpTypeVector %float 4
+   %ptr_out = OpTypePointer Output %v4
+        %out = OpVariable %ptr_out Output
+        %img = OpTypeImage %float 2D 0 1 0 1 Unknown
+        %si = OpTypeSampledImage %img
+     %ptr_si = OpTypePointer UniformConstant %si
+        %tex = OpVariable %ptr_si UniformConstant
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

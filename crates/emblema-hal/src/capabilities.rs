@@ -305,10 +305,10 @@ impl DmaBufSupport {
 /// are the device's limits and its memory, for a caller sizing what it asks
 /// for.
 ///
-/// Non-exhaustive, so that what a device offers can grow in a minor release
-/// -- texture arrays are next (#379). Outside this
-/// crate it is built from [`Default::default`], everything unsupported, with
-/// the fields wanted then set on the result.
+/// Non-exhaustive, so that what a device offers can grow in a minor
+/// release, as [`Self::texture_arrays`] did. Outside this crate it is built
+/// from [`Default::default`], everything unsupported, with the fields wanted
+/// then set on the result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct GpuSupport {
@@ -337,6 +337,10 @@ pub struct GpuSupport {
     /// `VK_KHR_push_descriptor` is enabled: a draw's bindings can be written
     /// into the command buffer rather than allocated from a pool.
     pub push_descriptor: bool,
+    /// A texture's layers can be sampled as one array, by a
+    /// `sampler2DArray`: `flutter_gpu`'s `doesSupportTextureArrays`. True on
+    /// every Vulkan device, where such a view is core.
+    pub texture_arrays: bool,
     /// The `fillModeNonSolid` feature is enabled: lines and points as a
     /// polygon mode.
     pub fill_mode_non_solid: bool,
@@ -782,6 +786,7 @@ mod tests {
         dynamic_rendering: true,
         subresource_load: true,
         push_descriptor: true,
+        texture_arrays: true,
         fill_mode_non_solid: true,
         pipeline_robustness: true,
         robust_buffer_access: true,

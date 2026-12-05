@@ -1,0 +1,47 @@
+; Two fragment entry points, flat and arr, each reading its own sampler at
+; binding 1 of set 0: a sampler2D and a sampler2DArray. For the module
+; reader's unit test; never drawn with.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %flat "flat" %out
+               OpEntryPoint Fragment %arr "arr" %out
+               OpExecutionMode %flat OriginUpperLeft
+               OpExecutionMode %arr OriginUpperLeft
+               OpDecorate %tex2d Binding 1
+               OpDecorate %tex2d DescriptorSet 0
+               OpDecorate %texarr Binding 1
+               OpDecorate %texarr DescriptorSet 0
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+      %v2 = OpTypeVector %float 2
+      %v3 = OpTypeVector %float 3
+      %v4 = OpTypeVector %float 4
+     %half = OpConstant %float 0.5
+     %c2 = OpConstantComposite %v2 %half %half
+     %c3 = OpConstantComposite %v3 %half %half %half
+   %ptr_out = OpTypePointer Output %v4
+        %out = OpVariable %ptr_out Output
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+        %si = OpTypeSampledImage %img
+     %ptr_si = OpTypePointer UniformConstant %si
+        %tex2d = OpVariable %ptr_si UniformConstant
+        %imga = OpTypeImage %float 2D 0 1 0 1 Unknown
+        %sia = OpTypeSampledImage %imga
+     %ptr_sia = OpTypePointer UniformConstant %sia
+        %texarr = OpVariable %ptr_sia UniformConstant
+       %flat = OpFunction %void None %fn
+      %e1 = OpLabel
+      %l1 = OpLoad %si %tex2d
+      %s1 = OpImageSampleImplicitLod %v4 %l1 %c2
+            OpStore %out %s1
+               OpReturn
+               OpFunctionEnd
+       %arr = OpFunction %void None %fn
+      %e2 = OpLabel
+      %l2 = OpLoad %sia %texarr
+      %s2 = OpImageSampleImplicitLod %v4 %l2 %c3
+            OpStore %out %s2
+               OpReturn
+               OpFunctionEnd

@@ -128,46 +128,62 @@ fn flat(ctx: &mut Validated) -> Made {
 
 /// A uniform block both stages read at binding 0, a texture at binding 1.
 fn textured(ctx: &mut Validated) -> Made {
+    textured_with(ctx, include_bytes!("gpu_shaders/textured.frag.spv"))
+}
+
+/// [`textured`]'s vertex stage with another fragment stage that reads the
+/// same block at binding 0 and samples a texture at binding 1.
+fn textured_with(ctx: &mut Validated, fragment: &[u8]) -> Made {
     make(
         ctx,
         include_bytes!("gpu_shaders/textured.vert.spv"),
-        include_bytes!("gpu_shaders/textured.frag.spv"),
-        VertexLayout {
-            buffers: vec![VertexBufferLayout {
+        fragment,
+        textured_layout(),
+        textured_bindings(false),
+    )
+}
+
+fn textured_layout() -> VertexLayout {
+    VertexLayout {
+        buffers: vec![VertexBufferLayout {
+            binding: 0,
+            stride: 16,
+            step: VertexStep::Vertex,
+        }],
+        attributes: vec![
+            VertexAttribute {
+                location: 0,
                 binding: 0,
-                stride: 16,
-                step: VertexStep::Vertex,
-            }],
-            attributes: vec![
-                VertexAttribute {
-                    location: 0,
-                    binding: 0,
-                    format: VertexFormat::Float2,
-                    offset: 0,
-                },
-                VertexAttribute {
-                    location: 1,
-                    binding: 0,
-                    format: VertexFormat::Float2,
-                    offset: 8,
-                },
-            ],
-        },
-        vec![
-            Binding {
-                binding: 0,
-                kind: BindingKind::UniformBuffer,
-                vertex: true,
-                fragment: true,
+                format: VertexFormat::Float2,
+                offset: 0,
             },
-            Binding {
-                binding: 1,
-                kind: BindingKind::SampledTexture,
-                vertex: false,
-                fragment: true,
+            VertexAttribute {
+                location: 1,
+                binding: 0,
+                format: VertexFormat::Float2,
+                offset: 8,
             },
         ],
-    )
+    }
+}
+
+/// A block both stages read at 0, and a texture at 1 that the fragment
+/// stage samples, and the vertex stage too where `vertex_samples`.
+fn textured_bindings(vertex_samples: bool) -> Vec<Binding> {
+    vec![
+        Binding {
+            binding: 0,
+            kind: BindingKind::UniformBuffer,
+            vertex: true,
+            fragment: true,
+        },
+        Binding {
+            binding: 1,
+            kind: BindingKind::SampledTexture,
+            vertex: vertex_samples,
+            fragment: true,
+        },
+    ]
 }
 
 fn buffer_of(ctx: &mut Validated, bytes: &[u8]) -> Buffer {
@@ -1231,6 +1247,221 @@ fn a_draw_reads_its_indices_its_uniforms_and_its_texture() {
         ctx.gpu_destroy_texture(texture);
         ctx.gpu_destroy_texture(color);
         made.destroy(&mut ctx);
+    }
+}
+
+/// Draw the whole target with `made`, sampling `texture` at binding 1 with
+/// `x` as the tint's first float, and read it back; or the draw's refusal,
+/// with the recording given up. `array.frag` takes `x` as the layer it
+/// samples, and the others multiply red by it.
+fn sampled_through(
+    ctx: &mut Validated,
+    made: &Made,
+    texture: &Texture,
+    x: f32,
+) -> Result<Vec<u8>, Error> {
+    let color = target(ctx, SIZE, SIZE);
+    let vertices = buffer_of(ctx, &uv_quad());
+    let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    let indices = buffer_of(ctx, &indices);
+    let uniforms = buffer_of(ctx, &info([x, 1.0, 1.0, 1.0], [0.0, 0.0], [1.0, 1.0]));
+    let state = DrawState::default();
+    let mut encoder = ctx.gpu_begin().expect("an encoder");
+    ctx.gpu_begin_pass(
+        &mut encoder,
+        &PassTarget {
+            colors: vec![ColorAttachment::cleared(&color, BLUE)],
+            depth_stencil: None,
+        },
+    )
+    .expect("a pass");
+    let drawn = ctx.gpu_draw(
+        &mut encoder,
+        &Draw {
+            program: &made.program,
+            state: &state,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: &vertices,
+                offset: 0,
+            }],
+            indices: Some(IndexBinding {
+                buffer: &indices,
+                offset: 0,
+                ty: IndexType::Int16,
+            }),
+            uniforms: &[UniformBinding {
+                binding: 0,
+                buffer: &uniforms,
+                offset: 0,
+                length: 32,
+            }],
+            textures: &[TextureBinding {
+                binding: 1,
+                texture,
+                sampler: SamplerDescriptor::default(),
+            }],
+            viewport: None,
+            scissor: None,
+            stencil_reference: 0,
+            first: 0,
+            count: 6,
+            instance_count: 1,
+        },
+    );
+    let result = match drawn {
+        Ok(()) => {
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+            ctx.gpu_submit(encoder).expect("submitted");
+            Ok(ctx.gpu_read_texture(&color, 0, 0).expect("read back"))
+        }
+        Err(e) => {
+            ctx.gpu_discard(encoder);
+            Err(e)
+        }
+    };
+    for buffer in [vertices, indices, uniforms] {
+        ctx.gpu_destroy_buffer(buffer);
+    }
+    ctx.gpu_destroy_texture(color);
+    result
+}
+
+/// A texture of `ty` and `layers`, 2 by 2, each slice one solid color.
+fn solid_slices(ctx: &mut Validated, ty: TextureType, layers: u32, colors: &[[f32; 4]]) -> Texture {
+    let texture = ctx
+        .gpu_create_texture(&{
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 2, 2);
+            d.ty = ty;
+            d.layers = layers;
+            d
+        })
+        .expect("a texture");
+    for (slice, color) in colors.iter().enumerate() {
+        ctx.gpu_write_texture(&texture, 0, slice as u32, &bytes_of(*color).repeat(4))
+            .expect("its slice");
+    }
+    texture
+}
+
+/// A texture array is sampled by a `sampler2DArray` at the layer the
+/// shader asks for, even an array of one layer; a 2D texture of layers is
+/// sampled the same way. A texture is refused by name where the shader's
+/// sampler is of another shape -- an array or a cube through a `sampler2D`,
+/// a 2D texture of one layer through a `sampler2DArray` -- rather than drawn
+/// through a view the draw would be undefined with.
+#[test]
+fn a_texture_array_is_sampled_by_layer_and_only_as_an_array() {
+    let other_shape = |result: Result<Vec<u8>, Error>, what: &str| match result {
+        Err(Error::Unsupported(why)) if why.contains("another shape") => {}
+        other => panic!("{what}: {:?}", other.map(|p| p[..4].to_vec())),
+    };
+    let shows = |result: Result<Vec<u8>, Error>, color: [f32; 4], what: &str| {
+        let pixels = result.unwrap_or_else(|e| panic!("{what}: {e}"));
+        for (x, y) in [(2, 2), (13, 13)] {
+            assert_eq!(
+                texel(&pixels, SIZE, x, y),
+                bytes_of(color),
+                "{what} at {x},{y}"
+            );
+        }
+    };
+    let white = [1.0; 4];
+    for mut ctx in contexts() {
+        assert!(ctx.capabilities().gpu.texture_arrays);
+        let flat_sampler = textured(&mut ctx);
+        let array_sampler = textured_with(&mut ctx, include_bytes!("gpu_shaders/array.frag.spv"));
+        let cube_sampler = textured_with(&mut ctx, include_bytes!("gpu_shaders/cube.frag.spv"));
+
+        let array = solid_slices(
+            &mut ctx,
+            TextureType::Texture2DArray,
+            3,
+            &[RED, GREEN, white],
+        );
+        for (layer, color) in [(0.0, RED), (1.0, GREEN), (2.0, white)] {
+            let result = sampled_through(&mut ctx, &array_sampler, &array, layer);
+            shows(result, color, &format!("layer {layer} of an array"));
+        }
+        let result = sampled_through(&mut ctx, &flat_sampler, &array, 1.0);
+        other_shape(result, "an array through a sampler2D");
+
+        let one = solid_slices(&mut ctx, TextureType::Texture2DArray, 1, &[GREEN]);
+        let result = sampled_through(&mut ctx, &array_sampler, &one, 0.0);
+        shows(result, GREEN, "an array of one layer");
+        let result = sampled_through(&mut ctx, &flat_sampler, &one, 1.0);
+        other_shape(result, "an array of one layer through a sampler2D");
+
+        let layered = solid_slices(&mut ctx, TextureType::Texture2D, 2, &[RED, white]);
+        let result = sampled_through(&mut ctx, &array_sampler, &layered, 1.0);
+        shows(result, white, "layer 1 of a 2D texture of layers");
+        let result = sampled_through(&mut ctx, &flat_sampler, &layered, 1.0);
+        other_shape(result, "a 2D texture of layers through a sampler2D");
+
+        let flat = solid_slices(&mut ctx, TextureType::Texture2D, 1, &[RED]);
+        let result = sampled_through(&mut ctx, &flat_sampler, &flat, 1.0);
+        shows(result, RED, "a 2D texture");
+        let result = sampled_through(&mut ctx, &array_sampler, &flat, 0.0);
+        other_shape(result, "a 2D texture of one layer through a sampler2DArray");
+
+        let cube = solid_slices(&mut ctx, TextureType::Cube, 1, &[GREEN; 6]);
+        let result = sampled_through(&mut ctx, &cube_sampler, &cube, 1.0);
+        shows(result, GREEN, "a cube");
+        let result = sampled_through(&mut ctx, &flat_sampler, &cube, 1.0);
+        other_shape(result, "a cube through a sampler2D");
+        let result = sampled_through(&mut ctx, &array_sampler, &cube, 0.0);
+        other_shape(result, "a cube through a sampler2DArray");
+
+        for texture in [array, one, layered, flat, cube] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        for made in [flat_sampler, array_sampler, cube_sampler] {
+            made.destroy(&mut ctx);
+        }
+    }
+}
+
+/// A program whose two stages sample one binding as different shapes is
+/// refused, and one whose stages agree is made.
+#[test]
+fn a_binding_two_stages_sample_as_different_shapes_is_refused() {
+    for mut ctx in contexts() {
+        let vertex = ctx
+            .gpu_create_shader(
+                ShaderStage::Vertex,
+                &words(include_bytes!("gpu_shaders/sampling.vert.spv")),
+                "main",
+            )
+            .unwrap();
+        let mut fragments = Vec::new();
+        for (bytes, agrees) in [
+            (&include_bytes!("gpu_shaders/textured.frag.spv")[..], true),
+            (&include_bytes!("gpu_shaders/array.frag.spv")[..], false),
+        ] {
+            let fragment = ctx
+                .gpu_create_shader(ShaderStage::Fragment, &words(bytes), "main")
+                .unwrap();
+            match ctx.gpu_create_program(
+                &vertex,
+                &fragment,
+                textured_layout(),
+                textured_bindings(true),
+            ) {
+                Ok(program) if agrees => ctx.gpu_destroy_program(program),
+                Err(Error::Unsupported(why)) if !agrees => {
+                    assert!(why.contains("different shapes"), "{why}")
+                }
+                other => panic!("agrees {agrees}: {:?}", other.map(|_| ())),
+            }
+            fragments.push(fragment);
+        }
+        for fragment in fragments {
+            ctx.gpu_destroy_shader(fragment);
+        }
+        ctx.gpu_destroy_shader(vertex);
     }
 }
 

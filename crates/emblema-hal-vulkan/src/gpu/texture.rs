@@ -15,31 +15,36 @@ use crate::VulkanContext;
 
 /// A texture's shape, as `flutter_gpu`'s `TextureType`.
 ///
-/// Non-exhaustive, so that a shape can be added -- an array marked as one
-/// whatever its layer count (#334) -- in a minor release. A `match` outside
-/// this crate needs a wildcard arm.
+/// Non-exhaustive, so that a shape can be added in a minor release, as
+/// [`Self::Texture2DArray`] was. A `match` outside this crate needs a
+/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TextureType {
-    /// Two dimensions, one sample, one or more array layers.
+    /// Two dimensions, one sample, one or more array layers. Sampled as a
+    /// `sampler2D` with one layer, and as a `sampler2DArray` with more.
     Texture2D,
     /// Two dimensions, more than one sample: an attachment to resolve.
     Texture2DMultisample,
     /// Six square faces, in the order +X, -X, +Y, -Y, +Z, -Z.
     Cube,
+    /// Two dimensions, one sample, one or more array layers, sampled as a
+    /// `sampler2DArray` whatever the layer count: an array of one layer is
+    /// still an array to the shader. `flutter_gpu`'s `texture2DArray`; see
+    /// [`emblema_hal::GpuSupport::texture_arrays`].
+    Texture2DArray,
 }
 
 impl TextureType {
     /// The type at `flutter_gpu`'s index for it, or `None` past the end.
     ///
-    /// Its fifth, `texture2DArray`, is [`Self::Texture2D`] here: an array is
-    /// a 2D texture whose descriptor has more than one layer. Its fourth,
-    /// `textureExternalOES`, is OpenGL ES's and nothing here.
+    /// Its fourth, `textureExternalOES`, is OpenGL ES's and nothing here.
     pub const fn from_index(index: u32) -> Option<Self> {
         match index {
-            0 | 4 => Some(Self::Texture2D),
+            0 => Some(Self::Texture2D),
             1 => Some(Self::Texture2DMultisample),
             2 => Some(Self::Cube),
+            4 => Some(Self::Texture2DArray),
             _ => None,
         }
     }
@@ -80,7 +85,8 @@ pub struct TextureDescriptor {
     pub shader_write: bool,
     /// Levels, the base included; at least 1.
     pub mip_levels: u32,
-    /// Array layers of a [`TextureType::Texture2D`]; 1 for the others.
+    /// Array layers of a [`TextureType::Texture2D`] or a
+    /// [`TextureType::Texture2DArray`]; 1 for the others.
     pub layers: u32,
     /// Made holding zeros, in every level and slice, rather than undefined
     /// contents.
@@ -130,6 +136,20 @@ impl TextureDescriptor {
             1
         } else {
             u32::BITS - longest.leading_zeros()
+        }
+    }
+
+    /// The kind of view the texture is sampled through, which a shader's
+    /// sampler has to declare.
+    pub(crate) const fn sampled_shape(&self) -> super::shader::SampledShape {
+        use super::shader::SampledShape;
+        match self.ty {
+            TextureType::Cube => SampledShape::Cube,
+            TextureType::Texture2DArray => SampledShape::Array,
+            TextureType::Texture2D if self.layers > 1 => SampledShape::Array,
+            TextureType::Texture2D => SampledShape::Flat,
+            // Never sampled; refused before the shape is asked for.
+            TextureType::Texture2DMultisample => SampledShape::Other,
         }
     }
 
@@ -1150,6 +1170,25 @@ mod tests {
             d.render_target = true;
             d.shader_read = false;
         }));
+    }
+
+    /// `flutter_gpu`'s fifth type is an array, whatever its layer count, and
+    /// its fourth is nothing here.
+    #[test]
+    fn flutter_gpu_types_map_to_their_own() {
+        assert_eq!(TextureType::from_index(0), Some(TextureType::Texture2D));
+        assert_eq!(TextureType::from_index(3), None);
+        assert_eq!(
+            TextureType::from_index(4),
+            Some(TextureType::Texture2DArray)
+        );
+        assert_eq!(TextureType::from_index(5), None);
+        let mut desc = base();
+        desc.ty = TextureType::Texture2DArray;
+        assert!(desc.check_shape().is_ok(), "an array of one layer");
+        desc.layers = 3;
+        assert!(desc.check_shape().is_ok());
+        assert_eq!(desc.slice_count(), 3);
     }
 
     /// A cube addresses six slices and an array its layers.

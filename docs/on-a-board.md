@@ -5879,3 +5879,26 @@ Neither board's validation layer reported anything. On RADV, a depth clear
 left out is not seen by the depth check, since the depth loaded from the
 reused memory is already below the 0.001 tested; the stencil check, in the
 same pass, is what fails there.
+
+## Texture arrays, and a texture checked against its sampler, measured 2026-12-05
+
+`gpu::TextureType::Texture2DArray`, `flutter_gpu`'s `texture2DArray`, is
+sampled through a 2D-array view whatever its layer count, so that an array
+of one layer is still an array to a `sampler2DArray` (#379). Every Vulkan
+device reports `GpuSupport::texture_arrays`, since such a view is core.
+
+Vulkan leaves a draw undefined where a view's type is not the one the
+shader's sampler declares. So each shader's module is read, when it is
+made, for the shape of every sampler its entry point reaches, and a texture
+of another shape is refused at the draw: an array or a cube through a
+`sampler2D`, a 2D texture of one layer or a cube through a `sampler2DArray`.
+
+Run under the validation layer, every test of `gpu_draw` and `gpu_image`:
+
+| board, driver | `gpu_draw` | `gpu_image` |
+|---|---|---|
+| Raspberry Pi 4, V3DV | 52 of 52 | 7 of 7 |
+| SA8155P, Adreno 640 | 52 of 52 | 7 of 7 |
+
+Neither board's validation layer reported anything, and each layer of a
+three-layer array was sampled as its own color on both.
