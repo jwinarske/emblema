@@ -7,6 +7,75 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.7.1 — 2026-12-05
+
+Five merges past 0.7.0: #386 and #388 to #391. Nothing breaks: each addition is
+a field or a variant of a type that 0.7.0 made `#[non_exhaustive]` for this.
+Three are what fl-engine's Flutter GPU asked for: the size of the device's own
+memory, textures made holding zeros, and texture arrays. Two come from running
+0.7.0's GLES backend on an i.MX 8M Plus. Three things answer differently than
+in 0.7.0, two from texture arrays and one on Vivante, and are listed first.
+
+**What answers differently.**
+- `TextureType::from_index(4)`, `flutter_gpu`'s `texture2DArray`, is
+  `TextureType::Texture2DArray`, where it was `Texture2D`; `gpu_texture_image`
+  refuses it whatever its layer count, as it refuses any texture of layers
+  (#391).
+- A draw that binds a texture of another shape than its shader's sampler (an
+  array or a cube through a `sampler2D`, a single-layer 2D texture or a cube
+  through a `sampler2DArray`) is refused with `Error::Unsupported`, where what
+  it read was undefined; so is a program whose two stages use one binding as
+  different shapes. Shaders are read when they are made for the shape of each
+  combined sampler of set 0 their entry point's code reaches; a sampler the
+  reader cannot place is not checked (#391).
+- On a driver whose `GL_VENDOR` names Vivante, `GlesContext::register_program`
+  refuses with `Error::Backend` a program it cannot read safely, where it
+  compiled it; see below (#388).
+
+**The size of the device's own memory.** `GpuSupport::device_local_memory` is
+the size in bytes of the device's largest `DEVICE_LOCAL` heap, its whole size
+and not what is free in it, 0 on GLES, for a caller sizing what it asks of the
+device. On a board whose GPU shares the system's memory it is the share the GPU
+may use: 904 MiB of an i.MX 8M Plus's 3.5 GiB, 1 GiB of a BeaglePlay's 2 GiB,
+1.92 GiB of an RK3566's 4 GiB, 15.3 GiB of an SA8155P's 16 GiB (#386).
+
+**A texture can be made holding zeros.** `TextureDescriptor::zeroed`, false by
+default, clears every level and slice when the texture is made, and the texture
+counts as written: it may be sampled, loaded as an attachment, copied from,
+read back or made an image of before anything has written it, and reads zeros.
+A zeroed texture that is transient, multisampled, compressed, or of a format
+the device cannot copy into (`FormatSupport::transfer`) is refused by name. The
+clear is submitted on its own and not waited for, as `gpu_write_texture`'s
+writes are, and counts toward `MAX_PENDING_WRITES` (64) with them: past that,
+making one waits for the oldest, and is refused with `Error::Timeout`, having
+made nothing, if the device has not run it in time (#390, #385).
+
+**Texture arrays.** `TextureType::Texture2DArray` is a 2D texture of one or
+more layers, sampled through a 2D-array view whatever its layer count, so a
+`sampler2DArray` reads even a one-layer array. A `Texture2D` of several layers
+is sampled as an array, as in 0.7.0. `GpuSupport::texture_arrays` says so: true
+on every Vulkan device, false on GLES (#391, #379).
+
+**On Vivante's GLES, a program's uniform-block arrays are kept whole.** On the
+i.MX 8M Plus's GC7000UL, a fragment program that reads only some elements of a
+uniform block's array at constant indices made the driver read and write past a
+heap block, which surfaced as segfaults and `munmap_chunk()` aborts. Where
+`GL_VENDOR` names Vivante, `GlesContext::register_program` rewrites the
+program's GLSL ES so every element of each such array stays in use; the
+pictures are unchanged. Every program is read first, whether or not it has such
+an array, and one it cannot read safely is refused with `Error::Backend` and
+the reason: for instance a name beginning `emblema_`, a `#define` that declares
+or names part of the interface, a `\` continuation outside a directive, a
+struct or block inside `#if`, a block array without a literal size, or a
+rewrite adding more than 256 KiB of source or 4,096 reads. Vulkan is untouched
+(#388).
+
+**One GBM device for each render node, kept for the process.** Vivante's
+`libEGL` destroys each GBM device again from an exit handler, after the
+application has. The GLES backend now keeps one GBM device for each render node
+for the life of the process, and every GBM context shares its EGL display
+(#389).
+
 ## 0.7.0 — 2026-12-04
 
 Fourteen merges past 0.6.4: #367 to #374, #376 to #378, #380, #381 and #383. It
