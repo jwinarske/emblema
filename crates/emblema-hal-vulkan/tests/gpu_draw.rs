@@ -4796,6 +4796,348 @@ fn a_level_or_slice_nothing_has_written_is_refused_where_another_has_been() {
     }
 }
 
+/// A texture made zeroed holds zeros in every level and slice from the
+/// start, so every path refused for one nothing has written gives zeros
+/// instead: reading it back, copying from it, loading it as an attachment
+/// and sampling it. A depth and stencil one loads a depth of 0 and a
+/// stencil of 0.
+///
+/// Fresh memory is often zero already, which would pass with no clear at
+/// all. So each zeroed texture is made just after one of the same shape
+/// is filled with something else and released, and takes over its memory
+/// where the allocator hands it back.
+#[test]
+fn a_zeroed_texture_reads_as_zeros_everywhere_an_unwritten_one_is_refused() {
+    use emblema_hal_vulkan::gpu::TextureRegion;
+    use std::time::Duration;
+    // A texture of `desc`'s shape, not zeroed, filled with 0xA5 in every
+    // level and slice, a depth of 1 and a stencil of 0xFF, then released.
+    let dirty = |ctx: &mut Validated, desc: TextureDescriptor| {
+        let texture = ctx.gpu_create_texture(&desc).unwrap();
+        if desc.format.is_depth_stencil() && desc.render_target {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![],
+                    depth_stencil: Some(DepthStencilAttachment {
+                        depth_store: StoreAction::Store,
+                        stencil_store: StoreAction::Store,
+                        stencil_clear: 0xFF,
+                        ..DepthStencilAttachment::transient(&texture)
+                    }),
+                },
+            )
+            .unwrap();
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+            ctx.gpu_submit(encoder).unwrap();
+        } else {
+            for level in 0..desc.mip_levels {
+                let (w, h) = desc.level_extent(level);
+                let size = desc.format.level_size(w, h).unwrap() as usize;
+                for slice in 0..desc.slice_count() {
+                    ctx.gpu_write_texture(&texture, level, slice, &vec![0xA5; size])
+                        .unwrap();
+                }
+            }
+        }
+        ctx.gpu_destroy_texture(texture);
+        assert!(ctx.gpu_settle(Duration::from_secs(10)).unwrap());
+    };
+    let zeroed = |ctx: &mut Validated, mut desc: TextureDescriptor| {
+        dirty(ctx, desc);
+        desc.zeroed = true;
+        ctx.gpu_create_texture(&desc).unwrap()
+    };
+    for mut ctx in contexts() {
+        let level = |l: u32| (SIZE >> l) as usize;
+        let zeros = |l: u32| vec![0u8; level(l) * level(l) * 4];
+
+        // Every level and slice of an array, and every face of a cube, read
+        // back as zeros.
+        let array = zeroed(&mut ctx, {
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+            d.render_target = true;
+            d.mip_levels = 3;
+            d.layers = 2;
+            d
+        });
+        let cube = zeroed(&mut ctx, {
+            let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+            d.ty = TextureType::Cube;
+            d.mip_levels = 2;
+            d
+        });
+        for (texture, levels, slices) in [(&array, 3, 2), (&cube, 2, 6)] {
+            for l in 0..levels {
+                for slice in 0..slices {
+                    assert_eq!(
+                        ctx.gpu_read_texture(texture, l, slice).unwrap(),
+                        zeros(l),
+                        "level {l}, slice {slice}"
+                    );
+                }
+            }
+        }
+
+        // Copied from, into a buffer and into another texture, and loaded
+        // as an attachment and stored, at a level and slice past the first.
+        let size = (level(1) * level(1) * 4) as u64;
+        let download = buffer_of(&mut ctx, &vec![77u8; size as usize]);
+        // Filled first, so that the copy into it is seen.
+        let other = target(&mut ctx, SIZE, SIZE);
+        ctx.gpu_write_texture(&other, 0, 0, &vec![40u8; (SIZE * SIZE * 4) as usize])
+            .unwrap();
+        let color = target(&mut ctx, SIZE, SIZE);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_copy_texture_to_buffer(
+            &mut encoder,
+            &array,
+            TextureRegion::whole(&array, 1, 1),
+            &download,
+            0,
+        )
+        .expect("a copy out of a zeroed level");
+        ctx.gpu_copy_texture_to_texture(
+            &mut encoder,
+            &cube,
+            TextureRegion::whole(&cube, 0, 5),
+            &other,
+            TextureRegion::whole(&other, 0, 0),
+        )
+        .expect("a copy from a zeroed face");
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment {
+                    level: 2,
+                    slice: 1,
+                    load: LoadAction::Load,
+                    ..ColorAttachment::cleared(&array, BLUE)
+                }],
+                depth_stencil: None,
+            },
+        )
+        .expect("a load of a zeroed level");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+
+        // Sampled: the textured program's tint of 1 passes the texel
+        // through, and with no blend it lands as it is.
+        let made = textured(&mut ctx);
+        let vertices = buffer_of(&mut ctx, &uv_quad());
+        let uniforms = buffer_of(&mut ctx, &info([1.0; 4], [0.0, 0.0], [1.0, 1.0]));
+        let indices: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let indices = buffer_of(&mut ctx, &indices);
+        let sampled = zeroed(
+            &mut ctx,
+            TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 2, 2),
+        );
+        let state = DrawState::default();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: None,
+            },
+        )
+        .unwrap();
+        ctx.gpu_draw(
+            &mut encoder,
+            &Draw {
+                program: &made.program,
+                state: &state,
+                vertex_buffers: &[VertexBufferBinding {
+                    binding: 0,
+                    buffer: &vertices,
+                    offset: 0,
+                }],
+                indices: Some(IndexBinding {
+                    buffer: &indices,
+                    offset: 0,
+                    ty: IndexType::Int16,
+                }),
+                uniforms: &[UniformBinding {
+                    binding: 0,
+                    buffer: &uniforms,
+                    offset: 0,
+                    length: 32,
+                }],
+                textures: &[TextureBinding {
+                    binding: 1,
+                    texture: &sampled,
+                    sampler: SamplerDescriptor::default(),
+                }],
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                first: 0,
+                count: 6,
+                instance_count: 1,
+            },
+        )
+        .expect("a draw sampling a zeroed texture");
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).unwrap();
+
+        assert_eq!(
+            ctx.gpu_read_buffer(&download, 0, size).unwrap(),
+            zeros(1),
+            "the copy into a buffer"
+        );
+        assert_eq!(
+            ctx.gpu_read_texture(&other, 0, 0).unwrap(),
+            zeros(0),
+            "the copy into a texture"
+        );
+        assert_eq!(
+            ctx.gpu_read_texture(&array, 2, 1).unwrap(),
+            zeros(2),
+            "the level loaded and stored"
+        );
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        for (x, y) in [(2, 2), (13, 2), (2, 13), (13, 13)] {
+            assert_eq!(texel(&pixels, SIZE, x, y), [0; 4], "sampled at {x},{y}");
+        }
+
+        // Depth and stencil, loaded: a draw kept only where it is farther
+        // than what was loaded shows at a depth of 0.001, so what was
+        // loaded is below it; and a stencil test against 0 passes
+        // everywhere and against 1 nowhere.
+        let format = depth_format(&ctx);
+        if ctx.gpu_format_support(format).transfer {
+            let depth = zeroed(&mut ctx, {
+                let mut d = TextureDescriptor::sampled(format, SIZE, SIZE);
+                d.render_target = true;
+                d.shader_read = false;
+                d
+            });
+            let flat = flat(&mut ctx);
+            let quad = buffer_of(&mut ctx, &full(0.001, RED));
+            let depth_tested = DrawState {
+                depth_compare: CompareFunction::Greater,
+                ..DrawState::default()
+            };
+            let mut stencil_tested = DrawState::default();
+            stencil_tested.stencil_front.compare = CompareFunction::Equal;
+            stencil_tested.stencil_back = stencil_tested.stencil_front;
+            for (state, reference, want, what) in [
+                (
+                    &depth_tested,
+                    0,
+                    RED,
+                    "z 0.001 is farther than the depth loaded",
+                ),
+                (&stencil_tested, 0, RED, "stencil 0 matches 0"),
+                (&stencil_tested, 1, BLUE, "stencil 0 does not match 1"),
+            ] {
+                let mut encoder = ctx.gpu_begin().unwrap();
+                ctx.gpu_begin_pass(
+                    &mut encoder,
+                    &PassTarget {
+                        colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                        depth_stencil: Some(DepthStencilAttachment {
+                            depth_load: LoadAction::Load,
+                            stencil_load: LoadAction::Load,
+                            ..DepthStencilAttachment::transient(&depth)
+                        }),
+                    },
+                )
+                .expect("a load of a zeroed depth and stencil texture");
+                ctx.gpu_draw(
+                    &mut encoder,
+                    &Draw {
+                        program: &flat.program,
+                        state,
+                        vertex_buffers: &[VertexBufferBinding {
+                            binding: 0,
+                            buffer: &quad,
+                            offset: 0,
+                        }],
+                        indices: None,
+                        uniforms: &[],
+                        textures: &[],
+                        viewport: None,
+                        scissor: None,
+                        stencil_reference: reference,
+                        first: 0,
+                        count: 6,
+                        instance_count: 1,
+                    },
+                )
+                .unwrap();
+                ctx.gpu_end_pass(&mut encoder).unwrap();
+                ctx.gpu_submit(encoder).unwrap();
+                let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+                assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(want), "{what}");
+            }
+            ctx.gpu_destroy_buffer(quad);
+            ctx.gpu_destroy_texture(depth);
+            flat.destroy(&mut ctx);
+        } else {
+            eprintln!("skipping depth and stencil: the device cannot clear {format:?}");
+        }
+
+        // A stencil-only texture reads back, where the device has one.
+        if ctx.gpu_format_support(PixelFormat::S8Uint).transfer {
+            let stencil = zeroed(&mut ctx, {
+                let mut d = TextureDescriptor::sampled(PixelFormat::S8Uint, SIZE, SIZE);
+                d.shader_read = false;
+                d
+            });
+            assert_eq!(
+                ctx.gpu_read_texture(&stencil, 0, 0).unwrap(),
+                vec![0u8; (SIZE * SIZE) as usize],
+                "a stencil-only texture"
+            );
+            ctx.gpu_destroy_texture(stencil);
+        } else {
+            eprintln!("skipping the stencil-only read back: the device cannot clear S8Uint");
+        }
+
+        for buffer in [download, vertices, uniforms, indices] {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        for texture in [array, cube, other, color, sampled] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+    }
+}
+
+/// Asking for a zeroed texture that cannot be cleared, or whose clear would
+/// mean nothing, is refused by name and not ignored: a transient one, a
+/// multisampled one and a compressed one.
+#[test]
+fn a_zeroed_texture_that_cannot_be_is_refused() {
+    for mut ctx in contexts() {
+        let mut transient = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+        transient.storage = StorageMode::DeviceTransient;
+        transient.render_target = true;
+        transient.shader_read = false;
+        let mut multisampled = transient;
+        multisampled.storage = StorageMode::DevicePrivate;
+        multisampled.ty = TextureType::Texture2DMultisample;
+        multisampled.sample_count = 4;
+        let compressed = TextureDescriptor::sampled(PixelFormat::Bc1RgbaUnorm, SIZE, SIZE);
+        for (mut desc, what) in [
+            (transient, "zeroed transient"),
+            (multisampled, "zeroed multisampled"),
+            (compressed, "zeroed compressed"),
+        ] {
+            desc.zeroed = true;
+            match ctx.gpu_create_texture(&desc) {
+                Err(Error::Unsupported(why)) => {
+                    assert!(why.contains(what), "{what}: refused for {why}")
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// A stencil write mask holding back some of the eight bits is refused
 /// where the device writes them all, and nothing else about stencil is.
 ///

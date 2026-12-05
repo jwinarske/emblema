@@ -245,7 +245,8 @@ pub struct FormatSupport {
     pub blend: bool,
     /// Can be a depth/stencil attachment.
     pub depth_stencil_target: bool,
-    /// Can be the source and the destination of a copy.
+    /// Can be the source and the destination of a copy, and so cleared
+    /// when a texture is made zeroed.
     pub transfer: bool,
 }
 

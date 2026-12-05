@@ -82,6 +82,23 @@ pub struct TextureDescriptor {
     pub mip_levels: u32,
     /// Array layers of a [`TextureType::Texture2D`]; 1 for the others.
     pub layers: u32,
+    /// Made holding zeros, in every level and slice, rather than undefined
+    /// contents.
+    ///
+    /// Such a texture counts as written from the start: sampling it,
+    /// loading it, copying from it or reading it back gives zeros where an
+    /// unwritten one is refused. A color format is cleared to 0 in every
+    /// channel, and a depth or stencil format to a depth of 0.0 and a
+    /// stencil of 0.
+    ///
+    /// Off by default, since the clear is a full write of the texture's
+    /// memory, which a tiling GPU on a board feels for a large texture that
+    /// is always drawn before it is read. Refused for a transient texture,
+    /// whose memory may never be backed, a multisampled one, a compressed
+    /// format, which cannot be cleared, and a format the device cannot
+    /// copy into ([`super::FormatSupport::transfer`]), which it cannot
+    /// clear either.
+    pub zeroed: bool,
 }
 
 impl TextureDescriptor {
@@ -101,6 +118,7 @@ impl TextureDescriptor {
             shader_write: false,
             mip_levels: 1,
             layers: 1,
+            zeroed: false,
         }
     }
 
@@ -202,6 +220,21 @@ impl TextureDescriptor {
                  its contents do not outlive its pass",
             ));
         }
+        if self.zeroed {
+            if self.is_transient() {
+                return Err(Error::Unsupported(
+                    "a zeroed transient texture; its memory may never be backed",
+                ));
+            }
+            if self.sample_count != 1 {
+                return Err(Error::Unsupported("a zeroed multisampled texture"));
+            }
+            if self.format.is_compressed() {
+                return Err(Error::Unsupported(
+                    "a zeroed compressed texture; a compressed format cannot be cleared",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -245,6 +278,8 @@ pub struct Texture {
 /// The layout a texture is tracked as being in, and which of its levels
 /// and slices hold something: one bit each, set by a write, a copy into it
 /// or a pass that stores to it, and never cleared while the texture lives.
+/// A texture made zeroed has every bit set from the start; the bits of the
+/// last word past its levels and slices are set with them and never read.
 ///
 /// Shared, so that a recording can keep hold of it: a recording moves the
 /// tracked layout and sets bits as it records, and one that is given up has
@@ -296,6 +331,14 @@ impl Layout {
     pub(crate) fn written(&self, level: u32, slice: u32) -> bool {
         let (word, bit) = self.bit(level, slice);
         self.0.written[word].load(Ordering::Relaxed) & bit != 0
+    }
+
+    /// Every level and slice has been written, or will have been once the
+    /// clear already submitted runs.
+    fn mark_all_written(&self) {
+        for word in self.0.written.iter() {
+            word.store(u64::MAX, Ordering::Relaxed);
+        }
     }
 
     /// `level`, `slice` has been written, or will have been once what is
@@ -380,10 +423,10 @@ impl Texture {
     }
 }
 
-/// How many texture writes, and other submissions the context has taken
-/// over, wait for the device at once before another write waits for the
-/// oldest. Each write holds a copy of what was written until the device has
-/// run it.
+/// How many texture writes and clears, and other submissions the context
+/// has taken over, wait for the device at once before another write or
+/// zeroed texture waits for the oldest. Each write holds a copy of what was
+/// written until the device has run it.
 pub const MAX_PENDING_WRITES: usize = 64;
 
 /// The accesses a layout stands for, as either side of a transition.
@@ -410,7 +453,14 @@ impl VulkanContext {
     /// ([`TextureDescriptor::check_shape`]), is larger than the device
     /// allows, or asks for a use the device does not offer for the format
     /// ([`Self::gpu_format_support`]). Its contents are undefined until
-    /// written or drawn.
+    /// written or drawn, unless it is made [`TextureDescriptor::zeroed`]:
+    /// then a clear of every level and slice goes on the queue, not waited
+    /// for, ahead of whatever is submitted next, as a
+    /// [`Self::gpu_write_texture`] does. Like a write, it counts toward
+    /// [`MAX_PENDING_WRITES`]: past that, making a zeroed texture first
+    /// waits for the oldest, up to [`super::RETIRE_TIMEOUT`], and is
+    /// refused with [`Error::Timeout`] if the device has not run it by
+    /// then.
     pub fn gpu_create_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture> {
         self.alive()?;
         desc.check_shape()?;
@@ -462,10 +512,22 @@ impl VulkanContext {
                 "drawing into this format; the device cannot",
             ));
         }
+        if desc.zeroed && !support.transfer {
+            return Err(Error::Unsupported(
+                "zeroing this format; the device cannot clear it",
+            ));
+        }
         if !(desc.shader_read || desc.render_target || desc.shader_write || support.transfer) {
             return Err(Error::Unsupported(
                 "this format; the device has no use for it",
             ));
+        }
+
+        // Room for the clear, made before anything is allocated, so that a
+        // device too far behind refuses the texture without making it.
+        if desc.zeroed {
+            self.gpu_reap();
+            self.gpu_make_room()?;
         }
 
         let mut usage = vk::ImageUsageFlags::empty();
@@ -548,14 +610,90 @@ impl VulkanContext {
                 return Err(e);
             }
         };
-        Ok(Texture {
+        let texture = Texture {
             generation: self.generation.clone(),
             image,
             memory: Some(memory),
             desc: *desc,
             layout: Layout::new(desc.mip_levels, desc.slice_count()),
             users: super::program::Users::default(),
-        })
+        };
+        if desc.zeroed {
+            if let Err(e) = self.gpu_zero(&texture) {
+                self.gpu_destroy_texture(texture);
+                return Err(e);
+            }
+        }
+        Ok(texture)
+    }
+
+    /// Clear every level and slice of a texture just made to zero, and count
+    /// them written. On the queue and not waited for, as a write is; the
+    /// context keeps the commands until the device has run them. The
+    /// caller has made room for it ([`Self::gpu_make_room`]).
+    fn gpu_zero(&mut self, texture: &Texture) -> Result<()> {
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: texture.desc.format.aspects(),
+            base_mip_level: 0,
+            level_count: vk::REMAINING_MIP_LEVELS,
+            base_array_layer: 0,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+        };
+        let before = texture.layout.get();
+        let submitted = self.begin_one_shot().and_then(|cmd| {
+            self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // SAFETY: the image was made with `TRANSFER_DST` usage (every
+            // texture that is not transient is), it is in the layout named,
+            // the range is every level and layer of the aspects its format
+            // has, and the format is not compressed (`check_shape`).
+            unsafe {
+                if texture.desc.format.is_depth_stencil() {
+                    self.raw_device().cmd_clear_depth_stencil_image(
+                        cmd,
+                        texture.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearDepthStencilValue {
+                            depth: 0.0,
+                            stencil: 0,
+                        },
+                        &[range],
+                    );
+                } else {
+                    // All zero bits, which is zero read as floats, signed
+                    // or unsigned integers alike.
+                    self.raw_device().cmd_clear_color_image(
+                        cmd,
+                        texture.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue::default(),
+                        &[range],
+                    );
+                }
+            }
+            self.gpu_transition(cmd, texture, super::pass::rest_layout(texture));
+            match self.submit_one_shot_deferred(cmd) {
+                Ok(fence) => Ok((cmd, fence)),
+                Err(e) => {
+                    self.free_one_shot(cmd);
+                    Err(e)
+                }
+            }
+        });
+        match submitted {
+            Ok((cmd, fence)) => {
+                let serial = self.gpu.begin_submitted();
+                texture.users.mark(serial);
+                self.gpu
+                    .adopted
+                    .push(super::pass::Work::submitted(serial, cmd, fence));
+                texture.layout.mark_all_written();
+                Ok(())
+            }
+            Err(e) => {
+                texture.layout.set(before);
+                Err(e)
+            }
+        }
     }
 
     /// Give `image` memory: lazily allocated for a transient attachment
@@ -782,7 +920,8 @@ impl VulkanContext {
     ///
     /// Waits for the device, up to [`super::RETIRE_TIMEOUT`]. Refused when
     /// nothing has written that level and slice: written by
-    /// [`Self::gpu_write_texture`], copied into, or stored to by a pass.
+    /// [`Self::gpu_write_texture`], copied into, or stored to by a pass, or
+    /// the texture made [`TextureDescriptor::zeroed`].
     pub fn gpu_read_texture(
         &mut self,
         texture: &Texture,
@@ -984,6 +1123,25 @@ mod tests {
         assert!(refused(|d| {
             d.format = PixelFormat::Bc1RgbaUnorm;
             d.render_target = true;
+        }));
+        // Zeroed is anything that can be cleared: not transient, not
+        // multisampled, not compressed.
+        assert!(!refused(|d| d.zeroed = true));
+        assert!(refused(|d| {
+            d.zeroed = true;
+            d.storage = StorageMode::DeviceTransient;
+            d.render_target = true;
+            d.shader_read = false;
+        }));
+        assert!(refused(|d| {
+            d.zeroed = true;
+            d.ty = TextureType::Texture2DMultisample;
+            d.sample_count = 4;
+            d.render_target = true;
+        }));
+        assert!(refused(|d| {
+            d.zeroed = true;
+            d.format = PixelFormat::Bc1RgbaUnorm;
         }));
         // Transient is a render target nothing samples.
         assert!(refused(|d| d.storage = StorageMode::DeviceTransient));
