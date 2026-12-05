@@ -205,9 +205,22 @@ struct Recipe {
 pub fn surface_extensions() -> &'static [&'static str] {
     &[
         "VK_KHR_surface",
+        // One entry per enabled window-system feature. A build carries only the
+        // names its target's window systems use -- a Linux build no Win32 name,
+        // a Windows build no Wayland or Xlib -- so nothing foreign reaches the
+        // instance request or the binary.
+        #[cfg(feature = "wayland")]
         "VK_KHR_wayland_surface",
+        #[cfg(feature = "x11")]
         "VK_KHR_xcb_surface",
+        #[cfg(feature = "x11")]
         "VK_KHR_xlib_surface",
+        #[cfg(feature = "win32")]
+        "VK_KHR_win32_surface",
+        #[cfg(feature = "metal-surface")]
+        "VK_EXT_metal_surface",
+        #[cfg(feature = "android")]
+        "VK_KHR_android_surface",
         "VK_EXT_headless_surface",
     ]
 }
@@ -2779,9 +2792,6 @@ fn detect_capabilities(
     advanced_blend: bool,
     gpu: emblema_hal::GpuSupport,
 ) -> Capabilities {
-    // Modifier queries need the extension enabled; without it the only honest
-    // answer about layouts is that nothing is known.
-    let modifiers_known = enabled.contains(ext::IMAGE_DRM_FORMAT_MODIFIER);
     let props = unsafe { instance.get_physical_device_properties(pd) };
     let limits = props.limits;
 
@@ -2796,14 +2806,22 @@ fn detect_capabilities(
     // additionally needs explicit modifiers.
     // Asked before the struct is built, because whether anything can be
     // exported is part of the answer and not a field beside it.
-    let exportable_formats = if modifiers_known {
+    let fd = enabled.contains(ext::EXTERNAL_MEMORY_FD);
+    let dma_buf = enabled.contains(ext::EXTERNAL_MEMORY_DMA_BUF);
+    // Modifier queries need the extension enabled; without it the only honest
+    // answer about layouts is that nothing is known.
+    let modifiers = enabled.contains(ext::IMAGE_DRM_FORMAT_MODIFIER);
+    // Only the dma-buf capability compiles the modifier and export queries; a
+    // build without it reports no exportable layouts, which is the honest answer
+    // on a target that has no dma-buf at all.
+    #[cfg(feature = "dma-buf")]
+    let exportable_formats: Vec<emblema_hal::FormatModifierSet> = if modifiers {
         crate::external::render_formats(instance, pd)
     } else {
         Vec::new()
     };
-    let fd = enabled.contains(ext::EXTERNAL_MEMORY_FD);
-    let dma_buf = enabled.contains(ext::EXTERNAL_MEMORY_DMA_BUF);
-    let modifiers = enabled.contains(ext::IMAGE_DRM_FORMAT_MODIFIER);
+    #[cfg(not(feature = "dma-buf"))]
+    let exportable_formats: Vec<emblema_hal::FormatModifierSet> = Vec::new();
 
     // Every one of the four matters and the set is not arbitrary: a layer is
     // drawn into and composited, so it needs to be an attachment and to blend

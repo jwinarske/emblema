@@ -8,7 +8,9 @@
 //! quadrant's middle: a stride stated wrongly shears the rows below the
 //! first, and a layout transition that discards the contents draws nothing.
 
-#![cfg(all(unix, feature = "vulkan"))]
+// dma-buf import exists only where the facade enables `emblema-hal/dma-buf`:
+// the Linux and Android targets. `unix` would also admit macOS, where it is off.
+#![cfg(all(any(target_os = "linux", target_os = "android"), feature = "vulkan"))]
 
 use emblema::vulkan::{ContextConfig, DevicePreference, VulkanContext};
 use emblema::{

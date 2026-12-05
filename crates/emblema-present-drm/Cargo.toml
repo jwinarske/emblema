@@ -25,13 +25,19 @@ drm = { version = "0.15.0", default-features = false }
 # requires of every dependency.
 drmkit-gbm = { version = "0.1.1", default-features = false, optional = true }
 emblema-core = { workspace = true }
-emblema-hal = { workspace = true }
+# This crate is the dma-buf/sync_file consumer: it imports buffers as external
+# images and exports the render fence to the atomic commit. Those HAL items are
+# behind features now, so enable them here. The crate is Linux-KMS only, so the
+# features' Linux/Android requirement is always met.
+emblema-hal = { workspace = true, features = ["dma-buf", "sync-file"] }
 emblema-present = { workspace = true }
 log = { workspace = true }
 rustix = { version = "1.1.4", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
-emblema-hal-vulkan = { path = "../emblema-hal-vulkan" }
+# The scanout tests and the export probe drive the Vulkan backend's dma-buf and
+# sync_file paths, so its matching features are needed to build them.
+emblema-hal-vulkan = { path = "../emblema-hal-vulkan", features = ["dma-buf", "sync-file"] }
 # `Image`, `compare` and the calibrated tolerances, so the writeback comparison
 # reports a difference the way every other comparison here does. Path-only and
 # with no version, like the line above, so `cargo publish` drops it.

@@ -243,6 +243,69 @@ jobs:
             --features vulkan,gles,drm,present-wsi,present-egl,gpu \
             --target ${{ matrix.target }} --locked
 
+  windows-cross:
+    name: cross-check (aarch64-pc-windows-msvc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add the target
+        run: rustup target add aarch64-pc-windows-msvc
+      # `check`, not `build`: this runner has no MSVC linker, and the claim is
+      # that the platform `cfg`s and feature gates are right -- that a Linux-only
+      # mechanism (dma-buf, sync_file, GBM, a Wayland or X11 surface) is behind a
+      # feature the Windows target never turns on, not behind a bare `cfg(unix)`
+      # that would break here. The native windows-11-arm job below is what links
+      # and would run. This catches a regressed gate from Linux, in twenty
+      # seconds, without waiting on a Windows runner.
+      #
+      # `emblema-present-drm` is DRM/KMS and Linux-only -- not a member of a
+      # Windows build any more than of a macOS one -- so it is excluded, as it is
+      # in the native job. Everything else must check clean for Windows.
+      - name: Check
+        run: |
+          cargo check --workspace --exclude emblema-present-drm \
+            --target aarch64-pc-windows-msvc --locked
+
+  windows:
+    name: windows on arm64 (native)
+    # GitHub's hosted Windows 11 Arm64 runner (Cobalt 100). The target this is
+    # the host for is aarch64-pc-windows-msvc, so the toolchain file's pinned
+    # version resolves to the Arm64 MSVC toolchain the image ships.
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml pins the version and asks for clippy, so `rustup
+      # show` installs exactly what the rest of CI uses rather than whatever the
+      # image happened to ship.
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-arm64-
+      - name: Build
+        run: cargo build --workspace --exclude emblema-present-drm --locked
+      - name: Clippy
+        run: cargo clippy --workspace --exclude emblema-present-drm --all-targets --locked
+      # Not yet: running the suite needs a software Vulkan device, and this
+      # runner has no GPU. Mesa builds lavapipe for Windows Arm64, and Dozen
+      # (Vulkan on D3D12) can run on WARP; which of them installs cleanly on this
+      # image, and how, is the open question #392 names and the thing to settle
+      # before a device run here would mean anything rather than skip its way to
+      # green. Until then this job is the build-and-lint gate, and the suite runs
+      # on the Linux software device above and on real boards. When it is
+      # settled, this grows a device-select and a smoke step like `verify`.
+
   supply-chain:
     name: supply chain
     runs-on: ubuntu-latest

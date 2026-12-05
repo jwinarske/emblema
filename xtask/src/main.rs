@@ -365,6 +365,9 @@ fn main() {
                     }
                 }
             }
+            // The scanout soak drives the Linux-KMS crate; off Linux the flag
+            // falls through to the ordinary soak rather than existing at all.
+            #[cfg(target_os = "linux")]
             if rest.iter().any(|a| a == "--scanout") {
                 match soak::scanout::run(seconds) {
                     Ok(text) => print!("{text}"),

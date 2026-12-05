@@ -11,6 +11,20 @@ description = "GLES 3.0 rendering backend for emblema."
 keywords = ["gles", "opengl", "backend", "graphics", "hal"]
 categories = ["graphics", "rendering::graphics-api"]
 
+[features]
+# A GLES display obtained from a DRM render node through libgbm, for drivers
+# (Vivante, Adreno) that ship libgbm and advertise EGL_KHR_platform_gbm while
+# having no surfaceless EGL platform. dlopens libgbm and opens a render node by
+# fd -- both Linux-side -- so off by default, refused off Linux/Android (see the
+# `compile_error!` in lib.rs), and the `emblema` facade turns it on there. A
+# build without it still has `DisplayTarget::Gbm`; it reports the target
+# unsupported rather than carrying the libgbm code.
+gbm = ["dep:libloading"]
+# sync_file export of a GLES fence through EGL_ANDROID_native_fence_sync. A
+# Linux-kernel sync_file, off by default and refused off Linux/Android, for the
+# same reasons as the HAL feature it forwards to.
+sync-file = ["emblema-hal/sync-file"]
+
 [lints]
 workspace = true
 
@@ -23,4 +37,17 @@ emblema-shaders = { workspace = true }
 # pkg-config at link time, which breaks clean cross-builds and is banned by
 # deny.toml.
 khronos-egl = { workspace = true }
-libloading = { workspace = true }
+# Only the `gbm` feature dlopens libgbm; optional so a build without it carries
+# neither the dependency nor the Linux-only code that uses it.
+libloading = { workspace = true, optional = true }
+
+# Both probes bring up a GBM context through the shared `bare` helper, which
+# dlopens libgbm and opens a render node, so they build only with `gbm` -- and
+# so a default `cargo build --examples` off Linux skips them rather than failing.
+[[example]]
+name = "probe-the-blend-instability"
+required-features = ["gbm"]
+
+[[example]]
+name = "probe-the-layer-composite"
+required-features = ["gbm"]

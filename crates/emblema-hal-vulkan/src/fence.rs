@@ -175,7 +175,7 @@ impl HalFence for VulkanFence {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "sync-file")]
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
 
