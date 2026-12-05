@@ -263,6 +263,9 @@ pub struct Program {
     fragment: (vk::ShaderModule, CString),
     pub(crate) layout: VertexLayout,
     pub(crate) bindings: Vec<Binding>,
+    /// The shape each stage's combined samplers sample, by binding, from
+    /// the shaders' modules.
+    pub(crate) samplers: Vec<(u32, super::shader::SampledShape)>,
     pub(crate) set_layout: vk::DescriptorSetLayout,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     /// The device that made it; see `crate::generation`.
@@ -815,10 +818,13 @@ impl VulkanContext {
     ///
     /// `layout` is what the vertex stage reads and `bindings` what either
     /// stage reads besides, both as the shaders declare them; they come from
-    /// the shaders' reflection, which this does not read. Refused when the
-    /// layout contradicts itself, a binding is named twice or read by
-    /// neither stage, or there are more of anything than the device takes,
-    /// or a stride or an offset longer than it takes.
+    /// the shaders' reflection, which this does not read. What it does read
+    /// of the modules is the shape of each texture a stage samples, to
+    /// check what a draw binds against ([`super::TextureBinding`]). Refused
+    /// when the layout contradicts itself, a binding is named twice or read
+    /// by neither stage, the two stages sample one binding as different
+    /// shapes, or there are more of anything than the device takes, or a
+    /// stride or an offset longer than it takes.
     pub fn gpu_create_program(
         &mut self,
         vertex: &Shader,
@@ -871,6 +877,18 @@ impl VulkanContext {
                 return Err(Error::Unsupported("a binding named twice"));
             }
         }
+        let mut samplers = vertex.samplers.clone();
+        for &(binding, shape) in &fragment.samplers {
+            match samplers.iter().find(|(b, _)| *b == binding) {
+                Some((_, other)) if *other != shape => {
+                    return Err(Error::Unsupported(
+                        "a binding the two stages sample as different shapes",
+                    ));
+                }
+                Some(_) => {}
+                None => samplers.push((binding, shape)),
+            }
+        }
 
         let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
             .iter()
@@ -914,6 +932,7 @@ impl VulkanContext {
             fragment: (fragment.module, fragment.entry.clone()),
             layout,
             bindings,
+            samplers,
             set_layout,
             pipeline_layout,
         })

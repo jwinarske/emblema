@@ -34,6 +34,9 @@ pub struct Shader {
     pub(crate) module: vk::ShaderModule,
     pub(crate) stage: ShaderStage,
     pub(crate) entry: CString,
+    /// The shape each combined sampler of set 0 samples, by binding, as the
+    /// module declares it.
+    pub(crate) samplers: Vec<(u32, SampledShape)>,
     /// The device that made it; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
 }
@@ -47,6 +50,21 @@ impl Shader {
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const OP_ENTRY_POINT: u32 = 15;
+const OP_TYPE_IMAGE: u32 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_FUNCTION: u32 = 54;
+const OP_FUNCTION_END: u32 = 56;
+const OP_VARIABLE: u32 = 59;
+const OP_DECORATE: u32 = 71;
+const OP_GROUP_DECORATE: u32 = 74;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const STORAGE_UNIFORM_CONSTANT: u32 = 0;
+const DIM_2D: u32 = 1;
+const DIM_CUBE: u32 = 3;
 /// The header's five words: magic, version, generator, bound, schema.
 const HEADER_WORDS: usize = 5;
 
@@ -98,6 +116,187 @@ pub(crate) fn check_spirv(words: &[u32], stage: ShaderStage, entry: &str) -> Res
     }
 }
 
+/// The kind of image view a combined sampler in a shader reads: what a
+/// texture bound to it has to be sampled through.
+///
+/// Vulkan leaves a draw undefined when a view's type is not the one the
+/// shader's sampler declares (`VUID-vkCmdDraw-viewType-07752`): a texture of
+/// layers bound to a `sampler2D`, or a cube to a `sampler2DArray`. So it is
+/// read from the module and checked when the texture is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SampledShape {
+    /// `sampler2D`: a 2D texture of one layer.
+    Flat,
+    /// `sampler2DArray`: a texture of layers.
+    Array,
+    /// `samplerCube`.
+    Cube,
+    /// Anything else -- 1D, 3D, a cube array, a multisampled image --
+    /// which no texture here is sampled as.
+    Other,
+}
+
+/// The shape of each combined sampler in descriptor set 0 that the entry
+/// point `entry` of `stage` reads, by binding, in a module that
+/// [`check_spirv`] has walked. An array of samplers counts as its element.
+///
+/// Only a sampler the entry point's code names counts: one its function, or
+/// a function it calls, refers to. A sampler declared and never read is
+/// left out, as is one only another entry point reads, since Vulkan asks
+/// that a view match its sampler only where the view is read. A word is
+/// taken as a reference wherever an id could be, so a literal that happens
+/// to equal a sampler's id counts it too. Left out as well: a sampler with
+/// no binding, one whose type does not lead to a sampled image within a few
+/// steps, and a binding read as two different shapes, which no texture can
+/// be right for and is left to the driver.
+pub(crate) fn sampled_shapes(
+    words: &[u32],
+    stage: ShaderStage,
+    entry: &str,
+) -> Vec<(u32, SampledShape)> {
+    use std::collections::{HashMap, HashSet};
+    let mut images: HashMap<u32, SampledShape> = HashMap::new();
+    // Sampled images, arrays and pointers, each to the type it wraps.
+    let mut wraps: HashMap<u32, u32> = HashMap::new();
+    let mut sampled_images = HashSet::new();
+    let mut variables: Vec<(u32, u32)> = Vec::new();
+    let mut bindings: HashMap<u32, u32> = HashMap::new();
+    let mut sets: HashMap<u32, u32> = HashMap::new();
+    // Decoration groups, each to the ids it decorates.
+    let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut entry_function = None;
+    // Every word inside each function, which holds whatever it refers to.
+    let mut referred: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut function: Option<u32> = None;
+    let mut at = HEADER_WORDS;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = &words[at..at + count];
+        let opcode = words[at] & 0xffff;
+        if let Some(current) = function {
+            if opcode == OP_FUNCTION_END {
+                function = None;
+            } else {
+                referred.entry(current).or_default().extend(&op[1..]);
+            }
+            at += count;
+            continue;
+        }
+        match (opcode, count) {
+            (OP_ENTRY_POINT, 4..) if op[1] == stage.execution_model() => {
+                let name: Vec<u8> = op[3..]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .take_while(|b| *b != 0)
+                    .collect();
+                if name == entry.as_bytes() {
+                    entry_function = Some(op[2]);
+                }
+            }
+            (OP_FUNCTION, 5..) => function = Some(op[2]),
+            // Result, sampled type, dim, depth, arrayed, multisampled, ...
+            (OP_TYPE_IMAGE, 9..) => {
+                let arrayed = op[5] != 0;
+                let multisampled = op[6] != 0;
+                let shape = match (op[3], arrayed, multisampled) {
+                    (DIM_2D, false, false) => SampledShape::Flat,
+                    (DIM_2D, true, false) => SampledShape::Array,
+                    (DIM_CUBE, false, false) => SampledShape::Cube,
+                    _ => SampledShape::Other,
+                };
+                images.insert(op[1], shape);
+            }
+            (OP_TYPE_SAMPLED_IMAGE, 3..) => {
+                wraps.insert(op[1], op[2]);
+                sampled_images.insert(op[1]);
+            }
+            (OP_TYPE_ARRAY, 4..) | (OP_TYPE_RUNTIME_ARRAY, 3..) => {
+                wraps.insert(op[1], op[2]);
+            }
+            (OP_TYPE_POINTER, 4..) if op[2] == STORAGE_UNIFORM_CONSTANT => {
+                wraps.insert(op[1], op[3]);
+            }
+            (OP_VARIABLE, 4..) if op[3] == STORAGE_UNIFORM_CONSTANT => {
+                variables.push((op[2], op[1]));
+            }
+            (OP_DECORATE, 4..) if op[2] == DECORATION_BINDING => {
+                bindings.insert(op[1], op[3]);
+            }
+            (OP_DECORATE, 4..) if op[2] == DECORATION_DESCRIPTOR_SET => {
+                sets.insert(op[1], op[3]);
+            }
+            (OP_GROUP_DECORATE, 2..) => groups.push((op[1], op[2..].to_vec())),
+            _ => {}
+        }
+        at += count;
+    }
+    // A group's binding and set are its targets', unless a target has its
+    // own. A group is never itself a target here, as SPIR-V forbids.
+    for (group, targets) in &groups {
+        for target in targets {
+            if let Some(&binding) = bindings.get(group) {
+                bindings.entry(*target).or_insert(binding);
+            }
+            if let Some(&set) = sets.get(group) {
+                sets.entry(*target).or_insert(set);
+            }
+        }
+    }
+
+    // What the entry point reaches: its function, every function named in
+    // a reached one, and every id any of them names.
+    let mut reached = HashSet::new();
+    let mut functions: Vec<u32> = entry_function.into_iter().collect();
+    let mut seen_functions: HashSet<u32> = functions.iter().copied().collect();
+    while let Some(current) = functions.pop() {
+        for &word in referred.get(&current).map(Vec::as_slice).unwrap_or(&[]) {
+            reached.insert(word);
+            if referred.contains_key(&word) && seen_functions.insert(word) {
+                functions.push(word);
+            }
+        }
+    }
+
+    let mut shapes: Vec<(u32, SampledShape)> = Vec::new();
+    let mut conflicting = HashSet::new();
+    for (variable, pointer) in variables {
+        if !reached.contains(&variable) || sets.get(&variable).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let Some(&binding) = bindings.get(&variable) else {
+            continue;
+        };
+        // Pointer, then any arrays, then the sampled image, then the image:
+        // a few steps, bounded so that a module whose types name each other
+        // in a loop is not walked forever.
+        let mut ty = pointer;
+        let mut sampled = false;
+        for _ in 0..8 {
+            if let Some(&shape) = images.get(&ty) {
+                if sampled {
+                    match shapes.iter().find(|(b, _)| *b == binding) {
+                        Some((_, other)) if *other != shape => {
+                            conflicting.insert(binding);
+                        }
+                        Some(_) => {}
+                        None => shapes.push((binding, shape)),
+                    }
+                }
+                break;
+            }
+            // Only a combined image and sampler is a texture binding here;
+            // an image alone is something else.
+            sampled |= sampled_images.contains(&ty);
+            let Some(&inner) = wraps.get(&ty) else {
+                break;
+            };
+            ty = inner;
+        }
+    }
+    shapes.retain(|(binding, _)| !conflicting.contains(binding));
+    shapes
+}
+
 impl VulkanContext {
     /// Make a shader from a SPIR-V module, for the entry point `entry`.
     ///
@@ -111,6 +310,7 @@ impl VulkanContext {
     ) -> Result<Shader> {
         self.alive()?;
         check_spirv(words, stage, entry)?;
+        let samplers = sampled_shapes(words, stage, entry);
         let entry = CString::new(entry)
             .map_err(|_| Error::Unsupported("an entry point name with a NUL in it"))?;
         let info = vk::ShaderModuleCreateInfo::default().code(words);
@@ -122,6 +322,7 @@ impl VulkanContext {
             module,
             stage,
             entry,
+            samplers,
         })
     }
 
@@ -209,5 +410,90 @@ mod tests {
             "main"
         )
         .is_err());
+    }
+
+    /// Each combined sampler of set 0 is read as the shape it declares,
+    /// an array of them as its element; a sampler of another set, and an
+    /// image or a sampler alone, are not texture bindings here and are left
+    /// out.
+    #[test]
+    fn each_combined_sampler_of_set_0_is_read_as_its_shape() {
+        let words = words_of(include_bytes!("../../tests/gpu_shaders/shapes.frag.spv"));
+        assert!(check_spirv(&words, ShaderStage::Fragment, "main").is_ok());
+        let mut shapes = sampled_shapes(&words, ShaderStage::Fragment, "main");
+        shapes.sort_by_key(|(binding, _)| *binding);
+        assert_eq!(
+            shapes,
+            [
+                (1, SampledShape::Flat),
+                (2, SampledShape::Array),
+                (3, SampledShape::Cube),
+                (4, SampledShape::Flat),
+                (5, SampledShape::Other),
+                (9, SampledShape::Other),
+                (10, SampledShape::Other),
+            ]
+        );
+    }
+
+    /// A module whose types name each other in a loop is walked a bounded
+    /// number of steps, and its sampler left out, rather than walked forever.
+    #[test]
+    fn a_type_loop_is_not_walked_forever() {
+        let mut words = module(4, "main");
+        // %2 = OpTypePointer UniformConstant %3; %3 = OpTypeArray %2 ...;
+        // %4 = OpVariable %2 UniformConstant, at binding 1 of set 0.
+        words.extend([(4 << 16) | OP_TYPE_POINTER, 2, STORAGE_UNIFORM_CONSTANT, 3]);
+        words.extend([(4 << 16) | OP_TYPE_ARRAY, 3, 2, 9]);
+        words.extend([(4 << 16) | OP_VARIABLE, 2, 4, STORAGE_UNIFORM_CONSTANT]);
+        words.extend([(4 << 16) | OP_DECORATE, 4, DECORATION_BINDING, 1]);
+        // The function the entry point names, and a load of the variable in
+        // it, so that the sampler is reached and its type walked.
+        // %1 = OpFunction %6 None %7, the id the entry point names.
+        words.extend([(5 << 16) | OP_FUNCTION, 6, 1, 0, 7]);
+        words.extend([(4 << 16) | 61, 2, 5, 4]);
+        words.push((1 << 16) | OP_FUNCTION_END);
+        assert!(check_spirv(&words, ShaderStage::Fragment, "main").is_ok());
+        assert!(sampled_shapes(&words, ShaderStage::Fragment, "main").is_empty());
+    }
+
+    fn words_of(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Only what the entry point reads counts: in a module of two entry
+    /// points that read one binding as different shapes, each sees its own;
+    /// a sampler declared and never read is left out; a shadow sampler is
+    /// the shape of its view.
+    #[test]
+    fn only_the_samplers_an_entry_point_reads_count() {
+        let multi = words_of(include_bytes!("../../tests/gpu_shaders/multi_entry.spv"));
+        assert_eq!(
+            sampled_shapes(&multi, ShaderStage::Fragment, "flat"),
+            [(1, SampledShape::Flat)]
+        );
+        assert_eq!(
+            sampled_shapes(&multi, ShaderStage::Fragment, "arr"),
+            [(1, SampledShape::Array)]
+        );
+        assert!(sampled_shapes(&multi, ShaderStage::Vertex, "flat").is_empty());
+
+        let unused = words_of(include_bytes!("../../tests/gpu_shaders/unused.frag.spv"));
+        assert_eq!(
+            sampled_shapes(&unused, ShaderStage::Fragment, "main"),
+            [(2, SampledShape::Flat)]
+        );
+    }
+
+    /// A set given by a decoration group counts: a sampler put in set 1
+    /// that way is not one of set 0's.
+    #[test]
+    fn a_set_from_a_decoration_group_counts() {
+        let grouped = words_of(include_bytes!("../../tests/gpu_shaders/group_set.spv"));
+        assert!(check_spirv(&grouped, ShaderStage::Fragment, "main").is_ok());
+        assert!(sampled_shapes(&grouped, ShaderStage::Fragment, "main").is_empty());
     }
 }

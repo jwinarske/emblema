@@ -10,10 +10,11 @@ use super::program::{
     descriptor_type, AsKeyView, AttachmentKey, BindingKind, KeyView, PassKey, PipelineKey,
     VertexStep,
 };
+use super::shader::SampledShape;
 use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
-use super::texture::{Layout, Snapshot, TextureType};
+use super::texture::{Layout, Snapshot};
 use super::{Buffer, Program, Texture};
 use crate::resource::backend_err;
 use crate::VulkanContext;
@@ -118,6 +119,14 @@ pub struct UniformBinding<'a> {
 }
 
 /// A texture and how it is sampled, for one texture binding of the program.
+///
+/// The texture is sampled through a view of its own shape, which has to be
+/// the one the shader's sampler at `binding` declares: a 2D texture of one
+/// layer through a `sampler2D`, a [`TextureType::Texture2DArray`] or a 2D
+/// texture of layers through a `sampler2DArray`, and a cube through a
+/// `samplerCube`. Another is refused, since the draw would be undefined.
+///
+/// [`TextureType::Texture2DArray`]: super::TextureType::Texture2DArray
 #[derive(Debug, Clone, Copy)]
 pub struct TextureBinding<'a> {
     pub binding: u32,
@@ -1094,6 +1103,22 @@ impl VulkanContext {
                     "sampling a texture the pass is drawing into",
                 ));
             }
+            // Sampled through a view of its own shape, which has to be the
+            // one the shader's sampler declares, or the draw is undefined.
+            // A sampler the module did not show the shape of is not checked.
+            if let Some((_, shape)) = program
+                .samplers
+                .iter()
+                .find(|(binding, _)| *binding == bound.binding)
+            {
+                if *shape != desc.sampled_shape() {
+                    return Err(Error::Unsupported(
+                        "sampling a texture through a sampler of another shape: a sampler2D \
+                         takes a 2D texture of one layer, a sampler2DArray a texture array \
+                         or a 2D texture of layers, and a samplerCube a cube",
+                    ));
+                }
+            }
             // A layout cannot change inside a pass, so a texture is sampled
             // as it was left: by a write, or by the pass that drew it.
             if bound.texture.layout.get() != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
@@ -1181,8 +1206,10 @@ impl VulkanContext {
     /// device that uses the front's for both
     /// ([`Limits::stencil_write_mask_per_face`](super::Limits)), or when a
     /// texture's sampler asks for more anisotropy than the device has
-    /// ([`emblema_hal::GpuSupport::max_sampler_anisotropy`]). A draw of
-    /// nothing is accepted and records nothing.
+    /// ([`emblema_hal::GpuSupport::max_sampler_anisotropy`]), or when a
+    /// texture is not the shape the shader samples at its binding
+    /// ([`TextureBinding`]). A draw of nothing is accepted and records
+    /// nothing.
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         self.alive()?;
         self.owns(encoder)?;
@@ -1486,10 +1513,10 @@ impl VulkanContext {
             return Ok(*view);
         }
         let desc = &texture.desc;
-        let view_type = match desc.ty {
-            TextureType::Cube => vk::ImageViewType::CUBE,
-            _ if desc.layers > 1 => vk::ImageViewType::TYPE_2D_ARRAY,
-            _ => vk::ImageViewType::TYPE_2D,
+        let view_type = match desc.sampled_shape() {
+            SampledShape::Cube => vk::ImageViewType::CUBE,
+            SampledShape::Array => vk::ImageViewType::TYPE_2D_ARRAY,
+            SampledShape::Flat | SampledShape::Other => vk::ImageViewType::TYPE_2D,
         };
         let info = vk::ImageViewCreateInfo::default()
             .image(texture.image)

@@ -519,6 +519,8 @@ fn probe_gpu_features(
     gpu.subresource_load = !withheld.contains(Capability::SubresourceLoad)
         && !loads_the_base_subresource_only(instance, physical_device, api);
     gpu.push_descriptor = enabled.contains(ext::PUSH_DESCRIPTOR);
+    // A view of an image's layers as one array is core Vulkan 1.0.
+    gpu.texture_arrays = true;
     gpu.fill_mode_non_solid = core.fill_mode_non_solid == vk::TRUE
         && !withheld.contains(emblema_hal::Capability::FillModeNonSolid);
     gpu.pipeline_robustness =
