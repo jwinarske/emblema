@@ -265,7 +265,8 @@ struct LastPipeline {
 
 impl Work {
     /// The work of a submission the context makes for itself and has
-    /// already put on the queue: a texture write, which nobody waits for.
+    /// already put on the queue: a texture write or a zeroed texture's
+    /// clear, which nobody waits for.
     pub(super) fn submitted(serial: u64, cmd: vk::CommandBuffer, fence: vk::Fence) -> Self {
         Self {
             serial,
@@ -1744,8 +1745,8 @@ impl VulkanContext {
     }
 
     /// Wait up to `timeout` for the device to finish everything the context
-    /// is waiting on itself, and release it: texture writes, which are not
-    /// waited for when they are made, and submissions that were dropped or
+    /// is waiting on itself, and release it: texture writes and zeroed
+    /// textures' clears, which are not waited for when they are made, and submissions that were dropped or
     /// timed out. Whether nothing is left.
     ///
     /// For a caller that wants what it destroyed to be gone, or its memory
@@ -1793,7 +1794,7 @@ impl VulkanContext {
                     return Err(match unfinished {
                         Err(e) => e,
                         _ => Error::Timeout {
-                            what: "the device to finish earlier texture writes",
+                            what: "the device to finish earlier texture writes and clears",
                         },
                     });
                 }

@@ -29,7 +29,8 @@
 //! is written whole by a write, a pass that stores to it, or a copy into any
 //! part of it. Sampling is the exception, checked for the texture alone:
 //! a binding is a view of every level, and which a shader reads is the
-//! shader's.
+//! shader's. A texture made [`TextureDescriptor::zeroed`] holds zeros from
+//! the start, and every level and slice of it counts as written.
 //!
 //! Behind the `gpu` feature. The API is new and is expected to move while
 //! the layer above it is written.

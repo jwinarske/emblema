@@ -5856,3 +5856,26 @@ it too.
 
 Vulkan is untouched. The same effects, on this driver's Vulkan, pass five runs
 of five and show no access outside a heap block under valgrind.
+
+## A texture made zeroed, measured 2026-12-05
+
+`gpu::TextureDescriptor::zeroed` makes a texture whose every level and slice
+holds zeros from the start, by a clear submitted when it is made, so that
+what is refused for a texture nothing has written gives zeros instead
+(#385). The tests that say so read back, copy out of, load and sample such
+textures, and make an image of one. Each is made just after a texture of the
+same shape is filled with other bytes and released, so that a clear that did
+not happen shows as those bytes, not as fresh memory's zeros. With the clear
+taken out, the test fails on the first level it reads.
+
+Run under the validation layer, every test of `gpu_draw` and `gpu_image`:
+
+| board, driver | `gpu_draw` | `gpu_image` | what was skipped |
+|---|---|---|---|
+| Raspberry Pi 4, V3DV | 50 of 50 | 7 of 7 | the stencil-only read back: no `S8Uint` |
+| SA8155P, Adreno 640 | 50 of 50 | 7 of 7 | nothing of the zeroed tests |
+
+Neither board's validation layer reported anything. On RADV, a depth clear
+left out is not seen by the depth check, since the depth loaded from the
+reused memory is already below the 0.001 tested; the stencil check, in the
+same pass, is what fails there.

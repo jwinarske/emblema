@@ -359,6 +359,52 @@ fn a_texture_is_drawn_from_the_levels_that_were_written() {
     vulkan(&mut ctx).gpu_destroy_texture(texture);
 }
 
+/// An image can be made of a texture made zeroed before anything writes
+/// it, and every level of it counts: with only the first level written
+/// red, a minified draw reads the second level's zeros, where an image of
+/// a texture not made zeroed has only the first level.
+///
+/// The texture not made zeroed comes first, so that the zeroed one is
+/// likely given its memory back, red and all: a clear that did not happen
+/// would show as red rather than as fresh memory's zeros.
+#[test]
+fn an_image_of_a_zeroed_texture_has_every_level() {
+    let Some(mut ctx) = context() else {
+        return;
+    };
+    let format = GpuFormat::R8G8B8A8Unorm;
+    let solid = |color: [f32; 4], side: u32| texel(format, color).repeat((side * side) as usize);
+    for zeroed in [false, true] {
+        let texture = vulkan(&mut ctx)
+            .gpu_create_texture(&{
+                let mut d = sampled(format);
+                d.mip_levels = 2;
+                d.zeroed = zeroed;
+                d
+            })
+            .expect("a texture of two levels");
+        if zeroed {
+            let image = image_of(&mut ctx, &texture);
+            let pixels = drawn(&mut ctx, &image, SIDE);
+            assert_eq!(at(&pixels, SIDE, 2, 2), [0; 4], "zeroed, unwritten");
+            ctx.destroy_image(image);
+        }
+        vulkan(&mut ctx)
+            .gpu_write_texture(&texture, 0, 0, &solid(QUADRANTS[0], SIDE))
+            .expect("the first level");
+        let image = image_of(&mut ctx, &texture);
+        let pixels = drawn_at(&mut ctx, &image, SIDE / 4, Sampling::Mipmap);
+        let want = if zeroed {
+            [0; 4]
+        } else {
+            bytes_of(QUADRANTS[0])
+        };
+        assert_eq!(at(&pixels, SIDE / 4, 2, 2), want, "zeroed: {zeroed}");
+        ctx.destroy_image(image);
+        vulkan(&mut ctx).gpu_destroy_texture(texture);
+    }
+}
+
 /// What the renderer cannot sample as an image is refused: a texture
 /// nothing has written, one a shader does not read, one of four samples,
 /// a cube, and a format the renderer has no image of.
