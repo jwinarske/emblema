@@ -18,6 +18,7 @@ pub mod context;
 pub mod debug;
 pub mod fence;
 pub mod hal;
+mod live_arrays;
 pub mod render;
 
 pub use context::{DisplayTarget, Egl, GlesConfig, GlesContext};
