@@ -7,6 +7,157 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.7.0 — 2026-12-04
+
+Fourteen merges past 0.6.4: #367 to #374, #376 to #378, #380, #381 and #383. It
+is a minor release because it breaks callers, once, on purpose. Most of it is
+what fl-engine's Flutter GPU needs: a vertex buffer read once an instance, a
+depth and stencil attachment at a level and slice, anisotropic sampling, and a
+runtime image filter that says how it reads its input. The rest is a device
+that can be lost and made again, and what running 0.6.4 on a Pi 4 and an RK3566
+found. Nothing is removed.
+
+**What breaks, and how to build against it.**
+- `VertexBufferLayout` gains `step` (#372).
+- `DepthStencilAttachment` gains `level` and `slice`; `transient()` sets both
+  to 0 (#373).
+- `ImageFilter::Runtime` and `Material::Runtime` each gain `sampling` (#374).
+- `DmaBufSupport` gains `foreign_acquire`, and `Capability` gains
+  `ForeignAcquire` (#371) and `SamplerAnisotropy` (#380), so an exhaustive
+  match on it needs the two arms, and `Capability::ALL` is a
+  `[Capability; 14]` where it was a `[Capability; 12]`.
+- The `gpu` module's `TextureType`, `TextureDescriptor` and
+  `SamplerDescriptor`, and `emblema-hal`'s `GpuSupport`, are
+  `#[non_exhaustive]`. Outside their crates, build them from a starting value
+  and set the fields, which all stay public: `TextureDescriptor::sampled` for a
+  texture, `Default` for `SamplerDescriptor` and `GpuSupport`. A match on
+  `TextureType` needs a wildcard arm. This is what lets texture arrays and
+  later additions to these types come in a 0.7.x release instead of 0.8.0
+  (#378).
+- `emblema_hal_vulkan::sampling::Bindings::set_for`, backend plumbing, takes
+  a `&BatchDraw` where it took an array of texture slots (#374).
+- Some calls answer with a different `Error`: a device loss is `DeviceLost`
+  where the 2D renderer's submit, a fence's status, its sync-file export and
+  the swapchain said `Backend` (#376); `KmsOutput::import_dmabuf` says
+  `Unsupported` where the display declines the memory, where it said
+  `Backend` (#368); a swapchain frame wait that times out says `Timeout`
+  (#376); and destroying a handle made by another context is dropped rather
+  than freed through the wrong device (#377).
+
+**A vertex buffer can be read once an instance.** `VertexBufferLayout::step`,
+`VertexStep::Vertex` or `VertexStep::Instance`, is the binding's input rate.
+A buffer read once an instance must hold the instance count times its stride
+past its offset, indexed or not, and a draw that would read past that is
+refused with `LimitExceeded`. `VertexLayout::buffer` gives a binding's whole
+layout (#372).
+
+**Depth and stencil draw into one level and slice, as color does.** A
+`DepthStencilAttachment`'s `level` and `slice` are refused past its texture's
+levels or slices, the pass takes that level's size, and a load is refused
+where that level and slice hold nothing or where the driver loads the base
+instead (`GpuSupport::subresource_load`). That one subresource is marked
+written when it is stored (#373).
+
+**A gpu sampler can filter anisotropically.**
+`SamplerDescriptor::max_anisotropy` is 1 by default, which is none, as 0 is.
+The device is made with the feature where it has it, and
+`GpuSupport::max_sampler_anisotropy` reports its limit in whole steps, 0 where
+the feature is off, as on GLES. A draw that binds a sampler past the limit is
+refused with `LimitExceeded` before anything else is done, not clamped.
+`Capability::SamplerAnisotropy` withholds the feature (#380).
+
+**A program filtering a layer says how it reads its input.**
+`ImageFilter::Runtime`'s `sampling` matches `dart:ui`'s `ImageFilter.shader`
+and its `filterQuality`, whose default is none. Nearest reads the nearest
+texel of the base level. Every other mode reads through the linear sampler,
+as Impeller maps them, since a sampler has no bicubic.
+`Material::binds_nearest_sampler` tells a backend which to bind. Before this
+the input was read through the linear sampler; it only looked nearest because
+a filter pass is the size of its source. The catalog's scenes state linear
+and draw what they drew (#374).
+
+**A lost device is refused fast, and can be made again.**
+- A `VK_ERROR_DEVICE_LOST` from a queue submission or a fence wait is
+  recorded on the context. From then on, every call that would use the
+  device returns `Error::DeviceLost` without asking the driver, across the 2D
+  renderer, external images and the `gpu` module. Releasing still releases,
+  and a fence wait answers at once, so dropping the context does not wait out
+  a timeout. The 2D renderer's submit, and a fence's status and sync-file
+  export, name a loss as `DeviceLost` where they said `Backend`. `is_lost()`
+  says so, on the Vulkan context, `HalContext` and `emblema::Context`, and
+  `VulkanContext::mark_lost()` records a loss the context could not see. The
+  swapchain refuses acquire and present on a lost context, and a swapchain
+  frame wait that times out returns `Error::Timeout` and keeps its fence,
+  where it waited without a bound (#376).
+- `recover()` makes the device again on the same physical device and
+  instance, with the same configuration, so a surface made from that instance
+  survives. Registered runtime programs keep their ids, and the pipeline
+  cache is carried over where the lost device still gives it up. What the
+  caller made does not come back: each handle carries a tag naming the device
+  that made it, and one from a lost device is refused with `DeviceLost`
+  wherever it is used. Destroying it still goes to the device that made it,
+  which the context keeps, retired, until nothing of the caller's is left;
+  `retired_devices()` says how many it holds. `DeviceToken` (from
+  `device_token()`, checked with `has_device()` and `device_by_token()`) is
+  that tag for a caller's own Vulkan objects; `VulkanContext::wrap_image()`
+  wraps a swapchain image under it; and `release_retired()` lets go of a
+  retired device without waiting for the next frame (#377).
+- `emblema::Context` and `HalContext` gain `mark_lost()` and `recover()`,
+  `HalContext` gains `recoveries()` and `emblema::Context` gains
+  `retired_devices()`, `HalContext`'s with defaults, so code written over
+  either backend can use them; a GLES context ignores the mark and refuses to
+  recover by name. The DRM scanout target keeps the display's last frame
+  through a reset: a loss on its own fence marks the context lost, a frame on a
+  lost context or from a ring made before the recovery is refused at acquire
+  and at present, and `DrmScanoutTarget::recover(ctx)` builds the ring again on
+  the new device at the same format and layout. The buffers the display may be
+  showing keep their framebuffers until a flip replaces them, so a reset is not
+  a black screen; `held_framebuffers()` says how many it holds. If the rebuild
+  fails, the target holds no ring and refuses frames until it is recovered
+  again or destroyed. An opt-in test resets a board's GPU; on the RK3566 under
+  PanVK, panfrost resets a hung GPU about half a second in but the driver
+  reports the work as done, not as lost, so the loss is seen only where the
+  caller learns of it another way and calls `mark_lost()`; `recover()` then
+  made the device again there in about 225 ms (#381).
+
+**An imported frame is acquired from the foreign queue.** A dma-buf imported
+to be sampled is recorded as `UNDEFINED`, as it is created, where it was
+recorded as `PREINITIALIZED`, which the validation layer refuses. Where the
+device offers `VK_EXT_queue_family_foreign`, now asked for with the other
+external memory extensions, the first transition acquires it from
+`VK_QUEUE_FAMILY_FOREIGN_EXT` out of `GENERAL`, which is what keeps a foreign
+producer's contents. `DmaBufSupport::foreign_acquire` says whether it does.
+Without the extension the first transition starts from `UNDEFINED`, which
+kept the frame on every driver measured and promises nothing (#371).
+
+**Scanout on a Pi 4 and an RK3566.**
+- A Pi 4's vc4 declines memory v3d allocated, which it cannot scan out
+  without an IOMMU. `KmsOutput::import_dmabuf` now reports that as
+  `Error::Unsupported` naming `with_gbm`, where it was "Invalid argument",
+  and closes what it had imported. `DrmScanoutTarget::new` and `with_gbm`
+  release the ring built so far when a buffer is refused. A resize rebuilds a
+  renderer-allocated ring at the negotiated layout, where it used linear
+  (#368).
+- The RK3566's display plane takes XR24, not AR24, so under Mesa 26.3's PanVK
+  no scanout target could be built. `render_formats` now follows each
+  eight-bit code with alpha by its opaque twin at the same layouts, XR24 after
+  AR24 and XB24 after AB24, and the target gives the display each buffer
+  under the code it negotiated (#370).
+
+**A draw that changes state finds its pipeline for less.** The pipeline table
+looks a draw's state up by a view of it, copying a key only when a pipeline
+is built, and hashes with a multiply and rotate per word. Draws alternating
+between two states recorded in 364 ns where they took 457 on an RDNA2
+integrated GPU, and in 143 ns where they took 195 on lavapipe (#369).
+
+**Excused validation warnings no longer fail `prepare`'s clean check.** The
+UpdateAfterBind messages kept as warnings since 0.6.4 failed two of its
+tests on the devices that report them (#367).
+
+**The golden test runs from a binary copied to a board.** It takes
+`EMBLEMA_GOLDEN_IMAGES`, naming the `tests/golden` directory, as the shader
+snapshots and cost baseline take theirs (#383).
+
 ## 0.6.4 — 2026-12-03
 
 Nine merges past 0.6.3: #355 to #362, and #365. One is new API that
