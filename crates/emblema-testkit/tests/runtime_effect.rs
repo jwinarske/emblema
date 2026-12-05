@@ -345,3 +345,69 @@ fn a_program_reads_its_texture_through_the_sampling_it_asked_for() {
         );
     }
 }
+
+/// Each effect drawn by a context that keeps its uniform-block arrays live, as
+/// one on a Vivante driver does, against one that compiles the caller's source
+/// as given: the same bytes.
+///
+/// The rewrite adds reads on a branch no fragment takes, so nothing it adds
+/// should reach a pixel. This is where that is checked away from the board:
+/// on a Vivante driver both contexts rewrite and the comparison says nothing,
+/// which is why it runs on whatever GLES is here.
+#[test]
+fn keeping_block_arrays_live_changes_no_pixel() {
+    type Render = fn(&mut emblema_hal_gles::GlesContext, u32) -> Vec<u8>;
+    let cases: [(&str, RuntimeProgram, Render); 3] = [
+        ("effect", program(), render::<GlesHal>),
+        ("effect_wide", wide_program(), render_wide::<GlesHal>),
+        ("effect_image", image_program(), render_sampled::<GlesHal>),
+    ];
+    for (name, effect, draw) in cases {
+        let mut pictures = Vec::new();
+        for keep in [false, true] {
+            let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+                eprintln!("skipping: no GLES context");
+                return;
+            };
+            if keep {
+                ctx.keep_block_arrays_live_as_on_vivante();
+            }
+            let id = ctx.register_program(&effect).expect("register");
+            pictures.push(draw(&mut ctx, id));
+        }
+        assert!(
+            pictures[0] == pictures[1],
+            "{name}: keeping its arrays live changed the picture"
+        );
+    }
+}
+
+/// Every effect the corpus registers links once its arrays are kept live:
+/// the added `main` and reads are GLSL ES the driver accepts, for each shape of
+/// block those effects declare.
+#[test]
+fn every_fixture_effect_links_with_its_arrays_kept_live() {
+    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+        eprintln!("skipping: no GLES context");
+        return;
+    };
+    ctx.keep_block_arrays_live_as_on_vivante();
+    for (name, glsl_es) in [
+        ("effect", emblema_shaders::EFFECT_FS_GLSL),
+        ("effect_image", emblema_shaders::EFFECT_IMAGE_FS_GLSL),
+        ("effect_local", emblema_shaders::EFFECT_LOCAL_FS_GLSL),
+        ("effect_mesh_uv", emblema_shaders::EFFECT_MESH_UV_FS_GLSL),
+        (
+            "effect_two_images",
+            emblema_shaders::EFFECT_TWO_IMAGES_FS_GLSL,
+        ),
+        ("effect_wide", emblema_shaders::EFFECT_WIDE_FS_GLSL),
+    ] {
+        let effect = RuntimeProgram {
+            spirv: Vec::new(),
+            glsl_es: glsl_es.to_string(),
+        };
+        ctx.register_program(&effect)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}

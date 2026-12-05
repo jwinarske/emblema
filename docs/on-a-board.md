@@ -5814,3 +5814,45 @@ offers neither part of dynamic state and no dynamic rendering.
 
 [`GpuSupport::pipeline_robustness`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html
 [`GpuSupport::subresource_load`]: https://docs.rs/emblema-hal/latest/emblema_hal/struct.GpuSupport.html
+
+## A caller's uniform arrays kept whole on Vivante's GLES, measured 2026-12-04
+
+On the i.MX 8M Plus's GC7000UL, driver `6.4.11.p4.1190909`, a GLES draw whose
+fragment program reads some but not all elements of an array in a uniform
+block, at constant indices, reads and writes past the end of a 1,280-byte heap
+block the driver allocated for the context. It is VIV-8 in
+[vivante-spirv-crash](https://github.com/jwinarske/vivante-spirv-crash), with
+a reproducer that shows it under valgrind. In a small process the overrun lands
+in slack at the end of the block; in this repository's test binaries it is
+what segfaulted `runtime_effect` on its first draw, every run, and what aborted
+`catalog` and `cross_backend` with `munmap_chunk(): invalid pointer`. The
+fixture effects read `stops[0]` and `stops[1]` of four, and `effect_wide` three
+of 388 floats.
+
+Which elements count as read is the driver compiler's decision. A program that
+reads the rest only to multiply them by zero, or that copies the array to a
+local first, still overruns, and the active-uniform queries report the
+declared array either way. So the GLES backend does not refuse such programs;
+on a driver whose `GL_VENDOR` names Vivante it renames the caller's `main` and
+adds one that calls it, then, on a branch no fragment takes
+(`gl_FragCoord.x < -1.0`), reads every element of each block array through an
+index the compiler cannot fold. The built-in programs are left alone: none of
+the forty variants reads part of an array.
+
+| binary, GLES | `main` | arrays kept whole |
+|---|---|---|
+| `runtime_effect` | segfault, every run | passes, 5 of 5 |
+| `cross_backend` | 8 failed, then an abort | 8 failed, no crash, 3 of 3 |
+| `catalog` | aborted partway, `munmap_chunk()` | 21 passed, 16 failed, as with every effect replaced by a whole-array read |
+
+The failures left are this driver's pixel differences, and were there before.
+Under valgrind, `runtime_effect` shows no access past the driver's 1,280-byte
+block, where `main` shows a read and a write past it on every such draw.
+One `catalog` run of three died with SIGBUS after printing its result, at exit.
+That is where VIV-9 is: Vivante's `libEGL` destroys, from an exit handler, the
+GBM device the backend already destroyed after `eglTerminate`. It is a second
+defect, with its own reproducer, and the runs with every effect replaced have
+it too.
+
+Vulkan is untouched. The same effects, on this driver's Vulkan, pass five runs
+of five and show no access outside a heap block under valgrind.

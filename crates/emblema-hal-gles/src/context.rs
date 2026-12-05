@@ -169,6 +169,11 @@ pub struct GlesContext {
     pub(crate) runtime_programs: Vec<(glow::Program, Option<glow::Program>)>,
     /// The source each was linked from, so registering it again is recognized.
     runtime_sources: Vec<String>,
+    /// Whether a caller's program has its uniform-block arrays kept live
+    /// before it is compiled: on a Vivante driver, which otherwise writes past
+    /// a heap block when a program reads only part of one
+    /// ([`crate::live_arrays`]).
+    keep_block_arrays_live: bool,
     /// A one-pixel opaque white texture, bound where a draw samples nothing.
     ///
     /// Created on first use rather than eagerly, so a context that only ever
@@ -420,6 +425,10 @@ impl GlesContext {
         }
         let blend_barrier = blend_barrier.flatten();
 
+        // SAFETY: a context is current on this thread.
+        let keep_block_arrays_live =
+            unsafe { gl.get_parameter_string(glow::VENDOR) }.contains("Vivante");
+
         // Asked for and available are separate questions, and a driver without
         // debug output still renders. `debug_active` reports which happened, so
         // a caller asserting on the log can tell "clean" from "not looking".
@@ -448,6 +457,7 @@ impl GlesContext {
             program: None,
             runtime_programs: Vec::new(),
             runtime_sources: Vec::new(),
+            keep_block_arrays_live,
             placeholder: None,
             nearest_sampler: None,
             debug,
@@ -597,13 +607,36 @@ impl GlesContext {
         {
             return Ok(existing as u32);
         }
+        // What is compiled, which on a Vivante driver is the caller's source
+        // with its uniform-block arrays kept whole; the caller's own source is
+        // still what is kept to recognize it by.
+        let kept;
+        let source = if self.keep_block_arrays_live {
+            match crate::live_arrays::keep_block_arrays_live(&program.glsl_es) {
+                Ok(Some(rewritten)) => {
+                    kept = rewritten;
+                    kept.as_str()
+                }
+                Ok(None) => program.glsl_es.as_str(),
+                Err(reason) => {
+                    return Err(emblema_hal::Error::Backend {
+                        backend: "gles",
+                        detail: format!(
+                            "a runtime program cannot be used on this driver: on a \
+                             Vivante GPU every uniform-block array is kept whole \
+                             before compiling, and {reason}"
+                        ),
+                    })
+                }
+            }
+        } else {
+            program.glsl_es.as_str()
+        };
         // SAFETY: a context is current for this context's whole life.
-        let linked = crate::render::build_runtime_program(&self.gl, &program.glsl_es, false)?;
+        let linked = crate::render::build_runtime_program(&self.gl, source, false)?;
         let qualified = if self.capabilities.advanced_blend {
             Some(crate::render::build_runtime_program(
-                &self.gl,
-                &program.glsl_es,
-                true,
+                &self.gl, source, true,
             )?)
         } else {
             None
@@ -612,6 +645,14 @@ impl GlesContext {
         self.runtime_programs.push(linked);
         self.runtime_sources.push(program.glsl_es.clone());
         Ok((self.runtime_programs.len() - 1) as u32)
+    }
+
+    /// Keeps a caller's uniform-block arrays live as on a Vivante driver, for a
+    /// test of that path on a device that does not need it. Applies to
+    /// programs registered afterwards.
+    #[doc(hidden)]
+    pub fn keep_block_arrays_live_as_on_vivante(&mut self) {
+        self.keep_block_arrays_live = true;
     }
 
     pub(crate) fn program(&self) -> Option<&crate::render::SolidProgram> {
