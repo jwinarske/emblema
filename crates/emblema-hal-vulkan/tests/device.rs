@@ -47,6 +47,28 @@ fn a_context_reports_coherent_capabilities() {
     assert!(caps.sample_counts.max().is_power_of_two());
 }
 
+/// Every Vulkan device has a device-local heap: the specification requires
+/// at least one. Its size is what the driver reports, which no test here can
+/// know, so only that it is there and plausible is asserted.
+#[test]
+fn a_device_reports_its_largest_device_local_heap() {
+    let Some(ctx) = context(DevicePreference::Auto) else {
+        return;
+    };
+    let caps = ctx.capabilities();
+    let bytes = caps.gpu.device_local_memory;
+    eprintln!(
+        "  {}: largest device-local heap {bytes} bytes ({:.2} GiB)",
+        caps.device_name,
+        bytes as f64 / f64::from(1u32 << 30)
+    );
+    assert!(
+        bytes >= 16 << 20,
+        "{} reports a largest device-local heap of {bytes} bytes",
+        caps.device_name
+    );
+}
+
 #[test]
 fn capability_flags_are_internally_consistent() {
     let Some(ctx) = context(DevicePreference::Auto) else {

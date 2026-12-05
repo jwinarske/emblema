@@ -540,7 +540,25 @@ fn probe_gpu_features(
             1
         };
     }
+    // SAFETY: `physical_device` came from this instance.
+    let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    gpu.device_local_memory = largest_device_local_heap(&memory);
     gpu
+}
+
+/// The size of the largest heap with `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`, or 0
+/// where there is none.
+///
+/// The heap count is held to the array's length, so a driver reporting more
+/// heaps than the structure holds cannot make this read past it.
+fn largest_device_local_heap(memory: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let count = (memory.memory_heap_count as usize).min(memory.memory_heaps.len());
+    memory.memory_heaps[..count]
+        .iter()
+        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .map(|heap| heap.size)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Whether this driver loads the wrong contents into an attachment that is
@@ -2876,4 +2894,60 @@ fn api_version_string(v: u32) -> String {
         vk::api_version_minor(v),
         vk::api_version_patch(v)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory(
+        heaps: &[(u64, vk::MemoryHeapFlags)],
+        count: u32,
+    ) -> vk::PhysicalDeviceMemoryProperties {
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: count,
+            ..Default::default()
+        };
+        for (slot, &(size, flags)) in memory.memory_heaps.iter_mut().zip(heaps) {
+            *slot = vk::MemoryHeap { size, flags };
+        }
+        memory
+    }
+
+    /// The largest of the device-local heaps, a host heap larger than all of
+    /// them left out, and none at all reported as 0.
+    #[test]
+    fn the_largest_device_local_heap_is_the_one_reported() {
+        let local = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        let host = vk::MemoryHeapFlags::empty();
+        let gib = 1u64 << 30;
+        assert_eq!(
+            largest_device_local_heap(&memory(
+                &[(8 * gib, local), (64 * gib, host), (256 << 20, local)],
+                3
+            )),
+            8 * gib
+        );
+        assert_eq!(
+            largest_device_local_heap(&memory(&[(64 * gib, host)], 1)),
+            0
+        );
+        assert_eq!(largest_device_local_heap(&memory(&[], 0)), 0);
+    }
+
+    /// Heaps past the count the driver gives are not its, and a count past
+    /// the array's length reads no further than the array.
+    #[test]
+    fn the_heap_count_bounds_what_is_read() {
+        let local = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        let gib = 1u64 << 30;
+        assert_eq!(
+            largest_device_local_heap(&memory(&[(gib, local), (4 * gib, local)], 1)),
+            gib
+        );
+        assert_eq!(
+            largest_device_local_heap(&memory(&[(gib, local), (4 * gib, local)], u32::MAX)),
+            4 * gib
+        );
+    }
 }

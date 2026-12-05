@@ -301,7 +301,9 @@ impl DmaBufSupport {
 /// paths for such a caller, not a refusal: without dynamic state a pipeline is
 /// keyed by the state instead, and without push descriptors a set comes from
 /// a pool. So a device with none of these is still usable, and every field is
-/// false on GLES, which has no such caller.
+/// false or 0 on GLES, which has no such caller. The numbers beside the flags
+/// are the device's limits and its memory, for a caller sizing what it asks
+/// for.
 ///
 /// Non-exhaustive, so that what a device offers can grow in a minor release
 /// -- texture arrays are next (#379). Outside this
@@ -366,6 +368,18 @@ pub struct GpuSupport {
     /// `flutter_gpu`'s `GpuContext.maxSamplerAnisotropy`, which is 1 for
     /// a device with none.
     pub max_sampler_anisotropy: u32,
+    /// The size in bytes of the device's largest memory heap with
+    /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`, as the driver reports it. 0 where
+    /// it is not known, as on GLES.
+    ///
+    /// It is the heap's whole size, not what is free in it: what other
+    /// processes and this one already use is not subtracted. On a device
+    /// whose GPU shares the CPU's memory, as on most boards, the heap is the
+    /// part of that memory the driver offers the GPU, often half of it or
+    /// more: 1.92 GiB of an RK3566's 4 under PanVK, 1 of a BeaglePlay's 2,
+    /// and 15.3 of an SA8155P's 16. A share of it is then a share of the
+    /// whole machine's memory, not of a GPU's own.
+    pub device_local_memory: u64,
 }
 
 /// Whether GPU completion can be handed to another component as a fence.
@@ -774,6 +788,7 @@ mod tests {
         lazily_allocated_memory: true,
         min_uniform_buffer_offset_alignment: 256,
         max_sampler_anisotropy: 16,
+        device_local_memory: 1 << 30,
     };
 
     /// What follows from a device that renders to the 32-bit float formats
