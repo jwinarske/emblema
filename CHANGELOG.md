@@ -9,13 +9,13 @@ Dates are the day a version reached crates.io.
 
 ## 0.7.0 — 2026-12-04
 
-Thirteen merges past 0.6.4: #367 to #374, #376 to #378, #380 and #381. It is
-a minor release because it breaks callers, once, on purpose. Most of it is
+Fourteen merges past 0.6.4: #367 to #374, #376 to #378, #380, #381 and #383. It
+is a minor release because it breaks callers, once, on purpose. Most of it is
 what fl-engine's Flutter GPU needs: a vertex buffer read once an instance, a
-depth and stencil attachment at a level and slice, anisotropic sampling, and
-a runtime image filter that says how it reads its input. The rest is a device
-that can be lost and made again, and what running 0.6.4 on a Pi 4 and an
-RK3566 found. Nothing is removed.
+depth and stencil attachment at a level and slice, anisotropic sampling, and a
+runtime image filter that says how it reads its input. The rest is a device
+that can be lost and made again, and what running 0.6.4 on a Pi 4 and an RK3566
+found. Nothing is removed.
 
 **What breaks, and how to build against it.**
 - `VertexBufferLayout` gains `step` (#372).
@@ -153,6 +153,10 @@ integrated GPU, and in 143 ns where they took 195 on lavapipe (#369).
 **Excused validation warnings no longer fail `prepare`'s clean check.** The
 UpdateAfterBind messages kept as warnings since 0.6.4 failed two of its
 tests on the devices that report them (#367).
+
+**The golden test runs from a binary copied to a board.** It takes
+`EMBLEMA_GOLDEN_IMAGES`, naming the `tests/golden` directory, as the shader
+snapshots and cost baseline take theirs (#383).
 
 ## 0.6.4 — 2026-12-03
 
