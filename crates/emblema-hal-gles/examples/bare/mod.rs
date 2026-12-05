@@ -31,13 +31,13 @@ const PLATFORM_SURFACELESS: khronos_egl::Enum = 0x31DD;
 const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
 
 /// `libgbm`, opened at run time rather than linked, so this cross-builds to a
-/// board without the library on the build host. Two symbols are all a display
-/// needs; surfaces belong to a presentation path and these probes render into
+/// board without the library on the build host. One symbol is all a display
+/// needs, `gbm_create_device`; the device is never destroyed (see below).
+/// Surfaces belong to a presentation path and these probes render into
 /// framebuffer objects.
 struct Gbm {
     _library: libloading::Library,
     device: *mut std::ffi::c_void,
-    destroy: unsafe extern "C" fn(*mut std::ffi::c_void),
     _node: std::fs::File,
 }
 
@@ -66,9 +66,6 @@ impl Gbm {
             let create: libloading::Symbol<
                 unsafe extern "C" fn(std::os::fd::RawFd) -> *mut std::ffi::c_void,
             > = library.get(b"gbm_create_device\0").ok()?;
-            let destroy: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_void)> =
-                library.get(b"gbm_device_destroy\0").ok()?;
-            let destroy = *destroy;
             for node in nodes {
                 let Ok(file) = std::fs::OpenOptions::new()
                     .read(true)
@@ -83,7 +80,6 @@ impl Gbm {
                     return Some(Self {
                         _library: library,
                         device,
-                        destroy,
                         _node: file,
                     });
                 }
@@ -93,13 +89,11 @@ impl Gbm {
     }
 }
 
-impl Drop for Gbm {
-    fn drop(&mut self) {
-        // SAFETY: the device came from `gbm_create_device` and is destroyed
-        // once.
-        unsafe { (self.destroy)(self.device) };
-    }
-}
+// No `Drop` that calls `gbm_device_destroy`, on purpose: a Vivante GC7000UL's
+// `libEGL` destroys the device itself from an exit handler, even after
+// `eglTerminate`, and a device the probe had already destroyed would be
+// written to after it was freed (VIV-9 in jwinarske/vivante-spirv-crash). The
+// backend keeps its devices for the life of the process for the same reason.
 
 /// A current GLES context with advanced blending, and what a probe needs to use
 /// it.

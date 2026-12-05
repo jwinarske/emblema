@@ -144,12 +144,6 @@ pub struct GlesContext {
     blend_barrier: Option<BlendBarrier>,
     /// Which way the display was obtained, after any fallback.
     display_target: DisplayTarget,
-    /// The GBM device the display was derived from, where it came from one.
-    ///
-    /// A field rather than a local so it outlives the display. Fields drop
-    /// after the `Drop` body, which is where the display is released, so the
-    /// order is right without saying so.
-    _gbm: Option<GbmDevice>,
     program: Option<crate::render::SolidProgram>,
     /// Fragment programs a caller registered, by the index they were given.
     ///
@@ -235,10 +229,6 @@ impl GlesContext {
             .map(|s| split_extensions(&s.to_string_lossy()))
             .unwrap_or_default();
 
-        // Held for as long as the display is, because the display is derived
-        // from it: destroying the GBM device first leaves EGL holding a
-        // dangling native handle.
-        let mut gbm = None;
         // Surfaceless is a preference, not a demand. Asking for it on a stack
         // that has no Mesa platform used to be a hard refusal, and that is how
         // two boards with perfectly good GLES came to be recorded as having
@@ -280,12 +270,9 @@ impl GlesContext {
                 {
                     return Err(Error::Unsupported("EGL_KHR_platform_gbm"));
                 }
-                let device = GbmDevice::open()?;
-                let native = device.as_ptr();
-                gbm = Some(device);
-                // SAFETY: `native` is a live `gbm_device` owned by `gbm`,
-                // which outlives the display, and the attribute list is
-                // terminated.
+                let native = GbmDevice::shared()?.as_ptr();
+                // SAFETY: `native` is a live `gbm_device` that is never
+                // destroyed, and the attribute list is terminated.
                 unsafe {
                     egl.get_platform_display(PLATFORM_GBM, native, &[khronos_egl::ATTRIB_NONE])
                 }
@@ -436,7 +423,6 @@ impl GlesContext {
         Ok(Self {
             gl,
             display_target: target,
-            _gbm: gbm,
             egl: std::sync::Arc::new(egl),
             display,
             context,
@@ -743,73 +729,64 @@ impl Drop for GlesContext {
 /// `pkg-config` on the build host and break cross-building to a board, which
 /// is the only place this variant is useful.
 ///
-/// Two symbols are all a display needs. Surfaces and buffer objects belong to
-/// a presentation path; this one renders into framebuffer objects.
+/// One symbol is all a display needs, `gbm_create_device`: the device is
+/// never destroyed, so `gbm_device_destroy` is not looked up. Surfaces and
+/// buffer objects belong to a presentation path; this one renders into
+/// framebuffer objects.
+///
+/// One per render node, opened by the first context that needs it and kept
+/// for the life of the process: never destroyed. A Vivante GC7000UL's
+/// `libEGL` destroys, from an exit handler, the GBM device a display was made
+/// from -- after `eglTerminate`, and after the application destroyed it
+/// itself, which is the order the specification allows -- and writes into the
+/// freed device (VIV-9 in jwinarske/vivante-spirv-crash). A device that is
+/// never freed is one that handler can destroy safely, once. Sharing it also
+/// gives every GBM context the same EGL display, which is what the display's
+/// user count in [`acquire_display`] is for, as the surfaceless default
+/// display already is.
 struct GbmDevice {
-    /// Dropped last, after the device it provided the destructor for.
+    /// Kept loaded with the device it made.
     _library: libloading::Library,
     device: *mut std::ffi::c_void,
-    destroy: unsafe extern "C" fn(*mut std::ffi::c_void),
     /// The node stays open for the device's lifetime; GBM does not dup it.
     _node: std::fs::File,
 }
 
-impl GbmDevice {
-    fn open() -> Result<Self> {
-        // SAFETY: both names are a plain shared library, and the symbols below
-        // are looked up before any is called.
-        let library = unsafe { libloading::Library::new("libgbm.so.1") }
-            .or_else(|_| unsafe { libloading::Library::new("libgbm.so") })
-            .map_err(|e| Error::Backend {
-                backend: "gles",
-                detail: format!("dlopen libgbm: {e}"),
-            })?;
-        // SAFETY: these are `gbm_create_device` and `gbm_device_destroy` with
-        // the signatures libgbm has had since it existed.
-        let (create, destroy) = unsafe {
-            let create: libloading::Symbol<
-                unsafe extern "C" fn(std::ffi::c_int) -> *mut std::ffi::c_void,
-            > = library
-                .get(b"gbm_create_device\0")
-                .map_err(|e| Error::Backend {
-                    backend: "gles",
-                    detail: format!("gbm_create_device: {e}"),
-                })?;
-            let destroy: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_void)> = library
-                .get(b"gbm_device_destroy\0")
-                .map_err(|e| Error::Backend {
-                    backend: "gles",
-                    detail: format!("gbm_device_destroy: {e}"),
-                })?;
-            (*create, *destroy)
-        };
+// SAFETY: the device pointer is created once and only ever handed to
+// `eglGetPlatformDisplay`, which uses it under the display it returns; this
+// code calls nothing on it afterwards and never frees it. The library and the
+// file are plain owned handles.
+unsafe impl Send for GbmDevice {}
+// SAFETY: as above; nothing reads or writes through a shared reference.
+unsafe impl Sync for GbmDevice {}
 
+/// The devices opened so far, by render node, its path resolved.
+static GBM_DEVICES: Mutex<Vec<(String, &'static GbmDevice)>> = Mutex::new(Vec::new());
+
+impl GbmDevice {
+    /// The device for the first render node that has or takes one, opened
+    /// on first use and kept for the life of the process.
+    fn shared() -> Result<&'static GbmDevice> {
+        let mut devices = GBM_DEVICES.lock().unwrap_or_else(|e| e.into_inner());
         let mut refused = Vec::new();
         for path in gbm_nodes() {
-            let node = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(node) => node,
-                Err(e) => {
-                    refused.push(format!("{path}: {e}"));
-                    continue;
-                }
-            };
-            use std::os::fd::AsRawFd as _;
-            // SAFETY: the descriptor is open and stays open in `node` below.
-            let device = unsafe { create(node.as_raw_fd()) };
-            if device.is_null() {
-                refused.push(format!("{path}: gbm_create_device returned null"));
-                continue;
+            // The node itself, not the spelling: a `by-path` link and the
+            // `renderD` name it points at are one device and one display.
+            let node = std::fs::canonicalize(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| path.clone());
+            if let Some((_, device)) = devices.iter().find(|(known, _)| *known == node) {
+                return Ok(device);
             }
-            return Ok(Self {
-                _library: library,
-                device,
-                destroy,
-                _node: node,
-            });
+            match Self::open(&path) {
+                Ok(device) => {
+                    // Leaked on purpose: see the type's documentation.
+                    let device: &'static GbmDevice = Box::leak(Box::new(device));
+                    devices.push((node, device));
+                    return Ok(device);
+                }
+                Err(reason) => refused.push(reason),
+            }
         }
         Err(Error::Backend {
             backend: "gles",
@@ -817,16 +794,43 @@ impl GbmDevice {
         })
     }
 
+    /// A device on the render node at `path`, or why there is none.
+    fn open(path: &str) -> std::result::Result<Self, String> {
+        // SAFETY: both names are a plain shared library, and the symbols below
+        // are looked up before any is called.
+        let library = unsafe { libloading::Library::new("libgbm.so.1") }
+            .or_else(|_| unsafe { libloading::Library::new("libgbm.so") })
+            .map_err(|e| format!("dlopen libgbm: {e}"))?;
+        // SAFETY: this is `gbm_create_device`, with the signature libgbm has
+        // had since it existed.
+        let create = unsafe {
+            let create: libloading::Symbol<
+                unsafe extern "C" fn(std::ffi::c_int) -> *mut std::ffi::c_void,
+            > = library
+                .get(b"gbm_create_device\0")
+                .map_err(|e| format!("gbm_create_device: {e}"))?;
+            *create
+        };
+        let node = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("{path}: {e}"))?;
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: the descriptor is open and stays open in `node` below.
+        let device = unsafe { create(node.as_raw_fd()) };
+        if device.is_null() {
+            return Err(format!("{path}: gbm_create_device returned null"));
+        }
+        Ok(Self {
+            _library: library,
+            device,
+            _node: node,
+        })
+    }
+
     fn as_ptr(&self) -> *mut std::ffi::c_void {
         self.device
-    }
-}
-
-impl Drop for GbmDevice {
-    fn drop(&mut self) {
-        // SAFETY: the device came from `gbm_create_device` and is destroyed
-        // once, after the display built on it has been released.
-        unsafe { (self.destroy)(self.device) };
     }
 }
 

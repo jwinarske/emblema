@@ -415,3 +415,58 @@ fn a_gbm_context_renders_what_a_surfaceless_one_does() {
         "the same scene differs between display targets"
     );
 }
+
+/// Every GBM context in a process is made from one device per render node,
+/// which is never destroyed, so all of them share one EGL display.
+///
+/// The reason is a Vivante driver's: its `libEGL` destroys, at exit, the
+/// device each display was made from, after the application already had
+/// (VIV-9). What is checked here is what any driver shows: two live contexts
+/// and one made after both are gone all have the same display, and the last
+/// still renders. Where nothing else holds the display -- this test alone, or
+/// the binary run on one thread -- that last context is also the display being
+/// initialized again after the last user out terminated it.
+#[test]
+fn gbm_contexts_share_one_device_and_one_display() {
+    let display = |ctx: &GlesValidated| ctx.egl().1.as_ptr() as usize;
+    let (first, second) = match (
+        GlesValidated::new(DisplayTarget::Gbm),
+        GlesValidated::new(DisplayTarget::Gbm),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("skipping: no GBM display here ({e})");
+            return;
+        }
+    };
+    let shared = display(&first);
+    assert_eq!(display(&second), shared, "two GBM contexts, two displays");
+    drop(first);
+    drop(second);
+
+    let mut again = GlesValidated::new(DisplayTarget::Gbm).expect("a GBM context after both");
+    assert_eq!(
+        display(&again),
+        shared,
+        "a later GBM context, another display"
+    );
+    let mut target = again
+        .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+            emblema_hal::Extent2D {
+                width: 4,
+                height: 4,
+            },
+            emblema_hal::PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a target");
+    again
+        .submit_batch(
+            &mut target,
+            &emblema_hal::Batch::new(),
+            emblema_hal::PassDescriptor::clear([0.0, 1.0, 0.0, 1.0]),
+        )
+        .expect("a clear");
+    let pixels = again.read_texture(&mut target).expect("readback");
+    assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
+    again.destroy_texture(target);
+}
