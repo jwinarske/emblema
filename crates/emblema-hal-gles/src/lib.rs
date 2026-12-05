@@ -25,3 +25,14 @@ pub use context::{DisplayTarget, Egl, GlesConfig, GlesContext};
 pub use debug::{DebugMessage, DebugSeverity, Validated};
 pub use hal::GlesHal;
 pub use render::GlesTexture;
+
+// GBM dlopens libgbm and opens a DRM render node, so the `gbm` feature is
+// refused off a target that has them, caught here rather than at a puzzling
+// `std::os::fd` error. The `emblema` facade selects it per target, so this
+// fires only on an explicit wrong-target `--features`. Android is a Linux
+// kernel and has GBM. (`sync-file` needs no guard here: it only forwards to
+// `emblema-hal/sync-file`, whose own `compile_error!` fires first.)
+#[cfg(all(feature = "gbm", not(any(target_os = "linux", target_os = "android"))))]
+compile_error!(
+    "feature \"gbm\" needs a Linux or Android target: libgbm and DRM render nodes are Linux-side"
+);

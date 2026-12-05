@@ -88,6 +88,7 @@ fn a_deferred_submission_returns_a_fence_that_eventually_signals() {
     assert_clean(&ctx);
 }
 
+#[cfg(feature = "sync-file")]
 #[test]
 fn a_fence_exports_a_sync_file_before_the_work_completes() {
     let Some(mut ctx) = context() else { return };
@@ -132,6 +133,7 @@ fn a_fence_exports_a_sync_file_before_the_work_completes() {
     assert_clean(&ctx);
 }
 
+#[cfg(feature = "sync-file")]
 #[test]
 fn an_exported_sync_file_is_independent_of_the_fence_it_came_from() {
     let Some(mut ctx) = context() else { return };
@@ -161,6 +163,10 @@ fn an_exported_sync_file_is_independent_of_the_fence_it_came_from() {
     assert_clean(&ctx);
 }
 
+// Gated with the export it exercises: the exhaustion it guards against is of
+// exported sync_file descriptors. The non-exporting deferred-submission paths
+// are covered by the ungated tests in this file.
+#[cfg(feature = "sync-file")]
 #[test]
 fn repeated_deferred_submissions_do_not_exhaust_resources() {
     let Some(mut ctx) = context() else { return };
@@ -436,6 +442,7 @@ fn frames_may_be_retired_out_of_the_order_they_were_submitted() {
     assert_clean(&ctx);
 }
 
+#[cfg(feature = "sync-file")]
 #[test]
 fn an_exported_sync_file_actually_signals() {
     let Some(mut ctx) = context() else { return };

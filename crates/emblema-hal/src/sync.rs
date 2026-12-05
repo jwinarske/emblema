@@ -32,7 +32,7 @@ pub trait HalFence: Send + Sync + 'static {
     /// back to a CPU-side wait before commit — correct, slower, and worth
     /// logging loudly, since on Tier-1 hardware it is a driver bug to chase
     /// rather than a state to settle into.
-    #[cfg(unix)]
+    #[cfg(feature = "sync-file")]
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd> {
         Err(crate::Error::Unsupported("sync_file export"))
     }
@@ -63,6 +63,7 @@ pub const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sync-file")]
     use crate::Error;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -87,7 +88,7 @@ mod tests {
         };
         // A backend that has not implemented export must degrade to the
         // CPU-wait fallback, so the default has to be a recoverable error.
-        #[cfg(unix)]
+        #[cfg(feature = "sync-file")]
         assert!(matches!(
             fence.export_sync_file(),
             Err(Error::Unsupported(_))

@@ -18,6 +18,27 @@ workspace = true
 # Buffers and textures for a caller that builds its own pipelines, as Flutter
 # GPU does. New, and expected to move while the layer above it is written.
 gpu = []
+# Capability features, forwarded to the HAL (see its Cargo.toml for what each
+# gates). Off by default; the `emblema` facade turns them on per target, and
+# each is refused on a target that lacks the kernel mechanism.
+dma-buf = ["emblema-hal/dma-buf"]
+sync-file = ["emblema-hal/sync-file"]
+# Vulkan WSI surface extensions, one per windowing system. Each adds only the
+# `VK_*_surface` instance-extension name to `surface_extensions()`; the surface
+# object itself is created generically by `emblema-present-vk` through
+# `ash-window` from a `raw-window-handle`. Off by default, selected per target
+# by the facade, and refused on a target whose window system this is not (see
+# the `compile_error!`s in `lib.rs`). `VK_EXT_headless_surface` is not here: it
+# has no window system and is offered on every target unconditionally.
+wayland = []
+x11 = []
+win32 = []
+# Vulkan on Apple through the KosmicKrisp layer (Mesa's Vulkan-on-Metal). This
+# is `VK_EXT_metal_surface`, a Vulkan WSI extension -- not a Metal rendering
+# backend, which is a separate question for later, maybe.
+metal-surface = []
+# `VK_KHR_android_surface`, for an ANativeWindow on Android.
+android = []
 
 [dependencies]
 ash = { workspace = true }

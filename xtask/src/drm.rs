@@ -133,6 +133,7 @@ fn connectors_of(sys_drm: &Path, card: &str) -> Vec<(String, String)> {
 /// failure is reported inline rather than propagated: the rest of the report is
 /// still worth printing, and why one card would not answer is itself the
 /// finding.
+#[cfg(target_os = "linux")]
 fn scanout_formats(path: &str) -> String {
     use emblema_present_drm::device::DrmDevice;
 
@@ -186,6 +187,9 @@ pub fn text(survey: &Survey) -> String {
         for (connector, status) in &node.connectors {
             let _ = writeln!(out, "  {connector:<16} {status}");
         }
+        // Scanout formats come from the DRM device, which only the Linux-KMS
+        // crate opens; off Linux the rest of the survey still prints.
+        #[cfg(target_os = "linux")]
         if node.modeset {
             out.push_str(&scanout_formats(&node.path));
         }
@@ -256,7 +260,10 @@ pub fn text(survey: &Survey) -> String {
     out
 }
 
-#[cfg(test)]
+// The fixtures build a stand-in /sys tree with symlinks, which is a Unix
+// facility; the survey parses a Linux kernel's layout. Off Unix there is no
+// symlink and nothing these would exercise.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::fs;

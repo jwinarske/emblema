@@ -23,6 +23,7 @@ const PLATFORM_SURFACELESS: khronos_egl::Enum = 0x31DD;
 ///
 /// The same value as `EGL_PLATFORM_GBM_MESA`; the two names were reconciled
 /// and the enum never changed.
+#[cfg(feature = "gbm")]
 const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
 
 /// Extensions that decide which DRM presentation path is available.
@@ -268,20 +269,34 @@ impl GlesContext {
                 .map_err(|e| backend_err("get_platform_display", e))?
             }
             DisplayTarget::Gbm => {
-                // Either spelling: the extension was promoted from MESA to KHR
-                // and drivers advertise one, the other, or both.
-                if !client_extensions.contains("EGL_KHR_platform_gbm")
-                    && !client_extensions.contains("EGL_MESA_platform_gbm")
+                // The GBM device, and the platform display made on it, exist
+                // only where the `gbm` feature compiled libgbm in. Without it
+                // the target is refused outright, rather than probing for an
+                // extension whose answer is discarded and carrying the libgbm
+                // code on a platform that has none.
+                #[cfg(feature = "gbm")]
                 {
-                    return Err(Error::Unsupported("EGL_KHR_platform_gbm"));
+                    // Either spelling: the extension was promoted from MESA to
+                    // KHR and drivers advertise one, the other, or both.
+                    if !client_extensions.contains("EGL_KHR_platform_gbm")
+                        && !client_extensions.contains("EGL_MESA_platform_gbm")
+                    {
+                        return Err(Error::Unsupported("EGL_KHR_platform_gbm"));
+                    }
+                    let native = GbmDevice::shared()?.as_ptr();
+                    // SAFETY: `native` is a live `gbm_device` that is never
+                    // destroyed, and the attribute list is terminated.
+                    unsafe {
+                        egl.get_platform_display(PLATFORM_GBM, native, &[khronos_egl::ATTRIB_NONE])
+                    }
+                    .map_err(|e| backend_err("get_platform_display (gbm)", e))?
                 }
-                let native = GbmDevice::shared()?.as_ptr();
-                // SAFETY: `native` is a live `gbm_device` that is never
-                // destroyed, and the attribute list is terminated.
-                unsafe {
-                    egl.get_platform_display(PLATFORM_GBM, native, &[khronos_egl::ATTRIB_NONE])
+                #[cfg(not(feature = "gbm"))]
+                {
+                    return Err(Error::Unsupported(
+                        "GBM display: emblema was built without the gbm feature",
+                    ));
                 }
-                .map_err(|e| backend_err("get_platform_display (gbm)", e))?
             }
         };
 
@@ -785,6 +800,7 @@ impl Drop for GlesContext {
 /// gives every GBM context the same EGL display, which is what the display's
 /// user count in [`acquire_display`] is for, as the surfaceless default
 /// display already is.
+#[cfg(feature = "gbm")]
 struct GbmDevice {
     /// Kept loaded with the device it made.
     _library: libloading::Library,
@@ -797,13 +813,17 @@ struct GbmDevice {
 // `eglGetPlatformDisplay`, which uses it under the display it returns; this
 // code calls nothing on it afterwards and never frees it. The library and the
 // file are plain owned handles.
+#[cfg(feature = "gbm")]
 unsafe impl Send for GbmDevice {}
 // SAFETY: as above; nothing reads or writes through a shared reference.
+#[cfg(feature = "gbm")]
 unsafe impl Sync for GbmDevice {}
 
 /// The devices opened so far, by render node, its path resolved.
+#[cfg(feature = "gbm")]
 static GBM_DEVICES: Mutex<Vec<(String, &'static GbmDevice)>> = Mutex::new(Vec::new());
 
+#[cfg(feature = "gbm")]
 impl GbmDevice {
     /// The device for the first render node that has or takes one, opened
     /// on first use and kept for the life of the process.
@@ -881,6 +901,7 @@ impl GbmDevice {
 /// split render/display part the card node is the display controller, which
 /// cannot allocate for the GPU. `EMBLEMA_GBM_NODE` names one outright, for a
 /// board with more than one GPU or to force the choice.
+#[cfg(feature = "gbm")]
 fn gbm_nodes() -> Vec<String> {
     if let Ok(named) = std::env::var("EMBLEMA_GBM_NODE") {
         return vec![named];

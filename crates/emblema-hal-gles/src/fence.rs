@@ -22,11 +22,14 @@ use std::time::Duration;
 /// `EGL_SYNC_NATIVE_FENCE_ANDROID`, the sync type that can be exported.
 pub(crate) const SYNC_NATIVE_FENCE_ANDROID: khronos_egl::Enum = 0x3144;
 
-/// `eglDupNativeFenceFDANDROID`, which `khronos-egl` does not wrap.
+/// `eglDupNativeFenceFDANDROID`, which `khronos-egl` does not wrap. Named only
+/// by the sync_file export path.
+#[cfg(feature = "sync-file")]
 type DupNativeFenceFd =
     unsafe extern "system" fn(khronos_egl::EGLDisplay, khronos_egl::EGLSync) -> khronos_egl::Int;
 
 /// `EGL_NO_NATIVE_FENCE_FD_ANDROID`, returned when there is nothing to dup.
+#[cfg(feature = "sync-file")]
 const NO_NATIVE_FENCE_FD: khronos_egl::Int = -1;
 
 /// A submission's completion, as an EGL sync object.
@@ -36,7 +39,9 @@ pub struct GlesFence {
     sync: khronos_egl::Sync,
     /// Whether this one can be exported, which is a property of how it was
     /// created rather than of the driver: a fence made without the native
-    /// attribute serves the waits and cannot leave the process.
+    /// attribute serves the waits and cannot leave the process. Read only by
+    /// the export path, so it exists only where that compiles.
+    #[cfg(feature = "sync-file")]
     exportable: bool,
 }
 
@@ -80,6 +85,7 @@ impl GlesFence {
             egl,
             display,
             sync,
+            #[cfg(feature = "sync-file")]
             exportable,
         })
     }
@@ -113,7 +119,7 @@ impl HalFence for GlesFence {
         self.client_wait(ns)
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "sync-file")]
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
 

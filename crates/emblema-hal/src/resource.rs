@@ -1,6 +1,8 @@
 //! Resource descriptions: what the renderer asks a backend to allocate.
 
-use crate::format::{Extent2D, Fourcc, Modifier, PixelFormat};
+use crate::format::{Extent2D, PixelFormat};
+#[cfg(feature = "dma-buf")]
+use crate::format::{Fourcc, Modifier};
 
 /// How a texture will be used, which backends need up front to choose a
 /// layout.
@@ -44,7 +46,7 @@ impl TextureUsage {
 }
 
 /// One plane of a dma-buf image.
-#[cfg(unix)]
+#[cfg(feature = "dma-buf")]
 #[derive(Debug)]
 pub struct DmaBufPlane {
     /// The dma-buf file descriptor. Ownership transfers to the importer.
@@ -61,7 +63,7 @@ pub struct DmaBufPlane {
 /// allocated and shared — because on a split render/display SoC the display
 /// controller and the GPU are different devices with different ideas about
 /// memory layout.
-#[cfg(unix)]
+#[cfg(feature = "dma-buf")]
 #[derive(Debug)]
 pub struct ExternalImageDesc {
     /// Planes making up the image. Most formats are single-plane.
@@ -98,7 +100,7 @@ pub struct TextureDescriptor {
     /// two backends and this renderer's whole test model is that they agree.
     pub mip_levels: u32,
     /// When present, import this existing image instead of allocating.
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     pub external: Option<ExternalImageDesc>,
 }
 
@@ -125,7 +127,7 @@ impl TextureDescriptor {
             usage: TextureUsage::offscreen(),
             sample_count: 1,
             mip_levels: 1,
-            #[cfg(unix)]
+            #[cfg(feature = "dma-buf")]
             external: None,
         }
     }
@@ -145,7 +147,7 @@ impl TextureDescriptor {
             usage: TextureUsage::sampled(),
             sample_count: 1,
             mip_levels: 1,
-            #[cfg(unix)]
+            #[cfg(feature = "dma-buf")]
             external: None,
         }
     }
@@ -170,11 +172,11 @@ impl TextureDescriptor {
 
     /// Whether this describes an import rather than an allocation.
     pub fn is_external(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(feature = "dma-buf")]
         {
             self.external.is_some()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(feature = "dma-buf"))]
         {
             false
         }

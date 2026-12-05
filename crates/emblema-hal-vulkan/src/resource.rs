@@ -58,7 +58,9 @@ pub struct VulkanTexture {
 pub(crate) enum TextureMemory {
     /// Suballocated from a pool. The common case, and not exportable.
     Pooled(Allocation),
-    /// A whole allocation of its own, which is what export requires.
+    /// A whole allocation of its own, which is what export requires. Only the
+    /// dma-buf path makes one, so the variant exists only where that does.
+    #[cfg(feature = "dma-buf")]
     Dedicated(vk::DeviceMemory),
     /// Memory somebody else owns, and an image somebody else created.
     ///
@@ -290,6 +292,7 @@ impl VulkanContext {
             TextureMemory::Pooled(allocation) => {
                 let _ = self.free(allocation, MemoryLocation::GpuOnly);
             }
+            #[cfg(feature = "dma-buf")]
             TextureMemory::Dedicated(memory) => {
                 // SAFETY: nothing else holds this allocation, and every
                 // submission using the image was waited on.
