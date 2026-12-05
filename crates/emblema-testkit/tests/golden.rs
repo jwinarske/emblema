@@ -35,7 +35,16 @@ use std::path::{Path, PathBuf};
 ///
 /// Outside this crate for the reason the shader snapshots are outside theirs -- what they pin
 /// is a property of the whole renderer rather than of the crate whose test reads them.
+///
+/// `EMBLEMA_GOLDEN_IMAGES` names the directory instead, the way `EMBLEMA_SHADER_SNAPSHOTS`
+/// and `EMBLEMA_COST_BASELINE` name theirs. `CARGO_MANIFEST_DIR` is fixed when the binary is
+/// compiled and names a path on the machine that compiled it, so a binary cross-built and
+/// copied to a board finds no images there, and reports every scene as missing on any board
+/// with a software device.
 fn golden_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("EMBLEMA_GOLDEN_IMAGES") {
+        return PathBuf::from(path);
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join("tests/golden")
@@ -203,8 +212,10 @@ fn every_corpus_scene_matches_its_golden() {
 
     assert!(
         missing.is_empty(),
-        "no stored image for {} scene(s): {}. A scene with no golden is covered by nothing; \
-         regenerate with UPDATE_GOLDEN_IMAGES=1 and review the diff",
+        "no stored image in {} for {} scene(s): {}. A scene with no golden is covered by \
+         nothing; regenerate with UPDATE_GOLDEN_IMAGES=1 and review the diff, or, on a board, \
+         set EMBLEMA_GOLDEN_IMAGES to a copy of tests/golden",
+        golden_dir().display(),
         missing.len(),
         missing.join(", ")
     );

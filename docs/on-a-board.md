@@ -114,7 +114,13 @@ for line in sys.stdin:
 ssh "$PI" 'rm -rf /tmp/pibins && mkdir -p /tmp/pibins'
 tar cf - -C target/aarch64-unknown-linux-gnu/debug/deps $(sed 's#.*/##' /tmp/pibins.txt) \
   | ssh "$PI" 'cd /tmp/pibins && tar xf - && chmod +x *'
-ssh "$PI" 'cd /tmp/pibins && for b in *; do ./$b --test-threads=1; done'
+tar cf - tests/shader-snapshots tests/golden \
+  crates/emblema-testkit/tests/cost-baseline.txt | ssh "$PI" 'cd /tmp/pibins && tar xf -'
+ssh "$PI" 'cd /tmp/pibins &&
+  export EMBLEMA_SHADER_SNAPSHOTS=$PWD/tests/shader-snapshots \
+         EMBLEMA_GOLDEN_IMAGES=$PWD/tests/golden \
+         EMBLEMA_COST_BASELINE=$PWD/crates/emblema-testkit/tests/cost-baseline.txt &&
+  for b in *; do [ -f "$b" ] && ./$b --test-threads=1; done'
 ```
 
 `profile.test` is the field that matters: it is what separates a test binary from
@@ -122,17 +128,17 @@ a build script, and both are `compiler-artifact` messages with an `executable`.
 One `tar` through the pipe rather than `scp` per file, because 59 round trips to
 a board over a home network is the slowest part of the whole exercise.
 
-Two things the harness needs, both of which look like failures when missing.
+Four things the harness needs, each of which looks like a failure when missing.
 
 `--test-threads=1`, for anything taking DRM master: two tests racing for it
 report the second as unable to open a card, which reads as a device problem and
 is a scheduling one.
 
-`EMBLEMA_SHADER_SNAPSHOTS`, naming a directory holding `tests/shader-snapshots`
-copied across. The snapshot tests find their files from `CARGO_MANIFEST_DIR`,
+`EMBLEMA_SHADER_SNAPSHOTS`, naming a copy of the `tests/shader-snapshots`
+directory. The snapshot tests find their files from `CARGO_MANIFEST_DIR`,
 which is baked in at compile time and names a path on the machine that did the
-compiling. Without it they are the only two tests here that cannot run from a
-bare binary, and a board run can never come out clean.
+compiling. Without it they cannot run from a bare binary, and a board run can
+never come out clean.
 
 `EMBLEMA_COST_BASELINE`, naming a copy of
 `crates/emblema-testkit/tests/cost-baseline.txt`, for the same reason and with
@@ -141,6 +147,11 @@ where the claim that it is device-independent gets tested against a different
 architecture instead of a different driver -- which is worth doing and cannot
 be done from a binary that looks for its baseline on the machine that compiled
 it. Recorded on x86-64, it matched byte for byte on the Pi 5.
+
+`EMBLEMA_GOLDEN_IMAGES`, naming a copy of the `tests/golden` directory itself,
+not its parent, for the same reason again. The golden test renders only through a
+software device, so it is skipped on a board without lavapipe, but on one with
+it, every scene was reported as having no stored image until this existed.
 
 `EMBLEMA_WRITEBACK_DEVICE=auto` is what makes a board session of
 `writeback.rs` worth more than the desktop one. The test renders through the

@@ -31,10 +31,9 @@ use std::path::PathBuf;
 /// compilation. The default is built from `CARGO_MANIFEST_DIR`, which is
 /// baked in at compile time and names a path on the machine that did the
 /// compiling -- so a binary cross-built here and copied to a board looks for
-/// its snapshots under the host's source tree and finds nothing. Every other
-/// test in this workspace runs from a bare binary on a board; without this,
-/// these two are the only ones that cannot, and a device run can never come
-/// out clean.
+/// its snapshots under the host's source tree and finds nothing, and a device
+/// run can never come out clean. `EMBLEMA_COST_BASELINE` and
+/// `EMBLEMA_GOLDEN_IMAGES` do the same for the cost and golden tests.
 fn directory() -> PathBuf {
     if let Some(path) = std::env::var_os("EMBLEMA_SHADER_SNAPSHOTS") {
         return PathBuf::from(path);
