@@ -273,10 +273,18 @@ jobs:
     # the host for is aarch64-pc-windows-msvc, so the toolchain file's pinned
     # version resolves to the Arm64 MSVC toolchain the image ships.
     runs-on: windows-11-arm
-    timeout-minutes: 30
+    # Longer than the Linux jobs: lavapipe renders the corpus on the CPU, so the
+    # suite is slower here than on a GPU, or than a build-and-lint pass alone.
+    timeout-minutes: 60
     env:
       RUSTFLAGS: -D warnings
     steps:
+      # The licensing tests check each crate's LICENSE is a symlink to the
+      # workspace's; git on Windows writes those as text files unless this is set
+      # before the checkout materializes them. The runner is elevated enough to
+      # create a symlink.
+      - name: Create symlinks on checkout
+        run: git config --global core.symlinks true
       - uses: actions/checkout@v7
       # rust-toolchain.toml pins the version and asks for clippy, so `rustup
       # show` installs exactly what the rest of CI uses rather than whatever the
@@ -297,14 +305,53 @@ jobs:
         run: cargo build --workspace --exclude emblema-present-drm --locked
       - name: Clippy
         run: cargo clippy --workspace --exclude emblema-present-drm --all-targets --locked
-      # Not yet: running the suite needs a software Vulkan device, and this
-      # runner has no GPU. Mesa builds lavapipe for Windows Arm64, and Dozen
-      # (Vulkan on D3D12) can run on WARP; which of them installs cleanly on this
-      # image, and how, is the open question #392 names and the thing to settle
-      # before a device run here would mean anything rather than skip its way to
-      # green. Until then this job is the build-and-lint gate, and the suite runs
-      # on the Linux software device above and on real boards. When it is
-      # settled, this grows a device-select and a smoke step like `verify`.
+      # The suite runs on lavapipe, Mesa's CPU Vulkan driver -- the software
+      # device #392 settled on, after WARP through Dozen diverged on six device
+      # tests lavapipe passes. The loader and the validation layers come from the
+      # LunarG SDK; lavapipe itself is a pinned Mesa build, registered in the
+      # registry because an elevated runner's loader ignores VK_DRIVER_FILES.
+      - name: Install the Vulkan SDK (loader and validation layers)
+        uses: jakoch/install-vulkan-sdk-action@v1.8.1
+        with:
+          vulkan_version: 1.4.363.1
+          install_runtime: true
+      - name: Install and register lavapipe
+        shell: pwsh
+        run: |
+          $ver = '26.3.1'
+          $dir = Join-Path $env:RUNNER_TEMP 'lavapipe'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $url = "https://github.com/mmozeiko/build-mesa/releases/download/$ver/mesa-lavapipe-arm64-$ver.7z"
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir 'lvp.7z')
+          & 7z x -y "-o$dir" (Join-Path $dir 'lvp.7z') | Out-Null
+          # An elevated process reads drivers from the registry, not from
+          # VK_DRIVER_FILES, so the ICD is registered there.
+          $icd = Join-Path $dir 'lvp_icd.aarch64.json'
+          New-Item -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
+      - name: Report the device, and refuse a run with none
+        shell: pwsh
+        run: |
+          cargo xtask report | Tee-Object -FilePath devices.txt
+          if (-not (Select-String -Path devices.txt -Pattern '^vulkan:' -Quiet)) {
+            throw 'no Vulkan device; lavapipe did not register'
+          }
+          # The validation layer's absence is invisible -- the Linux job names
+          # the eighty tests that would skip to green without it -- so it is
+          # required here the way the layer file is required there.
+          $names = @(
+            'HKLM:\SOFTWARE\Khronos\Vulkan\ExplicitLayers',
+            'HKLM:\SOFTWARE\Khronos\Vulkan\ImplicitLayers'
+          ) | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).Property }
+          if (-not ($names | Where-Object { $_ -match 'khronos_validation' })) {
+            throw 'validation layer not registered; eighty tests would validate nothing'
+          }
+      - name: Test on lavapipe
+        run: cargo test --workspace --exclude emblema-present-drm --locked
+        # The per-test census the Linux job prints through `cargo xtask verify`
+        # is not reachable here while that pulls in the Linux-only DRM crate; the
+        # device and validation-layer guards above are what keep a run from
+        # skipping its way to green.
 
   supply-chain:
     name: supply chain
