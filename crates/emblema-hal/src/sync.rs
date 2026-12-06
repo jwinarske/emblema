@@ -32,6 +32,11 @@ pub trait HalFence: Send + Sync + 'static {
     /// back to a CPU-side wait before commit — correct, slower, and worth
     /// logging loudly, since on Tier-1 hardware it is a driver bug to chase
     /// rather than a state to settle into.
+    ///
+    /// A fence may be asked more than once, as a display commit that failed
+    /// is made again, and may refuse every time after the first: exporting
+    /// can hand over the one signal it had. A caller refused falls back to
+    /// the same wait.
     #[cfg(feature = "sync-file")]
     fn export_sync_file(&self) -> Result<std::os::fd::OwnedFd> {
         Err(crate::Error::Unsupported("sync_file export"))

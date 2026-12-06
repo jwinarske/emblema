@@ -35,17 +35,50 @@ struct Slot<H: Hal> {
     /// The submission that last rendered into this buffer, if it has not been
     /// retired yet.
     fence: Option<H::Fence>,
-    /// Layer targets that submission composited into this buffer.
+    /// Earlier submissions into this buffer that a later one replaced before
+    /// the frame was shown, as drawing a frame again after a failed present
+    /// replaces it.
     ///
-    /// They cannot travel with the fence, which is handed to a display commit
+    /// Kept because replacing a fence does not finish its work: the GPU may
+    /// still be drawing it, and what it holds is released only by retiring
+    /// it. They are waited on and retired wherever `fence` is. The commit
+    /// carries `fence` alone, which is enough for the display: a queue runs
+    /// its submissions in order, so the last one into the buffer is the one
+    /// that completes it.
+    superseded: Vec<H::Fence>,
+    /// Layer targets the submissions above composited into this buffer.
+    ///
+    /// They cannot travel with a fence, which is handed to a display commit
     /// and so has to stay sendable while a texture tracks its own image layout.
-    /// Released when the slot comes free, which is after either the fence has
-    /// signaled or the kernel has flipped a commit it gated on that fence --
-    /// so in both paths the submission that sampled them has finished.
+    /// Released when the slot comes free, which is after either every fence
+    /// has signaled or the kernel has flipped a commit it gated on the last --
+    /// so in both paths the submissions that sampled them have finished.
+    ///
     /// Layer targets and baked gradients this frame owns, freed when its
     /// work is done. What each one was stops mattering once the submission
     /// is made; when it is safe to free is the same answer for all of them.
     retained: Vec<H::Texture>,
+}
+
+impl<H: Hal> Slot<H> {
+    /// Every submission into this buffer that has not been retired, oldest
+    /// first.
+    fn fences(&self) -> impl Iterator<Item = &H::Fence> {
+        self.superseded.iter().chain(&self.fence)
+    }
+
+    /// Take every one of them out, to be retired.
+    fn take_fences(&mut self) -> impl Iterator<Item = H::Fence> {
+        std::mem::take(&mut self.superseded)
+            .into_iter()
+            .chain(self.fence.take())
+    }
+
+    /// Make `fence` the submission that completes this buffer, keeping the
+    /// one it replaces until it can be retired.
+    fn replace_fence(&mut self, fence: H::Fence) {
+        self.superseded.extend(self.fence.replace(fence));
+    }
 }
 
 /// A buffer of a ring that [`DrmScanoutTarget::recover`] replaced, kept
@@ -104,8 +137,7 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// buffers in flight so the renderer can work ahead, and this bounds
     /// commits so the kernel does not refuse one.
     flip_pending: bool,
-    /// Commits made without a sync_file attached, because the device could not
-    /// export one.
+    /// Commits made without a sync_file attached; see [`Self::cpu_waits`].
     cpu_waits: u64,
     /// What a GBM-allocated ring needs to rebuild itself.
     ///
@@ -265,6 +297,11 @@ where
 
     /// How many commits went out without a sync_file attached.
     ///
+    /// Commits the display took: one it refused is not counted, however many
+    /// times it was made. The commit that follows a refusal is, where the
+    /// frame is presented again as it is: its fence was exported for the
+    /// commit that failed and has no second sync_file to give.
+    ///
     /// Every one of these is a frame where the CPU waited before committing.
     /// Correct, but a frame of latency each time, and on hardware that should
     /// support fence export it means something is misconfigured rather than
@@ -318,6 +355,7 @@ where
                 fb,
                 on_screen: false,
                 fence: None,
+                superseded: Vec::new(),
                 retained: Vec::new(),
                 #[cfg(feature = "gbm")]
                 _gbm: None,
@@ -400,6 +438,7 @@ where
                 fb,
                 on_screen: false,
                 fence: None,
+                superseded: Vec::new(),
                 retained: Vec::new(),
                 _gbm: Some(allocated),
             });
@@ -479,16 +518,23 @@ where
             }
             // A slot whose previous submission has not completed is not free
             // either: drawing into it would race the GPU still reading it.
-            if let Some(fence) = &self.slots[i].fence {
+            let mut finished = true;
+            for fence in self.slots[i].fences() {
                 match noticed(ctx, self.made_at, fence.is_signaled()) {
                     Ok(true) => {}
                     // A lost device is the one answer that never becomes a
                     // free slot by waiting, so it is said at once.
                     Err(Error::DeviceLost) => return Err(Error::DeviceLost),
-                    _ => continue,
+                    _ => {
+                        finished = false;
+                        break;
+                    }
                 }
             }
-            if let Some(fence) = self.slots[i].fence.take() {
+            if !finished {
+                continue;
+            }
+            for fence in self.slots[i].take_fences() {
                 ctx.retire_fence(fence);
             }
             for layer in std::mem::take(&mut self.slots[i].retained) {
@@ -499,6 +545,46 @@ where
         Ok(None)
     }
 
+    /// Retire what has finished of the frame still acquired, which a frame
+    /// drawn again leaves behind it.
+    ///
+    /// Each drawing after a present that failed adds a fence and its layers
+    /// to the slot, and nothing else releases them until the frame has been
+    /// shown and replaced. A display that refuses for as long as it has lost
+    /// its master would otherwise have the slot holding one drawing's worth
+    /// for every frame the caller tried in that time. Called where the caller
+    /// comes back for the frame, so the slot holds what is still in flight
+    /// and no more.
+    ///
+    /// The fence of the latest drawing goes too once it has signaled, and the
+    /// commit then carries none, having nothing left to wait for.
+    fn settle(&mut self, ctx: &mut H::Context, index: usize) {
+        let made_at = self.made_at;
+        let slot = &mut self.slots[index];
+        // Anything but a plain yes keeps the fence: a loss is reported by the
+        // call that draws or presents next, and retired by the recovery.
+        let done =
+            |fence: &H::Fence| matches!(noticed(ctx, made_at, fence.is_signaled()), Ok(true));
+        let (finished, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut slot.superseded)
+            .into_iter()
+            .partition(&done);
+        slot.superseded = pending;
+        let all = slot.superseded.is_empty() && slot.fence.as_ref().is_none_or(&done);
+        for fence in finished {
+            ctx.retire_fence(fence);
+        }
+        // The layers are sampled by every drawing since the slot was taken,
+        // and which by which is not kept, so they go when all of those have.
+        if all {
+            if let Some(fence) = slot.fence.take() {
+                ctx.retire_fence(fence);
+            }
+            for layer in std::mem::take(&mut slot.retained) {
+                ctx.destroy_texture(layer);
+            }
+        }
+    }
+
     /// A slot that has left the screen but whose rendering is still in flight.
     ///
     /// The distinction matters for what to wait on. A slot held by the display
@@ -506,7 +592,8 @@ where
     /// signals. Waiting for a display event in the second case waits for
     /// something that is not coming.
     fn slot_awaiting_gpu(&self) -> Option<usize> {
-        (0..self.slots.len()).find(|i| !self.slots[*i].on_screen && self.slots[*i].fence.is_some())
+        (0..self.slots.len())
+            .find(|i| !self.slots[*i].on_screen && self.slots[*i].fences().next().is_some())
     }
 }
 
@@ -528,6 +615,7 @@ where
         // it was given.
         self.usable(ctx)?;
         if let Some(index) = self.acquired {
+            self.settle(ctx, index);
             return Ok(&mut self.slots[index].texture);
         }
 
@@ -559,7 +647,10 @@ where
             // when its fence signals, and waiting for a display event there
             // waits for something that is not coming.
             if let Some(index) = self.slot_awaiting_gpu() {
-                if let Some(fence) = &self.slots[index].fence {
+                // Every submission into the slot, not only the last: a slot
+                // is free when all of them have finished, and waiting on one
+                // that has would spin here until the deadline.
+                for fence in self.slots[index].fences() {
                     // Bounded by the same deadline rather than by a timeout of
                     // its own, so the whole wait answers to one clock. Waiting
                     // the full five seconds here and then reporting the slot
@@ -570,8 +661,8 @@ where
                             what: "a fence to signal before its frame slot could be reused",
                         });
                     }
-                    continue;
                 }
+                continue;
             }
             let events = self.output.wait_for_event(budget)?;
             if self.drain_events(events) {
@@ -623,6 +714,8 @@ where
         #[cfg(unix)]
         let mut in_fence_fd = None;
         #[cfg(unix)]
+        let mut cpu_waited = false;
+        #[cfg(unix)]
         let wait_failed = match &fence {
             Some(f) => {
                 let exported = if will_modeset {
@@ -640,9 +733,20 @@ where
                         // export, or the work already finished so there is
                         // nothing left to wait on. All three mean committing
                         // without a fence, and the count is what says how often
-                        // a frame paid for it.
-                        self.cpu_waits += 1;
-                        noticed(ctx, self.made_at, f.wait(FRAME_WAIT_TIMEOUT)).err()
+                        // a frame paid for it. Counted once the commit has
+                        // gone out: a commit that fails is tried again, and
+                        // would count the one frame twice.
+                        cpu_waited = true;
+                        // A wait that ran out is a failure like any other. It
+                        // used to pass for the work having finished, and the
+                        // buffer went to the display half drawn.
+                        match noticed(ctx, self.made_at, f.wait(FRAME_WAIT_TIMEOUT)) {
+                            Ok(true) => None,
+                            Ok(false) => Some(Error::Timeout {
+                                what: "a frame to finish drawing before its commit",
+                            }),
+                            Err(e) => Some(e),
+                        }
                     }
                 }
             }
@@ -661,7 +765,21 @@ where
             in_fence_fd,
             allow_modeset: !self.mode_set,
         };
-        self.output.commit(request)?;
+        // A commit the display refuses is the same: the fence goes back and
+        // the frame stays acquired. Returning with the fence still a local
+        // dropped it, which left the slot looking free while the GPU was
+        // drawing into it, teardown with nothing to wait on, and what the
+        // fence holds never released. The display took nothing, so the frame
+        // can be presented again, or drawn again and then presented.
+        if let Err(e) = self.output.commit(request) {
+            self.slots[index].fence = fence;
+            self.acquired = Some(index);
+            return Err(e);
+        }
+        #[cfg(unix)]
+        if cpu_waited {
+            self.cpu_waits += 1;
+        }
         self.flip_pending = true;
         self.mode_set = true;
         self.slots[index].on_screen = true;
@@ -736,7 +854,7 @@ where
             // Waiting first: the display may still be reading a buffer, and
             // releasing a framebuffer out from under a live scanout is the
             // failure that shows up as a screen full of garbage.
-            if let Some(fence) = slot.fence.take() {
+            for fence in slot.take_fences() {
                 let _ = fence.wait(FRAME_WAIT_TIMEOUT);
                 ctx.retire_fence(fence);
             }
@@ -790,7 +908,7 @@ where
             // this does not block. A target recovered on a context that never
             // was lost still has its frames in flight, and waits for them as
             // a release does.
-            if let Some(fence) = slot.fence.take() {
+            for fence in slot.take_fences() {
                 let _ = fence.wait(FRAME_WAIT_TIMEOUT);
                 ctx.retire_fence(fence);
             }
@@ -882,11 +1000,16 @@ where
     /// Separate from `present` because the caller submits the work and so is
     /// the one holding the fence; the target needs it both to attach to the
     /// commit and to decide when the slot may be reused.
+    ///
+    /// A frame drawn again, as after a present that failed, is given its new
+    /// fence the same way. The one before it is kept and retired with the
+    /// slot, so the caller neither waits for the first drawing nor retires
+    /// it.
     pub fn set_frame_fence(&mut self, fence: H::Fence) -> Result<()> {
         let Some(index) = self.acquired else {
             return Err(Error::Unsupported("no frame is currently acquired"));
         };
-        self.slots[index].fence = Some(fence);
+        self.slots[index].replace_fence(fence);
         Ok(())
     }
 
@@ -928,8 +1051,11 @@ where
             recording,
             images,
         )?;
-        self.slots[index].fence = Some(fence);
-        self.slots[index].retained = transient.into_textures();
+        // Added to what the slot holds, not put in its place: a frame drawn
+        // again after a present that failed still has its first drawing in
+        // flight, sampling the layers that one made.
+        self.slots[index].replace_fence(fence);
+        self.slots[index].retained.extend(transient.into_textures());
         Ok(())
     }
 
@@ -950,7 +1076,7 @@ where
     /// context, having none: pass it on with [`HalContext::mark_lost`].
     pub fn wait_for_rendering(&self) -> Result<()> {
         for slot in &self.slots {
-            if let Some(fence) = &slot.fence {
+            for fence in slot.fences() {
                 if !fence.wait(FRAME_WAIT_TIMEOUT)? {
                     return Err(Error::Timeout {
                         what: "a submitted frame to finish drawing",
