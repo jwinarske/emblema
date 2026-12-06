@@ -510,6 +510,16 @@ fn negotiation_against_a_real_plane_agrees_on_a_layout() {
     }
 
     let render = display_formats(&ctx);
+    // A software rasterizer beside a real card: lavapipe on a board offers
+    // nothing a plane could scan out, so there is no second half to
+    // negotiate with. Only where the device says it cannot allocate a
+    // scanout buffer either: one that can and advertises nothing has lost
+    // its list, and sharing nothing with a device that advertises something
+    // is the failure this is here to find. Neither is skipped.
+    if render.is_empty() && !ctx.capabilities().dma_buf.can_allocate_scanout() {
+        eprintln!("skipping: this device advertises no format it can export");
+        return;
+    }
     let preferred = [Fourcc::ARGB8888, Fourcc::XRGB8888, Fourcc::ABGR8888];
     let agreed = emblema_present::negotiate::negotiate(&render, &scanout, &preferred)
         .expect("the render device and this plane share no layout at all");

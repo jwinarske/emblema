@@ -5903,6 +5903,50 @@ Run under the validation layer, every test of `gpu_draw` and `gpu_image`:
 Neither board's validation layer reported anything, and each layer of a
 three-layer array was sampled as its own color on both.
 
+## A frame kept through a refused commit, measured 2026-12-05
+
+A display commit that fails leaves the scanout target's frame acquired and
+its fence in the slot, to be presented again or drawn again, and a Vulkan
+fence gives its sync_file once (#396). The tests refuse commits from a
+stand-in display, so they need a device that can allocate its own scanout
+buffers, and need no display controller.
+
+Run on `main` at c70287f, on boards with the validation layer installed,
+one test at a time. Each row is the board's own GPU driver:
+
+| board, driver | scanout | sync | `gpu_draw` | device loss |
+|---|---|---|---|---|
+| Raspberry Pi 4, V3DV | 23 of 23 | 12 of 12 | 52 of 52 | 11 of 11 |
+| BeaglePlay, Mesa `pvr` at 650f0f9 | 23 of 23 | 12 of 12 | 51 of 52 | 11 of 11 |
+| RK3566, PanVK from Mesa main of 2026-12-04 | 23 of 23 | 12 of 12 | 52 of 52 | 11 of 11 |
+| i.MX 8M Plus, Vivante 6.4.11.p4 | skipped | 12 of 12 | 52 of 52 | 11 of 11 |
+
+The i.MX's driver cannot allocate a scanout buffer, so the scanout tests
+that need one skip there, and the one that reads the card's plane skips
+because the plane advertises nothing; its sync tests export a sync_file
+and ran. A second export from one fence is refused on all four drivers.
+The SA8155P was in use elsewhere and was not run.
+
+The same programs ran on lavapipe on the Pi 4, the BeaglePlay and the
+RK3566. It exports neither a scanout buffer nor a sync_file there, so the
+tests of both skip, and the rest pass but for the one below.
+
+Two tests failed, one on `pvr` and one on lavapipe, and in both the test
+was wrong, not the library. With the tests corrected, the first passes and
+the second skips on the boards they failed on:
+
+- On `pvr`, the zeroed-texture test loaded a level past the base, which is
+  refused there because the driver loads the base into it instead (see
+  `GpuSupport::subresource_load`). The test now expects that refusal where
+  the driver has the fault, and loads the base level. The BeaglePlay was
+  unreachable when the test was written.
+- On lavapipe beside a real card, on the Pi 4 and the RK3566, the test that
+  negotiates a layout with the card's plane had nothing from the render
+  side to negotiate with. It skips now where the device advertises no
+  format it can export and cannot allocate a scanout buffer. It failed the
+  same way on the RK3566 on 2026-12-04. On the BeaglePlay it had skipped
+  already, the card there refusing universal planes.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.
