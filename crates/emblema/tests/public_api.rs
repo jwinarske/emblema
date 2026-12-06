@@ -967,6 +967,183 @@ fn the_two_gradient_routes_agree() {
     );
 }
 
+/// A circle stroked at least as wide as its diameter is a disc, and a
+/// translucent one covers each pixel of it once.
+///
+/// Stroked as a band, the inner edge passes the center and the band lies over
+/// itself, so a paint of half alpha blended twice and more: measured before
+/// this was fixed, a radius of 10 stroked 40 wide in a gradient of alpha 0.5
+/// was up to 105 levels from the disc over 952 pixels. An opaque paint hides
+/// that, and a solid antialiased one never took the route, so the paint here
+/// is a gradient, which has to be tessellated, and its two stops are one
+/// color, so that the reference can be something drawn another way: the same
+/// color filling a circle of the outer radius through the distance field.
+///
+/// The ring a pixel and a half either side of the edge is left out, the two
+/// routes antialiasing an edge differently, and two levels are allowed
+/// elsewhere, a gradient being dithered and a solid color not. The solid
+/// antialiased rows never took the tessellated route and are controls. A
+/// stroke that leaves a hole keeps it, a dashed one keeps its gaps, and one
+/// under a pixel wide stays a stroke.
+#[test]
+fn a_circle_stroked_wider_than_its_diameter_covers_each_pixel_once() {
+    let Some(mut ctx) = context() else { return };
+    let center = Vec2::new(64.0, 64.0);
+    let color = Color::srgb(0.1, 0.3, 0.9, 0.5);
+    let gradient = || Shader::LinearGradient {
+        start: Vec2::new(0.0, 0.0),
+        end: Vec2::new(128.0, 0.0),
+        stops: vec![GradientStop::new(color, 0.0), GradientStop::new(color, 1.0)],
+        tile: TileMode::Clamp,
+    };
+    let stroked = |ctx: &mut Context, radius: f32, paint: Paint| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::WHITE);
+        canvas
+            .draw_circle(center, radius, &paint)
+            .expect("a stroke");
+        render_recording(ctx, &canvas.finish())
+    };
+    let disc = |ctx: &mut Context, radius: f32| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::WHITE);
+        canvas
+            .draw_circle(center, radius, &Paint::fill(color))
+            .expect("a fill");
+        render_recording(ctx, &canvas.finish())
+    };
+    // The worst difference from the disc, and how many pixels are past two
+    // levels, away from the edge.
+    let against_the_disc = |drawn: &[u8], reference: &[u8], outer: f32| {
+        let (mut worst, mut count) = (0i32, 0u32);
+        for y in 0..SIZE.height {
+            for x in 0..SIZE.width {
+                let from_center = (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - center).length();
+                if (from_center - outer).abs() <= 1.5 {
+                    continue;
+                }
+                let (a, b) = (pixel(drawn, x, y), pixel(reference, x, y));
+                let apart = (0..4)
+                    .map(|k| (i32::from(a[k]) - i32::from(b[k])).abs())
+                    .max()
+                    .unwrap_or(0);
+                worst = worst.max(apart);
+                count += u32::from(apart > 2);
+            }
+        }
+        (worst, count)
+    };
+    let width = |w: f32| Style::Stroke(StrokeStyle::new(w));
+
+    // Wider than the diameter, exactly the diameter, far wider than a small
+    // circle, and without antialiasing, where a solid stroke is tessellated
+    // too.
+    for (radius, wide, anti_alias) in [
+        (10.0f32, 40.0f32, true),
+        (10.0, 20.0, true),
+        (1.0, 40.0, true),
+        (10.0, 100.0, true),
+        (10.0, 40.0, false),
+    ] {
+        let outer = radius + wide / 2.0;
+        let reference = disc(&mut ctx, outer);
+        let paint = Paint::fill(Color::WHITE)
+            .with_shader(gradient())
+            .with_style(width(wide))
+            .with_anti_alias(anti_alias);
+        let drawn = stroked(&mut ctx, radius, paint);
+        let (worst, count) = against_the_disc(&drawn, &reference, outer);
+        assert_eq!(
+            count, 0,
+            "a radius of {radius} stroked {wide} wide, antialiased {anti_alias}: {count} \
+             pixels are not the disc's, the worst {worst} levels from it"
+        );
+        let solid = Paint::fill(color)
+            .with_style(width(wide))
+            .with_anti_alias(anti_alias);
+        let drawn = stroked(&mut ctx, radius, solid);
+        let (worst, count) = against_the_disc(&drawn, &reference, outer);
+        assert_eq!(
+            count, 0,
+            "the same in a solid color, antialiased {anti_alias}: {count} pixels are \
+             not the disc's, the worst {worst} levels from it"
+        );
+    }
+
+    // A stroke narrower than the diameter leaves a hole, four pixels in
+    // radius here, and the center stays what was behind it.
+    let holed = stroked(
+        &mut ctx,
+        10.0,
+        Paint::fill(Color::WHITE)
+            .with_shader(gradient())
+            .with_style(width(12.0)),
+    );
+    assert_eq!(
+        pixel(&holed, 63, 63),
+        [255, 255, 255, 255],
+        "a stroke narrower than the diameter filled its hole"
+    );
+    let filled = disc(&mut ctx, 16.0);
+    assert_ne!(pixel(&filled, 63, 63), [255, 255, 255, 255]);
+
+    // A stroke under a pixel wide on the target stays a stroke, which is
+    // widened to a pixel where a fill is not. A radius of 0.2 pixels stroked
+    // 0.8 wide inks two pixels' worth as a stroke, measured, and one as the
+    // disc, at a pixel's center and at its corner.
+    let black = || Shader::LinearGradient {
+        start: Vec2::new(0.0, 0.0),
+        end: Vec2::new(128.0, 0.0),
+        stops: vec![
+            GradientStop::new(Color::BLACK, 0.0),
+            GradientStop::new(Color::BLACK, 1.0),
+        ],
+        tile: TileMode::Clamp,
+    };
+    for offset in [0.0f32, 0.5] {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::WHITE);
+        canvas.translate(64.0 + offset, 64.0 + offset);
+        canvas.scale(0.04, 0.04);
+        canvas
+            .draw_circle(
+                Vec2::new(0.0, 0.0),
+                5.0,
+                &Paint::fill(Color::WHITE)
+                    .with_shader(black())
+                    .with_style(width(20.0)),
+            )
+            .expect("a small stroke");
+        let drawn = render_recording(&mut ctx, &canvas.finish());
+        let ink: f32 = drawn
+            .chunks_exact(4)
+            .map(|p| f32::from(255 - p[0]) / 255.0)
+            .sum();
+        assert!(
+            ink > 1.5,
+            "a stroke under a pixel wide, {offset} into its pixel, inked {ink} \
+             pixels' worth: it was filled as a disc and not widened"
+        );
+    }
+
+    // A dashed stroke that wide is not a disc: its gaps are still there.
+    let dashed = stroked(
+        &mut ctx,
+        10.0,
+        Paint::fill(Color::WHITE)
+            .with_shader(gradient())
+            .with_style(width(40.0))
+            .with_dash(Dash::new(vec![8.0, 8.0], 0.0)),
+    );
+    let reference = disc(&mut ctx, 30.0);
+    let (_, gaps) = against_the_disc(&dashed, &reference, 30.0);
+    assert!(
+        gaps > 100,
+        "a dashed stroke wider than the diameter lost its gaps: {gaps} pixels differ \
+         from the disc"
+    );
+}
+
 /// What the interpolated route refuses, and why each refusal matters.
 #[test]
 fn the_interpolated_route_refuses_what_it_cannot_draw() {
