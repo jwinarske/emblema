@@ -4506,6 +4506,12 @@ impl Canvas {
     /// distance from the center less the radius. So a circle costs two
     /// triangles and needs no shader of its own, where four cubics flattened to
     /// a tolerance cost vertices in proportion to how large it is drawn.
+    ///
+    /// A stroke at least as wide as the circle's diameter has no hole left in
+    /// it, and is the disc out to its outer edge. Where it has to be
+    /// tessellated it is filled as that disc, so a translucent one covers each
+    /// pixel once: stroked as a band, its inner edge would pass the center and
+    /// the band would lie over itself.
     pub fn draw_circle(&mut self, center: Vec2, radius: f32, paint: &Paint) -> Result<&mut Self> {
         self.prepare_destination(paint.blend);
         // NaN named rather than caught by a negated comparison, which reads as
@@ -4527,6 +4533,13 @@ impl Canvas {
         }
         if let Some((material, to_local)) = self.analytic_rrect(bounds, radius, paint) {
             return self.draw_analytic_local(bounds, material, paint, to_local);
+        }
+        if let Some(outer) = closed_stroke_radius(self.transform, radius, paint) {
+            let fill = Paint {
+                style: Style::Fill,
+                ..paint.clone()
+            };
+            return self.draw_path(&circle_path(center, outer), &fill);
         }
         let path = circle_path(center, radius);
         self.draw_path(&path, paint)
@@ -6870,6 +6883,36 @@ fn oval_path(bounds: Rect) -> Path {
         )
         .close();
     b.build()
+}
+
+/// The radius of the disc a stroked circle is, where its stroke has closed
+/// the hole: half the width at or past the radius.
+///
+/// `None` for a fill, for a stroke that leaves a hole, for a width that is
+/// not a finite positive number, and for a dashed stroke, whose gaps are
+/// part of the picture and which a disc would paint over. Only a circle has
+/// this: the outer edge of a stroked ellipse is not an ellipse, so
+/// `draw_oval` has no disc to fill instead.
+///
+/// `None` as well for a stroke under a pixel wide on the target, which
+/// [`thin_stroke`] widens to a pixel and dims. A fill is not widened, so the
+/// disc of such a stroke would be smaller and fainter than the stroke was:
+/// measured, half the ink at a radius of 0.2 pixels stroked 0.8 wide. Left
+/// a stroke it is drawn as it was, lying over itself still in a circle too
+/// small to show it.
+fn closed_stroke_radius(transform: Transform2D, radius: f32, paint: &Paint) -> Option<f32> {
+    let Style::Stroke(stroke) = &paint.style else {
+        return None;
+    };
+    if paint.dash.as_ref().is_some_and(|dash| dash.is_usable()) {
+        return None;
+    }
+    if thin_stroke(transform, stroke.width, Zero::IsAHairline) != (stroke.width, 1.0) {
+        return None;
+    }
+    let half = stroke.width / 2.0;
+    let outer = radius + half;
+    (half > 0.0 && half >= radius && outer.is_finite()).then_some(outer)
 }
 
 fn circle_path(center: Vec2, radius: f32) -> Path {

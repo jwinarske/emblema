@@ -568,6 +568,20 @@ outline is resolved to coverage before the paint's alpha is applied. That is a
 stencil pass or an offscreen per stroke, a cost every stroke would pay for a
 case only a translucent self-overlapping one has.
 
+A circle is the one such shape that is spared. A stroke at least as wide
+as its diameter has closed the hole and is the disc out to its outer edge, so
+`draw_circle` fills that disc where the stroke would be tessellated: a
+gradient, an image or a runtime effect in it, no antialiasing, a bevel join,
+a mask blur, an image filter, or a blend that ignores coverage. Upstream does
+the same since flutter/flutter#191102, there to stop a strip that crossed
+itself. Measured before, a radius of 10 stroked 40 wide in a
+gradient of alpha 0.5 was up to 105 levels from the disc over 952 pixels of a
+plate of 128; after, none is more than 2 from it away from the edge. An oval
+is not spared, the outer edge of a stroked ellipse not being an ellipse, and
+neither is a dashed circle, whose dashes still lie over one another at the
+center, nor a stroke under a pixel wide on the target, which is widened and
+dimmed as a stroke and would not be as a fill.
+
 **Impact.** Confined to a translucent stroke wide enough to reach across the
 shape it outlines, or one whose path doubles back on itself inside a stroke
 width, *and* drawn either with a bevel join or on a shape with no analytic
