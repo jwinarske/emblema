@@ -327,6 +327,32 @@ the kernel's vblank sequence, and `cpu_waits` records every commit that went wit
 On non-Linux platforms only the WSI column applies. Future backends extend the
 rows, never the columns.
 
+### Platforms
+
+The matrix above is the backend and presentation axes; this is the operating
+systems they run on. A build carries only its own platform's window surface and
+capability features -- the `emblema` facade selects them per target through
+`[target.'cfg(...)'.dependencies]`, since Cargo has no per-target *default*
+features -- so nothing foreign is compiled, and each refuses to build on a
+target it does not belong to.
+
+| platform | target | backend | window surface | Linux-kernel capabilities |
+|---|---|---|---|---|
+| Linux | `*-unknown-linux-gnu` | Vulkan, GLES | Wayland, Xlib/XCB | dma-buf, sync_file, GBM, DRM/KMS scanout |
+| Windows | `*-pc-windows-msvc` | Vulkan (GLES via ANGLE, future) | Win32 | none |
+| macOS, iOS | `*-apple-*` | Vulkan, through the KosmicKrisp layer | `VK_EXT_metal_surface` | none |
+| Android | `*-linux-android` | Vulkan | `VK_KHR_android_surface` | dma-buf, sync_file |
+| wasm | `wasm32-unknown-unknown` | GLES over WebGL2 (future) | browser canvas (future) | none |
+
+Linux and Windows are built here, and Windows is run on a device -- an Adreno
+X1-85 through Dozen, in `on-a-board.md`. macOS compiles for its target; Android
+and wasm share the same per-target wiring but are not built here. The empty
+capability cells are the feature gating working rather than a gap: dma-buf,
+`sync_file` and GBM are Linux-kernel mechanisms behind Cargo features that only
+a Linux or Android target turns on, so no other target compiles them -- and a
+device that lacks one reports it absent, which is the same answer a Linux board
+with no exporter gives.
+
 ## Rendering HAL
 
 The HAL trait is Vulkan-leaning by design. Recording commands and replaying
