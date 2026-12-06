@@ -83,3 +83,36 @@ emblema-hal-gles = { workspace = true, optional = true }
 emblema-present-drm = { workspace = true, optional = true }
 emblema-present-vk = { workspace = true, optional = true }
 emblema-present-egl = { workspace = true, optional = true }
+
+# Per-target feature defaults. Cargo has no per-target `default` features, so the
+# platform-appropriate capability and surface features are turned on here, on the
+# optional backend dependencies -- taking effect when `vulkan`/`gles` activate
+# them. A build carries only its own platform's: Linux gets dma-buf, sync_file,
+# the GLES GBM display and the Wayland/X11 surfaces; Windows only the Win32
+# surface; Apple the Vulkan `VK_EXT_metal_surface` (through the KosmicKrisp
+# layer, not a Metal backend); Android dma-buf, sync_file and its own surface.
+# Nothing foreign reaches another platform, and because each feature refuses to
+# compile off the target it belongs to, a table that lands on the wrong platform
+# is a loud error rather than silent dead weight.
+#
+# wasm (GLES over WebGL) is not here: `default` pulls Vulkan, which ash cannot
+# build for wasm, so a wasm consumer builds `--no-default-features --features
+# gles`. That path is not implemented yet.
+# `emblema-hal` itself gets the capabilities directly, not only through a
+# backend, so the facade's own dma-buf re-export and `import_image` compile on
+# Linux even in a GLES-only build with no Vulkan backend to forward them.
+[target.'cfg(target_os = "linux")'.dependencies]
+emblema-hal = { workspace = true, features = ["dma-buf", "sync-file"] }
+emblema-hal-vulkan = { workspace = true, optional = true, features = ["dma-buf", "sync-file", "wayland", "x11"] }
+emblema-hal-gles = { workspace = true, optional = true, features = ["gbm", "sync-file"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+emblema-hal-vulkan = { workspace = true, optional = true, features = ["win32"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+emblema-hal-vulkan = { workspace = true, optional = true, features = ["metal-surface"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+emblema-hal = { workspace = true, features = ["dma-buf", "sync-file"] }
+emblema-hal-vulkan = { workspace = true, optional = true, features = ["dma-buf", "sync-file", "android"] }
+emblema-hal-gles = { workspace = true, optional = true, features = ["sync-file"] }

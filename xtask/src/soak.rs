@@ -300,6 +300,7 @@ pub fn run(seconds: u64, skip: &[String]) -> Result<String, String> {
 /// comes from a release build on a quiet board and this command cannot know it
 /// has one -- but a run that misses nothing for minutes is evidence a reader of
 /// that row currently has nowhere to get.
+#[cfg(target_os = "linux")]
 pub mod scanout {
     use super::{leaks, resident_kib, Bucket, BUCKETS};
     use emblema_hal::{Batch, BlendMode, Material, PassDescriptor};

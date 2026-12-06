@@ -9,9 +9,12 @@ use crate::device::VulkanContext;
 use crate::fence::VulkanFence;
 use crate::resource::VulkanTexture;
 use emblema_hal::{
-    Batch, Capabilities, Extent2D, Hal, HalContext, HalTexture, Modifier, PassDescriptor,
-    PixelFormat, Result, TextureDescriptor,
+    Batch, Capabilities, Extent2D, Hal, HalContext, HalTexture, PassDescriptor, PixelFormat,
+    Result, TextureDescriptor,
 };
+// Only the dma-buf export entry point names a modifier.
+#[cfg(feature = "dma-buf")]
+use emblema_hal::Modifier;
 
 /// Marker naming the Vulkan backend's family of types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,7 @@ impl HalContext for VulkanContext {
         VulkanContext::write_texture(self, texture, pixels)
     }
 
+    #[cfg(feature = "dma-buf")]
     fn create_exportable_texture(
         &mut self,
         extent: Extent2D,
@@ -94,7 +98,7 @@ impl HalContext for VulkanContext {
         VulkanContext::create_exportable_texture(self, extent, format, modifiers)
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn export_texture(
         &mut self,
         texture: &VulkanTexture,
@@ -102,7 +106,7 @@ impl HalContext for VulkanContext {
         VulkanContext::export_texture(self, texture)
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn import_texture(
         &mut self,
         image: emblema_hal::ExternalImageDesc,
@@ -112,7 +116,7 @@ impl HalContext for VulkanContext {
         VulkanContext::import_texture(self, image, extent, format)
     }
 
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn import_sampled_texture(
         &mut self,
         image: emblema_hal::ExternalImageDesc,

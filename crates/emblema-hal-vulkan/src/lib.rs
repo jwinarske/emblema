@@ -14,6 +14,7 @@
 
 mod compiled;
 pub mod device;
+#[cfg(feature = "dma-buf")]
 pub mod external;
 pub mod fence;
 pub(crate) mod generation;
@@ -36,3 +37,22 @@ pub use fence::VulkanFence;
 pub use hal::VulkanHal;
 pub use resource::VulkanTexture;
 pub use validation::{Validated, ValidationLog, ValidationMessage, ValidationSeverity};
+
+// A surface feature names a window system, and a window system belongs to an
+// OS. Enabling one on a target it does not exist on is a configuration mistake,
+// caught here rather than as a surface that is advertised and never works. The
+// `emblema` facade selects these per target, so this fires only on an explicit
+// wrong-target `--features`.
+#[cfg(all(feature = "win32", not(target_os = "windows")))]
+compile_error!("feature \"win32\" needs a Windows target");
+#[cfg(all(feature = "wayland", not(target_os = "linux")))]
+compile_error!("feature \"wayland\" needs a Linux target");
+#[cfg(all(feature = "x11", not(target_os = "linux")))]
+compile_error!("feature \"x11\" needs a Linux target");
+#[cfg(all(
+    feature = "metal-surface",
+    not(any(target_os = "macos", target_os = "ios"))
+))]
+compile_error!("feature \"metal-surface\" needs a macOS or iOS target");
+#[cfg(all(feature = "android", not(target_os = "android")))]
+compile_error!("feature \"android\" needs an Android target");

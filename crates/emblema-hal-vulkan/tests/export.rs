@@ -6,6 +6,10 @@
 //! and handed over as a file descriptor, which is what the DRM presentation
 //! path will be built on.
 
+// The whole suite is the dma-buf path; without that capability there is nothing
+// here to test, and the methods it drives do not exist.
+#![cfg(feature = "dma-buf")]
+
 mod common;
 
 use emblema_hal::{BlendMode, Extent2D, Material, PassDescriptor, PixelFormat};

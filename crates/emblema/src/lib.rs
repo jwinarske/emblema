@@ -82,7 +82,10 @@ pub use emblema_hal::{
     TextureUsage, EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
 };
 
-#[cfg(unix)]
+// Present exactly where the facade turns on `emblema-hal/dma-buf` (the Linux
+// and Android dependency tables in Cargo.toml); the types do not exist without
+// it. `unix` would be wrong -- it is true on macOS, where dma-buf is off.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use emblema_hal::{DmaBufPlane, ExternalImageDesc};
 /// What [`Context::import_image`] takes: a dma-buf's planes, its DRM format
 /// and its layout.

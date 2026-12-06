@@ -711,7 +711,7 @@ impl VulkanContext {
             // A multisample buffer is resolved, never sampled, so a chain over
             // it would be levels nothing reads.
             mip_levels: 1,
-            #[cfg(unix)]
+            #[cfg(feature = "dma-buf")]
             external: None,
         };
         let texture = self.create_texture(&desc)?;

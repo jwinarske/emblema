@@ -18,6 +18,18 @@ emblema-hal = { workspace = true }
 emblema-hal-vulkan = { workspace = true }
 emblema-hal-gles = { workspace = true }
 emblema-present = { workspace = true }
-emblema-present-drm = { workspace = true }
 emblema-testkit = { workspace = true }
 glow = { workspace = true }
+
+# The direct-scanout crate is Linux-KMS only, so the two commands that drive it
+# (the `drm` survey's scanout formats, soak's `--scanout` lane) are Linux-only.
+# Target-specific here so `cargo build -p xtask` works off Linux -- those two
+# reports excepted -- rather than failing to resolve a crate that cannot build.
+[target.'cfg(target_os = "linux")'.dependencies]
+emblema-present-drm = { workspace = true }
+# The scanout lane drives the Vulkan backend's dma-buf and sync_file paths (it
+# builds `DrmScanoutTarget` over `VulkanHal`), and because `emblema-present-drm`
+# turns on `emblema-hal/dma-buf` here, the Vulkan backend must match it or its
+# `TextureDescriptor` loses the `external` field the HAL kept. Linux-only, so
+# the features' Linux/Android requirement is always met.
+emblema-hal-vulkan = { workspace = true, features = ["dma-buf", "sync-file"] }

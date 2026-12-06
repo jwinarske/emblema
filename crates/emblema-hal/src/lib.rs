@@ -45,6 +45,24 @@ pub mod resource;
 pub mod scissor;
 pub mod sync;
 
+// Capability features gate Linux-kernel ABIs. Enabling one on a target that has
+// no such mechanism is a configuration mistake, caught here as a clear message
+// rather than as a puzzling `std::os::fd` type error deep in a backend. The
+// `emblema` facade turns these on per target, so this fires only on an explicit
+// wrong-target `--features`. Android is a Linux kernel and has both.
+#[cfg(all(
+    feature = "dma-buf",
+    not(any(target_os = "linux", target_os = "android"))
+))]
+compile_error!("feature \"dma-buf\" needs a Linux or Android target: dma-buf and DRM format modifiers are Linux-kernel mechanisms");
+#[cfg(all(
+    feature = "sync-file",
+    not(any(target_os = "linux", target_os = "android"))
+))]
+compile_error!(
+    "feature \"sync-file\" needs a Linux or Android target: sync_file is a Linux-kernel mechanism"
+);
+
 pub use batch::{Batch, BatchDraw, ClipRole, ClipState, EffectBlock, Vertex};
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{
@@ -81,7 +99,7 @@ pub use resource::{
 pub use scissor::Scissor;
 pub use sync::{HalFence, FRAME_WAIT_TIMEOUT};
 
-#[cfg(unix)]
+#[cfg(feature = "dma-buf")]
 pub use resource::{DmaBufPlane, ExternalImageDesc};
 
 /// A rendering backend, as a family of associated types.
@@ -255,7 +273,7 @@ pub trait HalContext {
     ///
     /// Returns [`Error::Unsupported`] where [`DmaBufSupport::export`] is false;
     /// the DRM path then allocates through GBM and imports instead.
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn export_texture(
         &mut self,
         _texture: &<Self::Hal as Hal>::Texture,
@@ -280,7 +298,7 @@ pub trait HalContext {
     ///
     /// Returns [`Error::Unsupported`] where [`DmaBufSupport::import`] is false,
     /// which is capability gating in the same sense as the two methods above.
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn import_texture(
         &mut self,
         _image: ExternalImageDesc,
@@ -298,7 +316,7 @@ pub trait HalContext {
     /// handing it over. The texture is never drawn into. Returns
     /// [`Error::Unsupported`] where [`DmaBufSupport::import`] is false, or the
     /// device cannot sample this format at this layout.
-    #[cfg(unix)]
+    #[cfg(feature = "dma-buf")]
     fn import_sampled_texture(
         &mut self,
         _image: ExternalImageDesc,

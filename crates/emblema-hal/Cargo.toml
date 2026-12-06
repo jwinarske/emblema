@@ -11,6 +11,21 @@ description = "Rendering hardware abstraction layer for emblema."
 keywords = ["hal", "graphics", "vulkan", "gles", "renderer"]
 categories = ["graphics", "rendering::graphics-api"]
 
+[features]
+# dma-buf external-image import and DRM format modifiers. The two requirements
+# the HAL has carried from day one for the DRM scanout path -- importing a
+# buffer GBM or another device allocated, because a split render/display SoC
+# disagrees about layout. Both the fd and the format-modifier vocabulary are
+# Linux-kernel ABIs, so the feature is refused on a target that has neither (see
+# the `compile_error!` in `lib.rs`). Off by default: a Windows, macOS, iOS or
+# wasm build never compiles it, and the `emblema` facade turns it on per target.
+dma-buf = []
+# sync_file export: handing a render-done fence to something outside this
+# process as a `sync_file` fd, which the DRM path latches a page flip on. A
+# Linux-kernel mechanism, refused elsewhere for the same reason, and off by
+# default for the same reason.
+sync-file = []
+
 [lints]
 workspace = true
 

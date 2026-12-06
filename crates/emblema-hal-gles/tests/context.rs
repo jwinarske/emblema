@@ -177,6 +177,8 @@ fn a_deferred_submission_hands_back_a_fence_that_signals() {
         eprintln!("skipping: no GLES context");
         return;
     };
+    // Read only by the sync_file export assertion below.
+    #[cfg(feature = "sync-file")]
     let caps = ctx.capabilities().clone();
     let mut target = ctx
         .create_texture(&TextureDescriptor::offscreen(
@@ -210,7 +212,7 @@ fn a_deferred_submission_hands_back_a_fence_that_signals() {
     // And the export, where the driver offers it. Checked against the
     // capability rather than assumed, which is the contract `HalFence`
     // documents: a caller branches on `export_sync_file` first.
-    #[cfg(unix)]
+    #[cfg(feature = "sync-file")]
     {
         let exported = fence.export_sync_file();
         if caps.sync.export_sync_file {

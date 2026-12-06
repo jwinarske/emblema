@@ -393,7 +393,12 @@ impl Context {
     /// backend, for now.
     ///
     /// [`ExternalImageDesc`]: emblema_hal::ExternalImageDesc
-    #[cfg(unix)]
+    //
+    // Present where `emblema-hal/dma-buf` is: the Linux and Android dependency
+    // tables in Cargo.toml. Its parameter type and the `import_sampled_texture`
+    // it calls are both behind that feature, so this tracks it rather than
+    // `unix`, which is true on macOS where dma-buf is off.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn import_image(
         &mut self,
         image: emblema_hal::ExternalImageDesc,
