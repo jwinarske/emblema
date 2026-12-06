@@ -4534,7 +4534,8 @@ impl Canvas {
         if let Some((material, to_local)) = self.analytic_rrect(bounds, radius, paint) {
             return self.draw_analytic_local(bounds, material, paint, to_local);
         }
-        if let Some(outer) = closed_stroke_radius(self.transform, radius, paint) {
+        if let Some(half) = closed_stroke_half(self.transform, radius, paint) {
+            let outer = radius + half;
             let fill = Paint {
                 style: Style::Fill,
                 ..paint.clone()
@@ -4555,10 +4556,42 @@ impl Canvas {
     /// shapes here. Everything else is tessellated from four cubics, which
     /// approximate an ellipse exactly as well as they approximate a circle --
     /// which is to say closely, and not exactly.
+    ///
+    /// A stroke at least as wide as the ellipse's shorter axis has no hole
+    /// left in it, and is filled as the shape its outer edge encloses, as
+    /// [`Self::draw_circle`] fills a disc, so a translucent one covers each
+    /// pixel once. That edge is not an ellipse: it is the curve half the
+    /// width outside one. A solid antialiased stroke that wide is filled so
+    /// as well, the distance field being exact for a circle and not for an
+    /// ellipse this far from its outline.
     pub fn draw_oval(&mut self, bounds: Rect, paint: &Paint) -> Result<&mut Self> {
         self.prepare_destination(paint.blend);
         if bounds.is_empty() {
             return Ok(self);
+        }
+        // Before the distance field, which a circle's closed stroke may keep
+        // and an oval's may not: the field's distance to an ellipse is a
+        // first-order one, good near the outline, and a stroke this wide is
+        // nowhere near it. Measured, a solid stroke 30 wide on an oval 20 by
+        // 50 covered whole pixels that lie on the true edge.
+        let nearest = bounds.width().min(bounds.height()) / 2.0;
+        if let Some(half) = closed_stroke_half(self.transform, nearest, paint) {
+            let fill = Paint {
+                style: Style::Fill,
+                ..paint.clone()
+            };
+            // The scale a path's own flattening takes, which under
+            // perspective is the largest over the shape and not one.
+            let reach = bounds.outset(half);
+            let scale = self
+                .transform
+                .max_scale_over(
+                    Vec2::new(reach.left, reach.top),
+                    Vec2::new(reach.right, reach.bottom),
+                )
+                .unwrap_or_else(|| max_scale_of(self.transform));
+            let outline = closed_oval_stroke_path(bounds, half, TOLERANCE / scale);
+            return self.draw_path(&outline, &fill);
         }
         if let Some(material) = self.analytic_ellipse(bounds, paint) {
             return self.draw_analytic(bounds, material, paint);
@@ -6885,14 +6918,16 @@ fn oval_path(bounds: Rect) -> Path {
     b.build()
 }
 
-/// The radius of the disc a stroked circle is, where its stroke has closed
-/// the hole: half the width at or past the radius.
+/// Half the width of a stroke that has closed the hole of the circle or
+/// ellipse it outlines: half the width at or past `nearest`, the distance
+/// from the center to the nearest of the outline, which is a circle's radius
+/// and half an ellipse's shorter axis. The center is the point inside
+/// farthest from the outline, so a stroke that reaches it has reached
+/// everything inside.
 ///
 /// `None` for a fill, for a stroke that leaves a hole, for a width that is
 /// not a finite positive number, and for a dashed stroke, whose gaps are
-/// part of the picture and which a disc would paint over. Only a circle has
-/// this: the outer edge of a stroked ellipse is not an ellipse, so
-/// `draw_oval` has no disc to fill instead.
+/// part of the picture and which a filled shape would paint over.
 ///
 /// `None` as well for a stroke under a pixel wide on the target, which
 /// [`thin_stroke`] widens to a pixel and dims. A fill is not widened, so the
@@ -6900,7 +6935,7 @@ fn oval_path(bounds: Rect) -> Path {
 /// measured, half the ink at a radius of 0.2 pixels stroked 0.8 wide. Left
 /// a stroke it is drawn as it was, lying over itself still in a circle too
 /// small to show it.
-fn closed_stroke_radius(transform: Transform2D, radius: f32, paint: &Paint) -> Option<f32> {
+fn closed_stroke_half(transform: Transform2D, nearest: f32, paint: &Paint) -> Option<f32> {
     let Style::Stroke(stroke) = &paint.style else {
         return None;
     };
@@ -6911,8 +6946,117 @@ fn closed_stroke_radius(transform: Transform2D, radius: f32, paint: &Paint) -> O
         return None;
     }
     let half = stroke.width / 2.0;
-    let outer = radius + half;
-    (half > 0.0 && half >= radius && outer.is_finite()).then_some(outer)
+    (half > 0.0 && half >= nearest && (nearest + half).is_finite()).then_some(half)
+}
+
+/// The most sides a quarter of a closed oval stroke's outline is given.
+///
+/// Reached only by an ellipse thousands of pixels across, where it lets the
+/// outline stray past the tolerance asked for, which costs less than vertices
+/// without bound would.
+const CLOSED_OVAL_QUADRANT_MAX: usize = 1024;
+
+/// The outline of everything within `half` of the ellipse inscribed in
+/// `bounds`: what a stroke of twice that width covers once it has closed the
+/// hole. A polygon, no side of it farther than `tolerance` from the curve it
+/// stands for, both in the caller's units. A circle's is a circle, and is
+/// returned as [`circle_path`] makes one.
+///
+/// That curve is the ellipse's parallel curve, which no ellipse is and which
+/// cubics fitted to it follow badly where the ellipse is long and thin:
+/// thirty-two of them walked by the normal, each with its ends, end tangents
+/// and end curvatures exact, were measured a fifth of the shape's size off
+/// on an ellipse fifty times longer than wide. Its points are exact, though.
+/// The point of an ellipse whose outward normal is `(cos t, sin t)` is
+/// `(a^2 cos t, b^2 sin t) / sqrt(a^2 cos^2 t + b^2 sin^2 t)`, and the
+/// parallel curve's is that moved `half` along the normal.
+///
+/// A side turning an angle `s` strays `r (1 - cos(s / 2))` from a curve of
+/// radius `r`, and this curve's radius is the ellipse's radius of curvature
+/// and `half` more, which along a quarter of it only grows or only shrinks.
+/// So one quarter is walked, each step the largest that keeps a side within
+/// the tolerance at the radius of whichever of its ends is flatter, and the
+/// other three are that quarter mirrored. Steps sized so are long where the
+/// curve is flat and short where it is tight, and no side is shorter than
+/// the tolerance allows, where equal steps piled hundreds of corners a
+/// hundredth of a pixel apart at the ends of a sliver.
+fn closed_oval_stroke_path(bounds: Rect, half: f32, tolerance: f32) -> Path {
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+    let center = Vec2::new(
+        (bounds.left + bounds.right) / 2.0,
+        (bounds.top + bounds.bottom) / 2.0,
+    );
+    let (a, b) = (bounds.width() / 2.0, bounds.height() / 2.0);
+    if a == b {
+        return circle_path(center, a + half);
+    }
+    let smallest = FRAC_PI_2 / CLOSED_OVAL_QUADRANT_MAX as f32;
+    // `1 - cos(s / 2)` is `s^2 / 8` and a little less, so this step is the
+    // largest allowed and a little less. A tolerance or a radius that is not
+    // a number takes the smallest step.
+    let step_at = |t: f32| {
+        let (sin, cos) = t.sin_cos();
+        let reach = (a * a * cos * cos + b * b * sin * sin).sqrt();
+        let radius = a * a * b * b / (reach * reach * reach) + half;
+        let step = 2.0 * (2.0 * tolerance / radius).sqrt();
+        if step >= smallest {
+            step.min(FRAC_PI_4)
+        } else {
+            smallest
+        }
+    };
+    let at = |t: f32| {
+        let (sin, cos) = t.sin_cos();
+        let reach = (a * a * cos * cos + b * b * sin * sin).sqrt();
+        Vec2::new(a * a * cos, b * b * sin) / reach + Vec2::new(cos, sin) * half
+    };
+    // From the end of the horizontal axis to just short of the vertical
+    // one's, the two ends themselves being exact and written as such.
+    let mut quarter = vec![Vec2::new(a + half, 0.0)];
+    let mut t = 0.0f32;
+    loop {
+        // The step both of its ends allow. Where the curve tightens ahead
+        // that is the step its start allows. Where it flattens ahead it is
+        // the step `s` that the radius `s` further on allows, found by
+        // halving between one that is surely short enough and one that may
+        // be too long.
+        let ahead = |s: f32| step_at((t + s).min(FRAC_PI_2));
+        let mut long = step_at(t);
+        let mut short = long.min(ahead(long));
+        for _ in 0..12 {
+            let middle = (short + long) / 2.0;
+            if middle <= ahead(middle) {
+                short = middle;
+            } else {
+                long = middle;
+            }
+        }
+        t += short;
+        // A last step that would leave a sliver of one is not taken.
+        if t >= FRAC_PI_2 - smallest / 2.0 {
+            break;
+        }
+        quarter.push(at(t));
+    }
+    let top = Vec2::new(0.0, b + half);
+    let mut path = PathBuilder::new();
+    path.move_to(center + quarter[0]);
+    for p in &quarter[1..] {
+        path.line_to(center + *p);
+    }
+    path.line_to(center + top);
+    for p in quarter[1..].iter().rev() {
+        path.line_to(center + Vec2::new(-p.x, p.y));
+    }
+    for p in &quarter {
+        path.line_to(center + Vec2::new(-p.x, -p.y));
+    }
+    path.line_to(center - top);
+    for p in quarter[1..].iter().rev() {
+        path.line_to(center + Vec2::new(p.x, -p.y));
+    }
+    path.close();
+    path.build()
 }
 
 fn circle_path(center: Vec2, radius: f32) -> Path {
@@ -7305,6 +7449,99 @@ mod tests {
 
     fn canvas() -> Canvas {
         Canvas::new(Extent2D::new(128, 128))
+    }
+
+    /// The outline a closed oval stroke is filled as stays half the width
+    /// from the ellipse, all the way round, to the tolerance asked for, and
+    /// turns one way throughout.
+    ///
+    /// Every side is sampled along its length and each sample's distance to
+    /// the ellipse taken: the nearest of a coarse walk of it, then narrowed
+    /// around that. Long, tall, and slivers hundreds of times longer than
+    /// wide, which is where curves fitted to this outline were measured far
+    /// off it and where equal steps made corners too close to tell which way
+    /// they turned.
+    #[test]
+    fn a_closed_oval_strokes_outline_is_half_the_width_from_the_ellipse() {
+        let away = |q: Vec2, a: f32, b: f32| -> f64 {
+            let (a, b, x, y) = (f64::from(a), f64::from(b), f64::from(q.x), f64::from(q.y));
+            let to = |t: f64| (x - a * t.cos()).hypot(y - b * t.sin());
+            let walk = 2048;
+            let step = std::f64::consts::TAU / f64::from(walk);
+            let nearest = (0..walk)
+                .map(|i| f64::from(i) * step)
+                .min_by(|s, t| to(*s).total_cmp(&to(*t)))
+                .unwrap_or(0.0);
+            let (mut low, mut high) = (nearest - step, nearest + step);
+            for _ in 0..48 {
+                let (third, two_thirds) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
+                if to(third) < to(two_thirds) {
+                    high = two_thirds;
+                } else {
+                    low = third;
+                }
+            }
+            to((low + high) / 2.0)
+        };
+        for (a, b, half, tolerance) in [
+            (10.0f32, 6.0f32, 6.0f32, 0.25f32),
+            (10.0, 6.0, 20.0, 0.25),
+            (6.0, 30.0, 8.0, 0.25),
+            (50.0, 1.0, 1.0, 0.25),
+            (50.0, 1.0, 40.0, 0.25),
+            (200.0, 80.0, 300.0, 0.25),
+            (400.0, 2.0, 2.0, 0.25),
+            (250.0, 1.0, 1.0, 0.25),
+            (10.0, 6.0, 20.0, 0.01),
+        ] {
+            let center = Vec2::new(1000.0, -3.0);
+            let bounds = Rect::new(center.x - a, center.y - b, center.x + a, center.y + b);
+            let path = closed_oval_stroke_path(bounds, half, tolerance);
+            let corners: Vec<Vec2> = path.points().to_vec();
+            assert!(corners.len() >= 8 && corners.len() <= 4 * CLOSED_OVAL_QUADRANT_MAX);
+            let (mut worst, mut shortest) = (0.0f64, f32::INFINITY);
+            for (i, from) in corners.iter().enumerate() {
+                let to = corners[(i + 1) % corners.len()];
+                shortest = shortest.min((to - *from).length());
+                for step in 0..4 {
+                    let q = *from + (to - *from) * (step as f32 / 4.0) - center;
+                    worst = worst.max((away(q, a, b) - f64::from(half)).abs());
+                }
+            }
+            // A hundredth of a unit over, for single precision a thousand
+            // units from the origin.
+            assert!(
+                worst <= f64::from(tolerance) + 0.01,
+                "an ellipse {a} by {b} stroked {half} either side, in {} sides: the \
+                 outline is {worst} off, where {tolerance} was asked for",
+                corners.len()
+            );
+            assert!(
+                shortest >= tolerance,
+                "an ellipse {a} by {b} stroked {half} either side has a side {shortest} \
+                 long, shorter than the tolerance"
+            );
+            assert_eq!(
+                emblema_geometry::path::polygon_convexity(&corners),
+                emblema_geometry::Convexity::Convex,
+                "an ellipse {a} by {b} stroked {half} either side does not turn one way"
+            );
+        }
+        // A circle's is the circle, as four cubics.
+        let round = closed_oval_stroke_path(Rect::new(0.0, 0.0, 20.0, 20.0), 20.0, 0.25);
+        assert_eq!(round.bounds().width(), 60.0);
+        assert!(round.as_rounded_rect().is_some());
+        // Lengths that are not numbers take the most sides and do not hang.
+        for tolerance in [f32::NAN, 0.0, -1.0] {
+            let odd = closed_oval_stroke_path(Rect::new(0.0, 0.0, 10.0, 6.0), 20.0, tolerance);
+            let sides = odd.points().len();
+            assert!(
+                sides > 4 * CLOSED_OVAL_QUADRANT_MAX - 8 && sides <= 4 * CLOSED_OVAL_QUADRANT_MAX,
+                "a tolerance of {tolerance} gave {sides} sides"
+            );
+        }
+        let wide = closed_oval_stroke_path(Rect::new(0.0, 0.0, 10.0, 6.0), 20.0, f32::INFINITY);
+        assert_eq!(wide.points().len(), 8);
     }
 
     /// A backdrop layer opened under a clip is the size of the clip.

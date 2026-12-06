@@ -6088,6 +6088,41 @@ it on the device that has them, and not only by the probe drawing as if a
 device had one, in
 `a_stencil_fault_the_probe_finds_refuses_the_draws_it_would_get_wrong`.
 
+## A circle or an oval whose stroke closed its hole, run 2026-12-06
+
+A circle stroked at least as wide as its diameter, and an oval stroked at
+least as wide as its shorter axis, is filled as what its outer edge encloses
+where it was stroked as a band that lay over itself (#417 for the circle,
+and the change after it for the oval; `docs/non-parity.md`, section 13). The
+two tests that say so are in the public API suite, which takes Vulkan
+wherever there is one, so for this run its context was made to take the
+backend an environment variable names, a change to the test's harness that
+is not in the tree. Not under the validation layer: that suite makes its
+context without it.
+
+| board, driver | Vulkan | GLES |
+|---|---|---|
+| Raspberry Pi 4, V3DV and V3D | 2 of 2 | 2 of 2 |
+| Raspberry Pi 4, lavapipe | 2 of 2 | |
+| BeaglePlay, Mesa `pvr` at 650f0f9 | 2 of 2 | |
+| BeaglePlay, lavapipe and llvmpipe | 2 of 2 | 2 of 2 |
+| RK3566, PanVK and Panfrost, Mesa main of 2026-12-04 for Vulkan | 2 of 2 | 2 of 2 |
+| i.MX 8M Plus, the vendor's driver | 2 of 2 | 0 of 2 |
+
+The circle's test alone ran first, at `6e10af1`, with the same result in
+every cell.
+
+The two that fail on the i.MX 8M Plus's GLES fail with most of that suite,
+and not by anything these changes do. The whole of it, run there on GLES at
+`6e10af1`, passes 115 of 300. A probe drew seven shapes on each backend: a
+solid antialiased circle, which the distance field draws, came out right on
+both; a circle filled without antialiasing, and a gradient in a circle, a
+stroked circle and a rectangle, came out right on Vulkan and left the target
+as it was cleared on GLES. So what is tessellated draws nothing there in
+this suite, on driver 6.4.11.p4. Why was not looked for, and this suite had
+not run on a board's GLES before, taking Vulkan as it does. The log is kept
+outside the tree.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.
