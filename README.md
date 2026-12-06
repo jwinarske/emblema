@@ -253,6 +253,29 @@ axes are coupled but because a Vulkan swapchain is Vulkan's own object and an
 EGL surface is GLES's. Feature flags live on the `emblema` facade crate, since a
 virtual workspace root cannot declare them.
 
+### On Windows
+
+Builds natively on `aarch64-pc-windows-msvc` (and `x86_64`): a Rust toolchain
+and the Visual Studio 2022 Build Tools with the Arm64 MSVC component, which is
+the only non-Rust piece and only because the linker is Microsoft's. No Vulkan
+SDK -- `ash` opens the loader (`vulkan-1.dll`) at run time, which a GPU driver
+provides, or Microsoft's Dozen from the OpenCL, OpenGL and Vulkan Compatibility
+Pack where there is none.
+
+```sh
+cargo build                                               # vulkan + WSI, Win32 surface
+cargo build --workspace --exclude emblema-present-drm     # the DRM crate is Linux-only
+```
+
+`emblema-present-drm` is DRM/KMS and does not build off Linux, so exclude it
+from a `--workspace` build. GLES on Windows would come through ANGLE's
+`libEGL.dll` and `libGLESv2.dll`, which are not shipped here -- Vulkan alone is a
+complete port. To run the full suite, turn on symlinks in the checkout -- `git
+config core.symlinks true`, with Developer Mode enabled -- or the per-crate
+`LICENSE` symlinks land as text files and the licensing tests fail.
+[`docs/on-a-board.md`](docs/on-a-board.md) has the Adreno X1-85 run and that
+gotcha.
+
 ## Layout
 
 ```
