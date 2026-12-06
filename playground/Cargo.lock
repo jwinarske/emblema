@@ -367,6 +367,138 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
+name = "earcutr"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "afc28d89ac6cb489f679fcf51aaa62b4667bb0fb73a30f1d4d23949069707c07"
+dependencies = [
+ "itertools",
+ "num-traits",
+]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "emblema"
+version = "0.7.1"
+dependencies = [
+ "emblema-core",
+ "emblema-hal",
+ "emblema-hal-vulkan",
+ "emblema-present",
+ "emblema-present-vk",
+ "emblema-shaders",
+]
+
+[[package]]
+name = "emblema-core"
+version = "0.7.1"
+dependencies = [
+ "emblema-geometry",
+ "emblema-hal",
+ "emblema-renderer",
+ "emblema-text",
+ "glam",
+ "half",
+]
+
+[[package]]
+name = "emblema-geometry"
+version = "0.7.1"
+dependencies = [
+ "earcutr",
+ "glam",
+ "lyon_tessellation",
+]
+
+[[package]]
+name = "emblema-hal"
+version = "0.7.1"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "emblema-hal-vulkan"
+version = "0.7.1"
+dependencies = [
+ "ash",
+ "emblema-hal",
+ "emblema-shaders",
+ "gpu-allocator",
+]
+
+[[package]]
+name = "emblema-playground"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "emblema",
+ "emblema-testkit",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
+name = "emblema-present"
+version = "0.7.1"
+dependencies = [
+ "emblema-hal",
+ "log",
+]
+
+[[package]]
+name = "emblema-present-vk"
+version = "0.7.1"
+dependencies = [
+ "ash",
+ "ash-window",
+ "emblema-core",
+ "emblema-hal",
+ "emblema-hal-vulkan",
+ "emblema-present",
+ "raw-window-handle",
+]
+
+[[package]]
+name = "emblema-renderer"
+version = "0.7.1"
+dependencies = [
+ "emblema-geometry",
+ "emblema-hal",
+ "glam",
+]
+
+[[package]]
+name = "emblema-shaders"
+version = "0.7.1"
+dependencies = [
+ "naga",
+]
+
+[[package]]
+name = "emblema-testkit"
+version = "0.7.1"
+dependencies = [
+ "emblema-core",
+ "emblema-geometry",
+ "emblema-hal",
+ "emblema-renderer",
+ "emblema-shaders",
+ "emblema-text",
+ "glam",
+ "half",
+]
+
+[[package]]
+name = "emblema-text"
+version = "0.7.1"
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -495,15 +627,14 @@ checksum = "9e05e7e6723e3455f4818c7b26e855439f7546cf617ef669d1adedb8669e5cb9"
 
 [[package]]
 name = "gpu-allocator"
-version = "0.27.0"
+version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c151a2a5ef800297b4e79efa4f4bec035c5f51d5ae587287c9b952bdf734cacd"
+checksum = "51255ea7cfaadb6c5f1528d43e92a82acb2b96c43365989a28b2d44ee38f8795"
 dependencies = [
  "ash",
  "log",
  "presser",
- "thiserror 1.0.69",
- "windows",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -536,120 +667,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
-name = "emblema-core"
-version = "0.1.0"
-dependencies = [
- "glam",
- "half",
- "emblema-geometry",
- "emblema-hal",
- "emblema-renderer",
- "emblema-text",
-]
-
-[[package]]
-name = "emblema-geometry"
-version = "0.1.0"
-dependencies = [
- "glam",
- "lyon_tessellation",
-]
-
-[[package]]
-name = "emblema-hal"
-version = "0.1.0"
-dependencies = [
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "emblema-hal-vulkan"
-version = "0.1.0"
-dependencies = [
- "ash",
- "gpu-allocator",
- "emblema-hal",
- "emblema-shaders",
-]
-
-[[package]]
-name = "emblema-playground"
-version = "0.1.0"
-dependencies = [
- "ash",
- "ash-window",
- "emblema",
- "emblema-testkit",
- "raw-window-handle",
- "winit",
-]
-
-[[package]]
-name = "emblema-present"
-version = "0.1.0"
-dependencies = [
- "emblema-hal",
- "log",
-]
-
-[[package]]
-name = "emblema-present-vk"
-version = "0.1.0"
-dependencies = [
- "ash",
- "emblema-core",
- "emblema-hal",
- "emblema-hal-vulkan",
- "emblema-present",
-]
-
-[[package]]
-name = "emblema-renderer"
-version = "0.1.0"
-dependencies = [
- "glam",
- "emblema-geometry",
- "emblema-hal",
-]
-
-[[package]]
-name = "emblema"
-version = "0.1.0"
-dependencies = [
- "emblema-core",
- "emblema-hal",
- "emblema-hal-vulkan",
- "emblema-present",
- "emblema-present-vk",
- "emblema-shaders",
-]
-
-[[package]]
-name = "emblema-shaders"
-version = "0.1.0"
-dependencies = [
- "naga",
-]
-
-[[package]]
-name = "emblema-testkit"
-version = "0.1.0"
-dependencies = [
- "glam",
- "half",
- "emblema-core",
- "emblema-geometry",
- "emblema-hal",
- "emblema-renderer",
- "emblema-shaders",
- "emblema-text",
-]
-
-[[package]]
-name = "emblema-text"
-version = "0.1.0"
-
-[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -657,6 +674,15 @@ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
  "hashbrown",
+]
+
+[[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
 ]
 
 [[package]]
@@ -1898,74 +1924,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "windows"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd04d41d93c4992d421894c18c8b43496aa748dd4c081bac0dc93eb0489272b6"
-dependencies = [
- "windows-core",
- "windows-targets",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba6d44ec8c2591c134257ce647b7ea6b20335bf6379a27dac5f1641fcf59f99"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-result",
- "windows-strings",
- "windows-targets",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bbd5b46c938e506ecbce286b6628a02171d56153ba733b6c741fc627ec9579b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "windows-interface"
-version = "0.58.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "053c4c462dc91d3b1504c6fe5a726dd15e216ba718e84a0e46a88fbe5ded3515"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-result"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d1043d8214f791817bab27572aaa8af63732e11bf84aa21a45a78d6c317ae0e"
-dependencies = [
- "windows-targets",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cd9b125c486025df0eabcb585e62173c6c9eddcec5d117d3b6e8c30e2ee4d10"
-dependencies = [
- "windows-result",
- "windows-targets",
-]
 
 [[package]]
 name = "windows-sys"

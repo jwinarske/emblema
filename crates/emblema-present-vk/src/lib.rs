@@ -59,7 +59,68 @@ pub fn create_headless_surface(
     })
 }
 
-/// Release a surface created by [`create_headless_surface`].
+/// Create a surface for a window the caller owns, from its raw handles.
+///
+/// This is the windowed counterpart to [`create_headless_surface`]: the same
+/// [`SwapchainTarget`] is built on whatever this returns. The handles come from
+/// a windowing library -- `winit` and anything else implementing
+/// `raw-window-handle` 0.6 -- so this crate names a window system without
+/// depending on one.
+///
+/// The platform surface extension the window needs must be on the instance:
+/// `VK_KHR_win32_surface` on Windows, Wayland or Xlib/XCB on Linux, metal on
+/// Apple, android on Android. The `emblema` facade enables the matching one per
+/// target; a caller building a context by hand turns on the matching
+/// `emblema-hal-vulkan` surface feature itself. Returns
+/// [`emblema_hal::Error::Unsupported`] where it is absent, rather than letting
+/// `ash`'s stub abort the process.
+///
+/// # Safety
+///
+/// The handles must be valid and name a live window: this forwards them to
+/// `ash_window::create_surface`, which the driver dereferences. The window must
+/// outlive every swapchain built on the returned surface, and the surface is
+/// the caller's to destroy with [`destroy_surface`] once those are gone.
+pub unsafe fn create_window_surface(
+    ctx: &emblema_hal_vulkan::VulkanContext,
+    display: raw_window_handle::RawDisplayHandle,
+    window: raw_window_handle::RawWindowHandle,
+) -> emblema_hal::Result<ash::vk::SurfaceKHR> {
+    // ash-window names the extensions this window system needs; checking them
+    // before the call is what keeps a missing one an error here rather than an
+    // abort inside the stub the loader leaves where an extension is off.
+    let required = ash_window::enumerate_required_extensions(display).map_err(|e| {
+        emblema_hal::Error::Backend {
+            backend: "vulkan",
+            detail: format!("enumerate_required_extensions: {e:?}"),
+        }
+    })?;
+    for &raw in required {
+        // SAFETY: ash-window returns static, NUL-terminated extension names.
+        let name = unsafe { std::ffi::CStr::from_ptr(raw) };
+        let present = name
+            .to_str()
+            .is_ok_and(|name| ctx.has_instance_extension(name));
+        if !present {
+            return Err(emblema_hal::Error::Unsupported(
+                "a window surface; the instance was made without the platform surface extension this window needs",
+            ));
+        }
+    }
+    // SAFETY: the required extensions were confirmed present just above, the
+    // instance outlives the surface, and the handle validity is the caller's to
+    // uphold under this function's own contract.
+    unsafe {
+        ash_window::create_surface(ctx.raw_entry(), ctx.raw_instance(), display, window, None)
+    }
+    .map_err(|e| emblema_hal::Error::Backend {
+        backend: "vulkan",
+        detail: format!("create_surface: {e:?}"),
+    })
+}
+
+/// Release a surface created by [`create_headless_surface`] or
+/// [`create_window_surface`].
 ///
 /// # Safety
 ///
