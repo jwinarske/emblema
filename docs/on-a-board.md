@@ -5902,3 +5902,76 @@ Run under the validation layer, every test of `gpu_draw` and `gpu_image`:
 
 Neither board's validation layer reported anything, and each layer of a
 three-layer array was sampled as its own color on both.
+
+## Windows on ARM64, through Dozen
+
+The boards above cross-build from a workstation; this one builds where it runs.
+A Snapdragon X laptop -- Windows 11 on `aarch64-pc-windows-msvc`, the pinned
+1.94.1 toolchain, Visual Studio 2022's Arm64 MSVC -- compiles the workspace
+natively, with no sysroot to borrow and nothing to link against that is not
+already there. `emblema-present-drm` is left out, as it is on any non-Linux
+build: it is the DRM/KMS crate and has no counterpart here.
+
+There is no native Vulkan driver on the machine. What answers
+`vkEnumeratePhysicalDevices` is Microsoft's Dozen -- Mesa's Vulkan-on-D3D12 --
+which offers two devices: the Qualcomm Adreno X1-85, and WARP, Direct3D's
+software rasterizer. Both report Vulkan 1.2.359, and both are Dozen as much as
+they are the thing beneath it, which is the first thing to hold onto about every
+result below. A translation layer is not the driver, and where it diverges is a
+property of the layer.
+
+What it says it can do, asked through `cargo xtask report`:
+
+| | Adreno X1-85 | WARP |
+|---|---|---|
+| max texture | 16384 | 16384 |
+| sample counts | 1, 4 | 1, 4 |
+| advanced blend | no | no |
+| float render targets | yes | yes |
+| dma-buf, sync_file, scanout | no | no |
+
+The last row is not a gap; it is the port working. dma-buf and `sync_file` are
+Linux-kernel mechanisms, gated behind features the Windows target never turns
+on, so the capabilities report them absent because the code that would back them
+was never compiled -- the honest answer, and the same one a Linux board with no
+exporter gives.
+
+`cargo test --workspace --exclude emblema-present-drm` on the Adreno: 1221
+passed, 9 failed. The nine are two kinds, and neither is the renderer being
+wrong on this machine.
+
+Six are Dozen diverging from a native driver, which is what running on a real
+device is for:
+
+| test | what it found |
+|---|---|
+| `gpu_features_are_reported_with_the_extensions_that_back_them` | WARP, the software device, lacks the `extended_dynamic_state` a software driver (lavapipe) has, so the positive control for it fails |
+| `each_api_version_takes_its_own_path_to_each_feature` | the same, across the API-version paths |
+| `every_call_that_would_reach_a_lost_device_refuses` | the device-lost path does not behave as the test drives it on Dozen |
+| `a_deferred_multisampled_pass_draws_what_a_waiting_one_does` | deferring a multisampled pass changed the pixels; on Dozen the two are not equal |
+| `every_catalog_scene_renders_the_same_twice_on_vulkan` | a scene rendered twice did not match itself |
+| `a_baked_ramp_is_the_coarser_of_the_two_routes` | the two gradient routes, which walk the same list and should agree exactly, did not |
+
+Two of those -- a pass that renders differently deferred than waited, and a
+scene that does not match itself -- are Dozen not holding an invariant the
+hardware this suite was built against holds. They are the reason to run on a
+real device at all, and the reason not to put WARP-through-Dozen behind a green
+check in CI without naming what it withholds.
+
+The other three are not the GPU. The licensing and documentation tests want each
+crate to carry a `LICENSE` -- and, for ported code, a `LICENSE-THIRD-PARTY` --
+that is a symlink to the workspace's one. Git on Windows writes a symlink as a
+text file holding its target unless symlink support is on, so a fresh checkout
+here has sixteen `LICENSE` files that are not links and the test that looks for
+the link fails. The fix is the checkout's, not the tree's: `git config
+core.symlinks true`, with Developer Mode or the symlink privilege enabled, then
+check out again. Nothing about them reaches a device.
+
+A window presents. `playground`, which sits outside the workspace because a real
+windowing library pulls the `cc` and `pkg-config` the renderer's graph bans,
+opens one through `VK_KHR_win32_surface` and draws the scene corpus to it on the
+Adreno. The advanced-blend scenes report themselves unsupported rather than
+drawing wrong -- the device has no advanced-blend extension, and the renderer
+branches on that rather than on which backend it is.
+
+Last checked 2026-12-05, on `main` at the merge of #398.
