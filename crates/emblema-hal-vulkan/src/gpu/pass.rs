@@ -1,14 +1,12 @@
 //! Passes and draws: an application's attachments, bindings and counts
 //! turned into commands, each checked against what it names first.
 
-use std::collections::HashMap;
-
 use ash::vk;
 use emblema_hal::{Error, Result};
 
 use super::program::{
-    descriptor_type, AsKeyView, AttachmentKey, BindingKind, KeyView, PassKey, PipelineKey,
-    VertexStep,
+    descriptor_type, AsKeyView, AttachmentKey, BindingKind, FramebufferKey, KeyView, PassKey,
+    PipelineKey, VertexStep,
 };
 use super::shader::SampledShape;
 use super::state::{
@@ -216,9 +214,9 @@ pub(crate) struct Work {
     /// Which recording this is, for what it uses to remember.
     pub(crate) serial: u64,
     cmd: vk::CommandBuffer,
-    /// Made for this submission and destroyed after it.
-    views: Vec<vk::ImageView>,
-    framebuffers: Vec<vk::Framebuffer>,
+    /// Made for this submission and destroyed after it. The views and
+    /// framebuffers it draws through are not: they are kept with their
+    /// textures, for the next submission that draws to the same.
     pools: Vec<vk::DescriptorPool>,
     /// What each texture was tracked as before this recording first moved
     /// it: its layout and what of it had been written. A recording that
@@ -256,8 +254,6 @@ pub struct Encoder {
     /// `None` only once consumed.
     work: Option<Work>,
     pass: Option<ActivePass>,
-    /// The view each sampled texture is read through, by image.
-    sampled: HashMap<vk::Image, vk::ImageView>,
     /// The pipeline the last draw was made with, and what it was asked
     /// for: draws that follow one another mostly ask for the same.
     last: Option<LastPipeline>,
@@ -280,8 +276,6 @@ impl Work {
         Self {
             serial,
             cmd,
-            views: Vec::new(),
-            framebuffers: Vec::new(),
             pools: Vec::new(),
             layouts: Vec::new(),
             fence: Some(fence),
@@ -454,15 +448,12 @@ impl VulkanContext {
             work: Some(Work {
                 serial,
                 cmd,
-                views: Vec::new(),
-                framebuffers: Vec::new(),
                 pools: Vec::new(),
                 layouts: Vec::new(),
                 fence: None,
                 pass_open: false,
             }),
             pass: None,
-            sampled: HashMap::new(),
             last: None,
             dropped: self.gpu.dropped.clone(),
         })
@@ -636,6 +627,13 @@ impl VulkanContext {
 
     /// Begin a pass that draws into `target`.
     ///
+    /// The first pass on a set of attachments makes an image view of each
+    /// and a framebuffer of them all, which are kept: the views until
+    /// their textures are destroyed, the framebuffer until any one of them
+    /// is. A pass on the same attachments afterwards makes nothing on the
+    /// device, whatever it loads, clears or stores, and so does not wait on
+    /// a driver that makes such objects slowly.
+    ///
     /// Refused, with nothing recorded, when a pass is already open or the
     /// target is not one: an attachment of the wrong kind or shape, a level
     /// or slice a texture lacks, attachments that differ in size or sample
@@ -733,37 +731,34 @@ impl VulkanContext {
         for (texture, level, slice) in &attached {
             encoder.touch(texture);
             self.gpu_transition(encoder.work().cmd, texture, rest_layout(texture));
-            let info = vk::ImageViewCreateInfo::default()
-                .image(texture.image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(texture.desc.format.vk())
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: texture.desc.format.aspects(),
-                    base_mip_level: *level,
-                    level_count: 1,
-                    base_array_layer: *slice,
-                    layer_count: 1,
-                });
-            match unsafe { device.create_image_view(&info, None) } {
-                Ok(view) => views.push(view),
-                Err(e) => {
-                    // Kept for the submission to destroy with the rest.
-                    encoder.work_mut().views.extend(views);
-                    return Err(backend_err("create_image_view", e));
-                }
-            }
+            // One made by an earlier pass that failed after it is kept
+            // like any other, and goes with its texture.
+            views.push(self.gpu_attachment_view(texture, *level, *slice)?);
         }
-        encoder.work_mut().views.extend(views.iter().copied());
 
-        let framebuffer_info = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&views)
-            .width(extent.0)
-            .height(extent.1)
-            .layers(1);
-        let framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }
-            .map_err(|e| backend_err("create_framebuffer", e))?;
-        encoder.work_mut().framebuffers.push(framebuffer);
+        // The framebuffer of an earlier pass on the same attachments, or
+        // one made now and kept for the next.
+        let framebuffer_key = FramebufferKey {
+            class,
+            extent,
+            views,
+        };
+        let framebuffer = match self.gpu.framebuffer(&framebuffer_key) {
+            Some(framebuffer) => framebuffer,
+            None => {
+                let info = vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&framebuffer_key.views)
+                    .width(extent.0)
+                    .height(extent.1)
+                    .layers(1);
+                // SAFETY: the pass and every view are alive.
+                let framebuffer = unsafe { device.create_framebuffer(&info, None) }
+                    .map_err(|e| backend_err("create_framebuffer", e))?;
+                self.gpu.keep_framebuffer(framebuffer_key, framebuffer);
+                framebuffer
+            }
+        };
 
         let mut clears: Vec<vk::ClearValue> = target
             .colors
@@ -1473,7 +1468,7 @@ impl VulkanContext {
         for bound in draw.textures {
             image_infos.push(vk::DescriptorImageInfo {
                 sampler: self.gpu_sampler(bound.sampler)?,
-                image_view: self.gpu_sampled_view(encoder, bound.texture)?,
+                image_view: self.gpu_sampled_view(bound.texture)?,
                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             });
         }
@@ -1502,15 +1497,42 @@ impl VulkanContext {
         Ok(Some(set))
     }
 
-    /// The view a texture is sampled through: every level and slice, as the
-    /// kind of image it is. One per texture per submission.
-    fn gpu_sampled_view(
+    /// The view one level and slice of a texture is attached through, made
+    /// the first time a pass attaches it and kept with the texture.
+    fn gpu_attachment_view(
         &mut self,
-        encoder: &mut Encoder,
         texture: &Texture,
+        level: u32,
+        slice: u32,
     ) -> Result<vk::ImageView> {
-        if let Some(view) = encoder.sampled.get(&texture.image) {
-            return Ok(*view);
+        if let Some(view) = texture.views.borrow().attached(level, slice) {
+            return Ok(view);
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(texture.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(texture.desc.format.vk())
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: texture.desc.format.aspects(),
+                base_mip_level: level,
+                level_count: 1,
+                base_array_layer: slice,
+                layer_count: 1,
+            });
+        // SAFETY: the image is alive, and has the level and slice.
+        let view = unsafe { self.raw_device().create_image_view(&info, None) }
+            .map_err(|e| backend_err("create_image_view", e))?;
+        self.gpu.views_made += 1;
+        texture.views.borrow_mut().keep_attached(level, slice, view);
+        Ok(view)
+    }
+
+    /// The view a texture is sampled through: every level and slice, as the
+    /// kind of image it is. Made the first time a draw samples the texture
+    /// and kept with it.
+    fn gpu_sampled_view(&mut self, texture: &Texture) -> Result<vk::ImageView> {
+        if let Some(view) = texture.views.borrow().sampled() {
+            return Ok(view);
         }
         let desc = &texture.desc;
         let view_type = match desc.sampled_shape() {
@@ -1535,10 +1557,11 @@ impl VulkanContext {
                 base_array_layer: 0,
                 layer_count: desc.slice_count(),
             });
+        // SAFETY: the image is alive, and the range is all of it.
         let view = unsafe { self.raw_device().create_image_view(&info, None) }
             .map_err(|e| backend_err("create_image_view", e))?;
-        encoder.work_mut().views.push(view);
-        encoder.sampled.insert(texture.image, view);
+        self.gpu.views_made += 1;
+        texture.views.borrow_mut().keep_sampled(view);
         Ok(view)
     }
 
@@ -1729,12 +1752,6 @@ impl VulkanContext {
         self.free_one_shot(work.cmd);
         // SAFETY: see above.
         unsafe {
-            for framebuffer in work.framebuffers.drain(..) {
-                device.destroy_framebuffer(framebuffer, None);
-            }
-            for view in work.views.drain(..) {
-                device.destroy_image_view(view, None);
-            }
             for pool in work.pools.drain(..) {
                 device.destroy_descriptor_pool(pool, None);
             }

@@ -291,8 +291,66 @@ pub struct Texture {
     pub(crate) layout: Layout,
     /// The recordings that attached or sampled it and are not over.
     pub(crate) users: super::program::Users,
+    /// The views it has been attached and sampled through, kept for the
+    /// next pass or draw that asks for the same.
+    pub(crate) views: std::cell::RefCell<Views>,
     /// The device that made it; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
+}
+
+/// The image views made of a texture, each made the first time a pass or a
+/// draw needs it and destroyed with the texture.
+///
+/// Kept, and not made for each pass, because making one is not free and on
+/// one driver is not even prompt: lavapipe makes an image view under the
+/// lock its queue thread draws with, so a pass begun while an earlier
+/// submission was drawing waited for all of that drawing (#405). A pass
+/// that attaches what an earlier one attached now makes nothing.
+///
+/// At most one for each level and slice and one for sampling, so a texture
+/// holds no more than it has subresources.
+#[derive(Debug, Default)]
+pub(crate) struct Views {
+    /// One level and one slice, as a pass attaches it.
+    attached: Vec<(u32, u32, vk::ImageView)>,
+    /// Every level and slice, as a draw samples it.
+    sampled: Option<vk::ImageView>,
+}
+
+impl Views {
+    pub(crate) fn attached(&self, level: u32, slice: u32) -> Option<vk::ImageView> {
+        self.attached
+            .iter()
+            .find(|(l, s, _)| (*l, *s) == (level, slice))
+            .map(|(_, _, view)| *view)
+    }
+
+    pub(crate) fn keep_attached(&mut self, level: u32, slice: u32, view: vk::ImageView) {
+        self.attached.push((level, slice, view));
+    }
+
+    pub(crate) fn sampled(&self) -> Option<vk::ImageView> {
+        self.sampled
+    }
+
+    pub(crate) fn keep_sampled(&mut self, view: vk::ImageView) {
+        self.sampled = Some(view);
+    }
+
+    /// Whether a pass has attached the texture, and so a framebuffer may
+    /// name one of these.
+    fn any_attached(&self) -> bool {
+        !self.attached.is_empty()
+    }
+
+    /// Every view, to be destroyed.
+    fn into_all(self) -> Vec<vk::ImageView> {
+        self.attached
+            .into_iter()
+            .map(|(_, _, view)| view)
+            .chain(self.sampled)
+            .collect()
+    }
 }
 
 /// The layout a texture is tracked as being in, and which of its levels
@@ -637,6 +695,7 @@ impl VulkanContext {
             desc: *desc,
             layout: Layout::new(desc.mip_levels, desc.slice_count()),
             users: super::program::Users::default(),
+            views: std::cell::RefCell::default(),
         };
         if desc.zeroed {
             if let Err(e) = self.gpu_zero(&texture) {
@@ -1025,7 +1084,8 @@ impl VulkanContext {
         }
     }
 
-    /// Release a texture and its memory.
+    /// Release a texture and its memory, with the views passes and draws
+    /// made of it and the framebuffers of those passes.
     ///
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
@@ -1047,9 +1107,22 @@ impl VulkanContext {
         let Some(memory) = texture.memory.take() else {
             return;
         };
+        // Its views go with it, and before them every framebuffer made of
+        // one. Taken out of the table now, whenever they are destroyed: a
+        // view made later may be given the handle one of these had, and
+        // must not find a framebuffer under it.
+        let views = texture.views.take();
+        let framebuffers = if views.any_attached() {
+            let views = views.attached.iter().map(|(_, _, view)| *view);
+            self.gpu.forget_framebuffers(&views.collect::<Vec<_>>())
+        } else {
+            Vec::new()
+        };
         let dead = super::program::Dead::Texture {
             image: texture.image,
             memory,
+            views: views.into_all(),
+            framebuffers,
         };
         self.gpu_bury_or_release(texture.users.live(&self.gpu), dead);
     }
