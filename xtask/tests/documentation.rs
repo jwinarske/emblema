@@ -428,11 +428,16 @@ fn a_skip_says_the_word_the_census_counts() {
             let path = entry.path();
             if path.is_dir() {
                 test_files(&path, into);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let name = path.display().to_string();
-                if name.contains("/tests/") {
-                    into.push((name, std::fs::read_to_string(&path).unwrap_or_default()));
-                }
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.components().any(|c| c.as_os_str() == "tests")
+            {
+                // A path component named `tests`, not the substring "/tests/":
+                // the latter never matches on Windows, where the separator is a
+                // backslash, so the scan found nothing and the count tripped.
+                into.push((
+                    path.display().to_string(),
+                    std::fs::read_to_string(&path).unwrap_or_default(),
+                ));
             }
         }
     }
