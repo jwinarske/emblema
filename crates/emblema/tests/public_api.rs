@@ -1144,6 +1144,194 @@ fn a_circle_stroked_wider_than_its_diameter_covers_each_pixel_once() {
     );
 }
 
+/// An oval stroked at least as wide as its shorter axis has no hole, and a
+/// translucent one covers each pixel of what it covers once.
+///
+/// The circle's case above, for the shape whose closed stroke is not the
+/// shape again: the outer edge of a stroked ellipse is the curve half the
+/// width outside it, which `draw_oval` now fills. Measured before, an oval
+/// 40 across and 24 high stroked 40 wide in a gradient of alpha 0.5 was up to
+/// 114 levels off over 1038 pixels.
+///
+/// What a pixel should be is worked out here and not drawn: its distance to
+/// the ellipse, against an ellipse walked finely, says whether it is inside
+/// the stroke, outside it, or within a pixel and a half of its edge and left
+/// out. Inside it is the color a solid fill of the same alpha gives, which
+/// the distance field draws; the paint under test is a gradient whose two
+/// stops are that color. The solid stroke was not a reference to hold it to,
+/// though it was drawn another way: on an oval 20 by 50 stroked 30 wide the
+/// distance field was measured covering whole pixels that lie on the true
+/// edge, and so a solid stroke is filled as this shape now too.
+#[test]
+fn an_oval_stroked_wider_than_its_shorter_axis_covers_each_pixel_once() {
+    let Some(mut ctx) = context() else { return };
+    let color = Color::srgb(0.1, 0.3, 0.9, 0.5);
+    let gradient = || Shader::LinearGradient {
+        start: Vec2::new(0.0, 0.0),
+        end: Vec2::new(128.0, 0.0),
+        stops: vec![GradientStop::new(color, 0.0), GradientStop::new(color, 1.0)],
+        tile: TileMode::Clamp,
+    };
+    let oval = |half_width: f32, half_height: f32| {
+        Rect::new(
+            64.0 - half_width,
+            64.0 - half_height,
+            64.0 + half_width,
+            64.0 + half_height,
+        )
+    };
+    let drawn = |ctx: &mut Context, bounds: Rect, paint: Paint| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::WHITE);
+        canvas.draw_oval(bounds, &paint).expect("an oval");
+        render_recording(ctx, &canvas.finish())
+    };
+    let white = [255u8, 255, 255, 255];
+    // One cover of the color over white, from a fill the distance field draws.
+    let once = {
+        let filled = drawn(&mut ctx, oval(30.0, 30.0), Paint::fill(color));
+        pixel(&filled, 64, 64)
+    };
+    assert_ne!(once, white);
+    // How far each pixel's center is from the ellipse, to within an eighth
+    // of a pixel: the walk's steps are a quarter long at most on the ovals
+    // here, and a distance is off by half a step at most. The pixel and a
+    // half left out either side of the edge has room for that.
+    let distances = |half_width: f32, half_height: f32| -> Vec<f32> {
+        let walk: Vec<(f32, f32)> = (0..1024)
+            .map(|i| {
+                let t = i as f32 * std::f32::consts::TAU / 1024.0;
+                (64.0 + half_width * t.cos(), 64.0 + half_height * t.sin())
+            })
+            .collect();
+        (0..SIZE.height)
+            .flat_map(|y| (0..SIZE.width).map(move |x| (x as f32 + 0.5, y as f32 + 0.5)))
+            .map(|(x, y)| {
+                walk.iter()
+                    .map(|(u, v)| (x - u).hypot(y - v))
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect()
+    };
+    // How many pixels are more than two levels from what they should be, the
+    // worst, and how many were inside the stroke.
+    let against = |picture: &[u8], away: &[f32], half: f32| {
+        let (mut worst, mut count, mut inside) = (0i32, 0u32, 0u32);
+        for y in 0..SIZE.height {
+            for x in 0..SIZE.width {
+                let from_edge = away[(y * SIZE.width + x) as usize] - half;
+                if from_edge.abs() <= 1.5 {
+                    continue;
+                }
+                let expected = if from_edge < 0.0 { once } else { white };
+                inside += u32::from(from_edge < 0.0);
+                let there = pixel(picture, x, y);
+                let apart = (0..4)
+                    .map(|k| (i32::from(expected[k]) - i32::from(there[k])).abs())
+                    .max()
+                    .unwrap_or(0);
+                worst = worst.max(apart);
+                count += u32::from(apart > 2);
+            }
+        }
+        (worst, count, inside)
+    };
+    let width = |w: f32| Style::Stroke(StrokeStyle::new(w));
+
+    // Exactly the shorter axis, twice it, a tall oval, a sliver, and without
+    // antialiasing.
+    for (half_width, half_height, wide, anti_alias) in [
+        (20.0f32, 10.0f32, 20.0f32, true),
+        (20.0, 12.0, 40.0, true),
+        (10.0, 25.0, 30.0, true),
+        (40.0, 3.0, 12.0, true),
+        (20.0, 12.0, 40.0, false),
+    ] {
+        let away = distances(half_width, half_height);
+        let stroked = drawn(
+            &mut ctx,
+            oval(half_width, half_height),
+            Paint::fill(Color::WHITE)
+                .with_shader(gradient())
+                .with_style(width(wide))
+                .with_anti_alias(anti_alias),
+        );
+        let (worst, count, inside) = against(&stroked, &away, wide / 2.0);
+        assert!(inside > 500, "only {inside} pixels were inside the stroke");
+        assert_eq!(
+            count, 0,
+            "an oval {half_width} by {half_height} stroked {wide} wide, antialiased \
+             {anti_alias}: {count} pixels are not what one cover gives, the worst \
+             {worst} levels from it"
+        );
+        // The same in the solid color, which the distance field drew and drew
+        // wrongly this far from the outline: a hole on the longer axis and
+        // whole pixels past the true edge.
+        let solid = drawn(
+            &mut ctx,
+            oval(half_width, half_height),
+            Paint::fill(color)
+                .with_style(width(wide))
+                .with_anti_alias(anti_alias),
+        );
+        let (worst, count, _) = against(&solid, &away, wide / 2.0);
+        assert_eq!(
+            count, 0,
+            "the same in a solid color, antialiased {anti_alias}: {count} pixels are \
+             not what one cover gives, the worst {worst} levels from it"
+        );
+    }
+
+    // Under perspective the outline is flattened for the scale the shape is
+    // drawn at, as a path is, and not for a scale of one: eight times here.
+    let stops = |c: Color| vec![GradientStop::new(c, 0.0), GradientStop::new(c, 1.0)];
+    let tilted = |paint: Paint| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::WHITE);
+        #[rustfmt::skip]
+        canvas.concat_4x4(&[
+            8.0, 0.0, 0.0, 0.0,
+            0.0, 8.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        #[rustfmt::skip]
+        canvas.concat_4x4(&[
+            1.0, 0.0, 0.0, 0.0001,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]);
+        canvas
+            .draw_oval(Rect::new(6.0, 7.0, 10.0, 9.0), &paint)
+            .expect("an oval under perspective");
+        canvas.finish()
+    };
+    let opaque = Color::srgb(0.1, 0.3, 0.9, 1.0);
+    let recording = tilted(
+        Paint::fill(Color::WHITE)
+            .with_shader(Shader::LinearGradient {
+                start: Vec2::new(0.0, 0.0),
+                end: Vec2::new(16.0, 0.0),
+                stops: stops(opaque),
+                tile: TileMode::Clamp,
+            })
+            .with_style(width(4.0)),
+    );
+    let indices: usize = recording
+        .passes
+        .iter()
+        .flat_map(|p| p.batch.draws())
+        .map(|d| d.index_count as usize)
+        .sum();
+    // Twenty-six triangles, measured, against ten for a scale of one.
+    assert!(
+        indices >= 3 * 20,
+        "an oval drawn eight times its size under perspective got {indices} indices, \
+         which is an outline flattened for a scale of one"
+    );
+}
+
 /// What the interpolated route refuses, and why each refusal matters.
 #[test]
 fn the_interpolated_route_refuses_what_it_cannot_draw() {

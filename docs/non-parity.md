@@ -568,19 +568,29 @@ outline is resolved to coverage before the paint's alpha is applied. That is a
 stencil pass or an offscreen per stroke, a cost every stroke would pay for a
 case only a translucent self-overlapping one has.
 
-A circle is the one such shape that is spared. A stroke at least as wide
-as its diameter has closed the hole and is the disc out to its outer edge, so
-`draw_circle` fills that disc where the stroke would be tessellated: a
-gradient, an image or a runtime effect in it, no antialiasing, a bevel join,
-a mask blur, an image filter, or a blend that ignores coverage. Upstream does
-the same since flutter/flutter#191102, there to stop a strip that crossed
-itself. Measured before, a radius of 10 stroked 40 wide in a
-gradient of alpha 0.5 was up to 105 levels from the disc over 952 pixels of a
-plate of 128; after, none is more than 2 from it away from the edge. An oval
-is not spared, the outer edge of a stroked ellipse not being an ellipse, and
-neither is a dashed circle, whose dashes still lie over one another at the
-center, nor a stroke under a pixel wide on the target, which is widened and
-dimmed as a stroke and would not be as a fill.
+A circle and an oval are spared where the stroke has closed the hole. A
+circle stroked at least as wide as its diameter is the disc out to its outer
+edge, and an oval stroked at least as wide as its shorter axis is everything
+out to its outer edge, which is not an ellipse but the curve half the width
+outside one. `draw_circle` fills that disc where the stroke would be
+tessellated: a gradient, an image or a runtime effect in it, no
+antialiasing, a mask blur, an image filter, or a blend that ignores
+coverage. `draw_oval` fills its shape for those and for a solid antialiased
+stroke as well, the distance field's distance to an ellipse being good near
+the outline and not this far from it. Upstream does the same for the circle
+since flutter/flutter#191102, there to stop a strip that crossed itself.
+Measured before, in a gradient of alpha 0.5 on a plate of 128: a circle of
+radius 10 stroked 40 wide was up to 105 levels from the disc over 952 pixels,
+and an oval 40 across and 24 high stroked as wide up to 114 over 1038. After,
+none is more than 2 from one cover away from the edge.
+
+Three strokes of those shapes are not spared, and stay as this section
+describes. One that leaves a hole lies over itself wherever half its width
+passes the outline's radius of curvature, which on an oval it can do before
+the hole closes. A dashed one keeps its gaps, which a filled shape would
+paint over, and its dashes lie over one another at the center. One under a
+pixel wide on the target is widened and dimmed as a stroke and would not be
+as a fill.
 
 **Impact.** Confined to a translucent stroke wide enough to reach across the
 shape it outlines, or one whose path doubles back on itself inside a stroke
