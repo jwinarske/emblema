@@ -6122,3 +6122,330 @@ fn a_pass_begun_behind_a_long_draw_does_not_wait_for_it() {
         made.destroy(&mut ctx);
     }
 }
+
+/// The three formats with a stencil, those this device draws into.
+fn stencil_formats(ctx: &Validated) -> Vec<PixelFormat> {
+    [
+        PixelFormat::S8Uint,
+        PixelFormat::D24UnormS8Uint,
+        PixelFormat::D32FloatS8Uint,
+    ]
+    .into_iter()
+    .filter(|f| ctx.gpu_format_support(*f).depth_stencil_target)
+    .collect()
+}
+
+/// What the probe finds a device does with a stencil write mask is what the
+/// device was named for, on every format it has: on the two drivers known
+/// to have a fault the probe finds it, and on every other it finds none
+/// (#363). A device that fails this has a fault nobody had measured, which
+/// the probe now refuses the draws for, or is named for one it has lost.
+#[test]
+fn the_stencil_write_mask_probe_agrees_with_the_devices_named() {
+    for mut ctx in contexts() {
+        let named = ctx.gpu_limits();
+        let formats = stencil_formats(&ctx);
+        assert!(!formats.is_empty(), "no format with a stencil to draw into");
+        for format in &formats {
+            assert_eq!(ctx.gpu_measured_stencil_write_masks(*format), None);
+        }
+        ctx.gpu_measure_stencil_write_masks().expect("measured");
+        for format in &formats {
+            let (masked, per_face) = ctx
+                .gpu_measured_stencil_write_masks(*format)
+                .expect("a format measured");
+            eprintln!(
+                "{}: {format:?}: a write mask holds bits back: {masked}; \
+                 each face has its own: {per_face}",
+                ctx.capabilities().device_name
+            );
+            assert_eq!(
+                masked, named.stencil_write_mask,
+                "{format:?}: whether a write mask holds bits back"
+            );
+            // Where every bit is written the faces cannot be told apart,
+            // and are not measured.
+            if masked {
+                assert_eq!(
+                    per_face, named.stencil_write_mask_per_face,
+                    "{format:?}: whether each face has its own write mask"
+                );
+            }
+        }
+        let after = ctx.gpu_limits();
+        assert_eq!(
+            (after.stencil_write_mask, after.stencil_write_mask_per_face),
+            (named.stencil_write_mask, named.stencil_write_mask_per_face)
+        );
+        // Measured once: asked again, nothing is drawn.
+        let made = ctx.gpu_views_and_framebuffers_made();
+        ctx.gpu_measure_stencil_write_masks().expect("measured");
+        assert_eq!(ctx.gpu_views_and_framebuffers_made(), made);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        assert_eq!(ctx.gpu_framebuffer_count(), 0);
+        assert_eq!(ctx.gpu_pipeline_count(), 0);
+    }
+}
+
+/// One draw of six of `vertices` in the open pass, marking stencil with the
+/// reference 5 through `front` and `back`, or drawing where it equals
+/// `asked`.
+fn stencil_draw(
+    ctx: &mut Validated,
+    encoder: &mut emblema_hal_vulkan::gpu::Encoder,
+    program: &Program,
+    vertices: &Buffer,
+    marks: Option<(u32, u32)>,
+    asked: u32,
+) -> Result<(), Error> {
+    let mut state = DrawState::default();
+    match marks {
+        Some((front, back)) => {
+            state.stencil_front.depth_stencil_pass = StencilOperation::SetToReferenceValue;
+            state.stencil_back = state.stencil_front;
+            state.stencil_front.write_mask = front;
+            state.stencil_back.write_mask = back;
+        }
+        None => {
+            state.stencil_front.compare = CompareFunction::Equal;
+            state.stencil_back = state.stencil_front;
+        }
+    }
+    ctx.gpu_draw(
+        encoder,
+        &Draw {
+            program,
+            state: &state,
+            vertex_buffers: &[VertexBufferBinding {
+                binding: 0,
+                buffer: vertices,
+                offset: 0,
+            }],
+            indices: None,
+            uniforms: &[],
+            textures: &[],
+            viewport: None,
+            scissor: None,
+            stencil_reference: if marks.is_some() { 5 } else { asked },
+            first: 0,
+            count: 6,
+            instance_count: 1,
+        },
+    )
+}
+
+/// The first draw that writes stencil through a mask measures its pass's
+/// format before it is judged, inside the recording it is part of, which
+/// goes on as if nothing had happened: what it used is kept, a buffer
+/// destroyed under it among that, it is still the one recording, and it
+/// draws what it recorded (#363).
+#[test]
+fn a_draw_through_a_stencil_write_mask_measures_its_format_first() {
+    for mut ctx in contexts() {
+        let named = ctx.gpu_limits();
+        if !named.stencil_write_mask {
+            eprintln!("skipping: this device is named for writing every stencil bit");
+            continue;
+        }
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let format = depth_format(&ctx);
+        let left = buffer_of(&mut ctx, &rect(-1.0, -1.0, 0.0, 1.0, 0.5, GREEN));
+        let everywhere = buffer_of(&mut ctx, &full(0.5, RED));
+        let unmarked = buffer_of(&mut ctx, &full(0.5, BLUE));
+
+        // A submission the device has not been asked about, in flight
+        // while the probe makes its own.
+        let other = target(&mut ctx, SIZE, SIZE);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &everywhere, &other);
+        let earlier = ctx.gpu_submit_deferred(encoder).expect("submitted");
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+            },
+        )
+        .expect("a pass");
+        // A draw that needs no mask measures nothing.
+        stencil_draw(&mut ctx, &mut encoder, &made.program, &unmarked, None, 9).expect("a draw");
+        assert_eq!(ctx.gpu_measured_stencil_write_masks(format), None);
+        // What that draw read is destroyed, and kept for the recording.
+        ctx.gpu_destroy_buffer(unmarked);
+        assert_eq!(ctx.gpu_kept_count(), 1);
+
+        stencil_draw(
+            &mut ctx,
+            &mut encoder,
+            &made.program,
+            &left,
+            Some((4, 4)),
+            0,
+        )
+        .expect("a draw through a write mask");
+        assert_eq!(
+            ctx.gpu_measured_stencil_write_masks(format),
+            Some((true, named.stencil_write_mask_per_face)),
+            "the pass's format, measured"
+        );
+        for other in stencil_formats(&ctx) {
+            if other != format {
+                assert_eq!(ctx.gpu_measured_stencil_write_masks(other), None);
+            }
+        }
+        assert_eq!(
+            ctx.gpu_kept_count(),
+            1,
+            "what the recording used was released under it, or the probe left something"
+        );
+        assert!(
+            matches!(ctx.gpu_begin(), Err(Error::Unsupported(_))),
+            "the recording is no longer the one open"
+        );
+        // Measured once: the next such draw draws nothing first.
+        let views = ctx.gpu_views_and_framebuffers_made();
+        stencil_draw(
+            &mut ctx,
+            &mut encoder,
+            &made.program,
+            &left,
+            Some((4, 4)),
+            0,
+        )
+        .expect("the same draw again");
+        assert_eq!(ctx.gpu_views_and_framebuffers_made(), views);
+        stencil_draw(&mut ctx, &mut encoder, &made.program, &everywhere, None, 4).expect("a draw");
+        ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+        ctx.gpu_submit(encoder).expect("submitted");
+        assert_eq!(ctx.gpu_kept_count(), 0);
+
+        // Of the 5 written through 4, 4 is there: red where it was marked.
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 3, 8), bytes_of(RED));
+        assert_eq!(texel(&pixels, SIZE, 12, 8), bytes_of(BLUE));
+
+        ctx.gpu_retire(earlier).expect("retired");
+        for buffer in [left, everywhere] {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        for texture in [color, depth, other] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A fault the probe finds is a draw refused, on a device nobody named: the
+/// probe is made to draw as if this device had each of the two known, and
+/// then the draws that fault would get wrong are refused and the limits say
+/// why, and the draws it would get right are not.
+#[test]
+fn a_stencil_fault_the_probe_finds_refuses_the_draws_it_would_get_wrong() {
+    for mut ctx in contexts() {
+        let named = ctx.gpu_limits();
+        if !named.stencil_write_mask || !named.stencil_write_mask_per_face {
+            eprintln!("skipping: this device is named for a stencil write mask fault");
+            continue;
+        }
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let format = depth_format(&ctx);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+
+        // What is refused, of a whole mask, a partial one for both faces,
+        // and one for each face, with the limits afterwards.
+        let refused =
+            |ctx: &mut Validated, every_bit: bool, front_for_both: bool, nothing: bool| {
+                ctx.gpu_probe_stencil_as_if(every_bit, front_for_both, nothing);
+                let mut encoder = ctx.gpu_begin().unwrap();
+                ctx.gpu_begin_pass(
+                    &mut encoder,
+                    &PassTarget {
+                        colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                        depth_stencil: Some(DepthStencilAttachment::transient(&depth)),
+                    },
+                )
+                .expect("a pass");
+                let answers = [(!0, !0), (4, 4), (4, 1)].map(|masks| {
+                    match stencil_draw(ctx, &mut encoder, &made.program, &vertices, Some(masks), 0)
+                    {
+                        Ok(()) => false,
+                        Err(Error::Unsupported(_)) => true,
+                        Err(e) => panic!("a draw failed otherwise: {e}"),
+                    }
+                });
+                ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+                ctx.gpu_submit(encoder).expect("submitted");
+                let limits = ctx.gpu_limits();
+                (
+                    answers,
+                    ctx.gpu_measured_stencil_write_masks(format),
+                    (
+                        limits.stencil_write_mask,
+                        limits.stencil_write_mask_per_face,
+                    ),
+                )
+            };
+
+        assert_eq!(
+            refused(&mut ctx, true, false, false),
+            ([false, true, true], Some((false, true)), (false, true)),
+            "as if every bit were written"
+        );
+        assert_eq!(
+            refused(&mut ctx, false, true, false),
+            ([false, false, true], Some((true, false)), (true, false)),
+            "as if both faces wrote through the front's mask"
+        );
+        assert_eq!(
+            refused(&mut ctx, false, false, true),
+            ([false, true, true], Some((false, false)), (false, false)),
+            "as if the probe could not see what it drew: taken as both faults"
+        );
+        assert_eq!(
+            refused(&mut ctx, false, false, false),
+            ([false, false, false], Some((true, true)), (true, true)),
+            "as the device is"
+        );
+
+        ctx.gpu_destroy_buffer(vertices);
+        for texture in [color, depth] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+    }
+}
+
+/// A lost context measures nothing and says so.
+#[test]
+fn a_lost_context_does_not_measure_stencil_write_masks() {
+    for mut ctx in contexts() {
+        ctx.mark_lost();
+        assert!(matches!(
+            ctx.gpu_measure_stencil_write_masks(),
+            Err(Error::DeviceLost)
+        ));
+        for format in stencil_formats(&ctx) {
+            assert_eq!(ctx.gpu_measured_stencil_write_masks(format), None);
+        }
+    }
+}
+
+/// A recording dropped, and not yet given up by the context, is not what
+/// measuring sets aside and takes up again: the context records afterwards.
+#[test]
+fn measuring_stencil_write_masks_after_a_dropped_recording_leaves_none_open() {
+    for mut ctx in contexts() {
+        drop(ctx.gpu_begin().expect("an encoder"));
+        ctx.gpu_measure_stencil_write_masks().expect("measured");
+        let encoder = ctx.gpu_begin().expect("a recording after measuring");
+        ctx.gpu_discard(encoder);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+    }
+}

@@ -40,6 +40,7 @@ mod copy;
 mod format;
 mod image;
 mod pass;
+mod probe;
 mod program;
 mod shader;
 mod state;
