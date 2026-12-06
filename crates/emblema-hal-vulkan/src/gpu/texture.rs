@@ -1089,6 +1089,16 @@ impl VulkanContext {
     ///
     /// At once where nothing unfinished uses it, and when the last recording
     /// or submission that does is over otherwise.
+    ///
+    /// A texture that was attached to a pass or sampled has views to
+    /// destroy, and lavapipe, measured at Mesa 26.2, does not destroy one
+    /// until its queue thread has finished drawing: so there this waits for
+    /// whatever submission is drawing, though it is not one that uses the
+    /// texture (#410). Where the release is put off, it is made by whichever
+    /// call next finds the texture's last submission over, which may be any
+    /// call on the context, and by the code that call waits the same way;
+    /// that was not timed. A texture never attached or sampled has no
+    /// view, and does not wait.
     pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.

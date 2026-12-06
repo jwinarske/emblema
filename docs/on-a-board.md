@@ -5957,6 +5957,36 @@ with, `gpu_begin_pass` for such a pass behind a draw of twenty million
 instances took about 2.5 s before, the whole of that draw, and about 4 µs
 after, on an x86 desktop.
 
+Only a pass repeated is spared. Each call below was timed on 2026-12-06
+behind a draw of about 1.9 s on that desktop's lavapipe, of Mesa 26.2.8
+(#410). A call that makes or destroys an image view waits for the whole of
+the draw, and nothing else that was timed does:
+
+| call, behind a draw of 1.9 s | took |
+|---|---|
+| `gpu_create_texture`, a render target | 25 µs |
+| a pass repeated | 243 µs |
+| the first pass on a level of its texture | 1.87 s |
+| the first draw to sample its texture | 1.86 s |
+| `gpu_write_texture` | 63 µs |
+| `gpu_destroy_texture`, drawn to | 1.86 s |
+| `gpu_destroy_texture`, sampled | 1.86 s |
+| `gpu_destroy_texture`, neither | 29 µs |
+| `gpu_create_buffer` | 36 µs |
+| `gpu_destroy_buffer` | 25 µs |
+
+The two passes are timed with their recording and submission, and the
+destroyed textures had no unfinished user, so each was released in the call.
+A view is kept for each level and slice attached, so a texture drawn to one
+level at a time waits once for each. Making the views with the texture was
+considered and left: it moves the wait to `gpu_create_texture`, which does
+not wait now, and removes none of it. So the first use of a texture, and the
+destruction of one that was used, wait on that lavapipe, and the
+documentation of `gpu_begin_pass`, `gpu_draw` and `gpu_destroy_texture` says
+so. Pipelines, shaders and render passes were not timed. Why it waits was
+not traced: Mesa main at 3cab3758 has no lock on its queue in lavapipe's
+source, so a newer lavapipe may not wait at all, which was not measured.
+
 Run on the change's branch, on boards with the validation layer installed,
 one test at a time:
 

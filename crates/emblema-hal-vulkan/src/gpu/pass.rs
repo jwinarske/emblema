@@ -634,6 +634,17 @@ impl VulkanContext {
     /// device, whatever it loads, clears or stores, and so does not wait on
     /// a driver that makes such objects slowly.
     ///
+    /// The first pass does wait there. lavapipe, measured at Mesa 26.2,
+    /// neither makes an image view nor destroys one until its queue thread
+    /// has finished drawing, so the first pass on each level and slice of a
+    /// texture, a resolve target's among them, waits for whatever
+    /// submission is drawing: all of it, 1.9 s behind a draw that long
+    /// (#410). Making the views with the texture would move the wait, not
+    /// remove it, and give them to every texture never drawn to. A caller
+    /// that must not wait on such a device draws to each level and slice
+    /// of a new target once before it matters, or while nothing else is
+    /// drawing.
+    ///
     /// Refused, with nothing recorded, when a pass is already open or the
     /// target is not one: an attachment of the wrong kind or shape, a level
     /// or slice a texture lacks, attachments that differ in size or sample
@@ -1205,6 +1216,11 @@ impl VulkanContext {
     /// texture is not the shape the shader samples at its binding
     /// ([`TextureBinding`]). A draw of nothing is accepted and records
     /// nothing.
+    ///
+    /// The first draw to sample a texture makes the image view it is
+    /// sampled through, which is kept with the texture. On lavapipe of
+    /// Mesa 26.2 that waits for a submission that is drawing, as the first
+    /// pass on a texture does: see [`VulkanContext::gpu_begin_pass`].
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         self.alive()?;
         self.owns(encoder)?;

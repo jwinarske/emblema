@@ -757,6 +757,14 @@ impl State {
     /// Every framebuffer kept is looked at. There is one for each set of
     /// attachments an application draws to, which is few, and this runs
     /// once for each texture destroyed that a pass ever attached.
+    ///
+    /// Measured on an x86 desktop, on RADV in a release build (#411),
+    /// destroying every one of N render targets with a framebuffer each:
+    /// 0.7 us a texture at a hundred, 1 us at a thousand, and 8 us at ten
+    /// thousand, 83 ms in all, against 0.2 to 0.3 us for targets never
+    /// drawn to. So an index from view to framebuffer would save under a
+    /// microsecond a texture there until thousands are alive at once, and
+    /// is not kept.
     pub(crate) fn forget_framebuffers(&mut self, views: &[vk::ImageView]) -> Vec<vk::Framebuffer> {
         let mut gone = Vec::new();
         self.framebuffers.retain(|key, framebuffer| {
