@@ -6113,15 +6113,20 @@ The circle's test alone ran first, at `6e10af1`, with the same result in
 every cell.
 
 The two that fail on the i.MX 8M Plus's GLES fail with most of that suite,
-and not by anything these changes do. The whole of it, run there on GLES at
-`6e10af1`, passes 115 of 300. A probe drew seven shapes on each backend: a
-solid antialiased circle, which the distance field draws, came out right on
-both; a circle filled without antialiasing, and a gradient in a circle, a
-stroked circle and a rectangle, came out right on Vulkan and left the target
-as it was cleared on GLES. So what is tessellated draws nothing there in
-this suite, on driver 6.4.11.p4. Why was not looked for, and this suite had
-not run on a board's GLES before, taking Vulkan as it does. The log is kept
-outside the tree.
+and not by anything these changes do (#419). The whole of it, run there on
+GLES at `6e10af1`, passes 115 of 300. A probe drew seven shapes on each
+backend, at four samples and at one. An antialiased solid circle, which the
+distance field draws, came out right on both. A solid rectangle, a solid
+circle without antialiasing, a solid triangle, and a gradient in a circle, a
+rectangle and a stroked circle, came out right on Vulkan and left the target
+as it was cleared on GLES, every draw returning without an error. So a draw
+in a solid or a gradient material draws nothing there, on driver 6.4.11.p4,
+and it is not new: the same probe built at the tree of 2026-12-01 gives the
+same, restarting the compositor changes nothing, and the run saved on
+2026-12-02, on the image before and driver 6.4.11.p2, already has the GLES
+backend's one-quad test reading back zeros. Whether the driver or the
+backend is at fault is not known. This suite had not run on a board's GLES
+before, taking Vulkan as it does. The log is kept outside the tree.
 
 ## Windows on ARM64, through Dozen
 
