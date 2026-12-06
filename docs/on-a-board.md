@@ -5952,10 +5952,10 @@ the second skips on the boards they failed on:
 A texture keeps the image views passes and draws make of it, and the
 context keeps the framebuffer of each set of attachments, so a pass on
 attachments drawn to before makes nothing on the device (#405). On
-lavapipe, which makes an image view under the lock its queue thread draws
-with, `gpu_begin_pass` for such a pass behind a draw of twenty million
-instances took about 2.5 s before, the whole of that draw, and about 4 µs
-after, on an x86 desktop.
+lavapipe of Mesa 26.2, which makes no image view until its queue thread has
+finished drawing, `gpu_begin_pass` for such a pass behind a draw of twenty
+million instances took about 2.5 s before, the whole of that draw, and
+about 4 µs after, on an x86 desktop.
 
 Only a pass repeated is spared. Each call below was timed on 2026-12-06
 behind a draw of about 1.9 s on that desktop's lavapipe, of Mesa 26.2.8
@@ -5984,8 +5984,39 @@ not wait now, and removes none of it. So the first use of a texture, and the
 destruction of one that was used, wait on that lavapipe, and the
 documentation of `gpu_begin_pass`, `gpu_draw` and `gpu_destroy_texture` says
 so. Pipelines, shaders and render passes were not timed. Why it waits was
-not traced: Mesa main at 3cab3758 has no lock on its queue in lavapipe's
-source, so a newer lavapipe may not wait at all, which was not measured.
+not traced.
+
+It does not wait on a newer lavapipe. The same calls but the two on
+buffers, timed the same day on the same desktop, on lavapipe built from
+Mesa main at 3cab3758, which calls itself 27.0.0-devel, with the installed
+26.2.8 timed again beside it:
+
+| call, behind a draw of 1.7 to 2.0 s | Mesa 26.2.8 | Mesa main, 3cab3758 |
+|---|---|---|
+| `gpu_create_texture`, a render target | 38 µs | 33 to 54 µs |
+| a pass repeated | 29 µs | 32 to 47 µs |
+| the first pass on a level of its texture | 1.80 s | 0.11 to 0.13 ms |
+| the first draw to sample its texture | 1.79 s | 0.66 to 0.72 ms |
+| `gpu_write_texture` | 71 µs | 42 to 45 µs |
+| `gpu_destroy_texture`, drawn to | 1.83 s | 44 to 49 µs |
+| `gpu_destroy_texture`, sampled | 1.86 s | 43 to 51 µs |
+| `gpu_destroy_texture`, neither | 22 µs | 36 to 48 µs |
+
+Two runs on Mesa main, one on 26.2.8, and in every row on Mesa main the
+long draw was still drawing when the call returned. The pass repeated is
+quicker here than in the table above on both, a difference between runs
+that was not looked into. `gpu_draw`, 60 of 60, `gpu`, 7 of 7, and the
+device loss suite, 11 of 11, pass on the build from Mesa main under the
+validation layer.
+
+Why 26.2 waits was not traced, its source not being to hand. Mesa main's
+lavapipe has no lock on its queue: it makes an image view's handles on the
+screen, under a lock of llvmpipe's held briefly, and destroys them under
+none. The tree's `26.3-branchpoint` tag, of 2026-10-15, reads the same, so
+by its source 26.3 does not wait either; it was not measured, and which
+commit made the change is older than the tree's history. So this is a limit
+of lavapipe at Mesa 26.2, the one installed here, and not of Mesa main as of
+2026-12-04.
 
 Run on the change's branch, on boards with the validation layer installed,
 one test at a time:

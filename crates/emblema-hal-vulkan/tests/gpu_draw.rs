@@ -5826,9 +5826,10 @@ fn a_device_without_anisotropy_refuses_any() {
 /// framebuffer, and neither does a draw sampling a texture an earlier draw
 /// sampled: each is made once and kept with its texture (#405).
 ///
-/// Kept because making one is not free, and on lavapipe not prompt: it
-/// makes a view under the lock its queue thread draws with, so a pass begun
-/// while an earlier submission was drawing waited for that drawing.
+/// Kept because making one is not free, and on lavapipe of Mesa 26.2 not
+/// prompt: it makes no view until its queue thread has finished drawing, so
+/// a pass begun while an earlier submission was drawing waited for that
+/// drawing.
 #[test]
 fn a_pass_or_a_draw_repeated_makes_no_view_and_no_framebuffer() {
     for mut ctx in contexts() {
@@ -6002,8 +6003,10 @@ fn a_texture_destroyed_under_a_submission_keeps_its_views_until_it_is_over() {
 /// A pass on attachments drawn to before is begun without waiting for an
 /// earlier submission that is still drawing (#405).
 ///
-/// lavapipe is where it waited: it makes an image view under the lock its
-/// queue thread draws with, and a pass made one for each attachment. So it
+/// lavapipe is where it waited: at Mesa 26.2 it makes no image view until
+/// its queue thread has finished drawing, and a pass made one for each
+/// attachment. A lavapipe built from Mesa main since does not wait whether
+/// or not a view is made, and this passes there either way. So it
 /// is lavapipe that is held to it, by name; on any other device this runs
 /// and asserts nothing about time. The first submission is long enough to
 /// be drawing still when the second pass has begun -- about a second of a

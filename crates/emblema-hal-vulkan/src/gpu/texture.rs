@@ -1098,7 +1098,9 @@ impl VulkanContext {
     /// call next finds the texture's last submission over, which may be any
     /// call on the context, and by the code that call waits the same way;
     /// that was not timed. A texture never attached or sampled has no
-    /// view, and does not wait.
+    /// view, and does not wait. Nor did a texture with views and no
+    /// unfinished user on lavapipe built from Mesa main at 3cab3758, after
+    /// 26.2.
     pub fn gpu_destroy_texture(&mut self, mut texture: Texture) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.
