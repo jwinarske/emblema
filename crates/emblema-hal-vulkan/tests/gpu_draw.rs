@@ -5112,7 +5112,8 @@ fn a_zeroed_texture_reads_as_zeros_everywhere_an_unwritten_one_is_refused() {
         }
 
         // Copied from, into a buffer and into another texture, and loaded
-        // as an attachment and stored, at a level and slice past the first.
+        // as an attachment and stored, at a level and slice past the first
+        // where the driver can load one.
         let size = (level(1) * level(1) * 4) as u64;
         let download = buffer_of(&mut ctx, &vec![77u8; size as usize]);
         // Filled first, so that the copy into it is seen.
@@ -5137,19 +5138,35 @@ fn a_zeroed_texture_reads_as_zeros_everywhere_an_unwritten_one_is_refused() {
             TextureRegion::whole(&other, 0, 0),
         )
         .expect("a copy from a zeroed face");
-        ctx.gpu_begin_pass(
-            &mut encoder,
-            &PassTarget {
-                colors: vec![ColorAttachment {
-                    level: 2,
-                    slice: 1,
-                    load: LoadAction::Load,
-                    ..ColorAttachment::cleared(&array, BLUE)
-                }],
-                depth_stencil: None,
-            },
-        )
-        .expect("a load of a zeroed level");
+        // A level past the base where the driver can load one. Where it
+        // cannot -- Mesa's `pvr` loads the base into whichever is attached --
+        // the load of that level is refused for the driver's reason, not for
+        // the level being unwritten, and the base is loaded instead.
+        let loaded = |level, slice| PassTarget {
+            colors: vec![ColorAttachment {
+                level,
+                slice,
+                load: LoadAction::Load,
+                ..ColorAttachment::cleared(&array, BLUE)
+            }],
+            depth_stencil: None,
+        };
+        let stored = if ctx.capabilities().gpu.subresource_load {
+            ctx.gpu_begin_pass(&mut encoder, &loaded(2, 1))
+                .expect("a load of a zeroed level");
+            (2, 1)
+        } else {
+            assert!(
+                matches!(
+                    ctx.gpu_begin_pass(&mut encoder, &loaded(2, 1)),
+                    Err(Error::Unsupported(why)) if why.contains("loads the base")
+                ),
+                "a load of a zeroed level this driver cannot load"
+            );
+            ctx.gpu_begin_pass(&mut encoder, &loaded(0, 0))
+                .expect("a load of a zeroed base level");
+            (0, 0)
+        };
         ctx.gpu_end_pass(&mut encoder).unwrap();
 
         // Sampled: the textured program's tint of 1 passes the texel
@@ -5224,8 +5241,8 @@ fn a_zeroed_texture_reads_as_zeros_everywhere_an_unwritten_one_is_refused() {
             "the copy into a texture"
         );
         assert_eq!(
-            ctx.gpu_read_texture(&array, 2, 1).unwrap(),
-            zeros(2),
+            ctx.gpu_read_texture(&array, stored.0, stored.1).unwrap(),
+            zeros(stored.0),
             "the level loaded and stored"
         );
         let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
