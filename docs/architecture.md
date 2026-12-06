@@ -4104,6 +4104,203 @@ Note also that the C API is WSI-shaped — wrapped framebuffers, drawables, and 
 Vulkan swapchain. Direct scanout has no expression in it, so the DRM path
 remains reachable only through the Rust API.
 
+### A lost device, through the C API
+
+The Rust API detects a lost device and recovers from it (see "A lost
+device"). Upstream's header, read at 1.1.4, has no entry point for either and
+no way for a failed call to say why, and a display that has to stay up needs
+both whatever language drives it. Nothing below exists yet: the C surface has
+no context to lose. This is the design it is to be built to (#397).
+
+**Five entry points, beyond the header.** They are additions, under a prefix
+of their own and declared in a header of their own, `emblema.h`, which
+includes `impeller.h`:
+
+```c
+IMPELLER_EXPORT
+bool EmblemaContextIsLost(ImpellerContext IMPELLER_NONNULL context);
+IMPELLER_EXPORT
+void EmblemaContextMarkLost(ImpellerContext IMPELLER_NONNULL context);
+IMPELLER_EXPORT
+bool EmblemaContextRecover(ImpellerContext IMPELLER_NONNULL context);
+IMPELLER_EXPORT
+uint64_t EmblemaContextGetRecoveryCount(
+    ImpellerContext IMPELLER_NONNULL context);
+IMPELLER_EXPORT
+size_t EmblemaContextGetRetiredDeviceCount(
+    ImpellerContext IMPELLER_NONNULL context);
+```
+
+A consumer built against upstream's header alone never names them, links as
+before, and runs as before. The compatibility is one way: a consumer that
+names them does not load against upstream's library, and one that must run
+against either looks them up at run time and does without where they are
+absent. The prefix is what tells the two sets apart: the symbol-parity check
+holds every `Impeller` export to the pinned header, and every `Emblema`
+export to a list kept beside it, so that an addition of ours cannot pass for
+one of upstream's and nothing is exported unlisted. Should upstream add
+entry points for a loss, those are implemented as the header says, and these
+stay as they are.
+
+**A failed call is asked about, not explained.** The header's calls answer
+NULL or `false` and nothing more. There is no last-error query here either. A
+context is used from many threads at once, so "the last error" is either one
+thread's, which needs storage per thread and per context, or whichever call
+failed most recently, which is nobody's. And a loss is the one failure whose
+remedy differs: every other one is given up on or logged. So after a call
+answers NULL or `false`, the caller asks two things. `EmblemaContextIsLost`
+says whether the context is lost now. `EmblemaContextGetRecoveryCount` says
+how many times it has been made again: a caller that noted the count when it
+made a handle, and finds it greater, holds a handle of a device that is gone,
+though the context is not lost, because another thread has recovered it
+meanwhile. Neither answer is about the call that failed; together they are
+enough to decide what to do next.
+
+**Detecting.** A loss the library sees, in a submission or a wait of its own
+or its swapchain's, is recorded as it is in Rust, and `EmblemaContextIsLost`
+answers `true` from then on. A loss the caller sees is told to the context
+with `EmblemaContextMarkLost`: `ImpellerContextGetVulkanInfo` hands out the
+logical device and the index of its queue, and a call of the caller's own on
+either can be the first to answer `VK_ERROR_DEVICE_LOST`. Marking waits for
+the device to be idle the first time, as `mark_lost` does, and does nothing
+on a context already lost.
+
+**Recovering.** `EmblemaContextRecover` makes the device again behind the
+same `ImpellerContext`: the handle the caller holds, wherever it has retained
+it, is the recovered context. It answers `true` when the context has a
+working device, and `false` when it does not, with the context still lost and
+the call free to be made again.
+
+On a context that is not lost it does nothing and answers `true`. That
+departs from Rust, where `recover` marks a working context lost first. There
+the caller holds the context exclusively, so a second recovery is one it
+meant. Behind a handle any thread may use, two threads that see the same
+loss both call this, and the second would destroy the device the first had
+just made, with everything made on it since. A caller that does mean to
+replace a working device marks it lost and then recovers.
+
+**What was made before.** A handle is bound to a device when the call that
+made it took a context, or when it holds a handle that is:
+
+- *Made with a context*: a surface, wrapped or acquired from a swapchain; a
+  swapchain; a texture; a color source or an image filter made from a
+  fragment program.
+- *Holding one of those*: a color source made from a texture; an image
+  filter composed of a bound one; a paint given a bound color source or
+  image filter, until it is given another; a paragraph style given such a
+  paint, and the paragraph built from it; a display list builder such a
+  texture, paint or paragraph was drawn into, and the display list built
+  from it.
+
+Every other handle is bound to nothing, and a recovery does not touch it: a
+path and its builder, a color filter, a mask filter, a gradient, a fragment
+program, a typography context, a paint, paragraph or display list that holds
+none of the above. The header calls every display list context-agnostic; one
+that draws a texture is so only until the texture's device is gone. What a
+context keeps for itself, a glyph atlas among it, comes back as it is needed,
+as in Rust.
+
+After a recovery a bound handle is refused, and where the refusal shows
+depends on what the header's call can say:
+
+- A call that makes something from it answers NULL: a color source from a
+  stale texture, a swapchain's next surface.
+- A call that returns nothing cannot refuse: drawing a stale texture into a
+  builder, or giving a paint a stale color source, is recorded. The refusal
+  comes when the display list reaches a device, and
+  `ImpellerSurfaceDrawDisplayList` answers `false` for the whole list, with
+  the log saying which handle. Nothing of that list is drawn.
+- `ImpellerTextureGetOpenGLHandle` is a GLES call, where nothing is lost.
+
+`Release` is always valid, before the recovery or after and in any order,
+and is what gives the lost device's memory back. The lost device is kept
+until the last handle bound to it is released, as it is for a Rust caller,
+and a display list or a paint holds its textures without saying so.
+`EmblemaContextGetRetiredDeviceCount` is how a caller finds that it has
+missed one: it is zero once everything made before each recovery is
+released, and a count that never falls is a handle leaked, with a device's
+memory behind it. On a board with little to spare the order is release, then
+recover.
+
+There is no query for which device one handle is from. The recovery count,
+noted when the handle was made, answers it without a call per handle. A
+handle made on one thread while another recovers may be of either device;
+its count is read after it is made, and a count that moved across the making
+means it is made again.
+
+**Presenters.** The header's presenter on Vulkan is `ImpellerVulkanSwapchain`,
+made on a `VkSurfaceKHR` whose ownership the header transfers to the
+library, so releasing the swapchain destroys the surface. The instance
+survives a recovery, and the caller's window does. So the swapchain and
+every `ImpellerSurface` acquired from it are released, a new `VkSurfaceKHR`
+is made for the window on the same instance, and
+`ImpellerVulkanSwapchainCreateNew` is given that: no new entry point. Of what
+`ImpellerContextGetVulkanInfo` answered, the logical device is stale and is
+asked for again, with anything the caller derived from it, its queue
+included; the instance, the physical device and the queue's indices are as
+they were. Direct scanout has no expression in the header, so
+`DrmScanoutTarget::recover` has none.
+
+**Threads.** The header makes every context but the OpenGL ES one free of
+threading restrictions, and these calls are held to the same on Vulkan: any
+of them may be called from any thread, with other calls on the context in
+flight.
+
+- `EmblemaContextIsLost` and the two counts never wait. They read values
+  kept beside the context, not inside it, since a recovery replaces what is
+  inside.
+- `EmblemaContextMarkLost` and `EmblemaContextRecover` are exclusive: each
+  waits for calls already inside the context to return, and calls made
+  meanwhile wait for it. The lock that makes a Rust context, which draws
+  through `&mut`, safe behind a thread-safe C handle is the lock that does
+  this. A loss the library records for itself is recorded under it too.
+- Releasing a bound handle goes to the context, so it takes that lock, and
+  a release made during a recovery waits for it: a quarter of a second,
+  measured on an RK3566.
+- Marking waits for the device to be idle, which Vulkan lets one thread do
+  only while no other uses the device's queue. The library's own use is
+  under the lock. The caller's use of the device it was handed is not, and
+  must not overlap a call to mark or to recover.
+- None of the five is called from inside a callback the library makes, a
+  mapping's release callback among them: the callback may be running under
+  the lock.
+
+**GLES.** A GLES context does not track a loss. `EmblemaContextIsLost` answers
+`false`, `EmblemaContextMarkLost` does nothing, `EmblemaContextRecover`
+does nothing and answers `true`, as on any context that is not lost, and
+both counts are zero. The header's rule for that context stands: these are
+called on its thread. The GL context is the caller's, so a GL context that
+is lost is the caller's to replace: everything is released, the
+`ImpellerContext` with it, and a new one is made on the new GL context.
+
+**To be shown, once there is a context.** In C calls only, under the
+validation layer, so that nothing is destroyed in use and nothing is left at
+the end:
+
+- Create a context and a swapchain, draw, and mark the context lost. The
+  next draw is refused and `EmblemaContextIsLost` answers `true`.
+- Recover while still holding a texture, a color source made from it, a
+  paint given that, a display list that draws it, and a surface. Each is
+  refused where the list above says, the retired device count is one, and
+  it is zero once they are released, in an order the test varies.
+- A path, a paint of a plain color and a display list of them, made before,
+  draw after.
+- Make the swapchain and the texture again, draw, and present; lose and
+  recover a second time. The recovery count is two, and
+  `ImpellerContextGetVulkanInfo` answers a device that is not the first.
+- Recover a context that is not lost: `true`, the count unchanged, and what
+  was made still draws.
+- Two threads recover one loss: the count rises by one.
+- On GLES, the five answers above.
+- The symbol list holds the five `Emblema` exports and no other.
+
+The header has no call that reads a surface back, so "draws" above is the
+draw and the present answering `true` under validation until the harness
+that compares upstream's samples exists; the picture is compared through
+that, with whatever readback it settles on. A recovery that fails and is
+tried again is shown in Rust, where a failure can be injected; the C calls
+add nothing to it.
+
 ### Verifying parity
 
 Two checks are intended and neither exists yet. Symbol-level parity is to be

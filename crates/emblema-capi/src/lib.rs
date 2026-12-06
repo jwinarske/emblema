@@ -26,6 +26,16 @@
 //! - **Version negotiation.** The caller passes its compiled-in version to
 //!   context creation, and a mismatch fails the call. See [`IMPELLER_VERSION`].
 //!
+//! # Beyond the header
+//!
+//! The header has no entry point for a lost GPU device. Five are to be
+//! added under an `Emblema` prefix and a header of their own, so that a
+//! consumer built against upstream alone is unaffected:
+//! `EmblemaContextIsLost`, `EmblemaContextMarkLost`,
+//! `EmblemaContextRecover`, `EmblemaContextGetRecoveryCount` and
+//! `EmblemaContextGetRetiredDeviceCount`. None exists; the design is in
+//! `docs/architecture.md`, under "A lost device, through the C API".
+//!
 //! # Verifying parity
 //!
 //! Two checks are intended, and neither exists. Symbol-level parity is to be
