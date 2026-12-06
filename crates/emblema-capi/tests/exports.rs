@@ -41,31 +41,30 @@ fn library() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Exported text symbols, or `None` where they cannot be read.
+/// The library's exported symbols, or `None` where the file cannot be read.
+///
+/// The export table is read from the file directly rather than through `nm`:
+/// that is Unix-only, so the check skipped on Windows and an MSVC build's
+/// exports went unverified. `object` reads a PE, ELF or Mach-O the same way, so
+/// the test runs wherever the library is built.
 fn exported(path: &std::path::Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new("nm")
-        .args(["-D", "--defined-only"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    use object::Object;
+    let data = std::fs::read(path).ok()?;
+    let file = object::File::parse(&*data).ok()?;
     Some(
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let kind = fields.nth(1)?;
-                // `T` is a defined function in the text section, which is what
-                // an entry point is. Data symbols and the linker's own are not
-                // part of the API surface.
-                (kind == "T").then(|| fields.next().map(str::to_string))?
-            })
+        file.exports()
+            .ok()?
+            .iter()
+            .filter_map(|export| std::str::from_utf8(export.name()).ok())
+            // Mach-O prepends an underscore to a C symbol; strip one so the
+            // name is the header's spelling on every format (PE and ELF add
+            // none, so this is a no-op there).
+            .map(|name| name.strip_prefix('_').unwrap_or(name))
             // Everything the platform's own runtime contributes is not this
-            // library's API, and filtering by the prefix the header uses is
-            // both what identifies ours and what a consumer would look for.
+            // library's API; the prefix the header uses is both what identifies
+            // ours and what a consumer would look for.
             .filter(|name| name.starts_with("Impeller"))
+            .map(str::to_string)
             .collect(),
     )
 }
@@ -77,7 +76,7 @@ fn the_exported_surface_is_exactly_what_is_documented() {
         return;
     };
     let Some(mut found) = exported(&path) else {
-        eprintln!("skipping: nm is not available to read {}", path.display());
+        eprintln!("skipping: could not read the exports of {}", path.display());
         return;
     };
     found.sort();

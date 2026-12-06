@@ -55,3 +55,11 @@ workspace = true
 
 [dependencies]
 emblema-core = { workspace = true }
+
+[dev-dependencies]
+# Reads the built library's export table to check it against the documented
+# surface, on every platform. It replaces shelling out to `nm`, which is
+# Unix-only and left the check skipping on Windows -- so an MSVC build's exports
+# went unverified. Pure Rust, and a dev-dependency, so it reaches no shipped
+# artifact and keeps the library's own build free of a toolchain.
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
