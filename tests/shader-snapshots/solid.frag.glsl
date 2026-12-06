@@ -38,8 +38,6 @@ uniform highp sampler2D _group_0_binding_0_fs;
 
 uniform highp sampler2D _group_0_binding_2_fs;
 
-float coverage_after_filter = 1.0;
-
 smooth in vec3 _vs2fs_location0;
 smooth in vec2 _vs2fs_location1;
 smooth in vec4 _vs2fs_location2;
@@ -339,13 +337,12 @@ float power_distance(vec2 point_1, float exponent, float exponent_inv) {
     return pow((xp + yp), exponent_inv);
 }
 
-vec4 covered(float coverage) {
-    coverage_after_filter = coverage;
+vec4 uncovered() {
     vec4 tint_3 = _group_1_binding_0_fs.stops[0];
     return vec4((tint_3.xyz * tint_3.w), tint_3.w);
 }
 
-vec4 rrect_blur_coverage(vec3 clip_3) {
+float rrect_blur_coverage(vec3 clip_3) {
     vec2 _e1 = to_gradient_space(clip_3);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 adjust = _e4.xy;
@@ -361,13 +358,12 @@ vec4 rrect_blur_coverage(vec3 clip_3) {
     float distance_1 = ((_e33 + inside_2) - r1_);
     float _e43 = erf7_((s_inv * (min_edge + distance_1)));
     float _e45 = erf7_((s_inv * distance_1));
-    float coverage_2 = (scale * (_e43 - _e45));
-    vec4 _e51 = covered(clamp(coverage_2, 0.0, 1.0));
-    return _e51;
+    float coverage_1 = (scale * (_e43 - _e45));
+    return clamp(coverage_1, 0.0, 1.0);
 }
 
-vec4 rounded_rect_coverage(vec3 clip_4) {
-    float coverage_1 = 0.0;
+float rounded_rect_coverage(vec3 clip_4) {
+    float coverage = 0.0;
     vec2 _e1 = to_gradient_space(clip_4);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 half_size_1 = _e4.zw;
@@ -383,19 +379,18 @@ vec4 rounded_rect_coverage(vec3 clip_4) {
     float _e34 = dFdy(_e32);
     vec2 gradient = vec2(_e33, _e34);
     float per_pixel_2 = max(length(gradient), 1e-6);
-    coverage_1 = clamp((0.5 - (_e32 / per_pixel_2)), 0.0, 1.0);
+    coverage = clamp((0.5 - (_e32 / per_pixel_2)), 0.0, 1.0);
     vec2 shrunk = (half_size_1 - vec2(half_));
     if (((stroke_1 > 0.0) && (min(shrunk.x, shrunk.y) > 0.0))) {
         float _e59 = rounded_rect_distance(_e1, shrunk, max((radius_1 - half_), 0.0));
-        float _e66 = coverage_1;
-        coverage_1 = (_e66 - clamp((0.5 - (_e59 / per_pixel_2)), 0.0, 1.0));
+        float _e66 = coverage;
+        coverage = (_e66 - clamp((0.5 - (_e59 / per_pixel_2)), 0.0, 1.0));
     }
-    float _e68 = coverage_1;
-    vec4 _e69 = covered(_e68);
-    return _e69;
+    float _e68 = coverage;
+    return _e68;
 }
 
-vec4 disc_coverage(vec2 point_2, vec2 axes) {
+float disc_coverage(vec2 point_2, vec2 axes) {
     float stroke = 0.0;
     float implicit = (length((point_2 / axes)) - 1.0);
     float _e6 = dFdx(implicit);
@@ -413,29 +408,27 @@ vec4 disc_coverage(vec2 point_2, vec2 axes) {
     }
     float _e30 = stroke;
     float _e31 = coverage_of(implicit, per_pixel_3, _e30);
-    vec4 _e32 = covered(_e31);
-    return _e32;
+    return _e31;
 }
 
-vec4 ellipse_coverage(vec3 clip_5) {
+float ellipse_coverage(vec3 clip_5) {
     vec2 _e1 = to_gradient_space(clip_5);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
-    vec4 _e9 = disc_coverage(_e1, max(_e4.zw, vec2(1e-6)));
+    float _e9 = disc_coverage(_e1, max(_e4.zw, vec2(1e-6)));
     return _e9;
 }
 
-vec4 point_field_coverage(vec2 uv_6) {
-    vec4 _e4 = disc_coverage(uv_6, vec2(1.0, 1.0));
+float point_field_coverage(vec2 uv_6) {
+    float _e4 = disc_coverage(uv_6, vec2(1.0, 1.0));
     return _e4;
 }
 
-vec4 shadow_mesh_color(vec2 uv_7) {
+float shadow_mesh_coverage(vec2 uv_7) {
     float x_2 = ((uv_7.x * 4.0) - 2.0);
     float a = abs(x_2);
     float b = (((0.278393 + ((0.230389 + ((0.078108 * a) * a)) * a)) * a) + 1.0);
     float erf = (sign(x_2) * (1.0 - (1.0 / (((b * b) * b) * b))));
-    vec4 _e31 = covered(((1.0 + erf) * 0.5));
-    return _e31;
+    return ((1.0 + erf) * 0.5);
 }
 
 vec4 blur_along_axis(vec3 clip_6) {
@@ -839,58 +832,58 @@ vec4 dithered(vec4 color_1, vec2 frag_1) {
     return vec4((color_1.xyz + vec3(offset_2)), _e15);
 }
 
-vec4 shade(VertexOutput in_3) {
+vec4 shade(VertexOutput in_3, inout float covers_1) {
     vec4 color_2 = vec4(0.0);
     float t_4 = 0.0;
-    bool covered_1 = false;
-    vec4 _e4 = _group_1_binding_0_fs.stops[0];
-    color_2 = _e4;
+    bool covered = false;
+    vec4 _e5 = _group_1_binding_0_fs.stops[0];
+    color_2 = _e5;
     float kind_1 = _group_1_binding_0_fs.params.y;
     if ((kind_1 < 0.5)) {
-        vec4 _e12 = color_2;
-        float _e15 = color_2.w;
-        float _e18 = color_2.w;
-        return vec4((_e12.xyz * _e15), _e18);
+        vec4 _e13 = color_2;
+        float _e16 = color_2.w;
+        float _e19 = color_2.w;
+        return vec4((_e13.xyz * _e16), _e19);
     }
-    float _e23 = _group_1_binding_0_fs.params.x;
-    int count_2 = int(_e23);
+    float _e24 = _group_1_binding_0_fs.params.x;
+    int count_2 = int(_e24);
     if (((kind_1 > 0.5) && (kind_1 < 1.5))) {
-        vec4 _e32 = _group_1_binding_0_fs.geometry;
-        vec2 axis = _e32.zw;
+        vec4 _e33 = _group_1_binding_0_fs.geometry;
+        vec2 axis = _e33.zw;
         float length_squared = max(dot(axis, axis), 1e-6);
-        vec2 _e37 = gradient_space(in_3);
-        float t_6 = (dot(_e37, axis) / length_squared);
-        float _e43 = _group_1_binding_0_fs.params.z;
-        vec2 _e44 = tile_gradient(t_6, _e43);
-        vec4 _e46 = gradient_color(_e44.x, count_2);
-        color_2 = (_e46 * _e44.y);
+        vec2 _e38 = gradient_space(in_3);
+        float t_6 = (dot(_e38, axis) / length_squared);
+        float _e44 = _group_1_binding_0_fs.params.z;
+        vec2 _e45 = tile_gradient(t_6, _e44);
+        vec4 _e47 = gradient_color(_e45.x, count_2);
+        color_2 = (_e47 * _e45.y);
     } else {
         if (((kind_1 > 1.5) && (kind_1 < 2.5))) {
-            vec2 _e54 = gradient_space(in_3);
-            float _e59 = _group_1_binding_0_fs.params.z;
-            vec2 _e60 = tile_gradient(length(_e54), _e59);
-            vec4 _e62 = gradient_color(_e60.x, count_2);
-            color_2 = (_e62 * _e60.y);
+            vec2 _e55 = gradient_space(in_3);
+            float _e60 = _group_1_binding_0_fs.params.z;
+            vec2 _e61 = tile_gradient(length(_e55), _e60);
+            vec4 _e63 = gradient_color(_e61.x, count_2);
+            color_2 = (_e63 * _e61.y);
         } else {
             if (((kind_1 > 2.5) && (kind_1 < 3.5))) {
-                vec2 _e70 = gradient_space(in_3);
+                vec2 _e71 = gradient_space(in_3);
                 float start_angle = _group_1_binding_0_fs.geometry.z;
-                float _e78 = _group_1_binding_0_fs.geometry.w;
-                float sweep = max((_e78 - start_angle), 1e-6);
-                float angle = (atan(-(_e70.y), -(_e70.x)) + 3.1415927);
-                float _e96 = _group_1_binding_0_fs.params.z;
-                vec2 _e97 = tile_gradient(((angle - start_angle) / sweep), _e96);
-                vec4 _e99 = gradient_color(_e97.x, count_2);
-                color_2 = (_e99 * _e97.y);
+                float _e79 = _group_1_binding_0_fs.geometry.w;
+                float sweep = max((_e79 - start_angle), 1e-6);
+                float angle = (atan(-(_e71.y), -(_e71.x)) + 3.1415927);
+                float _e97 = _group_1_binding_0_fs.params.z;
+                vec2 _e98 = tile_gradient(((angle - start_angle) / sweep), _e97);
+                vec4 _e100 = gradient_color(_e98.x, count_2);
+                color_2 = (_e100 * _e98.y);
             } else {
                 if (((kind_1 > 8.5) && (kind_1 < 9.5))) {
-                    vec2 _e107 = gradient_space(in_3);
+                    vec2 _e108 = gradient_space(in_3);
                     float separation = _group_1_binding_0_fs.params.w;
                     float r0_ = _group_1_binding_0_fs.geometry.z;
                     float dr = _group_1_binding_0_fs.geometry.w;
                     float a_2 = ((separation * separation) - (dr * dr));
-                    float b_1 = ((_e107.x * separation) + (r0_ * dr));
-                    float c_6 = (dot(_e107, _e107) - (r0_ * r0_));
+                    float b_1 = ((_e108.x * separation) + (r0_ * dr));
+                    float c_6 = (dot(_e108, _e108) - (r0_ * r0_));
                     float magnitude = max((separation * separation), (dr * dr));
                     if ((abs(a_2) > (magnitude * 1e-5))) {
                         float disc = ((b_1 * b_1) - (a_2 * c_6));
@@ -900,11 +893,11 @@ vec4 shade(VertexOutput in_3) {
                             float near = min(((b_1 + root) / a_2), ((b_1 - root) / a_2));
                             if (((r0_ + (far * dr)) >= 0.0)) {
                                 t_4 = far;
-                                covered_1 = true;
+                                covered = true;
                             } else {
                                 if (((r0_ + (near * dr)) >= 0.0)) {
                                     t_4 = near;
-                                    covered_1 = true;
+                                    covered = true;
                                 }
                             }
                         }
@@ -913,16 +906,16 @@ vec4 shade(VertexOutput in_3) {
                             float only = (c_6 / (2.0 * b_1));
                             if (((r0_ + (only * dr)) >= 0.0)) {
                                 t_4 = only;
-                                covered_1 = true;
+                                covered = true;
                             }
                         }
                     }
-                    float _e178 = t_4;
-                    float _e182 = _group_1_binding_0_fs.params.z;
-                    vec2 _e183 = tile_gradient(_e178, _e182);
-                    vec4 _e185 = gradient_color(_e183.x, count_2);
-                    bool _e190 = covered_1;
-                    color_2 = ((_e185 * _e183.y) * (_e190 ? 1.0 : 0.0));
+                    float _e179 = t_4;
+                    float _e183 = _group_1_binding_0_fs.params.z;
+                    vec2 _e184 = tile_gradient(_e179, _e183);
+                    vec4 _e186 = gradient_color(_e184.x, count_2);
+                    bool _e191 = covered;
+                    color_2 = ((_e186 * _e184.y) * (_e191 ? 1.0 : 0.0));
                 }
             }
         }
@@ -930,65 +923,75 @@ vec4 shade(VertexOutput in_3) {
     switch(int((kind_1 + 0.5))) {
         case 4: {
             if (IMAGES) {
-                vec4 _e198 = sample_image(in_3.clip);
-                return _e198;
+                vec4 _e199 = sample_image(in_3.clip);
+                return _e199;
             }
             break;
         }
         case 7: {
             if (SHAPES) {
-                vec3 _e200 = rounded_rect_space(in_3);
-                vec4 _e201 = rounded_rect_coverage(_e200);
-                return _e201;
+                vec3 _e201 = rounded_rect_space(in_3);
+                float _e202 = rounded_rect_coverage(_e201);
+                covers_1 = _e202;
+                vec4 _e203 = uncovered();
+                return _e203;
             }
             break;
         }
         case 8: {
             if (SHAPES) {
-                vec4 _e204 = ellipse_coverage(in_3.clip);
-                return _e204;
+                float _e206 = ellipse_coverage(in_3.clip);
+                covers_1 = _e206;
+                vec4 _e207 = uncovered();
+                return _e207;
             }
             break;
         }
         case 12: {
             if (SHAPES) {
-                vec4 _e207 = rrect_blur_coverage(in_3.clip);
-                return _e207;
+                float _e210 = rrect_blur_coverage(in_3.clip);
+                covers_1 = _e210;
+                vec4 _e211 = uncovered();
+                return _e211;
             }
             break;
         }
         case 13: {
             if (SHAPES) {
-                vec4 _e210 = point_field_coverage(in_3.uv);
-                return _e210;
+                float _e214 = point_field_coverage(in_3.uv);
+                covers_1 = _e214;
+                vec4 _e215 = uncovered();
+                return _e215;
             }
             break;
         }
         case 14: {
             if (SHAPES) {
-                vec4 _e213 = shadow_mesh_color(in_3.uv);
-                return _e213;
+                float _e218 = shadow_mesh_coverage(in_3.uv);
+                covers_1 = _e218;
+                vec4 _e219 = uncovered();
+                return _e219;
             }
             break;
         }
         case 6: {
             if (PASSES) {
-                vec4 _e216 = blur_along_axis(in_3.clip);
-                return _e216;
+                vec4 _e222 = blur_along_axis(in_3.clip);
+                return _e222;
             }
             break;
         }
         case 11: {
             if (PASSES) {
-                vec4 _e219 = morphology_along_axis(in_3.clip);
-                return _e219;
+                vec4 _e225 = morphology_along_axis(in_3.clip);
+                return _e225;
             }
             break;
         }
         case 10: {
             if (MESHES) {
-                vec4 _e222 = sample_mesh(in_3.uv);
-                return _e222;
+                vec4 _e228 = sample_mesh(in_3.uv);
+                return _e228;
             }
             break;
         }
@@ -997,57 +1000,59 @@ vec4 shade(VertexOutput in_3) {
         }
     }
     if (((kind_1 > 4.5) && (kind_1 < 5.5))) {
-        vec4 _e232 = textureLod(_group_0_binding_0_fs, vec2(in_3.uv), 0.0);
-        float coverage_3 = _e232.x;
-        vec4 _e234 = covered(coverage_3);
-        return _e234;
+        vec4 _e238 = textureLod(_group_0_binding_0_fs, vec2(in_3.uv), 0.0);
+        float coverage_2 = _e238.x;
+        covers_1 = coverage_2;
+        vec4 _e240 = uncovered();
+        return _e240;
     }
-    vec4 _e235 = color_2;
-    float _e238 = color_2.w;
-    float _e241 = color_2.w;
-    return vec4((_e235.xyz * _e238), _e241);
+    vec4 _e241 = color_2;
+    float _e244 = color_2.w;
+    float _e247 = color_2.w;
+    return vec4((_e241.xyz * _e244), _e247);
 }
 
 void main() {
     VertexOutput in_ = VertexOutput(gl_FragCoord, _vs2fs_location0, _vs2fs_location1, _vs2fs_location2, _vs2fs_location3);
+    float covers = 1.0;
     int tint_mode = 0;
     vec4 tinted = vec4(0.0);
-    vec4 _e1 = shade(in_);
-    float _e5 = _group_1_binding_0_fs.filter_params.y;
-    int packed_modes = int((_e5 + 0.5));
+    vec4 _e3 = shade(in_, covers);
+    float _e7 = _group_1_binding_0_fs.filter_params.y;
+    int packed_modes = int((_e7 + 0.5));
     tint_mode = packed_modes;
     if (DST_READ) {
         tint_mode = (packed_modes % 32);
     }
-    tinted = (in_.tint * _e1);
+    tinted = (in_.tint * _e3);
     if (TINT_BLENDS) {
-        int _e17 = tint_mode;
-        if ((_e17 != 13)) {
-            int _e20 = tint_mode;
-            vec4 _e22 = blend_tint(_e20, _e1, in_.tint);
-            tinted = _e22;
+        int _e19 = tint_mode;
+        if ((_e19 != 13)) {
+            int _e22 = tint_mode;
+            vec4 _e24 = blend_tint(_e22, _e3, in_.tint);
+            tinted = _e24;
         }
     }
-    vec4 _e23 = tinted;
-    float _e27 = _group_1_binding_0_fs.filter_params.w;
-    tinted = (_e23 * _e27);
+    vec4 _e25 = tinted;
+    float _e29 = _group_1_binding_0_fs.filter_params.w;
+    tinted = (_e25 * _e29);
     if (FILTERS) {
-        vec4 _e30 = tinted;
-        vec4 _e31 = filtered(_e30);
-        tinted = _e31;
+        vec4 _e32 = tinted;
+        vec4 _e33 = filtered(_e32);
+        tinted = _e33;
     }
-    vec4 _e32 = tinted;
-    float _e34 = coverage_after_filter;
-    tinted = (_e32 * _e34);
+    vec4 _e34 = tinted;
+    float _e35 = covers;
+    tinted = (_e34 * _e35);
     if (DST_READ) {
         vec4 under = texelFetch(_group_0_binding_2_fs, ivec2(in_.position.xy), 0);
-        vec4 _e45 = tinted;
-        vec4 _e46 = blend_tint((packed_modes / 32), _e45, under);
-        tinted = _e46;
+        vec4 _e46 = tinted;
+        vec4 _e47 = blend_tint((packed_modes / 32), _e46, under);
+        tinted = _e47;
     }
-    vec4 _e47 = tinted;
-    vec4 _e50 = dithered(_e47, in_.position.xy);
-    _fs2p_location0 = _e50;
+    vec4 _e48 = tinted;
+    vec4 _e51 = dithered(_e48, in_.position.xy);
+    _fs2p_location0 = _e51;
     return;
 }
 

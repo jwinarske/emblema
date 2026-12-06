@@ -77,6 +77,32 @@ fn main() {
     }
     generated.push_str("];\n");
 
+    // And every GLSL source, for the same reason: both stages of each
+    // module, and each variant's fragment stage.
+    generated.push_str(
+        "\n/// Every GLSL ES source this crate emits, by the name of its source and stage.\npub static GLSL_SOURCES: &[(&str, &str)] = &[\n",
+    );
+    for path in &entries {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("shader file name");
+        let name = stem.to_uppercase().replace('-', "_");
+        generated.push_str(&format!(
+            "    (\"{stem}.wgsl vs_main\", {name}_VS_GLSL),\n    (\"{stem}.wgsl fs_main\", {name}_FS_GLSL),\n"
+        ));
+        if stem == VARIANT_SOURCE {
+            for variant in SolidVariant::every() {
+                generated.push_str(&format!(
+                    "    (\"{stem}.wgsl fs_main {}\", {name}_VARIANT_FS_GLSL[{}]),\n",
+                    variant_label(variant),
+                    variant.index()
+                ));
+            }
+        }
+    }
+    generated.push_str("];\n");
+
     std::fs::write(out_dir.join("shaders.rs"), generated).expect("writing generated shaders");
 
     // The sources themselves, for the tests that ask questions about them --
