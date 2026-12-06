@@ -22,6 +22,17 @@ fn context(preference: DevicePreference) -> Option<Validated> {
     }
 }
 
+/// lavapipe, Mesa's software rasterizer, which the positive controls here are
+/// written against: it offers every extension and the newest version, so a
+/// feature it reports confirms the reporting rather than two falses agreeing.
+/// Keyed on the device name rather than `Capabilities::software`, because
+/// another software rasterizer -- WARP through Dozen on Windows -- is software
+/// too and need not offer the same set, which is its answer to measure and not
+/// a failure of these tests.
+fn is_lavapipe(device_name: &str) -> bool {
+    device_name.contains("llvmpipe")
+}
+
 #[test]
 fn a_context_reports_coherent_capabilities() {
     let Some(ctx) = context(DevicePreference::Auto) else {
@@ -308,7 +319,7 @@ fn a_restricted_device_reports_flags_that_match_its_extensions() {
     // And the withholding reached nothing it was not asked to reach. A
     // subtraction that took a dependency with it would show up here.
     assert!(
-        ctx.has_extension("VK_KHR_swapchain") || caps.device_name.contains("llvmpipe"),
+        ctx.has_extension("VK_KHR_swapchain") || is_lavapipe(&caps.device_name),
         "withholding advanced blending cost the swapchain extension"
     );
 }
@@ -727,9 +738,11 @@ fn gpu_features_are_reported_with_the_extensions_that_back_them() {
         );
         // lavapipe has had these since well before any Mesa this runs on, so
         // on it this is a positive control rather than a pair of agreeing
-        // falses. Not pipeline robustness: Mesa 22's lavapipe, on a Debian 12
-        // board, lacks it.
-        if caps.software {
+        // falses. Keyed on it being lavapipe, not merely software: WARP through
+        // Dozen is a software rasterizer too and reports a different set. Not
+        // pipeline robustness: Mesa 22's lavapipe, on a Debian 12 board, lacks
+        // it.
+        if is_lavapipe(&caps.device_name) {
             assert!(gpu.extended_dynamic_state && gpu.extended_dynamic_state2);
             assert!(gpu.push_descriptor && gpu.fill_mode_non_solid);
             // lavapipe loads what an attachment held, wherever in its
@@ -891,8 +904,11 @@ fn each_api_version_takes_its_own_path_to_each_feature() {
             return;
         };
         let highest = uncapped.api_version();
-        let software = uncapped.capabilities().software;
         let name = uncapped.capabilities().device_name.clone();
+        // The positive control below is lavapipe's; another software rasterizer
+        // need not take the same path, so this is keyed on the device, not on
+        // `Capabilities::software`.
+        let lavapipe = is_lavapipe(&name);
         drop(uncapped);
         assert!(highest <= ApiVersion::HIGHEST, "{name} runs at {highest}");
 
@@ -927,7 +943,7 @@ fn each_api_version_takes_its_own_path_to_each_feature() {
                 );
                 assert!(gpu.dynamic_rendering, "{name} at {version}");
             }
-            if software {
+            if lavapipe {
                 // lavapipe offers each extension, so below 1.3 they are
                 // where the features come from.
                 assert!(
