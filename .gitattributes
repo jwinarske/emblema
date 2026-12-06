@@ -1,0 +1,12 @@
+# Line endings are normalized to LF in the repository and checked out as LF on
+# every platform. Several tests `include_str!` a source file and assert it holds
+# LF-terminated lines -- crates/emblema-hal-gles/tests/the_reproducer.rs reads
+# docs/mesa-blend-instability.c, and crates/emblema-shaders/tests/sources.rs
+# reads emblema-hal/src/material.rs -- which a Windows checkout with
+# core.autocrlf=true would turn to CRLF and fail. This pins LF regardless of a
+# contributor's git configuration, and `text=auto` leaves detected binaries
+# untouched.
+* text=auto eol=lf
+
+# Golden images and other binaries are kept byte-for-byte.
+*.png binary
