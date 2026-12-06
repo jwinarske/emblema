@@ -5821,3 +5821,304 @@ fn a_device_without_anisotropy_refuses_any() {
     ));
     assert!(sampled_level(&mut ctx, 1).unwrap() >= 5);
 }
+
+/// A pass on attachments an earlier pass was on makes no image view and no
+/// framebuffer, and neither does a draw sampling a texture an earlier draw
+/// sampled: each is made once and kept with its texture (#405).
+///
+/// Kept because making one is not free, and on lavapipe not prompt: it
+/// makes a view under the lock its queue thread draws with, so a pass begun
+/// while an earlier submission was drawing waited for that drawing.
+#[test]
+fn a_pass_or_a_draw_repeated_makes_no_view_and_no_framebuffer() {
+    for mut ctx in contexts() {
+        let made = textured(&mut ctx);
+        let texture = four_colors(&mut ctx);
+        let color = ctx
+            .gpu_create_texture(&{
+                let mut d = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, SIZE, SIZE);
+                d.render_target = true;
+                d.mip_levels = 2;
+                d
+            })
+            .expect("a color target of two levels");
+        let depth = depth_target(&mut ctx, SIZE, SIZE, 1);
+        let before = ctx.gpu_views_and_framebuffers_made();
+        assert_eq!(ctx.gpu_framebuffer_count(), 0);
+
+        let pass = |ctx: &mut Validated,
+                    color: &Texture,
+                    depth: Option<&Texture>,
+                    load: LoadAction,
+                    level: u32| {
+            let mut encoder = ctx.gpu_begin().expect("an encoder");
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment {
+                        level,
+                        load,
+                        ..ColorAttachment::cleared(color, BLUE)
+                    }],
+                    depth_stencil: depth.map(DepthStencilAttachment::transient),
+                },
+            )
+            .expect("a pass");
+            ctx.gpu_end_pass(&mut encoder).expect("the pass ended");
+            ctx.gpu_submit(encoder).expect("submitted");
+        };
+        let since = |ctx: &Validated| {
+            let now = ctx.gpu_views_and_framebuffers_made();
+            (now.0 - before.0, now.1 - before.1)
+        };
+
+        // The first pass makes a view of each attachment and a framebuffer
+        // of the two.
+        pass(&mut ctx, &color, Some(&depth), LoadAction::Clear, 0);
+        assert_eq!(since(&ctx), (2, 1), "the first pass");
+        // The same again, in another submission, makes nothing.
+        pass(&mut ctx, &color, Some(&depth), LoadAction::Clear, 0);
+        assert_eq!(since(&ctx), (2, 1), "the same pass again");
+        // Nor does one that loads where that cleared: another render pass
+        // object, and one the same framebuffer serves.
+        pass(&mut ctx, &color, Some(&depth), LoadAction::Load, 0);
+        assert_eq!(
+            since(&ctx),
+            (2, 1),
+            "a pass that loads the same attachments"
+        );
+        assert_eq!(ctx.gpu_framebuffer_count(), 1);
+        // The color alone is another set of attachments: its view is there
+        // already, and the framebuffer is new.
+        pass(&mut ctx, &color, None, LoadAction::Load, 0);
+        assert_eq!(since(&ctx), (2, 2), "the color without the depth");
+        // And another level is another view.
+        pass(&mut ctx, &color, None, LoadAction::Clear, 1);
+        assert_eq!(since(&ctx), (3, 3), "another level");
+        // Loaded, where the driver can load a level past the base; Mesa's
+        // `pvr` cannot, and is refused it.
+        let again = if ctx.capabilities().gpu.subresource_load {
+            LoadAction::Load
+        } else {
+            LoadAction::Clear
+        };
+        pass(&mut ctx, &color, None, again, 1);
+        assert_eq!(since(&ctx), (3, 3), "that level again");
+        assert_eq!(ctx.gpu_framebuffer_count(), 3);
+
+        // A texture is sampled through one view however many draws and
+        // submissions sample it. Each call makes a target of its own, and
+        // so a view and a framebuffer of that, which go with the target.
+        let drawn = ctx.gpu_views_and_framebuffers_made();
+        for _ in 0..3 {
+            let pixels = sampled_through(&mut ctx, &made, &texture, 1.0).expect("a draw");
+            assert_eq!(texel(&pixels, SIZE, 2, 2), bytes_of(RED));
+        }
+        let now = ctx.gpu_views_and_framebuffers_made();
+        assert_eq!(
+            (now.0 - drawn.0, now.1 - drawn.1),
+            (4, 3),
+            "one view of the sampled texture, and a view and a framebuffer of each target"
+        );
+        assert_eq!(ctx.gpu_framebuffer_count(), 3, "each target's went with it");
+
+        // A texture's framebuffers go with it, at once, and leave those of
+        // the textures that are still here.
+        ctx.gpu_destroy_texture(depth);
+        assert_eq!(
+            ctx.gpu_framebuffer_count(),
+            2,
+            "the one with the depth is gone"
+        );
+        // What is left still draws, through what was kept.
+        pass(&mut ctx, &color, None, LoadAction::Load, 0);
+        assert_eq!(ctx.gpu_views_and_framebuffers_made(), now);
+        ctx.gpu_destroy_texture(color);
+        assert_eq!(ctx.gpu_framebuffer_count(), 0);
+        ctx.gpu_destroy_texture(texture);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_kept_count(), 0);
+    }
+}
+
+/// A texture destroyed while a submission is still drawing to it keeps its
+/// views and its framebuffer until that submission is over, and a pass
+/// begun meanwhile on another texture makes its own.
+///
+/// The framebuffer leaves the table when the texture is destroyed, not when
+/// it is released: a view made later may be given the handle a destroyed
+/// one had, and would find the dead framebuffer under it.
+#[test]
+fn a_texture_destroyed_under_a_submission_keeps_its_views_until_it_is_over() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let before = ctx.memory_used();
+
+        // Many times over, so that handles are reused where a driver reuses
+        // them, each texture destroyed with its submission unfinished.
+        let mut submissions = Vec::new();
+        for _ in 0..8 {
+            let color = target(&mut ctx, SIZE, SIZE);
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+            let submission = ctx.gpu_submit_deferred(encoder).expect("submitted");
+            assert_eq!(ctx.gpu_framebuffer_count(), 1);
+            ctx.gpu_destroy_texture(color);
+            assert_eq!(
+                ctx.gpu_framebuffer_count(),
+                0,
+                "a destroyed texture's framebuffer was left to be found"
+            );
+            submissions.push(submission);
+        }
+        for submission in submissions {
+            ctx.gpu_retire(submission).expect("retired");
+        }
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        assert_eq!(ctx.memory_used(), before);
+
+        // A recording given up after its pass keeps what the pass made, for
+        // the pass that follows on the same texture.
+        let color = target(&mut ctx, SIZE, SIZE);
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        ctx.gpu_discard(encoder);
+        let kept = ctx.gpu_views_and_framebuffers_made();
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        ctx.gpu_submit(encoder).expect("submitted");
+        assert_eq!(ctx.gpu_views_and_framebuffers_made(), kept);
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+
+        ctx.gpu_destroy_texture(color);
+        ctx.gpu_destroy_buffer(vertices);
+        made.destroy(&mut ctx);
+        assert_eq!(ctx.gpu_framebuffer_count(), 0);
+    }
+}
+
+/// A pass on attachments drawn to before is begun without waiting for an
+/// earlier submission that is still drawing (#405).
+///
+/// lavapipe is where it waited: it makes an image view under the lock its
+/// queue thread draws with, and a pass made one for each attachment. So it
+/// is lavapipe that is held to it, by name; on any other device this runs
+/// and asserts nothing about time. The first submission is long enough to
+/// be drawing still when the second pass has begun -- about a second of a
+/// software rasterizer's time against the microseconds a pass takes -- and
+/// where it has finished before the pass is even asked for, nothing is
+/// claimed.
+///
+/// Only a pass repeated is spared the wait. The first pass on a texture,
+/// and the first draw to sample one, still make a view.
+#[test]
+fn a_pass_begun_behind_a_long_draw_does_not_wait_for_it() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let lavapipe = common::is_lavapipe(&ctx.capabilities().device_name);
+        let made = flat(&mut ctx);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let long = target(&mut ctx, 64, 64);
+        let short = target(&mut ctx, SIZE, SIZE);
+        let state = DrawState::default();
+        let record = |ctx: &mut Validated,
+                      encoder: &mut emblema_hal_vulkan::gpu::Encoder,
+                      color: &Texture,
+                      instances: u32| {
+            ctx.gpu_begin_pass(
+                encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(color, BLUE)],
+                    depth_stencil: None,
+                },
+            )
+            .expect("a pass");
+            ctx.gpu_draw(
+                encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: instances,
+                },
+            )
+            .expect("a draw");
+            ctx.gpu_end_pass(encoder).expect("the pass ended");
+        };
+        // Both passes once, so that what follows makes nothing new.
+        for color in [&long, &short] {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record(&mut ctx, &mut encoder, color, 1);
+            ctx.gpu_submit(encoder).expect("submitted");
+        }
+        let made_before = ctx.gpu_views_and_framebuffers_made();
+
+        // Every instance covers the target: on a software rasterizer, long.
+        // How long is the machine's to say -- a board's lavapipe is many
+        // times slower than a desktop's -- so a short draw is timed first
+        // and the long one sized from it, to about a second: long against
+        // the microseconds a pass takes, and against a test thread kept
+        // off its core for a while, and short enough to run everywhere. A
+        // hardware device is given few, having nothing to show here.
+        let instances = if lavapipe {
+            const TRIAL: u32 = 50_000;
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record(&mut ctx, &mut encoder, &long, TRIAL);
+            let started = std::time::Instant::now();
+            ctx.gpu_submit(encoder).expect("submitted");
+            let trial = started.elapsed().as_secs_f64().max(1e-6);
+            ((f64::from(TRIAL) / trial) as u32).clamp(TRIAL, 40_000_000)
+        } else {
+            1_000
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record(&mut ctx, &mut encoder, &long, instances);
+        let first = ctx.gpu_submit_deferred(encoder).expect("submitted");
+        let drawing_before = !ctx.gpu_wait(&first, Duration::ZERO).expect("asked");
+
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record(&mut ctx, &mut encoder, &short, 1);
+        let drawing_after = !ctx.gpu_wait(&first, Duration::ZERO).expect("asked");
+        let second = ctx.gpu_submit_deferred(encoder).expect("submitted");
+
+        assert_eq!(
+            ctx.gpu_views_and_framebuffers_made(),
+            made_before,
+            "a pass repeated made a view or a framebuffer"
+        );
+        if lavapipe && drawing_before {
+            assert!(
+                drawing_after,
+                "the first submission had finished by the time the second pass was \
+                 recorded: the pass waited for it"
+            );
+        } else if lavapipe {
+            eprintln!("skipping: the long draw had finished before the pass was begun");
+        }
+
+        assert!(ctx.gpu_wait(&first, Duration::from_secs(120)).unwrap());
+        ctx.gpu_retire(first).expect("retired");
+        ctx.gpu_retire(second).expect("retired");
+        let pixels = ctx.gpu_read_texture(&short, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        for texture in [long, short] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        ctx.gpu_destroy_buffer(vertices);
+        made.destroy(&mut ctx);
+    }
+}

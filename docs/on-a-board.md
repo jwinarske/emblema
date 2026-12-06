@@ -5947,6 +5947,44 @@ the second skips on the boards they failed on:
   same way on the RK3566 on 2026-12-04. On the BeaglePlay it had skipped
   already, the card there refusing universal planes.
 
+## A pass repeated makes no view and no framebuffer, measured 2026-12-05
+
+A texture keeps the image views passes and draws make of it, and the
+context keeps the framebuffer of each set of attachments, so a pass on
+attachments drawn to before makes nothing on the device (#405). On
+lavapipe, which makes an image view under the lock its queue thread draws
+with, `gpu_begin_pass` for such a pass behind a draw of twenty million
+instances took about 2.5 s before, the whole of that draw, and about 4 µs
+after, on an x86 desktop.
+
+Run on the change's branch, on boards with the validation layer installed,
+one test at a time:
+
+| board, driver | `gpu_draw` | `gpu` | device loss |
+|---|---|---|---|
+| Raspberry Pi 4, V3DV | 55 of 55 | 7 of 7 | 11 of 11 |
+| Raspberry Pi 4, lavapipe | 55 of 55 | 7 of 7 | 11 of 11 |
+| BeaglePlay, Mesa `pvr` at 650f0f9 | 55 of 55 | 7 of 7 | 11 of 11 |
+| BeaglePlay, lavapipe | 55 of 55 | 7 of 7 | 11 of 11 |
+| RK3566, PanVK from Mesa main of 2026-12-04 | 55 of 55 | 7 of 7 | 11 of 11 |
+| RK3566, lavapipe | 55 of 55 | 7 of 7 | 11 of 11 |
+| i.MX 8M Plus, Vivante 6.4.11.p4 | 55 of 55 | 7 of 7 | 11 of 11 |
+
+The test that holds lavapipe to not waiting asserted on all three boards'
+lavapipe; it did not skip. The SA8155P was in use elsewhere and was not
+run.
+
+A first run of the tests as first written failed twice, and in both the
+test was wrong:
+
+- The long draw was two million instances whatever the machine, a quarter
+  of a second on the desktop and more than the two minutes the test allows
+  on each board's lavapipe. It is sized now from a short draw timed first,
+  to about a second.
+- On `pvr` a pass loaded a level past the base, which is refused there
+  (see `GpuSupport::subresource_load`). The test clears that level where
+  the driver has the fault.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.

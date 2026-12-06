@@ -22,16 +22,7 @@ fn context(preference: DevicePreference) -> Option<Validated> {
     }
 }
 
-/// lavapipe, Mesa's software rasterizer, which the positive controls here are
-/// written against: it offers every extension and the newest version, so a
-/// feature it reports confirms the reporting rather than two falses agreeing.
-/// Keyed on the device name rather than `Capabilities::software`, because
-/// another software rasterizer -- WARP through Dozen on Windows -- is software
-/// too and need not offer the same set, which is its answer to measure and not
-/// a failure of these tests.
-fn is_lavapipe(device_name: &str) -> bool {
-    device_name.contains("llvmpipe")
-}
+use common::is_lavapipe;
 
 #[test]
 fn a_context_reports_coherent_capabilities() {

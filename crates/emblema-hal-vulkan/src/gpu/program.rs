@@ -573,12 +573,34 @@ pub(crate) struct PassKey {
     pub(crate) depth_stencil: Option<AttachmentKey>,
 }
 
+/// What a framebuffer is made of, and so what a later pass must match to
+/// be begun in it: the class of its render pass, its size, and the view of
+/// each attachment in the order the pass lists them.
+///
+/// The class and not the pass object. A framebuffer serves every render
+/// pass compatible with the one it was made for, which is what a class is,
+/// so a pass that clears and one that loads the same attachments share one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FramebufferKey {
+    pub(crate) class: u32,
+    pub(crate) extent: (u32, u32),
+    pub(crate) views: Vec<vk::ImageView>,
+}
+
 /// What the context keeps for this module: the objects made on demand and
 /// shared between draws, which go when the context does.
 #[derive(Default)]
 pub(crate) struct State {
     next_program: u64,
     pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
+    /// The framebuffer of each set of views a pass has attached together,
+    /// kept until one of their textures is destroyed.
+    framebuffers: HashMap<FramebufferKey, vk::Framebuffer>,
+    /// How many image views and framebuffers have been made for passes and
+    /// draws since the context was: what a test counts to see that a pass
+    /// made none.
+    pub(crate) views_made: u64,
+    pub(crate) framebuffers_made: u64,
     pub(crate) pipelines: Pipelines,
     /// A number for each class of pass met, by which a pipeline's key and
     /// a pass name it.
@@ -696,6 +718,9 @@ pub(crate) enum Dead {
     Texture {
         image: vk::Image,
         memory: super::texture::Memory,
+        /// The views made of it, and the framebuffers made of those.
+        views: Vec<vk::ImageView>,
+        framebuffers: Vec<vk::Framebuffer>,
     },
     Program {
         pipelines: Vec<vk::Pipeline>,
@@ -713,6 +738,35 @@ impl State {
 
     fn most_pipelines(&self) -> usize {
         self.most_pipelines.unwrap_or(MAX_PIPELINES_PER_PROGRAM)
+    }
+
+    /// The framebuffer kept for `key`, if a pass has made one.
+    pub(crate) fn framebuffer(&self, key: &FramebufferKey) -> Option<vk::Framebuffer> {
+        self.framebuffers.get(key).copied()
+    }
+
+    /// Keep `framebuffer`, just made for `key`.
+    pub(crate) fn keep_framebuffer(&mut self, key: FramebufferKey, framebuffer: vk::Framebuffer) {
+        self.framebuffers_made += 1;
+        self.framebuffers.insert(key, framebuffer);
+    }
+
+    /// Take out every framebuffer made of any of `views`, whose texture is
+    /// being destroyed, for the caller to destroy with it.
+    ///
+    /// Every framebuffer kept is looked at. There is one for each set of
+    /// attachments an application draws to, which is few, and this runs
+    /// once for each texture destroyed that a pass ever attached.
+    pub(crate) fn forget_framebuffers(&mut self, views: &[vk::ImageView]) -> Vec<vk::Framebuffer> {
+        let mut gone = Vec::new();
+        self.framebuffers.retain(|key, framebuffer| {
+            let named = key.views.iter().any(|view| views.contains(view));
+            if named {
+                gone.push(*framebuffer);
+            }
+            !named
+        });
+        gone
     }
 
     /// A serial for a recording that is beginning, or `None` while another
@@ -802,6 +856,11 @@ impl State {
         unsafe {
             for (_, pipeline) in self.pipelines.drain() {
                 device.destroy_pipeline(pipeline, None);
+            }
+            // Those of textures the caller never destroyed. Their views
+            // are left as the textures are.
+            for (_, framebuffer) in self.framebuffers.drain() {
+                device.destroy_framebuffer(framebuffer, None);
             }
             for (_, pass) in self.render_passes.drain() {
                 device.destroy_render_pass(pass, None);
@@ -999,10 +1058,24 @@ impl VulkanContext {
                 // SAFETY: nothing unfinished reads it.
                 unsafe { device.destroy_buffer(buffer, None) };
             }
-            Dead::Texture { image, memory } => {
-                // SAFETY: nothing unfinished uses it. The image goes before
-                // its memory.
-                unsafe { device.destroy_image(image, None) };
+            Dead::Texture {
+                image,
+                memory,
+                views,
+                framebuffers,
+            } => {
+                // SAFETY: nothing unfinished uses it. A framebuffer goes
+                // before the views it is made of, a view before its image,
+                // and the image before its memory.
+                unsafe {
+                    for framebuffer in framebuffers {
+                        device.destroy_framebuffer(framebuffer, None);
+                    }
+                    for view in views {
+                        device.destroy_image_view(view, None);
+                    }
+                    device.destroy_image(image, None);
+                }
                 match memory {
                     super::texture::Memory::Pooled(allocation) => {
                         let _ = self.free(allocation, gpu_allocator::MemoryLocation::GpuOnly);
@@ -1101,6 +1174,21 @@ impl VulkanContext {
     /// masks and reference are a draw's own and make none.
     pub fn gpu_pipeline_count(&self) -> usize {
         self.gpu.pipelines.len()
+    }
+
+    /// How many framebuffers are kept: one for each set of attachments a
+    /// pass has been begun on whose textures are all still alive. A pass
+    /// that clears and a pass that loads the same attachments share one.
+    pub fn gpu_framebuffer_count(&self) -> usize {
+        self.gpu.framebuffers.len()
+    }
+
+    /// How many image views and how many framebuffers this context has ever
+    /// made for passes and draws. For a test that a pass or a draw repeated
+    /// makes neither.
+    #[doc(hidden)]
+    pub fn gpu_views_and_framebuffers_made(&self) -> (u64, u64) {
+        (self.gpu.views_made, self.gpu.framebuffers_made)
     }
 
     /// The sampler for `desc`, made the first time it is asked for and kept

@@ -49,3 +49,16 @@ pub fn no_vulkan(why: impl Display) {
          anywhere else, this run has tested nothing."
     );
 }
+
+/// lavapipe, Mesa's software rasterizer, which some tests are written
+/// against by name: positive controls, since it offers every extension and
+/// the newest version, so a feature it reports confirms the reporting rather
+/// than two falses agreeing; and what is known of how it behaves.
+///
+/// Keyed on the device name rather than `Capabilities::software`, because
+/// another software rasterizer -- WARP through Dozen on Windows -- is software
+/// too and need not offer the same set or behave the same, which is its
+/// answer to measure and not a failure of these tests.
+pub fn is_lavapipe(device_name: &str) -> bool {
+    device_name.contains("llvmpipe")
+}
