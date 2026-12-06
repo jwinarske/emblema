@@ -20,3 +20,10 @@ emblema-core = { workspace = true }
 emblema-hal = { workspace = true }
 emblema-hal-vulkan = { workspace = true }
 emblema-present = { workspace = true }
+# A window surface from a `raw-window-handle`, for the windowed counterpart to
+# the headless path. Both are pure Rust -- no window-system library and no C --
+# so the workspace's no-C-toolchain rule holds. A real window to present to is a
+# `winit` program, which pulls `cc` and `pkg-config`, so it lives in the
+# out-of-workspace `playground` rather than an example here.
+ash-window = { workspace = true }
+raw-window-handle = { workspace = true }

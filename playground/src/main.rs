@@ -377,16 +377,17 @@ impl ApplicationHandler for App {
         let window = event_loop.create_window(attributes).expect("window");
 
         let mut ctx = VulkanContext::new(DevicePreference::Auto).expect("vulkan context");
-        // The instance already asks for the platform surface extensions; this
-        // is the caller bringing a surface, which is the arrangement the
-        // presentation crate is built around.
+        // The caller brings a surface, which is the arrangement the presentation
+        // crate is built around -- through the facade's own function rather than
+        // reaching to ash-window, so this stays a test of what a consumer can
+        // reach. The instance already asks for the platform surface extension.
+        // SAFETY: the handles come from `window`, which lives for the whole
+        // program -- past every swapchain built on the surface.
         let surface = unsafe {
-            ash_window::create_surface(
-                ctx.raw_entry(),
-                ctx.raw_instance(),
+            emblema::wsi::create_window_surface(
+                &ctx,
                 window.display_handle().expect("display handle").as_raw(),
                 window.window_handle().expect("window handle").as_raw(),
-                None,
             )
         }
         .expect("surface");
