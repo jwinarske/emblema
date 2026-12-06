@@ -114,6 +114,11 @@ fn every_call_that_would_reach_a_lost_device_refuses() {
         "readying one for presentation",
     );
     is_lost(ctx.load_pipeline_cache(&[]), "loading a pipeline cache");
+    // Only where the backend has a real exportable-allocation path to refuse.
+    // Without the `dma-buf` feature there is no override and the HAL default
+    // returns `Unsupported` before it reaches the device, whatever its state, so
+    // there is no `DeviceLost` to check for.
+    #[cfg(feature = "dma-buf")]
     is_lost(
         ctx.create_exportable_texture(Extent2D::new(8, 8), PixelFormat::Rgba8Unorm, &[]),
         "creating a texture to export",
