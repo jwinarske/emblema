@@ -62,6 +62,14 @@ struct Recording {
     released: Vec<FbHandle>,
     waits: usize,
     mode_sets: usize,
+    /// How many of the next commits the display refuses, as a controller
+    /// refuses one while it is busy or after it has lost its master.
+    ///
+    /// Here rather than on the output, because the target owns the output
+    /// once it is made and a test has only this to reach it through.
+    commits_to_refuse: usize,
+    /// How many it has refused.
+    refused: usize,
 }
 
 /// A display that records what it was asked to do and flips on demand.
@@ -165,7 +173,17 @@ impl ScanoutOutput for FakeOutput {
     }
 
     fn commit(&mut self, request: CommitRequest) -> Result<()> {
-        self.log.lock().unwrap().commits.push(RecordedCommit {
+        let mut log = self.log.lock().unwrap();
+        if log.commits_to_refuse > 0 {
+            log.commits_to_refuse -= 1;
+            log.refused += 1;
+            // Nothing recorded and no flip queued: a refused commit changes
+            // nothing on the display.
+            return Err(emblema_hal::Error::Unsupported(
+                "the display refused the commit",
+            ));
+        }
+        log.commits.push(RecordedCommit {
             fb: request.fb,
             #[cfg(unix)]
             had_fence: request.in_fence_fd.is_some(),
@@ -173,6 +191,7 @@ impl ScanoutOutput for FakeOutput {
             had_fence: false,
             allow_modeset: request.allow_modeset,
         });
+        drop(log);
         if self.auto_flip {
             self.pending
                 .push(OutputEvent::FlipComplete { fb: request.fb });
@@ -1161,4 +1180,177 @@ fn a_recovery_the_display_declines_leaves_no_ring_and_the_last_frame_held() {
     );
     drop(recorded);
     assert_validation_clean(&ctx);
+}
+
+/// Lose the device, recover, and destroy the target, then check nothing of
+/// the lost device is left.
+///
+/// What makes a fence that was dropped rather than retired visible. Dropping
+/// one frees nothing, so no frame draws wrong and nothing is reported while
+/// the device lives; the lost device is destroyed once the target lets go of
+/// it, and the validation layer names every object still alive on it then.
+fn recover_destroy_and_check(
+    mut ctx: VulkanContext,
+    mut target: DrmScanoutTarget<VulkanHal, FakeOutput>,
+    log: &Arc<Mutex<Recording>>,
+) {
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+    target.destroy(&mut ctx);
+    let recorded = log.lock().unwrap();
+    assert_eq!(
+        recorded.released.len(),
+        recorded.imported.len(),
+        "framebuffers leaked"
+    );
+    drop(recorded);
+    assert_eq!(ctx.retired_devices(), 0, "the lost device is still held");
+    assert_validation_clean(&ctx);
+}
+
+/// A commit the display refuses leaves the frame as it was before the call:
+/// still acquired, still holding its fence, and presentable again.
+///
+/// It used to lose both. The fence was dropped on the way out, so nothing
+/// waited for the frame's drawing before its buffer was handed out again or
+/// freed, and the frame was no longer acquired, so presenting it again was
+/// refused as a present without an acquire.
+#[test]
+fn a_commit_the_display_refuses_keeps_the_frame_and_its_fence() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+
+    // Past the first frame, whose commit sets the mode and carries no fence,
+    // so the refused one is an ordinary flip.
+    frame(&mut ctx, &mut target, &batch).expect("the first frame");
+    let waits_before = target.cpu_waits();
+
+    log.lock().unwrap().commits_to_refuse = 2;
+    let refused = frame(&mut ctx, &mut target, &batch);
+    assert!(
+        matches!(refused, Err(emblema_hal::Error::Unsupported(_))),
+        "the refusal was not passed on: {refused:?}"
+    );
+    // And again, which is what a display that is still busy does.
+    assert!(target.present(&mut ctx).is_err(), "the second refusal");
+    assert_eq!(log.lock().unwrap().commits.len(), 1, "a refused commit");
+    assert_eq!(
+        target.cpu_waits(),
+        waits_before,
+        "a commit that did not go out was counted as one that went out without a fence"
+    );
+
+    // The same frame, with nothing drawn again.
+    target
+        .present(&mut ctx)
+        .expect("the frame presented again once the display takes it");
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.refused, 2);
+        assert_eq!(recorded.commits.len(), 2);
+        assert_ne!(
+            recorded.commits[0].fb, recorded.commits[1].fb,
+            "the frame went out in the buffer the display is showing"
+        );
+        if ctx.capabilities().sync.export_sync_file {
+            assert!(
+                recorded.commits[1].had_fence || target.cpu_waits() > waits_before,
+                "the frame went out neither with its fence nor after a wait"
+            );
+        }
+    }
+
+    // The ring goes on, through every slot.
+    for _ in 0..6 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame after the refusal");
+    }
+    assert_eq!(log.lock().unwrap().commits.len(), 8);
+    recover_destroy_and_check(ctx, target, &log);
+}
+
+/// A frame drawn again after its commit was refused goes out as the second
+/// drawing, and the first is retired with it rather than dropped.
+///
+/// What a frame loop does that treats a failed present as a failed frame: it
+/// comes around, acquires -- the same buffer, since the frame was never shown
+/// -- and draws. The first drawing's fence is replaced while its work may
+/// still be in flight, and so are the layers it composited.
+///
+/// Only the validation layer can say a drawing was dropped: dropping one
+/// frees nothing, and every frame still draws. Without the layer this checks
+/// that the loop goes on and no more.
+#[test]
+fn a_frame_drawn_again_after_a_refused_commit_retires_both_drawings() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("the first frame");
+
+    // Through a caller's own fence, twice over.
+    log.lock().unwrap().commits_to_refuse = 2;
+    for _ in 0..2 {
+        assert!(frame(&mut ctx, &mut target, &batch).is_err(), "a refusal");
+    }
+    frame(&mut ctx, &mut target, &batch).expect("the frame drawn a third time");
+
+    // And through a recording with a layer, which leaves the slot holding
+    // the layer's target as well as the fence.
+    use emblema_core::{Canvas, Color, Layer, Paint, Rect, Vec2};
+    let extent = target.extent();
+    let mut canvas = Canvas::new(extent);
+    canvas.clear(Color::linear(0.05, 0.05, 0.1, 1.0));
+    canvas.save_layer_bounds(
+        Layer::opacity(0.6),
+        Rect::new(
+            4.0,
+            4.0,
+            extent.width as f32 / 2.0,
+            extent.height as f32 / 2.0,
+        ),
+    );
+    canvas
+        .draw_circle(
+            Vec2::new(extent.width as f32 / 4.0, extent.height as f32 / 4.0),
+            (extent.width.min(extent.height) as f32) / 8.0,
+            &Paint::fill(Color::linear(0.9, 0.3, 0.2, 1.0)).with_anti_alias(false),
+        )
+        .expect("circle");
+    canvas.restore();
+    let recording = canvas.finish();
+    assert!(
+        recording.passes.len() > 1,
+        "the scene has no layer, so this proves nothing"
+    );
+    log.lock().unwrap().commits_to_refuse = 1;
+    for attempt in 0..2 {
+        target.acquire(&mut ctx).expect("acquire");
+        target
+            .submit_recording(&mut ctx, &recording, &[])
+            .expect("draw the recording");
+        let presented = target.present(&mut ctx);
+        assert_eq!(presented.is_ok(), attempt == 1, "attempt {attempt}");
+    }
+
+    {
+        let recorded = log.lock().unwrap();
+        assert_eq!(recorded.refused, 3);
+        assert_eq!(recorded.commits.len(), 3, "one commit for each frame shown");
+        assert_ne!(recorded.commits[1].fb, recorded.commits[2].fb);
+    }
+    for _ in 0..6 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame after the refusals");
+    }
+    recover_destroy_and_check(ctx, target, &log);
 }

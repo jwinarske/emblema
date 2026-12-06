@@ -163,6 +163,42 @@ fn an_exported_sync_file_is_independent_of_the_fence_it_came_from() {
     assert_clean(&ctx);
 }
 
+/// A second export from one fence is refused, at once.
+///
+/// The first takes the one signal the submission gave the semaphore. Asked
+/// again, RADV waited for another forever, which is where a display commit
+/// made again after it failed stopped.
+#[cfg(feature = "sync-file")]
+#[test]
+fn a_fence_exports_its_sync_file_once() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sync.export_sync_file {
+        eprintln!("skipping: this device cannot export a sync_file");
+        return;
+    }
+    let mut tex = target(&mut ctx);
+    let batch = scene();
+
+    let fence = ctx
+        .submit_batch_deferred(&mut tex, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("deferred submit");
+    // Whatever the first answers: with a descriptor, or that the work had
+    // finished already.
+    let first = fence.export_sync_file();
+    for _ in 0..2 {
+        let again = fence.export_sync_file();
+        let text = again.expect_err("a second export was answered").to_string();
+        assert!(text.contains("already exported"), "refused as: {text}");
+    }
+    drop(first);
+
+    // The fence itself is untouched by any of it.
+    assert!(fence.wait(FRAME_WAIT_TIMEOUT).expect("wait"));
+    ctx.retire_fence(fence);
+    ctx.destroy_texture(tex);
+    assert_clean(&ctx);
+}
+
 // Gated with the export it exercises: the exhaustion it guards against is of
 // exported sync_file descriptors. The non-exporting deferred-submission paths
 // are covered by the ungated tests in this file.

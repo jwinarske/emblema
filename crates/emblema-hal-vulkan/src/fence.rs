@@ -79,6 +79,10 @@ pub struct VulkanFence {
     /// on, a texture tracks its layout in a cell, and nothing reaches these
     /// through a shared fence. Only its owner takes them out.
     pub(crate) pass_buffers: std::sync::Mutex<crate::render::PassBuffers>,
+    /// Whether the semaphore's payload has been exported, which can be done
+    /// once: see [`HalFence::export_sync_file`] here.
+    #[cfg(feature = "sync-file")]
+    exported: std::sync::atomic::AtomicBool,
     retired: bool,
     /// The device whose submission this is; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
@@ -111,6 +115,8 @@ impl VulkanFence {
             bindings: None,
             materials: None,
             pass_buffers: std::sync::Mutex::default(),
+            #[cfg(feature = "sync-file")]
+            exported: std::sync::atomic::AtomicBool::new(false),
             retired: false,
         }
     }
@@ -184,6 +190,24 @@ impl HalFence for VulkanFence {
                 "this submission has no exportable payload",
             ));
         };
+
+        // Once. Exporting takes the semaphore's pending signal with it, and
+        // the submission gave it only the one, so a second export has
+        // nothing to hand over: the driver is entitled to wait for a signal
+        // that is never coming, and RADV does, forever. Refused instead, so
+        // a caller making a failed commit again waits on the fence, which
+        // exporting leaves alone.
+        //
+        // Set before the call rather than after it succeeds: a call that
+        // failed may have taken the signal all the same.
+        if self
+            .exported
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(Error::Unsupported(
+                "this fence's sync_file was already exported, and it has only one to give",
+            ));
+        }
 
         let info = vk::SemaphoreGetFdInfoKHR::default()
             .semaphore(semaphore)
