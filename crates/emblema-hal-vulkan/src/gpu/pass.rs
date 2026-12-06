@@ -13,7 +13,7 @@ use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
 use super::texture::{Layout, Snapshot};
-use super::{Buffer, Program, Texture};
+use super::{Buffer, PixelFormat, Program, Texture};
 use crate::resource::backend_err;
 use crate::VulkanContext;
 
@@ -202,7 +202,9 @@ struct ActivePass {
     extent: (u32, u32),
     samples: u32,
     colors: usize,
-    depth_stencil: bool,
+    /// The format of the depth and stencil attachment, where there is one.
+    /// Every such format has a stencil aspect.
+    depth_stencil: Option<PixelFormat>,
     /// Every image attached, which a draw in the pass may not sample.
     images: Vec<vk::Image>,
 }
@@ -830,7 +832,7 @@ impl VulkanContext {
             extent,
             samples,
             colors: target.colors.len(),
-            depth_stencil: target.depth_stencil.is_some(),
+            depth_stencil: target.depth_stencil.as_ref().map(|d| d.texture.desc.format),
             images: attached.iter().map(|(t, _, _)| t.image).collect(),
         });
         Ok(())
@@ -957,19 +959,27 @@ impl VulkanContext {
                  being at the default; this device blends every one the same way",
             ));
         }
-        if !self.stencil_write_mask
-            && pass.depth_stencil
-            && draw.state.writes_stencil_through_a_mask()
-        {
+        // Asked only by a draw that writes stencil through a mask, which
+        // few do: what the device is named for, and what was measured.
+        let through_a_mask = draw.state.writes_stencil_through_a_mask();
+        let back_own = draw.state.writes_back_stencil_through_its_own_mask();
+        let (masked, per_face) = match pass.depth_stencil {
+            Some(format) if (through_a_mask || back_own) && !self.gpu.probing => {
+                let measured = self.gpu.stencil_masks.get(&format);
+                (
+                    self.stencil_write_mask && measured.is_none_or(|m| m.masked),
+                    self.stencil_write_mask_per_face && measured.is_none_or(|m| m.per_face),
+                )
+            }
+            _ => (true, true),
+        };
+        if !masked && through_a_mask {
             return Err(Error::Unsupported(
                 "a stencil write mask that holds back some of its eight bits; \
                  this device writes every bit whatever the mask",
             ));
         }
-        if !self.stencil_write_mask_per_face
-            && pass.depth_stencil
-            && draw.state.writes_back_stencil_through_its_own_mask()
-        {
+        if !per_face && back_own {
             return Err(Error::Unsupported(
                 "a back face that writes stencil through a mask other than the \
                  front face's; this device writes both through the front's",
@@ -1217,6 +1227,17 @@ impl VulkanContext {
     /// ([`TextureBinding`]). A draw of nothing is accepted and records
     /// nothing.
     ///
+    /// The first draw to write stencil through a write mask that holds
+    /// bits back, or through a back mask that is not the front's, into a
+    /// format not yet measured, first measures what this device does with
+    /// one ([`VulkanContext::gpu_measure_stencil_write_masks`]): a small
+    /// submission of the context's own, waited for behind whatever is on
+    /// the queue, for as long as [`RETIRE_TIMEOUT`]. A measurement that
+    /// times out, or finds the device lost or out of memory, is this
+    /// draw's error, and the next such draw measures again. One the device
+    /// refuses to be set up for is taken as both faults, and the draw is
+    /// refused as on a device that has them.
+    ///
     /// The first draw to sample a texture makes the image view it is
     /// sampled through, which is kept with the texture. On lavapipe of
     /// Mesa 26.2 that waits for a submission that is drawing, as the first
@@ -1240,6 +1261,23 @@ impl VulkanContext {
         let Some(pass) = &encoder.pass else {
             return Err(Error::Unsupported("a draw outside a pass"));
         };
+        // A draw that needs a stencil write mask to do what it says, into a
+        // format whose masks nobody has measured on this device: measured
+        // now, before the draw is judged by the answer. What the draw asks
+        // is looked at first, being all that most draws ever reach.
+        if let Some(format) = pass.depth_stencil {
+            // Not on a device named for writing every bit: every such draw
+            // is refused there whatever a probe would say.
+            if (draw.state.writes_stencil_through_a_mask()
+                || draw.state.writes_back_stencil_through_its_own_mask())
+                && draw.count != 0
+                && !self.gpu.probing
+                && self.stencil_write_mask
+                && !self.gpu.stencil_masks.contains_key(&format)
+            {
+                self.gpu_probe_stencil_masks(format)?;
+            }
+        }
         self.check_draw(pass, draw)?;
         if draw.count == 0 {
             return Ok(());
@@ -1306,7 +1344,7 @@ impl VulkanContext {
                 let pipeline = match kept {
                     Some(pipeline) => pipeline,
                     None => {
-                        let passed = (pass.render_pass, pass.samples, pass.depth_stencil);
+                        let passed = (pass.render_pass, pass.samples, pass.depth_stencil.is_some());
                         self.gpu_build_pipeline(draw.program, view.to_key(), passed)?
                     }
                 };

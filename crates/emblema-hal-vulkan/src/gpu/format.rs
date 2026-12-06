@@ -256,7 +256,7 @@ impl VulkanContext {
     /// The 1.0 query, which every device has.
     ///
     /// The two HDR ASTC formats are unsupported on a device running below
-    /// 1.3, and such a device is not asked ([`PixelFormat::exists_at`]).
+    /// 1.3, and such a device is not asked (`PixelFormat::exists_at`).
     /// A driver asked anyway may say yes, as Adreno 640's does at 1.1, and
     /// a texture made on the strength of that is one the device was never
     /// set up for. A device at 1.3 answers for them as for any other.

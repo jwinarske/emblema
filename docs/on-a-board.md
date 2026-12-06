@@ -6015,6 +6015,44 @@ test was wrong:
   (see `GpuSupport::subresource_load`). The test clears that level where
   the driver has the fault.
 
+## What a stencil write mask does, asked of the device, measured 2026-12-06
+
+Two drivers write stencil wrong through a write mask and are named for it:
+VeriSilicon's on the GC7000UL writes every bit, and Qualcomm's on the Adreno
+640 writes both faces through the front's mask. A device nobody measured
+that has either fault was not refused, and drew a wrong stencil. The `gpu`
+module now asks: the first draw that needs a mask to do what it says draws a
+probe into a small target of its pass's stencil format and reads back what
+the mask did (#363). The list stays, and a draw is accepted only where both
+allow it.
+
+Run on the change's branch, on boards with the validation layer installed,
+one test at a time. The probe's own answer, whatever the device is named:
+
+| board, driver | `gpu_draw` | a mask holds bits back | each face has its own |
+|---|---|---|---|
+| Raspberry Pi 4, V3DV | 60 of 60 | yes | yes |
+| Raspberry Pi 4, lavapipe | 60 of 60 | yes | yes |
+| BeaglePlay, Mesa `pvr` at 650f0f9 | 60 of 60 | yes | yes |
+| BeaglePlay, lavapipe | 60 of 60 | yes | yes |
+| RK3566, PanVK from Mesa main of 2026-12-04 | 60 of 60 | yes | yes |
+| i.MX 8M Plus, Vivante 6.4.11.p4 | 60 of 60 | **no** | not measured |
+
+Every stencil format the device draws into was measured and agrees: `S8`,
+`D24S8` and `D32S8` on lavapipe, `pvr` and PanVK, `D24S8` alone on V3DV,
+`S8` and `D24S8` on the i.MX. The `gpu` suite, 7 of 7, and the device loss
+suite, 11 of 11, passed on each.
+
+The i.MX is the row that matters. Its driver is on the list, and the probe,
+which does not read the list, finds the fault by drawing: of the 5 written
+through a mask of 4, 5 is there. The faces are not measured there, since
+with every bit written there is nothing to tell their masks apart by. The
+Adreno 640's fault is the other one the probe is written to find, and the
+SA8155P was in use elsewhere and was not run: on it, the probe finding that
+the faces share a mask is still to be seen, and until then is shown only by
+the probe drawing as if a device had the fault, in
+`a_stencil_fault_the_probe_finds_refuses_the_draws_it_would_get_wrong`.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.

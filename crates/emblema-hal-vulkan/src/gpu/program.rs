@@ -237,13 +237,23 @@ pub struct Limits {
     /// does not, a draw that would write stencil through a mask without
     /// every one of its eight bits is refused: the device would write them
     /// all. VeriSilicon's driver on the GC7000UL, up to 6.4.11, is such a
-    /// device; no other Vivante GPU is taken to be one.
+    /// device, known by name.
+    ///
+    /// Any other is known by being asked: the first draw that would write
+    /// stencil through such a mask, into a format not yet measured, first
+    /// draws a probe into a small target of that format and reads back
+    /// what the mask did
+    /// ([`VulkanContext::gpu_measure_stencil_write_masks`]). So this is
+    /// `false` for a device named, or once any format measured has the
+    /// fault, and `true` otherwise, which before anything is measured
+    /// means only that the device is not one named.
     pub stencil_write_mask: bool,
     /// Whether each face's stencil write mask is its own. Where it is not,
     /// a draw whose back face would write stencil through a mask other than
     /// the front face's is refused: the device would use the front's for
     /// both. Qualcomm's driver on an Adreno 640, up to 512.649.0, is such a
-    /// device; no other Adreno is taken to be one.
+    /// device, known by name; any other is measured as for
+    /// [`Limits::stencil_write_mask`], and the answer here means the same.
     pub stencil_write_mask_per_face: bool,
 }
 
@@ -618,6 +628,19 @@ pub(crate) struct State {
     /// recordings have to reach the queue in the order they were made, and
     /// with one open at a time there is no other order.
     recording: Option<u64>,
+    /// The recording set aside while the context makes one of its own and
+    /// waits for it: a probe, which a draw in the open recording may be
+    /// the first to need. Not over, so what it uses is kept, and not the
+    /// one recording, so another may begin.
+    suspended: Option<u64>,
+    /// What each stencil format was measured to do with a write mask; see
+    /// `super::probe`.
+    pub(crate) stencil_masks: HashMap<super::PixelFormat, super::probe::StencilMasks>,
+    /// Whether the probe is drawing: its own draws are not refused for
+    /// what it is there to find out, and do not start another.
+    pub(crate) probing: bool,
+    /// A fault for the probe to draw as if the device had it, for a test.
+    pub(crate) probe_as_if: super::probe::AsIf,
     /// Submissions made and not yet retired.
     submitted: BTreeSet<u64>,
     /// What was destroyed while recordings or submissions still used it,
@@ -806,7 +829,29 @@ impl State {
 
     /// Whether the recording or submission `serial` is not over.
     pub(crate) fn is_live(&self, serial: u64) -> bool {
-        self.recording == Some(serial) || self.submitted.contains(&serial)
+        self.recording == Some(serial)
+            || self.suspended == Some(serial)
+            || self.submitted.contains(&serial)
+    }
+
+    /// Set the open recording aside, if one is open, so that the context
+    /// can make one of its own. Nothing is set aside twice: the one caller
+    /// does not nest.
+    ///
+    /// What the recording set aside has recorded about its textures'
+    /// layouts is not on the queue, and the recording made meanwhile
+    /// reaches the queue first. That is sound only because the two share
+    /// no texture: the context's own draws into textures it makes for the
+    /// purpose and destroys after.
+    pub(crate) fn suspend(&mut self) {
+        debug_assert!(self.suspended.is_none());
+        self.suspended = self.recording.take();
+    }
+
+    /// Take up again the recording [`State::suspend`] set aside.
+    pub(crate) fn resume(&mut self) {
+        debug_assert!(self.recording.is_none());
+        self.recording = self.suspended.take();
     }
 
     /// Whether `serial` is the recording that is open: what it recorded
@@ -832,6 +877,10 @@ impl State {
         if self.recording == Some(serial) {
             self.recording = None;
         }
+        // A recording given up while set aside is not taken up again.
+        if self.suspended == Some(serial) {
+            self.suspended = None;
+        }
         self.submitted.remove(&serial);
         let (kept, released): (Vec<_>, Vec<_>) = std::mem::take(&mut self.graveyard)
             .into_iter()
@@ -844,6 +893,7 @@ impl State {
     /// teardown, once the device is idle.
     pub(crate) fn exhume(&mut self) -> Vec<Dead> {
         self.recording = None;
+        self.suspended = None;
         self.submitted.clear();
         std::mem::take(&mut self.graveyard)
             .into_iter()
@@ -1157,7 +1207,8 @@ impl VulkanContext {
     }
 
     /// What the device takes of what a caller of this module decides,
-    /// read once when the context was made.
+    /// read once when the context was made, but for the two answers about
+    /// stencil write masks, which also say what has been measured since.
     pub fn gpu_limits(&self) -> Limits {
         let limits = self.limits();
         Limits {
@@ -1172,8 +1223,10 @@ impl VulkanContext {
             min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
             max_pipelines_per_program: self.gpu.most_pipelines() as u32,
             independent_blend: self.independent_blend,
-            stencil_write_mask: self.stencil_write_mask,
-            stencil_write_mask_per_face: self.stencil_write_mask_per_face,
+            stencil_write_mask: self.stencil_write_mask
+                && self.gpu.stencil_masks.values().all(|m| m.masked),
+            stencil_write_mask_per_face: self.stencil_write_mask_per_face
+                && self.gpu.stencil_masks.values().all(|m| m.per_face),
         }
     }
 
