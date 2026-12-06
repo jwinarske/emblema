@@ -645,7 +645,8 @@ impl VulkanContext {
     /// remove it, and give them to every texture never drawn to. A caller
     /// that must not wait on such a device draws to each level and slice
     /// of a new target once before it matters, or while nothing else is
-    /// drawing.
+    /// drawing. lavapipe built from Mesa main at 3cab3758, after 26.2,
+    /// does not wait at all: about 0.1 ms behind the same draw.
     ///
     /// Refused, with nothing recorded, when a pass is already open or the
     /// target is not one: an attachment of the wrong kind or shape, a level
@@ -1240,8 +1241,9 @@ impl VulkanContext {
     ///
     /// The first draw to sample a texture makes the image view it is
     /// sampled through, which is kept with the texture. On lavapipe of
-    /// Mesa 26.2 that waits for a submission that is drawing, as the first
-    /// pass on a texture does: see [`VulkanContext::gpu_begin_pass`].
+    /// Mesa 26.2, and not of Mesa main since, that waits for a submission
+    /// that is drawing, as the first pass on a texture does: see
+    /// [`VulkanContext::gpu_begin_pass`].
     pub fn gpu_draw(&mut self, encoder: &mut Encoder, draw: &Draw<'_>) -> Result<()> {
         self.alive()?;
         self.owns(encoder)?;
