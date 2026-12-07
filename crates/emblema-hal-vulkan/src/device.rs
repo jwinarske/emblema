@@ -952,6 +952,10 @@ pub struct VulkanContext {
     /// What `gpu` keeps between draws.
     #[cfg(feature = "gpu")]
     pub(crate) gpu: crate::gpu::State,
+    /// A test's stand-in for a device that does not finish; see
+    /// `gpu_time_out_waits`. Unarmed, and never locked, outside a test.
+    #[cfg(feature = "gpu")]
+    pub(crate) stalled: Stalled,
     /// The device was made with `independentBlend`.
     #[cfg(feature = "gpu")]
     pub(crate) independent_blend: bool,
@@ -1481,6 +1485,8 @@ impl VulkanContext {
             instance_extensions: instance_extensions_enabled,
             #[cfg(feature = "gpu")]
             gpu: crate::gpu::State::default(),
+            #[cfg(feature = "gpu")]
+            stalled: Stalled::default(),
             #[cfg(feature = "gpu")]
             independent_blend,
             #[cfg(feature = "gpu")]
@@ -2304,6 +2310,9 @@ impl VulkanContext {
         // answer is the loss, now, rather than a wait on the driver -- which
         // is what lets a caller release a submission straight after one.
         self.alive()?;
+        if self.stalled.holds(fence, !timeout.is_zero()) {
+            return Ok(false);
+        }
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
         match unsafe { self.device.wait_for_fences(&[fence], true, nanos) } {
             Ok(()) => Ok(true),
@@ -2969,5 +2978,79 @@ mod tests {
             largest_device_local_heap(&memory(&[(gib, local), (4 * gib, local)], u32::MAX)),
             4 * gib
         );
+    }
+}
+
+/// A test's stand-in for a device that does not finish what it was given,
+/// which nothing here can make a device do.
+///
+/// Armed with a count, the next that many waits end as timeouts without the
+/// device being asked, and the fence each was for is then held: every later
+/// look at it, waited or not, finds it unfinished, until the test lets go.
+/// Without the hold, whether what timed out is still unfinished a moment
+/// later is the device's to say, and a test of what a timeout leaves behind
+/// would be reading a race.
+///
+/// A held fence is known by its handle, so the test lets go before anything
+/// destroys it; the context's teardown does so itself.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+pub(crate) struct Stalled {
+    /// Whether there is anything to look at, so that a context no test has
+    /// armed pays one load for this and takes no lock.
+    armed: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<StalledState>,
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct StalledState {
+    /// Waits still to end as timeouts.
+    left: u32,
+    /// The fences of the waits that did.
+    held: Vec<vk::Fence>,
+}
+
+#[cfg(feature = "gpu")]
+impl Stalled {
+    fn state(&self) -> std::sync::MutexGuard<'_, StalledState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Have the next `count` waits time out, and hold their fences.
+    pub(crate) fn arm(&self, count: u32) {
+        self.state().left = count;
+        self.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let go of everything: no wait is left to time out, and no fence is
+    /// held, so the device's own answer is the answer again.
+    pub(crate) fn release(&self) {
+        if !self.armed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut state = self.state();
+        state.left = 0;
+        state.held.clear();
+    }
+
+    /// Whether `fence` is to be reported unfinished without asking the
+    /// device: it is held, or this is a wait and one is left to time out.
+    fn holds(&self, fence: vk::Fence, waits: bool) -> bool {
+        if !self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let mut state = self.state();
+        if state.held.contains(&fence) {
+            return true;
+        }
+        if waits && state.left > 0 {
+            state.left -= 1;
+            state.held.push(fence);
+            return true;
+        }
+        false
     }
 }

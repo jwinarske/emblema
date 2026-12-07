@@ -649,8 +649,9 @@ pub(crate) struct State {
     /// Recordings and submissions whose owner dropped them, put here by
     /// their `Drop` for the context to clean up after.
     pub(crate) dropped: Arc<Mutex<Vec<super::pass::Work>>>,
-    /// Submissions the context has taken over: dropped ones, and ones a
-    /// retire gave up waiting for. Released when their fences signal.
+    /// Submissions the context has taken over: dropped ones, ones a retire
+    /// or a texture read gave up waiting for, and its own texture writes
+    /// and zeroed textures' clears. Released when their fences signal.
     pub(crate) adopted: Vec<super::pass::Work>,
 }
 

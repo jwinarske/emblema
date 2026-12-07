@@ -3536,6 +3536,152 @@ fn a_dropped_recording_or_submission_is_cleaned_up_after() {
     }
 }
 
+/// A read the device does not finish in time is a timeout, and the context
+/// takes its copy over: the command buffer, the fence and the bytes it was
+/// copying into are kept until the device has finished, and released then.
+/// The texture is as it was, so the next read returns what it holds, and a
+/// texture destroyed meanwhile outlives the copy that reads it.
+///
+/// No device here can be made to take ten seconds over a copy, so the wait
+/// is told to end as a timeout, and what timed out is held unfinished until
+/// the test lets go (`gpu_time_out_waits`): what is read in between is then
+/// what the timeout left, however fast the device really was.
+#[test]
+fn a_read_that_times_out_leaves_its_copy_to_the_context() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let color = target(&mut ctx, SIZE, SIZE);
+        let texels: Vec<u8> = (0..SIZE * SIZE * 4).map(|i| (i % 251) as u8).collect();
+        ctx.gpu_write_texture(&color, 0, 0, &texels).unwrap();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (0, 0));
+
+        ctx.gpu_time_out_waits(1);
+        match ctx.gpu_read_texture(&color, 0, 0) {
+            Err(Error::Timeout { what }) => assert_eq!(what, "a texture read to finish"),
+            other => panic!("a read that timed out returned {other:?}"),
+        }
+        assert_eq!(ctx.gpu_adopted_count(), 1, "the copy, taken over");
+        assert_eq!(ctx.gpu_kept_count(), 1, "the bytes it copies into");
+        // Still the device's, so a settle that runs out of time says so and
+        // releases nothing.
+        assert!(!ctx.gpu_settle(Duration::from_millis(20)).unwrap());
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (1, 1));
+
+        // The texture is where it was, and readable, with the first copy
+        // not over.
+        let read = ctx.gpu_read_texture(&color, 0, 0).expect("the next read");
+        assert_eq!(read, texels);
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (1, 1));
+
+        // Destroyed now, it is kept for the copy that still reads it.
+        ctx.gpu_destroy_texture(color);
+        assert_eq!(ctx.gpu_kept_count(), 2, "the texture, and the bytes");
+
+        // And all of it is released once the device is done.
+        ctx.gpu_release_timed_out_waits();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (0, 0));
+
+        // One still with the context when it goes is waited for there, and
+        // the layer finds nothing left behind.
+        let color = target(&mut ctx, SIZE, SIZE);
+        ctx.gpu_write_texture(&color, 0, 0, &texels).unwrap();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        ctx.gpu_time_out_waits(1);
+        assert!(matches!(
+            ctx.gpu_read_texture(&color, 0, 0),
+            Err(Error::Timeout { .. })
+        ));
+        ctx.gpu_destroy_texture(color);
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (1, 2));
+    }
+}
+
+/// A retire the device does not finish in time is a timeout too, and the
+/// context takes the submission over the same way: what it used is kept
+/// until the device is done, and released then.
+#[test]
+fn a_retire_that_times_out_leaves_the_submission_to_the_context() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        ctx.gpu_destroy_buffer(vertices);
+
+        ctx.gpu_time_out_waits(1);
+        match ctx.gpu_retire(submission) {
+            Err(Error::Timeout { what }) => assert_eq!(what, "a submission to finish"),
+            other => panic!("a retire that timed out returned {other:?}"),
+        }
+        assert_eq!(ctx.gpu_adopted_count(), 1, "the submission, taken over");
+        assert_eq!(ctx.gpu_kept_count(), 1, "the vertices it reads");
+        // The next recording begins and ends with it still unfinished, and
+        // releases nothing of it.
+        let encoder = ctx.gpu_begin().unwrap();
+        ctx.gpu_discard(encoder);
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (1, 1));
+
+        ctx.gpu_release_timed_out_waits();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (0, 0));
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A texture write waits for room among what the context is already waiting
+/// on, and a wait for room that times out is a timeout that writes nothing
+/// and gives up none of what was waited on.
+#[test]
+fn a_write_that_times_out_waiting_for_room_gives_up_nothing() {
+    use std::time::Duration;
+    // How many the context waits on before a write waits for the oldest.
+    const ROOM: u32 = emblema_hal_vulkan::gpu::MAX_PENDING_WRITES as u32;
+    for mut ctx in contexts() {
+        let color = target(&mut ctx, SIZE, SIZE);
+        let first = vec![0x11u8; (SIZE * SIZE * 4) as usize];
+        let second = vec![0x77u8; (SIZE * SIZE * 4) as usize];
+        ctx.gpu_write_texture(&color, 0, 0, &first).unwrap();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+
+        // Fill the room with reads that timed out.
+        ctx.gpu_time_out_waits(ROOM);
+        for _ in 0..ROOM {
+            assert!(matches!(
+                ctx.gpu_read_texture(&color, 0, 0),
+                Err(Error::Timeout { .. })
+            ));
+        }
+        assert_eq!(ctx.gpu_adopted_count(), ROOM as usize);
+
+        match ctx.gpu_write_texture(&color, 0, 0, &second) {
+            Err(Error::Timeout { what }) => assert_eq!(
+                what,
+                "the device to finish earlier texture writes and clears"
+            ),
+            other => panic!("a write with no room returned {other:?}"),
+        }
+        assert_eq!(ctx.gpu_adopted_count(), ROOM as usize, "none given up");
+        assert_eq!(ctx.gpu_kept_count(), ROOM as usize, "each read's bytes");
+
+        ctx.gpu_release_timed_out_waits();
+        assert!(ctx.gpu_settle(Duration::from_secs(30)).unwrap());
+        assert_eq!((ctx.gpu_adopted_count(), ctx.gpu_kept_count()), (0, 0));
+        // The write that timed out wrote nothing; the next one does.
+        assert_eq!(ctx.gpu_read_texture(&color, 0, 0).unwrap(), first);
+        ctx.gpu_write_texture(&color, 0, 0, &second).unwrap();
+        assert_eq!(ctx.gpu_read_texture(&color, 0, 0).unwrap(), second);
+        ctx.gpu_destroy_texture(color);
+    }
+}
+
 /// Distinct bytes for a `width` by `height` RGBA8 rectangle: each texel
 /// holds its own position, so a copy that lands a texel off shows.
 fn positions(width: u32, height: u32, seed: u8) -> Vec<u8> {
