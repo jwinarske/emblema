@@ -55,6 +55,39 @@ mod ext {
     pub const TEXTURE_FLOAT_LINEAR: &str = "GL_OES_texture_float_linear";
 }
 
+/// The extensions this backend declines on the driver behind `renderer`,
+/// whatever the driver offers.
+///
+/// `GL_KHR_blend_equation_advanced` and its coherent form on Mesa's V3D. On a
+/// Raspberry Pi 4 (V3D 4.2) and 5 (V3D 7.1), a scene compositing a layer by an
+/// advanced mode through the extension rendered wrong and differently from one
+/// render to the next: a channel the scene has nowhere at 255, alpha 165 over
+/// an opaque background. Measured 2026-12-07 on Mesa 26.2.2, 26.2.8 and main
+/// (42ebaf851fe). A `glFinish` after every pass, clearing every new texture,
+/// unbinding every texture and a barrier before every advanced draw each
+/// changed nothing. Without the extension the canvas blends those modes in the
+/// shader against a copy of the target, and every variant of the scene read 0
+/// levels between renders. Issue #426 has the measurements.
+///
+/// What is established is that this backend's use of the extension renders
+/// wrong on V3D, not that the driver is at fault: a C reproducer with nothing
+/// of emblema's in it has not shown it yet, and #426 keeps that open. Mesa's
+/// source offers the extension on any driver with coherent framebuffer fetch,
+/// which V3D has, and lowers each equation into the fragment shader. That is
+/// read from the source, not measured.
+///
+/// By `GL_RENDERER`, which Mesa's V3D reports as `V3D <version>`. That is any
+/// V3D, where only 4.2 and 7.1 were measured. `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`
+/// set to anything keeps the extension, for measuring whether a Mesa has
+/// changed this; see [`GlesContext::with_config`].
+fn declined_extensions(renderer: &str) -> &'static [&'static str] {
+    if renderer.starts_with("V3D ") {
+        &[ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT]
+    } else {
+        &[]
+    }
+}
+
 /// Which extensions a withheld capability is backed by on this backend.
 ///
 /// Exhaustive on purpose, for the reason the Vulkan map beside it is: a new
@@ -221,6 +254,12 @@ impl GlesContext {
     ///
     /// Named `settings` rather than `config` because an EGL config is a
     /// different thing that this function also has to hold.
+    ///
+    /// On Mesa's V3D the context is made without `GL_KHR_blend_equation_advanced`
+    /// whatever the driver offers, so `advanced_blend` is false there (#426).
+    /// `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`, set to anything, keeps it. That
+    /// is for measuring the extension again, on a Mesa that may have changed,
+    /// not for rendering.
     pub fn with_config(settings: GlesConfig) -> Result<Self> {
         let target = settings.target;
         // SAFETY: loads libEGL by soname and keeps it alive for the lifetime of
@@ -390,8 +429,8 @@ impl GlesContext {
         // Taken out before the probe reads the set, so `advanced_blend` and
         // `float_render_targets` come back false for the same reason they would
         // on a driver without the extensions. The set is kept and backs
-        // `has_gl_extension` and the coherent check below, so one subtraction
-        // here makes all three agree.
+        // `has_gl_extension` and the coherent check below, so subtracting here
+        // makes all three agree.
         let mut gl_extensions = gl_extension_set(&gl);
         for capability in emblema_hal::Capability::ALL {
             if settings.withheld.contains(capability) {
@@ -400,9 +439,21 @@ impl GlesContext {
                 }
             }
         }
+        // The same subtraction for what this backend declines on a driver,
+        // whatever the caller asked: see `declined_extensions`. The canvas then
+        // blends the advanced modes in the shader.
+        //
+        // SAFETY: a context is current on this thread.
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        if std::env::var_os("EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND").is_none() {
+            for name in declined_extensions(&renderer) {
+                gl_extensions.remove(*name);
+            }
+        }
         let gl_extensions = gl_extensions;
 
-        let mut capabilities = detect_capabilities(&gl, &egl, &egl_extensions, &gl_extensions);
+        let mut capabilities =
+            detect_capabilities(&gl, &egl, &egl_extensions, &gl_extensions, renderer);
         // Before the barrier is resolved below, not after: a restricted context
         // should hold no entry point it will never call, which is what a driver
         // without the extension leaves it holding.
@@ -711,6 +762,11 @@ impl GlesContext {
     }
 
     /// Whether a GL-side extension is present.
+    ///
+    /// As this context uses the set: an extension withheld by
+    /// [`GlesConfig::withheld`], or declined on a driver where this backend
+    /// renders wrong through it (`GL_KHR_blend_equation_advanced` on V3D,
+    /// #426), reads as absent though the driver offers it.
     ///
     /// Kept queryable rather than folded into [`Capabilities`] until something
     /// acts on one. `GL_EXT_multisampled_render_to_texture` is the first that
@@ -1149,13 +1205,13 @@ fn detect_capabilities(
     egl: &Egl,
     egl_extensions: &HashSet<String>,
     gl_extensions: &HashSet<String>,
+    renderer: String,
 ) -> Capabilities {
     // SAFETY: a context is current on this thread.
-    let (max_texture_size, max_samples, renderer, version) = unsafe {
+    let (max_texture_size, max_samples, version) = unsafe {
         (
             gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32,
             gl.get_parameter_i32(glow::MAX_SAMPLES).max(1) as u32,
-            gl.get_parameter_string(glow::RENDERER),
             gl.get_parameter_string(glow::VERSION),
         )
     };
@@ -1269,5 +1325,35 @@ impl GlesContext {
         // stream the fence is sitting in.
         unsafe { self.gl.flush() };
         Ok(fence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{declined_extensions, ext};
+
+    #[test]
+    fn only_v3d_declines_the_advanced_equations() {
+        for v3d in ["V3D 4.2.14.0", "V3D 7.1.7.0", "V3D 4.2"] {
+            assert_eq!(
+                declined_extensions(v3d),
+                [ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT],
+                "{v3d}"
+            );
+        }
+        for other in [
+            "llvmpipe (LLVM 21.1.8, 256 bits)",
+            "AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 21.1.8, DRM 3.64)",
+            "Vivante GC7000UL",
+            "Mali-G52 (Panfrost)",
+            "PowerVR B-Series BXE-4-32",
+            // The Pi 0 to 3's driver, which names V3D but is not it.
+            "VC4 V3D 2.1",
+            // Zink over V3D's Vulkan driver, which was not measured.
+            "zink Vulkan 1.3(V3D 7.1.7.0 (MESA_V3DV))",
+            "",
+        ] {
+            assert!(declined_extensions(other).is_empty(), "{other}");
+        }
     }
 }

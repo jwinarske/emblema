@@ -1667,7 +1667,10 @@ fn every_plate_that_asks_for_an_advanced_blend_can_show_one() {
         // extension, the GLES context is the same v3d, and that board's llvmpipe
         // reports it absent too -- 19.1.7, where the one on the machine this was
         // written on is 22.1.8 and has it. Nothing was asked and the message said
-        // the mode was not reaching the picture.
+        // the mode was not reaching the picture. (Corrected 2026-12-07: V3D's
+        // GLES offers the extension on Mesa 26.2, and the backend declines it
+        // there because compositing through it rendered wrong, #426. The
+        // GLES context still has no advanced blending.)
         //
         // The skip below was written for exactly that machine and could never
         // run, because the assertion reached it first. So the count is what
