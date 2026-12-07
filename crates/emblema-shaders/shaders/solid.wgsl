@@ -710,10 +710,10 @@ fn power_distance(point: vec2<f32>, exponent: f32, exponent_inv: f32) -> f32 {
     return pow(xp + yp, exponent_inv);
 }
 
-/// A blurred rounded rectangle, evaluated rather than blurred.
-///
-/// The coverage an analytic shape or a glyph measured for this fragment,
-/// applied in `fs_main` after the color filter rather than here.
+/// The paint's solid color, premultiplied and uncovered: what an analytic
+/// shape or a glyph is drawn in. The coverage it measured for this fragment
+/// goes to `fs_main` through `shade`'s `covers`, and is applied there after
+/// the color filter rather than here.
 ///
 /// A color filter acts on the paint's color, and coverage on where that color
 /// lands: `dart:ui` filters the source and then covers it, and upstream does
@@ -722,17 +722,21 @@ fn power_distance(point: vec2<f32>, exponent: f32, exponent_inv: f32) -> f32 {
 /// transparent black so -- `srcOver` of a tint, `multiply`, a matrix with an
 /// offset -- colored every fragment of the shape's quad outside the shape.
 /// Without a filter the product is the same one, in another order.
-var<private> coverage_after_filter: f32 = 1.0;
-
-/// The paint's solid color, premultiplied and uncovered, with `coverage`
-/// left for `fs_main`. Built from the uniform alone: no vector here takes a
-/// component of a parameter (see `the_shader_builds_no_vector_from_a_parameter`).
-fn covered(coverage: f32) -> vec4<f32> {
-    coverage_after_filter = coverage;
+///
+/// The coverage is a local of `fs_main` that `shade` writes through a
+/// pointer, not a module-scope variable. It was one, initialized to one and
+/// written by the arms that measure a coverage, and the GLSL compiler of
+/// Vivante's GLES driver (6.4.11.p4 on an i.MX 8M Plus) read it as zero in
+/// `fs_main` on every draw whose arm did not write it: a draw in a solid
+/// color or a gradient drew nothing. `no_stage_keeps_a_variable_at_module_scope`
+/// fails if one comes back.
+fn uncovered() -> vec4<f32> {
     let tint = paint.stops[0];
     return vec4<f32>(tint.rgb * tint.a, tint.a);
 }
 
+/// A blurred rounded rectangle, evaluated rather than blurred.
+///
 /// The exact convolution of a Gaussian with a rounded rectangle has no closed
 /// form. This is Raph Levien's approximation, which upstream evaluates too: the
 /// blur along one axis is the difference of two error functions -- the shape's
@@ -744,7 +748,7 @@ fn covered(coverage: f32) -> vec4<f32> {
 /// thing left is `exponent_inv`: a reciprocal costs less than the float it
 /// would take to carry, and the block is already borrowing a slot from the
 /// stop positions.
-fn rrect_blur_coverage(clip: vec3<f32>) -> vec4<f32> {
+fn rrect_blur_coverage(clip: vec3<f32>) -> f32 {
     let point = to_gradient_space(clip);
     let adjust = paint.geometry.xy;
     let s_inv = paint.geometry.z;
@@ -780,13 +784,13 @@ fn rrect_blur_coverage(clip: vec3<f32>) -> vec4<f32> {
     // removing to look, rather than trusting.
     //
     // The color is straight, as every solid paint's is, and premultiplied
-    // by `covered`, as the glyph and ellipse arms' are: this arm returns
-    // before the shared premultiply at the end of `shade`. Returning `color * coverage`
+    // by `uncovered` in `shade`, as the glyph and ellipse arms' are: this arm
+    // returns before the shared premultiply at the end of it. Returning `color * coverage`
     // left the color channels at full strength under a fractional alpha,
     // which a black shadow cannot show and a colored one shows as a fringe
     // brighter than what it falls on. Upstream's `rrect_blur.frag` multiplies
     // a color the CPU side has already premultiplied.
-    return covered(clamp(coverage, 0.0, 1.0));
+    return clamp(coverage, 0.0, 1.0);
 }
 
 /// A rounded rectangle evaluated here rather than built out of triangles.
@@ -795,7 +799,7 @@ fn rrect_blur_coverage(clip: vec3<f32>) -> vec4<f32> {
 /// vertices in proportion to how round it is. The edge antialiases from the
 /// distance the shape already computes, which is a better edge than
 /// multisampling gives and costs one sample rather than four.
-fn rounded_rect_coverage(clip: vec3<f32>) -> vec4<f32> {
+fn rounded_rect_coverage(clip: vec3<f32>) -> f32 {
     let point = to_gradient_space(clip);
     let half_size = paint.geometry.zw;
     let radius = clamp(paint.params.z, 0.0, min(half_size.x, half_size.y));
@@ -855,7 +859,7 @@ fn rounded_rect_coverage(clip: vec3<f32>) -> vec4<f32> {
         coverage -= clamp(0.5 - inner / per_pixel, 0.0, 1.0);
     }
 
-    return covered(coverage);
+    return coverage;
 }
 
 /// An ellipse evaluated here, with coverage from an approximate distance.
@@ -868,7 +872,7 @@ fn rounded_rect_coverage(clip: vec3<f32>) -> vec4<f32> {
 /// place coverage is between nothing and all of it. Measured against a densely
 /// sampled true distance it is within a thousandth of a unit there, and drifts
 /// only well inside, where coverage has saturated and nothing can see it.
-fn ellipse_coverage(clip: vec3<f32>) -> vec4<f32> {
+fn ellipse_coverage(clip: vec3<f32>) -> f32 {
     return disc_coverage(to_gradient_space(clip), max(paint.geometry.zw, vec2<f32>(1e-6)));
 }
 
@@ -888,26 +892,26 @@ fn ellipse_coverage(clip: vec3<f32>) -> vec4<f32> {
 /// had: `disc_coverage` never forms a distance, it differentiates the implicit
 /// function across the pixel, and the derivative of an interpolated value is
 /// exactly as available as that of a computed one.
-fn point_field_coverage(uv: vec2<f32>) -> vec4<f32> {
+fn point_field_coverage(uv: vec2<f32>) -> f32 {
     return disc_coverage(uv, vec2<f32>(1.0, 1.0));
 }
 
-/// A shadow mesh's color at the Gaussian coefficient its vertices carry in
+/// A shadow mesh's coverage at the Gaussian coefficient its vertices carry in
 /// `uv.x`: upstream's `IPHalfFractionToFastGaussianCDF`, the Abramowitz and
 /// Stegun approximation of erf taken over -2 to 2, so the coefficient's zero
 /// is nearly clear and its one nearly the whole color. Mapped here, per
 /// fragment, because the coefficient is what is linear across a triangle and
 /// the opacity is not.
-fn shadow_mesh_color(uv: vec2<f32>) -> vec4<f32> {
+fn shadow_mesh_coverage(uv: vec2<f32>) -> f32 {
     let x = uv.x * 4.0 - 2.0;
     let a = abs(x);
     let b = (0.278393 + (0.230389 + 0.078108 * a * a) * a) * a + 1.0;
     let erf = sign(x) * (1.0 - 1.0 / (b * b * b * b));
-    return covered((1.0 + erf) * 0.5);
+    return (1.0 + erf) * 0.5;
 }
 
 /// The body both share: an implicit ellipse, differentiated into coverage.
-fn disc_coverage(point: vec2<f32>, axes: vec2<f32>) -> vec4<f32> {
+fn disc_coverage(point: vec2<f32>, axes: vec2<f32>) -> f32 {
     // The implicit function itself: zero on the curve, negative inside and
     // positive outside, in no particular units.
     let implicit = length(point / axes) - 1.0;
@@ -927,7 +931,7 @@ fn disc_coverage(point: vec2<f32>, axes: vec2<f32>) -> vec4<f32> {
         stroke = stroke * k2 / k1;
     }
     let coverage = coverage_of(implicit, per_pixel, stroke);
-    return covered(coverage);
+    return coverage;
 }
 
 /// One axis of a separable Gaussian blur of the bound texture.
@@ -1461,7 +1465,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // be considered the destination". Upstream draws it so, `dst = v_color`
     // and `src` the texture in vertices_uber_1.frag, and the texture bound as
     // the destination of an inverted Porter-Duff mode in `AtlasContents`.
-    let shaded = shade(in);
+    //
+    // What an analytic shape or a glyph measured for this fragment, and one
+    // for everything else. A local written through a pointer: see `uncovered`.
+    var covers = 1.0;
+    let shaded = shade(in, &covers);
     // The tint blend's code, and above it the draw's own mode for one that
     // blends with its destination here (`BatchDraw::to_uniform`).
     // Taken apart only where there are two: without a destination the slot
@@ -1491,8 +1499,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         tinted = filtered(tinted);
     }
     // Covered after the filter, as the paint's color is filtered before it
-    // lands (`coverage_after_filter`).
-    tinted = tinted * coverage_after_filter;
+    // lands (`uncovered`).
+    tinted = tinted * covers;
     if (DST_READ) {
         // The draw's mode against what is under it, which the blend unit then
         // writes in place (`Src`). Coverage is already in `tinted`, and the
@@ -1507,7 +1515,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 }
 
 /// The color this paint produces, premultiplied, before any filter.
-fn shade(in: VertexOutput) -> vec4<f32> {
+fn shade(in: VertexOutput, covers: ptr<function, f32>) -> vec4<f32> {
     var color: vec4<f32> = paint.stops[0];
     let kind = paint.params.y;
     // A solid color first, because it is the commonest material by a long way
@@ -1650,11 +1658,11 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         // cost a draw each; the mapping rides on `uv` instead when
         // `geometry.x` says so, and then they merge. The select is on this arm
         // rather than hoisted, so every other material still runs it no times.
-        case 7: { if (SHAPES) { return rounded_rect_coverage(rounded_rect_space(in)); } }
-        case 8: { if (SHAPES) { return ellipse_coverage(in.clip); } }
-        case 12: { if (SHAPES) { return rrect_blur_coverage(in.clip); } }
-        case 13: { if (SHAPES) { return point_field_coverage(in.uv); } }
-        case 14: { if (SHAPES) { return shadow_mesh_color(in.uv); } }
+        case 7: { if (SHAPES) { *covers = rounded_rect_coverage(rounded_rect_space(in)); return uncovered(); } }
+        case 8: { if (SHAPES) { *covers = ellipse_coverage(in.clip); return uncovered(); } }
+        case 12: { if (SHAPES) { *covers = rrect_blur_coverage(in.clip); return uncovered(); } }
+        case 13: { if (SHAPES) { *covers = point_field_coverage(in.uv); return uncovered(); } }
+        case 14: { if (SHAPES) { *covers = shadow_mesh_coverage(in.uv); return uncovered(); } }
         // Already premultiplied, like anything else sampled from a target, and
         // a weighted average of premultiplied colors is premultiplied.
         case 6: { if (PASSES) { return blur_along_axis(in.clip); } }
@@ -1680,7 +1688,8 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         // Read from the red channel, which is where a single-channel atlas
         // puts it and where a four-channel one repeats it.
         let coverage = textureSampleLevel(image_texture, image_sampler, in.uv, 0.0).r;
-        return covered(coverage);
+        *covers = coverage;
+        return uncovered();
     }
 
     // Colors are linear here. Conversion to the target's transfer function is

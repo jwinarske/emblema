@@ -147,6 +147,52 @@ mod tests {
         }
     }
 
+    /// No stage of any shader here keeps a variable at module scope.
+    ///
+    /// A driver workaround with teeth. The built-in fragment stage carried a
+    /// shape's coverage from `shade` to `fs_main` in one, initialized to one
+    /// and written only by the arms that measure a coverage. The GLSL compiler
+    /// of Vivante's GLES driver read it as zero in `fs_main` on every draw
+    /// whose arm did not write it, so a draw in a solid color or a gradient
+    /// drew nothing on an i.MX 8M Plus, with no error. `docs/on-a-board.md`
+    /// has what was measured. It reads the GLSL rather than the WGSL, because
+    /// what matters is what the translator emitted.
+    #[test]
+    fn no_stage_keeps_a_variable_at_module_scope() {
+        fn kept(glsl: &str) -> Vec<&str> {
+            // What may open a declaration at column zero that ends where it
+            // starts. Anything else that does is a variable, whatever its
+            // type: a struct's name is not one a list of types would hold.
+            const QUALIFIERS: [&str; 7] = [
+                "const ", "uniform ", "layout", "smooth ", "flat ", "in ", "out ",
+            ];
+            glsl.lines()
+                .filter(|line| {
+                    line.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && line.trim_end().ends_with(';')
+                        && !line.starts_with("precision ")
+                        && !QUALIFIERS.iter().any(|q| line.starts_with(q))
+                })
+                .collect()
+        }
+        // What it is looking for, so a translator that words it another way
+        // is noticed rather than passed.
+        assert_eq!(
+            kept(
+                "precision highp float;\nconst float a = 1.0;\nfloat b = 1.0;\n\
+                 S s = S(0.0);\nfloat f(float x) {\n    float c = x;\n}"
+            ),
+            ["float b = 1.0;", "S s = S(0.0);"]
+        );
+        // Both stages of every module and each variant's fragment stage, from
+        // the table the build step writes.
+        assert!(super::GLSL_SOURCES.len() > super::SolidVariant::COUNT + 2);
+        for (name, glsl) in super::GLSL_SOURCES {
+            let found = kept(glsl);
+            assert!(found.is_empty(), "{name} keeps {found:?} at module scope");
+        }
+    }
+
     /// Each variant carries the functions its parts need and none of the
     /// others'.
     ///
@@ -160,23 +206,23 @@ mod tests {
         use super::{SolidKinds, SolidVariant};
         type Wanted = fn(SolidVariant) -> bool;
         let parts: [(&str, Wanted); 6] = [
-            ("sample_image(", |v: SolidVariant| {
+            ("vec4 sample_image(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Images
             }),
-            ("sample_mesh(", |v: SolidVariant| {
+            ("vec4 sample_mesh(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Meshes
             }),
-            ("rounded_rect_coverage(", |v: SolidVariant| {
+            ("float rounded_rect_coverage(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Shapes
             }),
-            ("blur_along_axis(", |v: SolidVariant| {
+            ("vec4 blur_along_axis(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Passes
             }),
-            ("filtered(", |v: SolidVariant| v.filters),
+            ("vec4 filtered(", |v: SolidVariant| v.filters),
             // The blend filter calls the tint's blend function, and so does a
             // draw blending with its destination, so a variant that does
             // either carries it whether or not it blends a tint.
-            ("blend_tint(", |v: SolidVariant| {
+            ("vec4 blend_tint(", |v: SolidVariant| {
                 v.tint_blends || v.filters || v.destination
             }),
         ];
@@ -184,7 +230,7 @@ mod tests {
         for variant in SolidVariant::every() {
             let glsl = variant.fragment_glsl();
             for (function, wanted) in parts {
-                let declared = glsl.contains(&format!("vec4 {function}"));
+                let declared = glsl.contains(function);
                 assert_eq!(
                     declared,
                     wanted(variant),
@@ -198,7 +244,7 @@ mod tests {
         // And the whole form keeps everything, since it is the one the tests
         // read as the source.
         for (function, _) in parts {
-            assert!(super::SOLID_FS_GLSL.contains(&format!("vec4 {function}")));
+            assert!(super::SOLID_FS_GLSL.contains(function));
         }
     }
 }

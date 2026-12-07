@@ -131,6 +131,14 @@ float power_distance(vec2 point_1, float exponent, float exponent_inv) {
     return pow((xp + yp), exponent_inv);
 }
 
+float shadow_mesh_coverage(vec2 uv_7) {
+    float x_2 = ((uv_7.x * 4.0) - 2.0);
+    float a = abs(x_2);
+    float b = (((0.278393 + ((0.230389 + ((0.078108 * a) * a)) * a)) * a) + 1.0);
+    float erf = (sign(x_2) * (1.0 - (1.0 / (((b * b) * b) * b))));
+    return ((1.0 + erf) * 0.5);
+}
+
 vec3 linear_to_srgb(vec3 c) {
     vec3 m = abs(c);
     vec3 low_2 = (m * 12.92);
@@ -377,9 +385,9 @@ vec4 blend_tint(int mode_2, vec4 src, vec4 dst) {
 }
 
 float ordered_dither(vec2 frag) {
-    uint x_2 = (uint(frag.x) % 8u);
-    uint y = (uint(frag.y) ^ x_2);
-    uint m_2 = (((((((y & 1u) << 5u) | ((x_2 & 1u) << 4u)) | ((y & 2u) << 2u)) | ((x_2 & 2u) << 1u)) | ((y & 4u) >> 1u)) | ((x_2 & 4u) >> 2u));
+    uint x_3 = (uint(frag.x) % 8u);
+    uint y = (uint(frag.y) ^ x_3);
+    uint m_2 = (((((((y & 1u) << 5u) | ((x_3 & 1u) << 4u)) | ((y & 2u) << 2u)) | ((x_3 & 2u) << 1u)) | ((y & 4u) >> 1u)) | ((x_3 & 4u) >> 2u));
     return ((float(m_2) * 0.015625) - 0.4921875);
 }
 

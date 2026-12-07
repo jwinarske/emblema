@@ -6125,8 +6125,105 @@ and it is not new: the same probe built at the tree of 2026-12-01 gives the
 same, restarting the compositor changes nothing, and the run saved on
 2026-12-02, on the image before and driver 6.4.11.p2, already has the GLES
 backend's one-quad test reading back zeros. Whether the driver or the
-backend is at fault is not known. This suite had not run on a board's GLES
-before, taking Vulkan as it does. The log is kept outside the tree.
+backend is at fault was not known when this was written; the next section
+has the answer. This suite had not run on a board's GLES before, taking
+Vulkan as it does. The log is kept outside the tree.
+
+## A module-scope variable read as zero on Vivante's GLES, measured 2026-12-06
+
+What drew nothing on the i.MX 8M Plus's GLES (#419) was one variable of the
+built-in fragment shader. `solid.wgsl` carried a shape's coverage from
+`shade` to `fs_main` in a module-scope variable, initialized to one and
+written only by the arms that measure a coverage: the rounded rectangle, the
+ellipse, the point field, the blurred rounded rectangle, the shadow mesh and
+the glyph. `fs_main` multiplied every fragment by it. On the GC7000UL's GLES,
+driver `6.4.11.p4.1190909`, `fs_main` read it as zero on every draw whose arm
+did not write it, so a draw in a solid color or a gradient came out as
+nothing, with no compile or link diagnostic and no error from the draw. Those
+two are what was measured one at a time; an image, a mesh, and the blur and
+morphology passes do not write it either. A draw whose arm wrote it, the
+distance-field shapes and the glyphs, came out right, which is why those
+were the only ones that had.
+
+It was found by replacing the fragment source the backend links with a file
+named in the environment, a change to `build_solid_program` that is not in
+the tree, and running `a_full_quad_covers_the_target_in_the_paint_color`:
+one quad over the whole target, solid red, `BlendMode::Src`. The read-back
+pixel is what the shader wrote.
+
+| the core variant's fragment stage | pixel read back |
+|---|---|
+| as translated | `[0, 0, 0, 0]` |
+| without the multiply by the variable | `[255, 0, 0, 255]` |
+| without the one store to the variable, in a function this draw does not call | `[255, 0, 0, 255]` |
+| writing the variable to the red channel in place of the color | red 0 |
+| the same, a second variable beside it that nothing writes, initialized to 0.5, to green | red 0, green 128 |
+| the same, the variable read into a local before `shade` is called and that written too | both 255 |
+| the variable assigned one as `main`'s first statement, with or without its initializer | red 0 |
+
+So it is not the initializer that is lost: a variable no function writes
+keeps its own, and assigning this one in `main` does not help. It is the
+value after a call to a function that has a store to it somewhere, taken or
+not. Cut down to a shader written by hand, it is this, with the paint's
+uniform block declared above it and `params.y` zero as a solid color has it:
+
+```glsl
+float g = 1.0;
+vec4 f() {
+    if (p.params.y < 0.5) { return vec4(1.0, 0.0, 0.0, 1.0); }
+    g = 0.75;
+    return vec4(0.0, 1.0, 0.0, 1.0);
+}
+void main() { vec4 c = f(); o = c * g; }
+```
+
+That reads back `[0, 0, 0, 0]` where GLSL ES 3.00 says `[255, 0, 0, 255]`.
+Without the store it reads back red. With the store in a function `f` calls,
+in a branch that is not taken and has no early return before it, or in a
+`switch` arm, it reads back zeros. With `float b = g;` before the call and
+`o = c * g * b` it reads back red. It is the driver's compiler, and it is in
+`6.4.11.p2` as well: the run saved on 2026-12-02 fails the same test.
+
+The shader no longer has such a variable. `shade` takes a pointer to a local
+of `fs_main` and writes the coverage through it, which the translator emits
+as an `inout float`, and each shape's function returns its coverage in place
+of a color. `no_stage_keeps_a_variable_at_module_scope`, in the shaders
+crate, reads every GLSL source that crate emits, from a table its build step
+writes, and fails if one comes back. A caller's own fragment program is not rewritten: a
+runtime effect that keeps such a variable will meet the same compiler on
+this driver.
+
+Run on the four boards with the change, the public API suite made to take
+the backend an environment variable names as in the section before, and not
+under the validation layer. `render` is the GLES backend's own drawing
+tests; the Vulkan backend's (`draw`, `paint`, `blend`, `msaa`, `stencil`,
+`sampling`, `runtime_effect`, `batch`, `prepare`, `pixels`) pass whole on all
+four, which is also what says Vivante's SPIR-V decoder takes a function
+parameter that is a pointer, the first this shader has had.
+
+| board, GLES and Vulkan drivers | `render` | public API, GLES | public API, Vulkan | `cross_backend` |
+|---|---|---|---|---|
+| Raspberry Pi 4, V3D and V3DV | 15 of 15 | 301 of 301 | 301 of 301 | 8 of 8 |
+| RK3566, Panfrost, and PanVK of Mesa main, 2026-12-04 | 15 of 15 | 301 of 301 | 301 of 301 | 8 of 8 |
+| BeaglePlay, llvmpipe, and Mesa `pvr` at 650f0f9 | 15 of 15 | 300 of 301 | 295 of 301 | 6 of 8 |
+| i.MX 8M Plus, the vendor's driver | 15 of 15, from 6 | 295 of 301, from 115 of 300 | 237 of 301 | 2 of 8, from 0 |
+
+What still fails is not this. On the BeaglePlay the same binary built with
+the shader as it was fails the same six on Vulkan, and the one on GLES is
+`the_backends_agree_on_a_layered_frame`, which draws on both and is one of
+those six, differing by 127 before and after; `cross_backend` was not run
+there with the shader as it was. On the i.MX 8M Plus's Vulkan each of the 64
+is in the run saved on 2026-12-04, which had 66. Its six on GLES are three
+that draw on both backends and fail on Vulkan with the values they had
+before (`a_drawn_surface_is_sampled_as_an_image_on_both_backends`,
+`a_layer_that_asks_for_nothing_keeps_the_tones_of_what_it_holds`,
+`a_runtime_effect_reads_its_own_position_under_a_transform`), the layered
+frame again at 127, and two that are GLES's own and small: a rotated
+difference clip that removes 14,786 pixels where 14,784 are expected, and a
+sprite stretched from two texels that reads 16 where 15 is expected. Its
+`cross_backend` no longer has an empty frame from GLES; 53 of 74 corpus
+scenes agree across its two backends, and which backend the other 21 are
+wrong on has not been looked at. The logs are kept outside the tree.
 
 ## Windows on ARM64, through Dozen
 
