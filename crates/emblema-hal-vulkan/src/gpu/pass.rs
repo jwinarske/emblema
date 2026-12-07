@@ -273,7 +273,8 @@ struct LastPipeline {
 impl Work {
     /// The work of a submission the context makes for itself and has
     /// already put on the queue: a texture write or a zeroed texture's
-    /// clear, which nobody waits for.
+    /// clear, which nobody waits for, and a texture read's copy that was
+    /// waited for and did not finish in time.
     pub(super) fn submitted(serial: u64, cmd: vk::CommandBuffer, fence: vk::Fence) -> Self {
         Self {
             serial,
@@ -1904,9 +1905,32 @@ impl VulkanContext {
     }
 
     /// How many submissions the context has taken over and is waiting on:
-    /// dropped ones, and ones a retire timed out on.
+    /// dropped ones, ones a retire or a texture read timed out on, and its
+    /// own texture writes and zeroed textures' clears.
     pub fn gpu_adopted_count(&self) -> usize {
         self.gpu.adopted.len()
+    }
+
+    /// Has the next `count` waits on a submission's fence end as timeouts
+    /// without the device being asked, for a test of what a wait that times
+    /// out leaves behind: no device at hand can be made to take ten seconds
+    /// over a copy. What timed out then stays unfinished, to a wait and to a
+    /// look alike, until [`Self::gpu_release_timed_out_waits`], so that what
+    /// the test reads does not depend on how fast the device really was.
+    ///
+    /// The waits are a read's, a retire's, a settle's with time left, a
+    /// wait on a submission, and the one a texture write makes for room.
+    /// The context's teardown lets go first.
+    #[doc(hidden)]
+    pub fn gpu_time_out_waits(&mut self, count: u32) {
+        self.stalled.arm(count);
+    }
+
+    /// Lets go of what [`Self::gpu_time_out_waits`] holds, and of the waits
+    /// it had left: the device's own answer is the answer again.
+    #[doc(hidden)]
+    pub fn gpu_release_timed_out_waits(&mut self) {
+        self.stalled.release();
     }
 
     /// The context's teardown: give the device [`RETIRE_TIMEOUT`] to finish
@@ -1914,6 +1938,10 @@ impl VulkanContext {
     /// finished by then is not going to, and the context is going either
     /// way.
     pub(crate) fn gpu_drain(&mut self) {
+        // A test's hold on a wait ends here: what follows frees what the
+        // device was given whatever the wait says, so the wait has to be the
+        // device's own.
+        self.stalled.release();
         self.gpu_reap();
         let deadline = std::time::Instant::now() + RETIRE_TIMEOUT;
         for work in std::mem::take(&mut self.gpu.adopted) {
