@@ -17,7 +17,10 @@
 //! This generates both sides. The subject is rendered, then one to three other
 //! scenes, then the subject again, and the two renders must be identical to the
 //! byte. Nothing about that is a tolerance question: it is the same scene, the
-//! same device, the same driver, so a difference is state.
+//! same device, the same driver, so a difference is state -- or it is a
+//! driver that draws the scene differently from one moment to the next with
+//! nothing between, which `radeonsi` does and [`fresh_contexts_draw`]
+//! tells apart.
 //!
 //! # Both backends, and why GLES is the one to watch
 //!
@@ -54,6 +57,7 @@ use emblema_hal_vulkan::{DevicePreference, VulkanHal};
 use emblema_testkit::scene::Fill;
 use emblema_testkit::{render_scene, Item, LayerSpec, Node, Scene, Shape};
 use proptest::prelude::*;
+use std::time::Duration;
 
 fn color() -> impl Strategy<Value = [f32; 4]> {
     (
@@ -155,12 +159,16 @@ fn scene(name: &'static str) -> impl Strategy<Value = Scene> {
         .prop_map(move |(items, samples)| Scene::tree(name, items).with_samples(samples))
 }
 
-/// Render the subject, then the others, then the subject again.
+/// Render the subject, then the others, wait, then the subject again.
 ///
-/// Returns the worst per-channel difference between the two renders of the
-/// subject, or `None` if the device declined it -- which is an answer, and the
-/// same one both times.
-fn repeat<H: Hal>(ctx: &mut H::Context, subject: &Scene, others: &[Scene]) -> Option<i32>
+/// Returns the two renders of the subject, or `None` if the device declined
+/// it -- which is an answer, and the same one both times.
+fn renders<H: Hal>(
+    ctx: &mut H::Context,
+    subject: &Scene,
+    others: &[Scene],
+    wait: Duration,
+) -> Option<(Vec<u8>, Vec<u8>)>
 where
     H::Context: HalContext<Hal = H>,
 {
@@ -175,16 +183,121 @@ where
             let _ = render_scene::<H>(ctx, other);
         }
     }
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
     let again = render_scene::<H>(ctx, subject).ok()?;
-    Some(
-        first
-            .pixels
-            .iter()
-            .zip(again.pixels.iter())
-            .map(|(a, b)| (*a as i32 - *b as i32).abs())
-            .max()
+    Some((first.pixels, again.pixels))
+}
+
+/// How long the property waits before the subject's second render: nothing,
+/// or `FRAME_LOOP_WAIT_MS`.
+///
+/// Where a driver changes how it draws the subject a few milliseconds after
+/// first drawing it, how long the other frames take decides whether the
+/// second render is before the change or after, and a quick case passes by
+/// being quick. `FRAME_LOOP_WAIT_MS=60` puts every case after it, so a wide
+/// run meets each scene that changes and not only the ones that lose a race.
+/// The property alone reads it; the pinned tests keep their own timing.
+fn wait() -> Duration {
+    Duration::from_millis(
+        std::env::var("FRAME_LOOP_WAIT_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
             .unwrap_or(0),
     )
+}
+
+/// The worst per-channel difference between two renders.
+fn worst_difference(first: &[u8], again: &[u8]) -> i32 {
+    first
+        .iter()
+        .zip(again.iter())
+        .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The worst per-channel difference between the subject's two renders, with
+/// the others between; `None` if the device declined it.
+fn repeat<H: Hal>(ctx: &mut H::Context, subject: &Scene, others: &[Scene]) -> Option<i32>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    renders::<H>(ctx, subject, others, Duration::ZERO)
+        .map(|(first, again)| worst_difference(&first, &again))
+}
+
+/// Whether contexts that have drawn nothing else draw the subject as
+/// `again`, to the byte: three of them, one after another, and every one.
+///
+/// What tells a driver that changes its mind from state a frame left. Asked
+/// only once the subject has differed from itself across other frames. A new
+/// context is made, renders the subject once, and is dropped, three times
+/// over; if each of those renders is `again`, no frame before it was needed
+/// to get there, since there was none.
+///
+/// **Why this and not a predicate naming the scenes.** There were two. On
+/// `radeonsi` the subject's second render can differ from its first by a
+/// level at a few pixels, and the first reading (#180) was that multisampled
+/// frames in between left something behind, so the scenes were named by what
+/// both sides held. #422 was a case that reading let through, and taking it
+/// apart with a wait in place of the other frames
+/// (`examples/ablate-the-late-variant.rs`) showed the subject does it alone,
+/// given ten or fifteen milliseconds: the other frames had only been
+/// supplying the time. `AMD_DEBUG=nooptvariant` and
+/// `radeonsi_inline_uniforms=false` each clear it and `llvmpipe` never shows
+/// it, which reads as the inline-uniforms variant `docs/on-a-board.md`
+/// records, compiled on another thread and used once it is ready.
+///
+/// A second predicate, naming the subject alone, did no better. Which scenes
+/// differ is rounding at particular pixels and not a kind of scene: a review
+/// of that predicate found the flip with no layer, with the blur on one draw
+/// and the blend on another, and with `Multiply` and with `Difference` where
+/// the predicate asked for `Overlay`, at about the rate of the scenes it did
+/// name. So nothing is predicted here. A difference is looked at when there
+/// is one.
+///
+/// **Why every one of three, and no trying again.** Two earlier forms of
+/// this were shown to excuse state, each by a review with the GLES
+/// backend's scissor resets removed. Rendering the subject over and over in
+/// one new context is a frame loop of its own, and a subject that leaves
+/// state for its own next frame arrives at the leaked render there. One
+/// render per new context, retried for a second until one matched, excused
+/// eleven differences of 75 to 255 levels in 486: where a frame leaves part
+/// of its target unwritten, what a new context reads there is memory the
+/// driver recycles, and new contexts' first renders were seen alternating
+/// between the two images. Sixty tries find the one that matches. So there
+/// is no retry, and one disagreement is a failure: all eleven would have
+/// failed this.
+///
+/// **It rests on something measured and not promised:** while the context
+/// that drew `again` is alive, a new context on `radeonsi` draws the later
+/// way at once, and goes on doing so. The caller's context must therefore
+/// still be alive, and it is. Where a driver did not behave so, this would
+/// not excuse and the property would fail, which is the safe way to be
+/// wrong.
+///
+/// **What it does not excuse and should:** a scene with two programs whose
+/// variants land at different times has three renders, and if `again` is the
+/// middle one a new context has already passed it. Built by hand, that fails
+/// every time; the generator would need two such draws in one scene, at
+/// something like one case in a million.
+///
+/// On a thread of its own, because a context is current per thread and
+/// making these would leave the caller's not current on its own. A context
+/// that cannot be made, a render that fails and a panic on that thread are
+/// all "no".
+fn fresh_contexts_draw(subject: &Scene, again: &[u8]) -> bool {
+    let every = || {
+        (0..3).all(|_| {
+            let Ok(mut fresh) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+                return false;
+            };
+            render_scene::<GlesHal>(&mut fresh, subject).is_ok_and(|image| image.pixels == again)
+        })
+    };
+    std::thread::scope(|scope| scope.spawn(every).join().unwrap_or(false))
 }
 
 /// Whether a scene reaches `a_blurred_advanced_blend_layer_is_unstable_on_gles`.
@@ -215,72 +328,21 @@ fn reaches_the_gles_instability(scene: &Scene) -> bool {
         && scene.items.iter().any(has_advanced_blend)
 }
 
-/// Whether a case reaches `a_single_sample_scene_is_disturbed_by_multisampled_frames`.
+/// How many cases the property runs: 48, or `FRAME_LOOP_CASES`.
 ///
-/// A second instability, and not a wider reading of the first. Measured with
-/// `examples/ablate-the-frame-loop.rs`, which reduces #180's case and takes
-/// each ingredient out on its own:
-///
-/// | taken out | worst |
-/// |---|---|
-/// | *(nothing -- as found)* | 1 |
-/// | the subject's single sample, raised to four | 0 |
-/// | the subject's layer blur | 0 |
-/// | the subject's advanced blend | 0 |
-/// | the other frames' multisampling | 0 |
-/// | the other frames' advanced blend | 0 |
-/// | the other frames' mask blur | 1 |
-/// | every clip and difference clip | 1 |
-///
-/// So it needs a **single-sample** subject with a layer blur and an advanced
-/// blend, and **multisampled** other frames reaching an advanced blend. The
-/// first instability needs the opposite of the subject's first condition -- it
-/// is multisampled -- which is why this is named apart rather than folded in.
-/// Nothing about it is a clip: `no-clips` is still one level, which is worth
-/// saying because this file exists for a scissor that a clip left enabled.
-///
-/// Both sides, unlike [`reaches_the_gles_instability`], because the state that
-/// does it is left by the frames *around* the subject and no predicate reading
-/// the subject alone can see them.
-///
-/// **A bare reproduction of this one exists too**, and it took longer because
-/// the shape is four passes rather than three: `probe-the-layer-composite`,
-/// which renders the subject's content, both halves of its layer blur and the
-/// composite by hand, in EGL and GL, with this renderer's fragment program
-/// carried in as a string. It reads eleven hits of twelve on `radeonsi` and
-/// zero on `llvmpipe`, and its ablation is the table above row for row. The one
-/// thing it adds: with a thirty-line fragment program in place of the generated
-/// one, the same four passes read **zero of twelve** -- so what the defect needs
-/// is the *shader body*, not the arrangement.
-fn reaches_the_multisample_leak(subject: &Scene, others: &[Scene]) -> bool {
-    fn layer_blur(node: &Node) -> bool {
-        match node {
-            Node::Layer {
-                layer, children, ..
-            } => layer.blur > 0.0 || children.iter().any(layer_blur),
-            _ => false,
-        }
-    }
-    fn advanced(node: &Node) -> bool {
-        match node {
-            Node::Draw(item) => item.blend.is_advanced(),
-            Node::Layer {
-                layer, children, ..
-            } => layer.blend.is_advanced() || children.iter().any(advanced),
-            _ => false,
-        }
-    }
-    subject.samples == 1
-        && subject.items.iter().any(layer_blur)
-        && subject.items.iter().any(advanced)
-        && others
-            .iter()
-            .any(|other| other.samples > 1 && other.items.iter().any(advanced))
+/// With `FRAME_LOOP_WAIT_MS`, for running it wide by hand: 4,000 cases at
+/// 60 ms is seventeen minutes.
+fn cases() -> u32 {
+    std::env::var("FRAME_LOOP_CASES")
+        .ok()
+        .and_then(|cases| cases.parse().ok())
+        .unwrap_or(48)
 }
 
 proptest! {
-    // Each case is up to five renders on each of two backends.
-    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+    // Each case is up to five renders on each of two backends, and three
+    // contexts more where GLES differs.
+    #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
     /// The same scene, rendered twice in one context with other frames between,
     /// gives the same bytes on either backend.
@@ -308,16 +370,19 @@ proptest! {
         // bound fitted to the defect, which is the trade `image.rs` refuses in
         // its own words -- so the combination is named and left out, and
         // everything else stays exact.
-        if !reaches_the_gles_instability(&subject)
-            && !reaches_the_multisample_leak(&subject, &others)
-        {
+        if !reaches_the_gles_instability(&subject) {
             if let Ok(mut gles) = GlesValidated::new(DisplayTarget::Surfaceless) {
-                if let Some(worst) = repeat::<GlesHal>(&mut gles, &subject, &others) {
-                    prop_assert_eq!(
-                        worst, 0,
+                let drawn = renders::<GlesHal>(&mut gles, &subject, &others, wait());
+                if let Some((first, again)) = drawn {
+                    // Exact as well, unless contexts that have drawn nothing
+                    // draw the subject as it came out the second time: then
+                    // no frame did it, and there is nothing to hold one to.
+                    // `gles` is still alive here, which the check needs.
+                    prop_assert!(
+                        first == again || fresh_contexts_draw(&subject, &again),
                         "gles: the subject rendered differently after {} other frame(s), \
-                         by {} levels",
-                        others.len(), worst
+                         by {} levels, and three new contexts do not all draw it that way",
+                        others.len(), worst_difference(&first, &again)
                     );
                 }
             }
@@ -539,22 +604,26 @@ fn a_blurred_advanced_blend_layer_is_unstable_on_gles() {
     );
 }
 
-/// A single-sample scene renders differently once multisampled frames have run.
+/// The subject of #180 across one multisampled frame, held to two levels.
 ///
-/// The second instability this file records, and a distinct one: the first
-/// needs a *multisampled* subject and this needs a single-sample one. Found by
-/// `a_generated_scene_survives_other_frames` (#180), reduced by
-/// `examples/ablate-the-frame-loop.rs`, and the ingredient table is on
-/// [`reaches_the_multisample_leak`].
+/// Found by `a_generated_scene_survives_other_frames`, reduced by
+/// `examples/ablate-the-frame-loop.rs`, and for a time this file's "second
+/// instability": read as state a multisampled frame leaves that a later
+/// single-sample frame reads, and named so, which is where this test's name
+/// is from.
 ///
-/// What it needs is state a multisampled frame leaves that a later
-/// single-sample frame reads. The subject is stable rendered twice with nothing
-/// between -- which is what makes this a frame-loop defect rather than a
-/// version of the first.
+/// **That reading is superseded.** #422 showed that what the frame in
+/// between supplies is time, and that samples on neither side are an
+/// ingredient: this subject differs from itself with nothing between, given
+/// 60 ms. See [`fresh_contexts_draw`]. So the control below, the subject twice
+/// with nothing between, does not make this a frame-loop defect as it was
+/// meant to: it passes when both renders come before the driver's change
+/// and is skipped on the days one does not.
 ///
-/// Asserted as a bound rather than as the defect, the way
-/// `a_blurred_advanced_blend_layer_is_unstable_on_gles` is, so a fix makes this
-/// pass rather than fail: zero is within two.
+/// Kept because the bound is still worth holding, on this subject and by
+/// this route. Asserted as a bound rather than as the defect, the way
+/// `a_blurred_advanced_blend_layer_is_unstable_on_gles` is, so a fix makes
+/// this pass rather than fail: zero is within two.
 #[test]
 fn a_single_sample_scene_is_disturbed_by_multisampled_frames() {
     let Ok(mut gles) = GlesValidated::new(DisplayTarget::Surfaceless) else {
@@ -608,8 +677,9 @@ fn a_single_sample_scene_is_disturbed_by_multisampled_frames() {
     )
     .with_samples(1);
 
-    // Multisampled, and reaching an advanced equation. The mask blur the
-    // generated case had is left out: `others-no-mask-blur` is still one level.
+    // As the generated case had it, less its mask blur. Chosen when this was
+    // read as needing a multisampled frame reaching an advanced equation;
+    // what it does is take long enough.
     let others = vec![Scene::tree(
         "other",
         vec![Node::Layer {
@@ -630,20 +700,19 @@ fn a_single_sample_scene_is_disturbed_by_multisampled_frames() {
     )
     .with_samples(4)];
 
-    // The subject against itself, with nothing between: this must be stable, or
-    // what follows is the first instability rather than this one.
+    // The subject against itself, with nothing between. Stable when the two
+    // renders are quick enough to both come before the driver's change.
     let Some(alone) = repeat::<GlesHal>(&mut gles, &subject, &[]) else {
         eprintln!("skipping: this context declined the scene");
         return;
     };
     if alone != 0 {
-        // The subject unstable on its own means this file's own premise is gone:
-        // whatever `others` then does cannot be read as a frame-loop defect. But
-        // failing here and skipping here are both wrong without knowing *whose*
-        // instability it is, so ask the software reference, which is the only
-        // thing on hand that can tell them apart.
+        // The subject unstable on its own leaves nothing for `others` to be
+        // measured against. But failing here and skipping here are both wrong
+        // without knowing *whose* instability it is, so ask the software
+        // reference, which is the only thing on hand that can tell them apart.
         //
-        // This fires on `radeonsi` and is the second instability, which
+        // This fires on `radeonsi` and is the change this test bounds, which
         // `docs/on-a-board.md` attributes to ACO's optimized shader variant:
         // `AMD_DEBUG=nooptvariant`, `mono` and `usellvm` each clear it and no DCC
         // option touches it. It is a race, so its rate is not stable even on one
@@ -655,8 +724,8 @@ fn a_single_sample_scene_is_disturbed_by_multisampled_frames() {
                 Some(0) => {
                     eprintln!(
                         "skipping: the subject is unstable by itself by {alone} level(s) on \
-                         {}, where the software reference is exact -- so this device cannot \
-                         measure the frame-loop defect this test is about. \
+                         {}, where the software reference is exact -- so there is nothing \
+                         left here for the other frame to be measured against. \
                          AMD_DEBUG=nooptvariant clears it; see docs/on-a-board.md",
                         gles.capabilities().device_name
                     );
@@ -685,88 +754,88 @@ fn a_single_sample_scene_is_disturbed_by_multisampled_frames() {
         .expect("the scene was accepted a moment ago");
     assert!(
         worst <= 2,
-        "the multisample leak is {worst} levels, which is larger than this has been"
+        "the subject differs by {worst} levels after one other frame, which is larger than \
+         this has been"
     );
-    eprintln!("the multisample leak: {worst} level(s) after one multisampled frame");
+    eprintln!("the subject of #180: {worst} level(s) after one multisampled frame");
 }
 
-/// The predicate fires on the case it names, and on none of its ablations.
+/// #422's subject draws differently once the driver's optimized variant of
+/// its program has landed, with nothing drawn in between.
 ///
-/// Needs no device. The bound in
-/// `a_single_sample_scene_is_disturbed_by_multisampled_frames` cannot catch a
-/// predicate that is wrong: a predicate that fires too widely costs coverage
-/// silently, and one that fires too narrowly puts the failure back in
-/// `a_generated_scene_survives_other_frames` where it is a seed rather than a
-/// name. So the four conditions are pinned here, one at a time.
+/// The subject as proptest shrank it: a layer with no blur, and a draw with
+/// a mask blur blending `Overlay`. Rendered, waited for, and rendered again.
+/// On `radeonsi` the second render is one level lower at two pixels, 8 runs
+/// of 8 after 60 ms; the ablation is `examples/ablate-the-late-variant.rs`
+/// and the counts are in `docs/on-a-board.md`.
+///
+/// A bound and not the defect, as above: a driver without the miscompile
+/// reads zero, and zero is within two. The wait is what makes it the same
+/// test every run, where a frame in between made it a race with the
+/// driver's compile thread.
 #[test]
-fn the_multisample_leak_predicate_names_its_own_case() {
-    fn layered(samples: u32, blur: f32, blend: BlendMode) -> Scene {
-        Scene::tree(
-            "s",
-            vec![Node::Layer {
-                layer: Box::new(LayerSpec::opacity(0.7).with_blend(blend).with_blur(blur)),
+fn a_mask_blurred_overlay_changes_once_the_variant_lands() {
+    let Ok(mut gles) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+        eprintln!("skipping: no GLES context");
+        return;
+    };
+    if !gles.capabilities().advanced_blend {
+        eprintln!("skipping: this GLES context has no advanced blending");
+        return;
+    }
+    let rect = |min: [f32; 2], max: [f32; 2], color: [f32; 4]| {
+        Item::filled(Shape::Rect { min, max }, Fill::Solid(color))
+    };
+    let subject = Scene::tree(
+        "subject",
+        vec![
+            Node::Layer {
+                layer: Box::new(LayerSpec::opacity(0.740_460_3).with_blend(BlendMode::Difference)),
                 bounds: None,
                 transform: emblema_testkit::Transform::default(),
-                children: vec![Node::Draw(Box::new(Item::filled(
-                    Shape::Rect {
-                        min: [1.0, 1.0],
-                        max: [9.0, 9.0],
-                    },
-                    Fill::Solid([0.5, 0.5, 0.5, 1.0]),
+                children: vec![Node::Draw(Box::new(rect(
+                    [2.0, 37.0],
+                    [39.0, 80.0],
+                    [0.0, 0.0, 0.578_145_15, 0.749_359_13],
                 )))],
-            }],
-        )
-        .with_samples(samples)
+            },
+            Node::Draw(Box::new(
+                rect([8.0, 2.0], [39.0, 56.0], [0.0, 0.0, 0.034_429_677, 1.0])
+                    .with_mask_blur(5.810_851_6)
+                    .with_blend(BlendMode::Overlay),
+            )),
+        ],
+    )
+    .with_samples(1);
+    let Ok(first) = render_scene::<GlesHal>(&mut gles, &subject) else {
+        eprintln!("skipping: this context declined the scene");
+        return;
+    };
+    // Well past the 14 ms by which this had always flipped where it was
+    // measured, and short enough to be nothing in a suite.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let again = render_scene::<GlesHal>(&mut gles, &subject).expect("accepted a moment ago");
+    let worst = first
+        .pixels
+        .iter()
+        .zip(again.pixels.iter())
+        .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        worst <= 2,
+        "the subject differs from itself by {worst} levels, which is larger than this has been"
+    );
+    eprintln!("the late variant by a mask blur: {worst} level(s) after 100 ms");
+
+    // What the property leans on: with this context still alive, new ones
+    // draw the subject the later way on their first render, every time.
+    if worst != 0 {
+        assert!(
+            fresh_contexts_draw(&subject, &again.pixels),
+            "a new context did not draw the subject as this one came to draw it"
+        );
     }
-
-    let subject = layered(1, 3.0, BlendMode::Overlay);
-    let other = layered(4, 0.0, BlendMode::Difference);
-    assert!(
-        reaches_the_multisample_leak(&subject, std::slice::from_ref(&other)),
-        "the case it is written for"
-    );
-
-    assert!(
-        !reaches_the_multisample_leak(
-            &layered(4, 3.0, BlendMode::Overlay),
-            std::slice::from_ref(&other)
-        ),
-        "a multisampled subject is the other instability, not this one"
-    );
-    assert!(
-        !reaches_the_multisample_leak(
-            &layered(1, 0.0, BlendMode::Overlay),
-            std::slice::from_ref(&other)
-        ),
-        "without a layer blur the subject is stable -- measured, and the gap \
-         `has_mask_blur` has, since it never reads `LayerSpec::blur`"
-    );
-    assert!(
-        !reaches_the_multisample_leak(
-            &layered(1, 3.0, BlendMode::SrcOver),
-            std::slice::from_ref(&other)
-        ),
-        "without an advanced blend the subject is stable"
-    );
-    assert!(
-        !reaches_the_multisample_leak(&subject, &[layered(1, 0.0, BlendMode::Difference)]),
-        "single-sample other frames leave nothing that does it"
-    );
-    assert!(
-        !reaches_the_multisample_leak(&subject, &[layered(4, 0.0, BlendMode::SrcOver)]),
-        "other frames that reach no advanced equation leave nothing that does it"
-    );
-    assert!(
-        !reaches_the_multisample_leak(&subject, &[]),
-        "and with no other frames there is nothing to inherit from"
-    );
-
-    // The first predicate does not claim this case, which is what makes two of
-    // them necessary.
-    assert!(
-        !reaches_the_gles_instability(&subject),
-        "if the first predicate covered it there would be no second one"
-    );
 }
 
 /// How much of the generator's output the exclusion predicate actually covers.

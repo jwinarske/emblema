@@ -19,6 +19,12 @@
 //! variant takes one thing out of it. A variant that reads zero names an
 //! ingredient the instability needs.
 //!
+//! **Superseded on the other frames, 2026-12-06.** A variant of the other
+//! frames that reads zero names a frame that was quick, not an ingredient:
+//! this subject differs from itself with nothing between, given 60 ms, and
+//! a zero from a variant of the subject is weak for the reason
+//! `ablate-the-late-variant.rs` gives. The header is left as written.
+//!
 //! ```text
 //! cargo run -p emblema-testkit --example ablate-the-frame-loop
 //! ```
