@@ -479,9 +479,14 @@ fn the_frame_loop_actually_renders() {
 /// Vivante GC7000UL and on the SA8155P's Adreno 640. The two boards were
 /// unreachable until `DisplayTarget::Gbm` existed -- neither has the Mesa
 /// surfaceless *platform* the backend used to demand, though both have the
-/// surfaceless *context* extension and `libgbm`. V3D on a Raspberry Pi 5 is
-/// the one real absence: no `advanced_blend` at all. `docs/on-a-board.md` has
-/// the table.
+/// surfaceless *context* extension and `libgbm`. V3D on a Raspberry Pi 5 was
+/// recorded then as the one real absence, with no `advanced_blend` at all.
+/// On 2026-12-07 V3D's GLES offered the extension on the Pi 4 and the Pi 5,
+/// and this test failed there at 255 levels on the Pi 4 and passed on the
+/// Pi 5. The backend now declines the extension on V3D, because compositing
+/// through it rendered wrong there (#426), so the test skips. Whether the 2026-10-07
+/// reading was wrong or an older Mesa is not established.
+/// `docs/on-a-board.md` has the table.
 ///
 /// No mechanism is written down here. The shape points at something reading
 /// texels nothing wrote this frame, and the dependence on the previous frame's

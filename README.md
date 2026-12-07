@@ -125,7 +125,7 @@ cargo run --release -p emblema-present-drm --example panel
 | Fills, strokes, antialiasing | ✅ |
 | Linear, radial, sweep and conical gradients, any number of stops, clamp/repeat/mirror/decal tiling | ✅ |
 | Porter-Duff blend modes | ✅ |
-| All fifteen advanced blend modes | ✅ where the device offers the extension (Vulkan advanced blend, `GL_KHR_blend_equation_advanced`); reported unavailable elsewhere, never approximated |
+| All fifteen advanced blend modes | ✅ where the device offers the extension (Vulkan advanced blend, `GL_KHR_blend_equation_advanced`) and the backend uses it, which it does not on V3D's GLES (#426); reported unavailable elsewhere, never approximated |
 | Clipping to rectangles and arbitrary paths, nested and antialiased | ✅ |
 | Images as a paint: four tile modes, source rectangles (sprite sheets, nine-patch), tint | ✅ |
 | Dashed strokes, measured along the curve | ✅ |

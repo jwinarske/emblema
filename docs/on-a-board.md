@@ -1060,6 +1060,9 @@ separate assertions had quietly recorded lavapipe's arithmetic as an invariant.
   desktop's newer one has it -- so nothing was asked, and the message said the
   mode was not reaching the picture. The skip written for exactly that machine
   could never run, because the per-plate assertion reached it first.
+  *Corrected 2026-12-07:* V3D's GLES offers the extension on Mesa 26.2, and
+  the backend declines it (*V3D's advanced blend equations are not used*
+  below), so the GLES context still has none.
 
 The shape to take from it: a cross-device assertion states a property of this
 renderer or a property of a rasterizer, and the two are easy to write down in the
@@ -3550,6 +3553,12 @@ it looks like a gap someone could close and is not:
 
 - **V3D on a Raspberry Pi 5** genuinely has no `advanced_blend`; the test
   skips there and that is the hardware, not a gap anyone can close.
+  *Corrected 2026-12-07:* not the hardware. On 2026-12-07 V3D's GLES offered
+  the extension on the Pi 4 and the Pi 5, and the backend now declines it
+  because compositing through it rendered wrong (*V3D's advanced blend
+  equations are not used* below), so the test still skips. Whether the
+  reading here was wrong or an older Mesa is not established: its Mesa
+  version was not recorded.
 - **Vivante GC7000UL and Adreno 640 were unreachable, and that was this
   renderer's doing.** Both run now.
 
@@ -6435,6 +6444,107 @@ sprite stretched from two texels that reads 16 where 15 is expected. Its
 `cross_backend` no longer has an empty frame from GLES; 53 of 74 corpus
 scenes agree across its two backends, and which backend the other 21 are
 wrong on has not been looked at. The logs are kept outside the tree.
+
+## V3D's advanced blend equations are not used, measured 2026-12-07
+
+On the Raspberry Pi 4 (V3D 4.2) and 5 (V3D 7.1), a scene that composites a
+layer with an advanced blend mode rendered wrong, and differently each time
+(#426). `frame_loop` failed 2 or 3 of its 6 tests on both boards. The
+subject of #422 rendered twice in one context with nothing between read 255
+levels apart. It had green at 255 in a scene with no green anywhere, and
+alpha 165 over an opaque background. It is the same on Mesa 26.2.2, 26.2.8
+and main at 42ebaf851fe, which was cross-built for the Pi 4.
+
+The earlier Pi runs did not reach it. *Which driver the GLES instability
+is* above records the Pi 5 as having no `advanced_blend` on 2026-10-07,
+with no Mesa version, so whether that reading was wrong or an older Mesa is
+not established. Mesa's source offers `GL_KHR_blend_equation_advanced` and
+its coherent form on any driver with coherent framebuffer fetch, which V3D
+has, and lowers each advanced equation into the fragment shader; that is
+read from the source, not measured. V3D's Vulkan driver offers no
+`VK_EXT_blend_operation_advanced`, so the Vulkan backend never takes this
+path.
+
+Placed with a scratch build carrying switches, `ablate-the-late-variant` on
+both boards, two runs of three fresh contexts per row:
+
+| change | Pi 4 | Pi 5 |
+|---|---|---|
+| none | 255 levels | 255 levels |
+| `glFinish` after every pass | 255 | 255 |
+| every new texture cleared to magenta on creation; no magenta appears | 255 | 255 |
+| every texture unit unbound after every pass | 255 | 255 |
+| the coherent form hidden, so a `glBlendBarrierKHR` precedes every advanced draw | 255 | 255 |
+| the extension hidden, so the canvas blends in the shader | 0 on every variant | 0 on every variant |
+
+A hash of every intermediate pass showed the passes before the composite
+identical between renders. So it is not synchronization between passes, a
+read of memory nothing wrote, a texture left bound or a missing barrier.
+What the ablation needs is the layer composited by an advanced equation, a
+draw that samples a texture. The advanced draw inside the layer is not
+needed for it: with that draw blending `SrcOver`, it still fails.
+
+A draw that samples a texture with an advanced equation is not enough by
+itself, though. A C program with nothing of emblema's in it
+(`~/.cache/emblema-board-runs/repro-426/v3d-advanced-blend.c` on the
+development host) draws a 64x64 texture over a cleared target by
+`multiply`, `difference`, `overlay` and `screen`. On the Pi 4 every one
+matched the extension's equations within a level, in 50 renders of 50:
+sampled, computed in the shader with nothing sampled, and with a larger
+shader meant to make the compiler spill. V3D did not spill that one. Of the
+renderer's fragment variants in the failing scene, one spills, with 7
+spills and 10 fills at 2 threads; whether it is the composite, and whether
+the spill matters, is not shown.
+
+A second C program (`v3d-advanced-blend-frame.c`, beside the first) takes
+the shape of the catalog's `blend/blend-mode-src-alpha-*` plates, which fail
+with the extension kept. Each frame it renders a layer on the GPU, draws a
+gradient into a new target, composites the layer at half alpha by the
+advanced equation, reads the target back and deletes both textures. That
+was also right on the Pi 4: 0 of 20 frames wrong for `multiply`, `screen`,
+`difference` and `overlay`, with new objects every frame and with one set
+reused. So the GL sequence alone, in the shape the renderer issues it, does
+not show it, and what is left is the renderer's own fragment shader, which
+Mesa compiles together with the lowered equation. Whether the shader does
+something undefined or V3D compiles it wrong is still open.
+
+With the extension kept (`EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND=1`), the
+existing suites see it on both boards:
+`every_catalog_scene_renders_the_same_twice_in_one_context` fails, with
+all fifteen `blend/blend-mode-src-alpha-*` plates 194 to 255 levels apart
+between two renders. On the Pi 4,
+`every_advanced_mode_composites_a_group_by_its_equation` in `blend_modes`
+fails too. As the backend ships, `public_api` (301), `catalog` (37),
+`blend_modes` (13), `cross_backend` (8 and 2), `conformance` (11), `golden`
+and the GLES backend's own tests (31) all pass on both boards.
+
+**What the backend does.** `declined_extensions` in
+`crates/emblema-hal-gles/src/context.rs` takes both extensions out of the
+set a context reads its capabilities from, when `GL_RENDERER` begins
+`V3D `. That is the subtraction a withheld `Capability::AdvancedBlend`
+makes. `advanced_blend` is then false, and the canvas blends those modes in
+the shader against a copy of the target. `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`
+keeps the extension, for measuring a later Mesa. With that, on both boards:
+
+- `frame_loop`: 3 pass and 3 skip, in three runs each. The three that skip
+  are the ones about the driver's equations, which failed or skipped
+  before; they say the context has no advanced blending.
+- Every `ablate-the-late-variant` variant reads 0, two runs each.
+- 200 generated cases with `FRAME_LOOP_WAIT_MS=60` pass.
+
+The cost is one full-target redraw per advanced draw, which the shader path
+always costs. How much frame time that is on a Pi was not measured.
+
+**Not yet shown:** whether the driver is at fault or the renderer's GL
+sequence for the composite is one the extension leaves undefined. Nothing
+in it looks undefined: one color attachment, single-sampled, the output
+declared with the blend-support qualifier, and a barrier before each
+advanced draw where the coherent form is absent. A C reproducer that shows
+the fault without the renderer is what settles it, and what a report to
+Mesa needs; the simple one above does not.
+
+Logs: `~/.cache/emblema-board-runs/{rpi4,rpi5}-2026-12-07-426/` on the
+development host.
 
 ## Windows on ARM64, through Dozen
 
