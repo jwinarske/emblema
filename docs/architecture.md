@@ -345,8 +345,11 @@ target it does not belong to.
 | wasm | `wasm32-unknown-unknown` | GLES over WebGL2 (future) | browser canvas (future) | none |
 
 Linux and Windows are built here, and Windows is run on a device -- an Adreno
-X1-85 through Dozen, in `on-a-board.md`. macOS compiles for its target; Android
-and wasm share the same per-target wiring but are not built here. The empty
+X1-85 through Dozen, in `on-a-board.md`. macOS compiles for its target.
+Android is type-checked in CI for `aarch64-linux-android` and
+`x86_64-linux-android`, the whole workspace with warnings refused, and no
+more than that: nothing is linked, and it has not run on a device (#423).
+wasm shares the same per-target wiring and is not built here. The empty
 capability cells are the feature gating working rather than a gap: dma-buf,
 `sync_file` and GBM are Linux-kernel mechanisms behind Cargo features that only
 a Linux or Android target turns on, so no other target compiles them -- and a

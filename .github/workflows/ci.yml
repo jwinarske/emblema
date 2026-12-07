@@ -267,6 +267,56 @@ jobs:
           cargo check --workspace --exclude emblema-present-drm \
             --target aarch64-pc-windows-msvc --locked
 
+  android-cross:
+    name: cross-check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -D warnings
+    strategy:
+      fail-fast: false
+      matrix:
+        # The device target, and the one an emulator on an x86-64 host runs.
+        target:
+          - aarch64-linux-android
+          - x86_64-linux-android
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add the target
+        run: rustup target add ${{ matrix.target }}
+      # `check`, not `build`: this job has no NDK, and linking for Android
+      # needs one. What it holds is the per-target wiring -- the Android
+      # dependency table in `crates/emblema/Cargo.toml`, the `android` surface
+      # feature, and the `cfg`s that say "Linux or Android" -- which checked
+      # clean, warnings included, the first time anyone tried it (#423) and
+      # had no job to keep it so. Nothing here links, loads or runs: that an
+      # Android device draws anything is still unshown, and #423 is where
+      # that work is.
+      #
+      # Every member of the workspace and every Cargo target of each. Android
+      # is a Linux kernel, so unlike the Windows check no crate is excluded;
+      # `xtask` is checked without its DRM lane, which its manifest keeps to
+      # Linux.
+      - name: Check the workspace
+        run: |
+          cargo check --workspace --all-targets \
+            --target ${{ matrix.target }} --locked
+      # The workspace alone resolves the facade to its defaults, which leaves
+      # `gpu`, `drm` and `present-egl` off, and the `cross` job above says why
+      # that will not do: a check that never turns a feature on cannot notice
+      # what turning it on does. So every axis, as there.
+      - name: Check every axis of the facade
+        run: |
+          cargo check -p emblema --all-targets --no-default-features \
+            --features vulkan,gles,drm,present-wsi,present-egl,gpu \
+            --target ${{ matrix.target }} --locked
+      # GBM by name. The Android table does not turn it on, and its
+      # `compile_error!` admits Android, so nothing above compiles it there.
+      - name: Check GBM
+        run: |
+          cargo check -p emblema --features gbm \
+            --target ${{ matrix.target }} --locked
+
   windows:
     name: windows on arm64 (native)
     # GitHub's hosted Windows 11 Arm64 runner (Cobalt 100). The target this is
