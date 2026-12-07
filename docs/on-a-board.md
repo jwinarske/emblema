@@ -4604,6 +4604,207 @@ image requirements and its dma-buf's permitted types coincide. It is
 correctness by construction against a device where they do not, and nothing
 here demonstrates it.
 
+### The second instability never needed the other frame, 2026-12-06
+
+`a_generated_scene_survives_other_frames` turned the gate red on a seed
+again (#422), on the development host: `radeonsi` on a Raphael integrated
+GPU, Mesa 26.2.8. A single-sample subject rendered one level differently
+after one multisampled frame, at two pixels of 16,384, and neither predicate
+excluded it. The subject has a layer with no blur and a draw with a mask
+blur blending `Overlay`; the second predicate, `reaches_the_multisample_leak`
+as it was then, looked for a layer's blur. With the seed the test failed
+three runs of three, and the same at `f860463` and `440d0d7`, so nothing of
+that day's changes made it.
+
+This entry went through three readings, and the first two are recorded
+because each was written down as a result before a review took it apart.
+
+**First reading: the same leak by a mask blur.** Taking parts out of the
+other frame, with
+`crates/emblema-testkit/examples/ablate-the-late-variant.rs`, read zero each
+time, which looked like the table of #180 again: multisampling, an advanced
+draw, an advanced layer.
+
+**It was time.** The example takes `WAIT_MS`, a wait before the subject's
+second render. Runs of it in which the first repeat differs, of eight:
+
+| | no wait | `WAIT_MS=60` |
+|---|---|---|
+| as found | 8 | 8 |
+| the other frame at one sample | 0 | **8** |
+| the other frame an ordinary rectangle, at four samples or one | 0 | **8** |
+| the other frame without its layer, or with either blend `SrcOver` | 0 | **8** |
+| the subject with **nothing** between its two renders | 0 | **8** |
+| the subject of #180 with nothing between | 0 | **8** |
+
+With no wait every way of weakening the other frame reads zero. With sixty
+milliseconds every one of them differs, and so does the subject with no
+other frame at all. Stepping the wait on the subject alone, eight runs
+each: none at 0, 5 and 10 ms, all eight at 14, 20 and 30, and a later
+review read five of eight at 12. One review read it earlier, three of eight
+at 5 ms and all eight at 10, and nobody reproduced that. The no-wait column
+is a race with the change and is not a fixed number: `as-found` has read 15
+of 16 as well as 16 of 16, and it counts the first repeat only, where with
+no wait a later repeat has differed in its place.
+
+What clears it is what cleared the case of #180:
+
+| | `as-found` differs |
+|---|---|
+| *(nothing)* | 16 of 16 |
+| `radeonsi_inline_uniforms=false` | 0 of 16 |
+| `AMD_DEBUG=nooptvariant` | 0 of 16 |
+
+and `llvmpipe` reads zero on every variant. It is the later render that is
+wrong: the two pixels read 72 in blue the first time and 71 after, and
+`llvmpipe` reads 72 both times. So the reading is that the driver compiles
+its inline-uniforms variant of the subject's program on another thread,
+draws with the plain one until the variant is ready, and the variant is of
+the kind the entries below trace for the hard-light arm. That is inferred from the wait, the two knobs
+and the first repeat alone differing; nothing here watches the compile
+finish.
+
+**And this is the case of #180 as well.** The entry of 2026-10-09 below
+names the second instability a frame-loop defect on the strength of a
+control, the subject twice with nothing between being exact; that control
+passes because two renders 2 ms apart are both before the change. The entry
+of 2026-10-13 that has the same control failing six of six with no change
+to the tree is the same thing on a day the compile won. "A multisampled
+frame leaves state a single-sample frame reads" is not what happens.
+
+**Second reading: a predicate on the subject alone.** With the other frames
+out of it, the subject's own parts were taken out with the wait in. No
+layer: 0 of 8. No mask blur: 0 of 8. Its draw swept through the eleven
+advanced modes: `Overlay` and `HardLight` 6 of 6, the other nine 0 of 6. So
+the predicate became a layer, a blur of either kind, and the hard-light arm,
+and 600 generated cases passed with a 40 ms wait and 600 with 100 ms.
+
+**That was wrong too, and for a reason worth more than the predicate.** A
+second review ran the property wider and surveyed generated scenes one
+context each at 60 ms. Three that the predicate let through, each stable
+with no wait and each cleared by the same two knobs:
+
+| `also-` in the example | what it lacks | no wait | `WAIT_MS=60` |
+|---|---|---|---|
+| `no-layer` | a layer, and `Overlay`: its one advanced blend is `Multiply` | 0 | 8 |
+| `split` | a layer; the blur is on one draw and `Overlay` on another | 0 | 8 |
+| `difference` | `Overlay`: a layer, a mask blur, and `Difference` | 0 | 8 |
+
+The review reports the first of them failing the property with no wait,
+given the other frame it was generated with, 24 runs of 24; the example
+has it alone, and nothing in the tree has that other frame. The third was
+found by the property itself at 60 ms after 2,119 cases, which is why 600
+passing showed nothing: at the rate below, 600 cases pass far more often
+than not with the escapes there.
+
+The review's survey, single-sample scenes at 60 ms, by its own count and
+not reproducible from the tree:
+
+| | scenes | differ |
+|---|---|---|
+| named by that predicate | 1,695 | 1 |
+| an advanced blend and a blur, not named | 3,272 | 2 |
+| neither | 7,581 | 0 |
+
+The predicate named scenes that differ at the rate of the ones it let
+through, about six in ten thousand, and skipped 12% of all generated cases
+to do it, counted over 40,000 without a device. The only condition those
+numbers support is any advanced blend with any blur, which is 35% of
+them.
+
+**A zero in an ablation of this does not name an ingredient.** The
+difference is rounding at a few pixels, two in #422's case and fifteen in
+#180's, so changing any value can clear it. The subject of #422 reads zero
+without its layer and `also-no-layer` has none; zero with `Multiply` and
+`also-no-layer` has nothing else. The review reports it reading zero with
+its mask blur's style `Solid` or `Outer` as well, which no reading of this
+would call an ingredient. The mode sweeps in the entry below have
+the same weakness: "one equation, not advanced blending" is what one scene
+showed, and `Multiply` and `Difference` do it in other scenes under the same
+two knobs.
+
+**What the test does now is look and not predict.** When the subject
+differs from itself across other frames on GLES, `fresh_contexts_draw`
+makes a new context, renders the subject in it once and drops it, three
+times over, and asks whether every one of those renders is the later one to
+the byte. If so, no frame was needed to get there; if any is not, the
+property fails. Both predicates for this are gone, so the 3% of the
+generator the first one skipped is run again;
+`reaches_the_gles_instability`, which is the first instability and a
+different thing, stays.
+
+It rests on something measured and not promised: with the context that
+drew the later render still alive, a new context on `radeonsi` draws the
+later way on its first render, and goes on doing so. A review surveyed
+eight new contexts one after another and they agreed on every scene of this
+kind; with the first context dropped beforehand, a new one shows the early
+render and then the late. That Mesa shares the compiled variant among live
+contexts is the inference. Where a driver does not, the check does not
+excuse and the property fails, which is the safe way for it to be wrong.
+
+**It took three forms to get a check that does not excuse state**, and the
+measure each time was the mutation `frame_loop.rs` records, both of the
+GLES backend's scissor resets removed, with the property's assertion
+turned into a count:
+
+| the check | differences over two levels | excused |
+|---|---|---|
+| the subject over and over in one new context, for a second | 171 in 603 cases | 11 |
+| one render per new context, retried for a second | 486 in 2,000 cases | 11 |
+| three new contexts, every one, no retry | 368 in 1,500 cases | **0** |
+
+The first is a frame loop of its own: a subject that leaves state for its
+own next frame arrives at the leaked render there. A subject of one clipped
+rectangle after one unclipped frame differed by 255 levels at 14,848 pixels
+and was excused. The second fails differently. Where a frame leaves part
+of its target unwritten, what a new context reads there is memory the
+driver recycles, the check's own earlier contexts included, and new
+contexts' first renders were seen alternating between the two images with
+a period of two or three. Some sixty tries in a second find the one that
+matches: ten of those eleven were excused on a retry. The recycling is the
+review's inference; the alternation is what it recorded. The third has no
+retry, and one disagreement is a failure. In that last run one difference
+of two levels or less was not excused either, and under the mutation there
+is no telling a small leak from this defect, so the wide runs below are
+what say the defect itself is still excused.
+
+**What it does not excuse and should.** Variants are per program and land
+at different times. A scene built by hand from #422's subject and
+`also-difference`'s layer has three renders, the second at about 9 ms and
+the third at about 14, and when the later render is the middle one a new
+context has already passed it: not excused, 98 times of 98, measured on
+the first form and true of all three. The generator would need two draws
+that each flip in one scene, which at the survey's rate is something like
+one case in a million.
+
+`FRAME_LOOP_WAIT_MS` puts the wait in the property's own renders, and only
+there, and `FRAME_LOOP_CASES` sets how many it runs, so it can be run wide
+with every case after the change and none of it a race.
+`a_mask_blurred_overlay_changes_once_the_variant_lands` holds #422's case
+under the bound of two levels with a wait of its own, and checks that new
+contexts draw it the later way. The seeds of #422 and of the third scene
+above are in `frame_loop.proptest-regressions`; at default settings #422's
+reaches the check nearly every run and the other only on a slow one.
+
+What the wide runs show is narrower than their size. On the last form the
+property passes 4,000 cases with `FRAME_LOOP_WAIT_MS=60`, 2,000 with 14
+and 2,000 with 30. At the survey's rate that is a handful of new scenes of
+this kind in 8,000 beside the saved seeds, which run first each time; a
+review's 9,000 cases at six waits from 0 to 30 ms met one. So they show
+that nothing else in the generator differs on GLES and that no scene of
+this kind they met went unexcused, and the evidence that the kind is
+excused is the seeds and the `also-` scenes.
+
+The entries below from 2026-10-09 to 2026-10-15 that speak of a frame-loop
+defect, of state accumulating, or of what the other frames must hold are
+this, read the first way. Two carry a note; the rest are left as written,
+and so are the headers of `probe-the-layer-composite` and
+`probe-the-blend-instability`, which call it the second instability's
+frame loop and its one equation.
+
+What this does not cover: only `radeonsi` was measured. The Pi 4, the
+RK3566, the BeaglePlay and the i.MX were not run with the wait.
+
 ### The variant is the hard-light arm of Mesa's own blend lowering, 2026-10-14
 
 The entry below left the search seventeen wide and said the key could not
@@ -4665,6 +4866,11 @@ Swapping the subject's `Overlay` for `Exclusion` moved the inlined value from
 `0x3` to `0xb` and left the other frames' `0xa` where it was -- which is the
 `KHR` equation order, Multiply 1 through Overlay 3, Difference 10,
 Exclusion 11.
+
+> **Corrected 2026-12-06.** One equation in this scene. Other scenes do it
+> with `Multiply` and with `Difference` alone, under the same two knobs, and
+> the "other frames" column below is how long those frames took: see *The
+> second instability never needed the other frame* above.
 
 **It is one equation, not advanced blending.** `SUBJECT_MODE` and
 `OTHERS_MODE` on `ablate-the-frame-loop` sweep the eleven advanced modes, at
@@ -5548,6 +5754,11 @@ subject is. That is why it is named apart --
 `reaches_the_multisample_leak` reads both sides, and
 `reaches_the_gles_instability` cannot be made to cover it without excluding
 the scenes it was written for.
+
+> **Corrected 2026-12-06.** The other frame was time and not an ingredient,
+> and neither side's samples are one. The predicate is gone and the test
+> attributes a difference when it sees one: see *The second instability
+> never needed the other frame* above.
 
 **It is not a clip.** `no-clips` is still one level, which is worth stating
 plainly because `frame_loop.rs` exists for a scissor a clip left enabled, and
