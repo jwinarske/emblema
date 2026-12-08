@@ -64,6 +64,54 @@ pub const EXCUSED: &str = "[not an error here: ";
 /// The Adreno 640's renderer string, all of it.
 const ADRENO_640: &str = "Adreno (TM) 640";
 
+/// The VisionFive 2's GPU, as Imagination's driver names it, all of it.
+const BXE_4_32: &str = "PowerVR B-Series BXE-4-32";
+
+/// What the shader compiler on the BXE-4-32 says, after its "For Shader N, "
+/// and "WARNING: S:L: ", word for word: it stops there.
+const BXE_4_32_INTERFACE_BLOCK: &str = "Interface block type in this shader";
+
+/// The renderers with a message excused, read once per context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renderer {
+    Adreno640,
+    Bxe432,
+    Other,
+}
+
+impl Renderer {
+    fn of(name: &str) -> Self {
+        match name {
+            ADRENO_640 => Self::Adreno640,
+            BXE_4_32 => Self::Bxe432,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether `text` is the BXE-4-32 compiler's warning about an interface
+/// block, in the form it takes: "For Shader N, WARNING: S:L: " and the words,
+/// with or without the newline it ends with there.
+fn is_bxe_4_32_interface_warning(text: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(rest) = text.strip_prefix("For Shader ") else {
+        return false;
+    };
+    let Some((shader, rest)) = rest.split_once(", WARNING: ") else {
+        return false;
+    };
+    let Some((place, words)) = rest.split_once(": ") else {
+        return false;
+    };
+    let Some((string, line)) = place.split_once(':') else {
+        return false;
+    };
+    digits(shader)
+        && digits(string)
+        && digits(line)
+        && words.strip_suffix('\n').unwrap_or(words) == BXE_4_32_INTERFACE_BLOCK
+}
+
 /// The one message Qualcomm's driver on the Adreno 640 files as an error
 /// that is not one, word for word: its `%p` is never filled in.
 const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
@@ -79,19 +127,46 @@ const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
 /// severity is for; every catalog scene drawn there drew right with it. It
 /// is kept, as a warning whose text begins with [`EXCUSED`].
 ///
+/// Imagination's GLES driver on the VisionFive 2's BXE-4-32 (`GL_VERSION`
+/// "OpenGL ES 3.2 build 1.19@6345021", the newest in StarFive's driver
+/// repository on 2026-12-08) files a shader compiler warning at high
+/// severity, from `GL_DEBUG_SOURCE_SHADER_COMPILER` with
+/// `GL_DEBUG_TYPE_OTHER`. It warns "Interface block type in this shader",
+/// and no more, about `layout(blend_support_all_equations) out;`, the
+/// declaration `GL_KHR_blend_equation_advanced` requires before a shader may
+/// be blended by one of its equations (#428). Every legal spelling of it gets
+/// that warning, and putting the qualifier on the output variable instead
+/// fails to compile. The shader compiles, and `frame_loop`'s pixel checks
+/// pass with it there. It is kept, as a warning whose text begins with
+/// [`EXCUSED`].
+///
 /// Only there: the renderer must be that one exactly, so no other Adreno
-/// is taken to have it without having been measured, and the message must
-/// be that one from that source with that type. Anything else at high
-/// severity, from this driver too, is still an error.
+/// or PowerVR is taken to have it without having been measured, and the
+/// message must be that one from that source with that type. Anything else
+/// at high severity, from these drivers too, is still an error.
 fn kept(
-    adreno_640: bool,
+    renderer: Renderer,
     source: u32,
     kind: u32,
     id: u32,
     severity: u32,
     text: &str,
 ) -> DebugMessage {
-    if adreno_640
+    if renderer == Renderer::Bxe432
+        && source == glow::DEBUG_SOURCE_SHADER_COMPILER
+        && kind == glow::DEBUG_TYPE_OTHER
+        && severity == glow::DEBUG_SEVERITY_HIGH
+        && is_bxe_4_32_interface_warning(text)
+    {
+        return DebugMessage {
+            severity: DebugSeverity::Warning,
+            id,
+            message: format!(
+                "{EXCUSED}a shader compiler warning the BXE-4-32's driver filed at high severity] {text}"
+            ),
+        };
+    }
+    if renderer == Renderer::Adreno640
         && source == glow::DEBUG_SOURCE_OTHER
         && kind == glow::DEBUG_TYPE_PERFORMANCE
         && severity == glow::DEBUG_SEVERITY_HIGH
@@ -169,10 +244,10 @@ pub unsafe fn install(gl: &mut glow::Context, log: Arc<DebugLog>) -> bool {
         // Everything, then let the log filter. Asking the driver to drop
         // categories here would mean deciding what matters before seeing it.
         gl.debug_message_control(glow::DONT_CARE, glow::DONT_CARE, glow::DONT_CARE, &[], true);
-        // Read once here, so the callback compares a flag and not a string.
-        let adreno_640 = gl.get_parameter_string(glow::RENDERER) == ADRENO_640;
+        // Read once here, so the callback compares a value and not a string.
+        let renderer = Renderer::of(&gl.get_parameter_string(glow::RENDERER));
         gl.debug_message_callback(move |source, kind, id, severity, text| {
-            log.record(kept(adreno_640, source, kind, id, severity, text));
+            log.record(kept(renderer, source, kind, id, severity, text));
         });
         true
     }
@@ -282,27 +357,131 @@ mod tests {
             glow::DEBUG_TYPE_PERFORMANCE,
             glow::DEBUG_SEVERITY_HIGH,
         );
-        let excused = kept(true, other, perf, 0x7fff_ffff, high, ADRENO_640_PACKING);
+        let adreno = Renderer::Adreno640;
+        let excused = kept(adreno, other, perf, 0x7fff_ffff, high, ADRENO_640_PACKING);
         assert_eq!(excused.severity, DebugSeverity::Warning);
         assert!(excused.message.starts_with(EXCUSED));
         assert!(excused.message.ends_with(ADRENO_640_PACKING));
         assert_eq!(excused.id, 0x7fff_ffff);
         // Anywhere else, or anything else, is what the driver said.
-        for (adreno_640, source, kind, text) in [
-            (false, other, perf, ADRENO_640_PACKING),
-            (true, glow::DEBUG_SOURCE_API, perf, ADRENO_640_PACKING),
-            (true, other, glow::DEBUG_TYPE_ERROR, ADRENO_640_PACKING),
-            (true, other, perf, "Packing allocations for resource 0x1234"),
-            (true, other, perf, "GL_INVALID_OPERATION"),
+        for (renderer, source, kind, text) in [
+            (Renderer::Other, other, perf, ADRENO_640_PACKING),
+            (Renderer::Bxe432, other, perf, ADRENO_640_PACKING),
+            (adreno, glow::DEBUG_SOURCE_API, perf, ADRENO_640_PACKING),
+            (adreno, other, glow::DEBUG_TYPE_ERROR, ADRENO_640_PACKING),
+            (
+                adreno,
+                other,
+                perf,
+                "Packing allocations for resource 0x1234",
+            ),
+            (adreno, other, perf, "GL_INVALID_OPERATION"),
         ] {
-            let message = kept(adreno_640, source, kind, 1, high, text);
+            let message = kept(renderer, source, kind, 1, high, text);
             assert_eq!(message.severity, DebugSeverity::Error, "{text}");
             assert_eq!(message.message, text);
         }
         // And a lower severity is not raised.
-        let medium = kept(true, other, perf, 1, glow::DEBUG_SEVERITY_MEDIUM, "x");
+        let medium = kept(adreno, other, perf, 1, glow::DEBUG_SEVERITY_MEDIUM, "x");
         assert_eq!(medium.severity, DebugSeverity::Warning);
         assert_eq!(medium.message, "x");
+    }
+
+    #[test]
+    fn only_the_bxe_4_32_s_interface_block_warning_is_excused_and_only_there() {
+        let (compiler, other, high) = (
+            glow::DEBUG_SOURCE_SHADER_COMPILER,
+            glow::DEBUG_TYPE_OTHER,
+            glow::DEBUG_SEVERITY_HIGH,
+        );
+        let bxe = Renderer::Bxe432;
+        // As the board gave it, newline and all, and without the newline.
+        for text in [
+            "For Shader 6, WARNING: 0:3: Interface block type in this shader\n",
+            "For Shader 36, WARNING: 0:4: Interface block type in this shader",
+        ] {
+            let excused = kept(bxe, compiler, other, 0, high, text);
+            assert_eq!(excused.severity, DebugSeverity::Warning, "{text}");
+            assert!(excused.message.starts_with(EXCUSED));
+            assert!(excused.message.ends_with(text));
+        }
+        let warning = "For Shader 6, WARNING: 0:3: Interface block type in this shader\n";
+        // Anywhere else, or anything else, is what the driver said.
+        for (renderer, source, kind, text) in [
+            (Renderer::Other, compiler, other, warning),
+            (Renderer::Adreno640, compiler, other, warning),
+            (bxe, glow::DEBUG_SOURCE_API, other, warning),
+            (bxe, compiler, glow::DEBUG_TYPE_ERROR, warning),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, ERROR: 0:3: Interface block type in this shader\n",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, WARNING: 0:3: Interface block type in this shader, and more",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader x, WARNING: 0:3: Interface block type in this shader",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, WARNING: 0:3: something else",
+            ),
+            (bxe, compiler, other, "Interface block type in this shader"),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, WARNING: 0:3: Interface block type in this shader\r\n",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, WARNING: 0:3: Interface block type in this shader\n\n",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader , WARNING: 0:3: Interface block type in this shader",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 6, WARNING: 0:3:4: Interface block type in this shader",
+            ),
+        ] {
+            let message = kept(renderer, source, kind, 1, high, text);
+            assert_eq!(message.severity, DebugSeverity::Error, "{text}");
+            assert_eq!(message.message, text);
+        }
+        // And a lower severity is not raised.
+        let medium = kept(
+            bxe,
+            compiler,
+            other,
+            1,
+            glow::DEBUG_SEVERITY_MEDIUM,
+            warning,
+        );
+        assert_eq!(medium.severity, DebugSeverity::Warning);
+        assert_eq!(medium.message, warning);
+        assert_eq!(Renderer::of(BXE_4_32), bxe);
+        assert_eq!(
+            Renderer::of("PowerVR B-Series BXE-4-32 MC1"),
+            Renderer::Other
+        );
     }
 
     #[test]
