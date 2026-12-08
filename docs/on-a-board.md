@@ -6546,6 +6546,62 @@ Mesa needs; the simple one above does not.
 Logs: `~/.cache/emblema-board-runs/{rpi4,rpi5}-2026-12-07-426/` on the
 development host.
 
+## Every image is one texel wide on Vivante's Vulkan, measured 2026-12-07
+
+On the i.MX 8M Plus (GC7000UL, VeriSilicon Vulkan 6.4.11), every image drew
+from the wrong texels (#433): a checkerboard came out as its average color,
+and `an_image_paint_draws_a_texture_through_the_api` read `[128, 128, 64]`
+where a quadrant of red was drawn. That is the average of the test image's
+four colors, and it is what a linear filter gives at the image's center.
+The board's Vulkan `public_api` had failed 64 tests this way since before
+the image update of 2026-12-04, images, sprites, meshes, blurs and
+morphology among them. Its GLES backend drew the same images correctly.
+
+The first guess was the varying defect above, the texture coordinate
+arriving as the position builtin. Routing every varying the shader's arms
+read through a `var` changed nothing: the same 64 failed.
+
+Writing `textureDimensions(image_texture)` out as the color instead, divided
+by eight, gave the answer:
+
+| | level 0 | level 1 | level 2 |
+|---|---|---|---|
+| RADV | 4 | 2 | 1 |
+| GC7000UL | **1** | **1** | **1** |
+
+The level written as a signed or an unsigned integer made no difference. The
+driver answered `OpImageQuerySizeLod` with one by one for that image, four
+texels square, at each of its levels. Other sizes were not probed, but none
+of the suite's image tests passed before the change, and all but one, below,
+pass after it. `sample_image` holds the coordinate half a texel inside the image,
+and with an image one texel wide both bounds are 0.5, so every fragment
+samples the center. Nearest, cubic and mipmapped sampling, sprites and
+meshes all read the same size.
+
+**What the renderer does.** The shader no longer asks the texture.
+`layout::TEXTURE_SIZE`, the first two floats of the fourth stop color,
+which an image and a mesh do not use, carries the size of the texture bound
+at the draw's slot. Both backends write it while packing the draw's block,
+through `BatchDraw::to_uniform_sampling`, as they already write the dither.
+`texture_size()` in `solid.wgsl` reads it. Every backend does this, not
+Vivante alone, so one shader serves all of them.
+
+With it, on the i.MX's Vulkan, `public_api` goes from 237 to 297 of 301,
+with none newly failing. Of the four left, three failed the same way before
+and are not about images: `a_difference_clip_removes_the_rectangle_and_nothing_else`,
+`a_stencil_clip_survives_the_pass_a_backdrop_filter_cuts` and
+`a_runtime_effect_reads_its_own_position_under_a_transform`. The fourth,
+`a_sprite_can_be_drawn_from_a_sheet_by_naming_its_texels`, now gets past
+the size and reads 16 where it wants 15 at a texel's center: one level, not
+shown to be more than the filter's precision on this device.
+`cross_backend` on the board goes from 2 to 7 of 8; it makes no surfaceless
+GLES context there, so that is Vulkan alone, and the GLES backend on this
+board was not run with the change. On the Pi 4, `public_api` (301) and
+`catalog` (37) pass with it.
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-07-433/` on the
+development host.
+
 ## A path clip after an unclipped draw admits nothing on Vivante's Vulkan, measured 2026-12-07
 
 On the i.MX 8M Plus (GC7000UL, VeriSilicon Vulkan 6.4.11), Flutter's

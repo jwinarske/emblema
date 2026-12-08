@@ -441,7 +441,9 @@ impl GlesContext {
             let writes_only = self.capabilities().writes_without_blending(target_format);
             let mut paints = vec![0u8; batch.draw_count().max(1) * program.paint_stride];
             for (index, draw) in batch.draws().iter().enumerate() {
-                let packed = draw.to_uniform(target_format);
+                let packed = draw.to_uniform_sampling(target_format, |slot| {
+                    textures.get(slot as usize).map(|texture| texture.extent())
+                });
                 let at = index * program.paint_stride;
                 paints[at..at + MATERIAL_BYTES].copy_from_slice(cast_bytes(&packed));
             }

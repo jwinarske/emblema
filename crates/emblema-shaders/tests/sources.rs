@@ -393,6 +393,23 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
         if name == "RUNTIME_TO_LOCAL" {
             continue;
         }
+        // Two floats inside `stops`, the last stop's first two, which an image
+        // and a mesh have no use for. The shader reads them in one place, and
+        // that place is asserted to be where the constant says.
+        if name == "TEXTURE_SIZE" {
+            let (_, solid) = crate::sources()
+                .into_iter()
+                .find(|(name, _)| name == "solid.wgsl")
+                .expect("solid.wgsl");
+            let stop = (layout::TEXTURE_SIZE - layout::STOPS) / 4;
+            assert_eq!((layout::TEXTURE_SIZE - layout::STOPS) % 4, 0);
+            assert!(
+                solid.contains(&format!("return paint.stops[{stop}].xy;")),
+                "`texture_size` in solid.wgsl does not read `stops[{stop}].xy`, \
+                 where `layout::TEXTURE_SIZE` puts the size"
+            );
+            continue;
+        }
         assert!(
             expected.iter().any(|(_, constant, _)| *constant == name),
             "`layout::{name}` is not matched to a member of the paint block here, \
