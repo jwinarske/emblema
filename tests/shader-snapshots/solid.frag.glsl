@@ -164,9 +164,9 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
     int j = -1;
     int i_1 = 0;
     vec2 _e3 = texture_size();
-    vec2 position_1 = ((coord_1 * _e3) - vec2(0.5));
-    vec2 base = floor(position_1);
-    vec2 offset = (position_1 - base);
+    vec2 position_2 = ((coord_1 * _e3) - vec2(0.5));
+    vec2 base = floor(position_2);
+    vec2 offset = (position_2 - base);
     bool loop_init_1 = true;
     while(true) {
         if (!loop_init_1) {
@@ -273,8 +273,8 @@ vec4 sample_mesh(vec2 uv_5) {
     if (_e14) {
         texel = vec4(0.0);
     }
-    vec4 tint_1 = _group_1_binding_0_fs.stops[0];
-    vec4 premultiplied_1 = vec4((tint_1.xyz * tint_1.w), tint_1.w);
+    vec4 tint_2 = _group_1_binding_0_fs.stops[0];
+    vec4 premultiplied_1 = vec4((tint_2.xyz * tint_2.w), tint_2.w);
     vec4 _e26 = texel;
     float _e31 = _group_1_binding_0_fs.geometry.x;
     return ((_e26 * premultiplied_1) * _e31);
@@ -306,8 +306,8 @@ vec4 sample_image(vec3 clip_2) {
     if (_e46) {
         texel_1 = vec4(0.0);
     }
-    vec4 tint_2 = _group_1_binding_0_fs.stops[1];
-    vec4 premultiplied_2 = vec4((tint_2.xyz * tint_2.w), tint_2.w);
+    vec4 tint_3 = _group_1_binding_0_fs.stops[1];
+    vec4 premultiplied_2 = vec4((tint_3.xyz * tint_3.w), tint_3.w);
     vec4 _e58 = texel_1;
     float _e63 = _group_1_binding_0_fs.geometry.z;
     return ((_e58 * premultiplied_2) * _e63);
@@ -345,8 +345,8 @@ float power_distance(vec2 point_1, float exponent, float exponent_inv) {
 }
 
 vec4 uncovered() {
-    vec4 tint_3 = _group_1_binding_0_fs.stops[0];
-    return vec4((tint_3.xyz * tint_3.w), tint_3.w);
+    vec4 tint_4 = _group_1_binding_0_fs.stops[0];
+    return vec4((tint_4.xyz * tint_4.w), tint_4.w);
 }
 
 float rrect_blur_coverage(vec3 clip_3) {
@@ -843,6 +843,8 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
     vec4 color_2 = vec4(0.0);
     float t_4 = 0.0;
     bool covered = false;
+    vec3 clip_8 = vec3(0.0);
+    vec2 uv_9 = vec2(0.0);
     vec4 _e5 = _group_1_binding_0_fs.stops[0];
     color_2 = _e5;
     float kind_1 = _group_1_binding_0_fs.params.y;
@@ -927,78 +929,88 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
             }
         }
     }
+    clip_8 = in_3.clip;
+    uv_9 = in_3.uv;
     switch(int((kind_1 + 0.5))) {
         case 4: {
             if (IMAGES) {
-                vec4 _e199 = sample_image(in_3.clip);
-                return _e199;
+                vec3 _e202 = clip_8;
+                vec4 _e203 = sample_image(_e202);
+                return _e203;
             }
             break;
         }
         case 7: {
             if (SHAPES) {
-                vec3 _e201 = rounded_rect_space(in_3);
-                float _e202 = rounded_rect_coverage(_e201);
-                covers_1 = _e202;
-                vec4 _e203 = uncovered();
-                return _e203;
-            }
-            break;
-        }
-        case 8: {
-            if (SHAPES) {
-                float _e206 = ellipse_coverage(in_3.clip);
+                vec3 _e205 = rounded_rect_space(in_3);
+                float _e206 = rounded_rect_coverage(_e205);
                 covers_1 = _e206;
                 vec4 _e207 = uncovered();
                 return _e207;
             }
             break;
         }
-        case 12: {
+        case 8: {
             if (SHAPES) {
-                float _e210 = rrect_blur_coverage(in_3.clip);
+                vec3 _e209 = clip_8;
+                float _e210 = ellipse_coverage(_e209);
                 covers_1 = _e210;
                 vec4 _e211 = uncovered();
                 return _e211;
             }
             break;
         }
-        case 13: {
+        case 12: {
             if (SHAPES) {
-                float _e214 = point_field_coverage(in_3.uv);
+                vec3 _e213 = clip_8;
+                float _e214 = rrect_blur_coverage(_e213);
                 covers_1 = _e214;
                 vec4 _e215 = uncovered();
                 return _e215;
             }
             break;
         }
-        case 14: {
+        case 13: {
             if (SHAPES) {
-                float _e218 = shadow_mesh_coverage(in_3.uv);
+                vec2 _e217 = uv_9;
+                float _e218 = point_field_coverage(_e217);
                 covers_1 = _e218;
                 vec4 _e219 = uncovered();
                 return _e219;
             }
             break;
         }
+        case 14: {
+            if (SHAPES) {
+                vec2 _e221 = uv_9;
+                float _e222 = shadow_mesh_coverage(_e221);
+                covers_1 = _e222;
+                vec4 _e223 = uncovered();
+                return _e223;
+            }
+            break;
+        }
         case 6: {
             if (PASSES) {
-                vec4 _e222 = blur_along_axis(in_3.clip);
-                return _e222;
+                vec3 _e225 = clip_8;
+                vec4 _e226 = blur_along_axis(_e225);
+                return _e226;
             }
             break;
         }
         case 11: {
             if (PASSES) {
-                vec4 _e225 = morphology_along_axis(in_3.clip);
-                return _e225;
+                vec3 _e228 = clip_8;
+                vec4 _e229 = morphology_along_axis(_e228);
+                return _e229;
             }
             break;
         }
         case 10: {
             if (MESHES) {
-                vec4 _e228 = sample_mesh(in_3.uv);
-                return _e228;
+                vec2 _e231 = uv_9;
+                vec4 _e232 = sample_mesh(_e231);
+                return _e232;
             }
             break;
         }
@@ -1007,16 +1019,16 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         }
     }
     if (((kind_1 > 4.5) && (kind_1 < 5.5))) {
-        vec4 _e238 = textureLod(_group_0_binding_0_fs, vec2(in_3.uv), 0.0);
-        float coverage_2 = _e238.x;
+        vec4 _e242 = textureLod(_group_0_binding_0_fs, vec2(in_3.uv), 0.0);
+        float coverage_2 = _e242.x;
         covers_1 = coverage_2;
-        vec4 _e240 = uncovered();
-        return _e240;
+        vec4 _e244 = uncovered();
+        return _e244;
     }
-    vec4 _e241 = color_2;
-    float _e244 = color_2.w;
-    float _e247 = color_2.w;
-    return vec4((_e241.xyz * _e244), _e247);
+    vec4 _e245 = color_2;
+    float _e248 = color_2.w;
+    float _e251 = color_2.w;
+    return vec4((_e245.xyz * _e248), _e251);
 }
 
 void main() {
@@ -1024,6 +1036,8 @@ void main() {
     float covers = 1.0;
     int tint_mode = 0;
     vec4 tinted = vec4(0.0);
+    vec4 tint_1 = vec4(0.0);
+    vec4 position_1 = vec4(0.0);
     vec4 _e3 = shade(in_, covers);
     float _e7 = _group_1_binding_0_fs.filter_params.y;
     int packed_modes = int((_e7 + 0.5));
@@ -1035,31 +1049,35 @@ void main() {
     if (TINT_BLENDS) {
         int _e19 = tint_mode;
         if ((_e19 != 13)) {
-            int _e22 = tint_mode;
-            vec4 _e24 = blend_tint(_e22, _e3, in_.tint);
-            tinted = _e24;
+            tint_1 = in_.tint;
+            int _e24 = tint_mode;
+            vec4 _e25 = tint_1;
+            vec4 _e26 = blend_tint(_e24, _e3, _e25);
+            tinted = _e26;
         }
     }
-    vec4 _e25 = tinted;
-    float _e29 = _group_1_binding_0_fs.filter_params.w;
-    tinted = (_e25 * _e29);
+    vec4 _e27 = tinted;
+    float _e31 = _group_1_binding_0_fs.filter_params.w;
+    tinted = (_e27 * _e31);
     if (FILTERS) {
-        vec4 _e32 = tinted;
-        vec4 _e33 = filtered(_e32);
-        tinted = _e33;
+        vec4 _e34 = tinted;
+        vec4 _e35 = filtered(_e34);
+        tinted = _e35;
     }
-    vec4 _e34 = tinted;
-    float _e35 = covers;
-    tinted = (_e34 * _e35);
+    vec4 _e36 = tinted;
+    float _e37 = covers;
+    tinted = (_e36 * _e37);
     if (DST_READ) {
         vec4 under = texelFetch(_group_0_binding_2_fs, ivec2(in_.position.xy), 0);
-        vec4 _e46 = tinted;
-        vec4 _e47 = blend_tint((packed_modes / 32), _e46, under);
-        tinted = _e47;
+        vec4 _e48 = tinted;
+        vec4 _e49 = blend_tint((packed_modes / 32), _e48, under);
+        tinted = _e49;
     }
-    vec4 _e48 = tinted;
-    vec4 _e51 = dithered(_e48, in_.position.xy);
-    _fs2p_location0 = _e51;
+    position_1 = in_.position;
+    vec4 _e52 = tinted;
+    vec4 _e53 = position_1;
+    vec4 _e55 = dithered(_e52, _e53.xy);
+    _fs2p_location0 = _e55;
     return;
 }
 

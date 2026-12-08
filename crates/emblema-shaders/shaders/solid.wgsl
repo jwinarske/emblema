@@ -1501,7 +1501,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var tinted = in.tint * shaded;
     if (TINT_BLENDS) {
         if (tint_mode != 13) {
-            tinted = blend_tint(tint_mode, shaded, in.tint);
+            // Through a `var`, for the reason `shade` gives for `in.clip`:
+            // passed directly, the atlas tests' tint arrived wrong (#438).
+            var tint = in.tint;
+            tinted = blend_tint(tint_mode, shaded, tint);
         }
     }
     // Faded after the blend and before the filter, as upstream's atlas and
@@ -1524,7 +1527,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let under = textureLoad(destination_texture, vec2<i32>(in.position.xy), 0);
         tinted = blend_tint(packed_modes / 32, tinted, under);
     }
-    return dithered(tinted, in.position.xy);
+    // Through a `var` too, though nothing measured failed this way, so that
+    // no argument here is a member of `in`.
+    var position = in.position;
+    return dithered(tinted, position.xy);
 }
 
 /// The color this paint produces, premultiplied, before any filter.
@@ -1661,9 +1667,22 @@ fn shade(in: VertexOutput, covers: ptr<function, f32>) -> vec4<f32> {
     // built without that part is never given a draw of its kind, so the
     // fall-through to a solid color below is unreachable rather than a
     // fallback.
+    //
+    // The arms take the position and the coordinate through a `var` rather than
+    // as `in.clip` and `in.uv`. Run without an inlining layer, Vivante's Vulkan
+    // compiler (GC7000UL) gave `sample_image` the same `in.clip` at every
+    // fragment, so an image drew a single texel, and 88 tests that draw
+    // images, meshes, blurs and the shapes measured here failed. Copied into a
+    // `var` first, they pass (#438). A whole structure passed as one, as
+    // `rounded_rect_space(in)` is, and a component of a vector parameter, as
+    // `tile_uv` passes, both arrived intact.
+    // `the_shader_passes_no_member_of_a_parameter_to_a_call` fails if one
+    // comes back.
+    var clip = in.clip;
+    var uv = in.uv;
     switch i32(kind + 0.5) {
         // 4
-        case 4: { if (IMAGES) { return sample_image(in.clip); } }
+        case 4: { if (IMAGES) { return sample_image(clip); } }
         // 7, 8 -- the analytic shape fields
         // The one arm that takes its space from the vertex when asked. A
         // rounded rectangle carried its clip-to-local mapping in the material,
@@ -1672,19 +1691,19 @@ fn shade(in: VertexOutput, covers: ptr<function, f32>) -> vec4<f32> {
         // `geometry.x` says so, and then they merge. The select is on this arm
         // rather than hoisted, so every other material still runs it no times.
         case 7: { if (SHAPES) { *covers = rounded_rect_coverage(rounded_rect_space(in)); return uncovered(); } }
-        case 8: { if (SHAPES) { *covers = ellipse_coverage(in.clip); return uncovered(); } }
-        case 12: { if (SHAPES) { *covers = rrect_blur_coverage(in.clip); return uncovered(); } }
-        case 13: { if (SHAPES) { *covers = point_field_coverage(in.uv); return uncovered(); } }
-        case 14: { if (SHAPES) { *covers = shadow_mesh_coverage(in.uv); return uncovered(); } }
+        case 8: { if (SHAPES) { *covers = ellipse_coverage(clip); return uncovered(); } }
+        case 12: { if (SHAPES) { *covers = rrect_blur_coverage(clip); return uncovered(); } }
+        case 13: { if (SHAPES) { *covers = point_field_coverage(uv); return uncovered(); } }
+        case 14: { if (SHAPES) { *covers = shadow_mesh_coverage(uv); return uncovered(); } }
         // Already premultiplied, like anything else sampled from a target, and
         // a weighted average of premultiplied colors is premultiplied.
-        case 6: { if (PASSES) { return blur_along_axis(in.clip); } }
+        case 6: { if (PASSES) { return blur_along_axis(clip); } }
         // Premultiplied for the same reason, and an extremum of premultiplied
         // colors taken channel by channel is one too: no channel can come out
         // above an alpha that no sample had.
-        case 11: { if (PASSES) { return morphology_along_axis(in.clip); } }
+        case 11: { if (PASSES) { return morphology_along_axis(clip); } }
         // Already premultiplied, like anything else sampled from a texture.
-        case 10: { if (MESHES) { return sample_mesh(in.uv); } }
+        case 10: { if (MESHES) { return sample_mesh(uv); } }
         default: {}
     }
     // Every one of these is bounded on both sides, so each arm claims its own
