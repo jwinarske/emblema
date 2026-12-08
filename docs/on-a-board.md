@@ -6735,8 +6735,8 @@ Mesa is no alternative on this board for GLES: it has no PowerVR GLES
 driver, and its Vulkan driver needs the upstream `powervr` kernel driver,
 where the board runs Imagination's `pvrsrvkm`.
 
-Logs: `~/.cache/emblema-board-runs/vf2-2026-12-08-428*.txt` on the
-development host.
+Logs: the two `vf2-2026-12-08-428` files in `~/.cache/emblema-board-runs/`
+on the development host.
 
 ## Windows on ARM64, through Dozen
 
