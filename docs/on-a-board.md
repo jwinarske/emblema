@@ -6546,6 +6546,54 @@ Mesa needs; the simple one above does not.
 Logs: `~/.cache/emblema-board-runs/{rpi4,rpi5}-2026-12-07-426/` on the
 development host.
 
+## A path clip after an unclipped draw admits nothing on Vivante's Vulkan, measured 2026-12-07
+
+On the i.MX 8M Plus (GC7000UL, VeriSilicon Vulkan 6.4.11), Flutter's
+new_gallery drew nothing under its top-level `ClipRRect` through fl-engine
+(#432). fl-engine's clip probe narrowed it: in one picture, a rounded-rect
+clip alone and a star-shaped path clip alone drew nothing, while a
+rectangular clip and every nested pair drew. `public_api`'s own path clip
+tests passed on the board.
+
+The probe rebuilt as an emblema test, run on the board and varied one thing
+at a time (each cell is a `save`, a `clip_path`, a red rectangle and a
+`restore`):
+
+| what came before the clip in the pass | the clip |
+|---|---|
+| nothing: the clip is the pass's first draw | drew |
+| a full-target background rectangle | **nothing** |
+| a small rectangle nowhere near the clip | **nothing** |
+| the previous cell's clip being undone by its `restore` | drew |
+| an unclipped red rectangle, the cell before | **nothing** |
+
+Preparing pipelines ahead and making the stencil buffers ahead, both of
+which fl-engine does, changed nothing; neither did the sample count. What
+decides it is whether the draw before the clip was unclipped. Once a pass has
+a stencil buffer, an unclipped draw uses the content pipeline, which tests
+the stencil and writes none, at a reference of zero. A clip at the first
+depth narrows with a pipeline of its own, and compares against zero too. The
+backend recorded `vkCmdSetStencilReference` only when the value changed, so
+it set zero under the content pipeline and skipped it for the clip's. Vulkan keeps dynamic
+state across a pipeline bind, but this driver evidently does not keep the
+reference: the clip then compared against something other than zero, and
+admitted nothing. Setting it again after every bind is what fixed it, so
+that is the inference rather than a reading of the driver. A clip after a
+`restore` worked because the undoing draw's reference was nonzero, so the
+clip's own zero was set again.
+
+**What the backend does.** `record_draw` in
+`crates/emblema-hal-vulkan/src/render.rs` forgets the reference it recorded
+whenever it binds a pipeline, so the next draw sets it again: one command
+per bind, on every device. With that, every cell of the rebuilt probe draws
+on the board. `a_path_clip_after_an_unclipped_draw_still_admits_its_inside`
+covers the order the existing tests missed: on the board it fails without
+the change and passes with it. Whether the scissor, also set only when it
+changes, has the same trouble was not shown.
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-07-432/` on the
+development host.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.

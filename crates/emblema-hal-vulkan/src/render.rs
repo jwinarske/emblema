@@ -1740,6 +1740,14 @@ unsafe fn record_draw(
         if state.pipeline != Some(pipeline) {
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             state.pipeline = Some(pipeline);
+            // Set again after every bind, not only when its value changes.
+            // Vulkan keeps dynamic state across a bind, but on Vivante's
+            // driver (GC7000UL) a reference of zero set for an unclipped
+            // draw's pipeline (`ClipRole::Content`) and then skipped for the
+            // clip's narrowing pipeline, bound next with the same zero, left
+            // the clip admitting nothing (#432). Setting it again after the
+            // bind fixed that. One command per bind.
+            state.stencil_reference = None;
         }
 
         // Vulkan's framebuffer origin is the top-left corner, which is the
