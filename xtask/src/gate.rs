@@ -133,13 +133,29 @@ pub fn run(software: bool) -> bool {
         Vec::new()
     };
 
+    // Off Linux the DRM crate is out of every workspace step, and the feature
+    // sets that reach it are not built. Said, since a gate that quietly did
+    // less would read the same as one that did it all.
+    let excluded = crate::verify::excluded_off_linux();
+    if !excluded.is_empty() {
+        println!(
+            "== not Linux: emblema-present-drm, and the drm and gbm feature sets, left out =="
+        );
+    }
     for step in STEPS {
-        if !step_passed(step.what, step.program, step.args, step.env) {
+        let mut args = step.args.to_vec();
+        if args.contains(&"--workspace") {
+            args.extend_from_slice(excluded);
+        }
+        if !step_passed(step.what, step.program, &args, step.env) {
             return false;
         }
     }
 
     for features in FEATURES {
+        if !excluded.is_empty() && (features.contains("drm") || features.contains("gbm")) {
+            continue;
+        }
         let args = [
             "check",
             "-q",

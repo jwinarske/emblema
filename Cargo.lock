@@ -424,6 +424,7 @@ dependencies = [
  "emblema-hal",
  "emblema-hal-vulkan",
  "emblema-present",
+ "objc",
  "raw-window-handle",
 ]
 

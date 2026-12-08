@@ -30,7 +30,9 @@ pub(crate) const SWAPCHAIN: &str = "VK_KHR_swapchain";
 /// Returns [`emblema_hal::Error::Unsupported`] where the instance was made
 /// without the extension, which it is wherever the loader does not offer it:
 /// a normal thing for an older driver, and for a vendor's own. VeriSilicon's
-/// on an i.MX 8M Plus offers only the surface and Wayland ones.
+/// on an i.MX 8M Plus offers only the surface and Wayland ones, and
+/// KosmicKrisp on macOS none. And where the instance has it from another
+/// driver but the context's device cannot present to it.
 ///
 /// # Safety
 ///
@@ -51,12 +53,46 @@ pub fn create_headless_surface(
     let info = ash::vk::HeadlessSurfaceCreateInfoEXT::default();
     // SAFETY: the instance outlives the surface, and the create info holds no
     // borrowed data.
-    unsafe { loader.create_headless_surface(&info, None) }.map_err(|e| {
+    let surface = unsafe { loader.create_headless_surface(&info, None) }.map_err(|e| {
         emblema_hal::Error::Backend {
             backend: "vulkan",
             detail: format!("create_headless_surface: {e:?}"),
         }
-    })
+    })?;
+    // And the context's own device has to be able to present to it, which an
+    // instance having the extension does not say: the extension is any
+    // driver's, the device is one. LunarG's macOS SDK installs MoltenVK, which
+    // offers it, beside KosmicKrisp, which does not, so the instance makes a
+    // headless surface no swapchain on KosmicKrisp can use. Refused here, as
+    // the extension's absence is, rather than handed over to fail later.
+    let surfaces = ash::khr::surface::Instance::new(ctx.raw_entry(), ctx.raw_instance());
+    // SAFETY: the surface was just made on this instance, and the physical
+    // device and queue family are the context's own.
+    let presentable = unsafe {
+        surfaces.get_physical_device_surface_support(
+            ctx.raw_physical_device(),
+            ctx.queue_family_index(),
+            surface,
+        )
+    };
+    match presentable {
+        Ok(true) => Ok(surface),
+        // A "no" is the device's answer, and an error is the driver failing to
+        // give one; only the first is a capability.
+        answer => {
+            // SAFETY: nothing was built on it.
+            unsafe { surfaces.destroy_surface(surface, None) };
+            match answer {
+                Err(e) => Err(emblema_hal::Error::Backend {
+                    backend: "vulkan",
+                    detail: format!("get_physical_device_surface_support: {e:?}"),
+                }),
+                _ => Err(emblema_hal::Error::Unsupported(
+                    "a headless surface; this context's device cannot present to one",
+                )),
+            }
+        }
+    }
 }
 
 /// Create a surface for a window the caller owns, from its raw handles.
@@ -119,8 +155,54 @@ pub unsafe fn create_window_surface(
     })
 }
 
-/// Release a surface created by [`create_headless_surface`] or
-/// [`create_window_surface`].
+/// The instance extension [`create_metal_surface`] calls into.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) const METAL_SURFACE: &str = "VK_EXT_metal_surface";
+
+/// Create a surface for a `CAMetalLayer` the caller made.
+///
+/// For a caller that owns its layer rather than a window -- an embedder
+/// with its own `NSView`, or a layer hosted in something that is not a
+/// window at all. A caller with a `winit` window can use
+/// [`create_window_surface`] instead, which finds or makes the view's layer
+/// itself. Either way the driver is KosmicKrisp, through
+/// `VK_EXT_metal_surface`, and creating windows stays the caller's business.
+///
+/// Returns [`emblema_hal::Error::Unsupported`] where the instance was made
+/// without `VK_EXT_metal_surface`, which it is wherever the loader does not
+/// offer it or the build left out `emblema-hal-vulkan`'s `metal-surface`
+/// feature -- the `emblema` facade turns that on for Apple targets.
+///
+/// # Safety
+///
+/// `layer` must point at a live `CAMetalLayer`, which must outlive every
+/// swapchain built on the returned surface. The surface is the caller's to
+/// destroy with [`destroy_surface`] once those are gone.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub unsafe fn create_metal_surface(
+    ctx: &emblema_hal_vulkan::VulkanContext,
+    layer: std::ptr::NonNull<ash::vk::CAMetalLayer>,
+) -> emblema_hal::Result<ash::vk::SurfaceKHR> {
+    // Asked first, as for the headless surface: without the extension the
+    // entry point is `ash`'s aborting stub.
+    if !ctx.has_instance_extension(METAL_SURFACE) {
+        return Err(emblema_hal::Error::Unsupported(
+            "a Metal surface; the instance was made without VK_EXT_metal_surface",
+        ));
+    }
+    let loader = ash::ext::metal_surface::Instance::new(ctx.raw_entry(), ctx.raw_instance());
+    let info = ash::vk::MetalSurfaceCreateInfoEXT::default().layer(layer.as_ptr());
+    // SAFETY: the extension is on the instance, the instance outlives the
+    // surface, and the layer's validity is the caller's under this function's
+    // contract.
+    unsafe { loader.create_metal_surface(&info, None) }.map_err(|e| emblema_hal::Error::Backend {
+        backend: "vulkan",
+        detail: format!("create_metal_surface: {e:?}"),
+    })
+}
+
+/// Release a surface created by [`create_headless_surface`],
+/// [`create_window_surface`] or `create_metal_surface`.
 ///
 /// # Safety
 ///

@@ -3,9 +3,9 @@
 //! features land first.
 //!
 //! Vulkan 1.1 is the floor; later features are used when present rather than
-//! required. Features avoided for MoltenVK compatibility — geometry shaders,
-//! tessellation shaders, sparse residency, multi-draw-indirect-with-count —
-//! are none of them needed for 2D.
+//! required. Features avoided for Vulkan-on-Metal drivers, KosmicKrisp and
+//! MoltenVK — geometry shaders, tessellation shaders, sparse residency,
+//! multi-draw-indirect-with-count — are none of them needed for 2D.
 //!
 //! Implements the `Hal` and `HalContext` traits, so the renderer and the
 //! conformance harness can drive this backend without naming it. The concrete

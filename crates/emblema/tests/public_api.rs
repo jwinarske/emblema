@@ -4855,20 +4855,29 @@ fn a_sprite_can_be_drawn_from_a_sheet_by_naming_its_texels() {
     // two texels wide separates them, because only a mapping rescales -- the
     // boundary between the two belongs at the middle of the destination, and
     // holding without mapping leaves it at a quarter.
+    //
+    // To within two levels, where the single-texel checks above are exact. No
+    // pixel center here lands on a texel center: pixel 32's samples 1/128 of a
+    // texel past it, so a filter weighs in 1/128 of the neighbor sixty levels
+    // away, and the exact answer is 15.47 -- half a level from where the
+    // rounding turns. lavapipe rounds it down and KosmicKrisp on an M5 up, and
+    // Vulkan promises neither. Clamping instead of mapping is off by sixty, so
+    // two levels keeps everything this is here to tell apart.
+    let near = |got: [u8; 4], want: [u8; 4]| (0..2).all(|c| got[c].abs_diff(want[c]) <= 2);
     let pixels = draw(&mut ctx, &image, Rect::new(0.0, 0.0, 2.0, 1.0));
     let first = color_of(0, 0);
     let at_first_center = pixel(&pixels, 32, 64);
-    assert_eq!(
-        [at_first_center[0], at_first_center[1]],
-        [first[0], first[1]],
-        "a two-texel selection is not being stretched across the destination"
+    assert!(
+        near(at_first_center, first),
+        "a two-texel selection is not being stretched across the destination: \
+         {at_first_center:?} where {first:?} belongs"
     );
     let second = color_of(1, 0);
     let at_second_center = pixel(&pixels, 96, 64);
-    assert_eq!(
-        [at_second_center[0], at_second_center[1]],
-        [second[0], second[1]],
-        "the second texel of the selection is not where it belongs"
+    assert!(
+        near(at_second_center, second),
+        "the second texel of the selection is not where it belongs: \
+         {at_second_center:?} where {second:?} belongs"
     );
     ctx.destroy_image(image);
 }

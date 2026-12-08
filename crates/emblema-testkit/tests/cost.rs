@@ -33,6 +33,15 @@
 //! else, that is the thing to suspect -- and it is worth knowing rather than
 //! worth suppressing.
 //!
+//! One has. On macOS on an Apple M5 Pro, 2026-12-08, `round-superellipse`
+//! records 304 vertices and 900 indices where the baseline has 305 and 903,
+//! and every other row matches. The same aarch64 as the Pi, so not the
+//! architecture: the suspect is the platform's libm, since the superellipse
+//! is built from `powf` and `atan2` and Rust takes those from the system's C
+//! library -- Apple's there, glibc's on the Pi -- and one answer a last bit
+//! apart can move a segment count by one. Not yet shown to be that, so this
+//! fails on a Mac and is left failing (#387).
+//!
 //! # Why the corpus and not the catalog
 //!
 //! Fifty-nine rows against nearly three hundred. The corpus is the collection

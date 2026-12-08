@@ -345,7 +345,8 @@ target it does not belong to.
 | wasm | `wasm32-unknown-unknown` | GLES over WebGL2 (future) | browser canvas (future) | none |
 
 Linux and Windows are built here, and Windows is run on a device -- an Adreno
-X1-85 through Dozen, in `on-a-board.md`. macOS compiles for its target.
+X1-85 through Dozen, in `on-a-board.md`. macOS is built and run on an
+Apple M5 Pro through KosmicKrisp, in `on-a-mac.md` (#387).
 Android is type-checked in CI for `aarch64-linux-android` and
 `x86_64-linux-android`, the whole workspace with warnings refused, and no
 more than that: nothing is linked, and it has not run on a device (#423).
@@ -2042,8 +2043,9 @@ is sampled after without a copy. `Context::read_image` reads one back, as
 
 Direct `ash`, no abstraction layer above the HAL. Vulkan 1.1 floor, with 1.3
 dynamic rendering, timeline semaphores, and sync2 used when present. Features
-avoided for MoltenVK compatibility: geometry shaders, tessellation shaders,
-sparse residency, multi-draw-indirect-with-count — none are needed for 2D.
+avoided for Vulkan-on-Metal drivers, KosmicKrisp and MoltenVK: geometry
+shaders, tessellation shaders, sparse residency, multi-draw-indirect-with-count
+— none are needed for 2D.
 
 Memory via `gpu-allocator`. Vertex, index and material buffers are created,
 filled and freed **per submission** — there are no ring allocators, though a
@@ -3405,7 +3407,7 @@ project ships and what the OS provides:
 | Cell | Non-Rust runtime components | Provider |
 |---|---|---|
 | Vulkan + WSI | Vulkan loader and driver | OS / GPU vendor |
-| Vulkan + WSI (Apple) | MoltenVK | **Bundled by us** |
+| Vulkan + WSI (Apple) | Vulkan loader and KosmicKrisp (Mesa, MIT) | **Bundled by us** |
 | **Vulkan + DRM** | Vulkan driver only — no userspace display library at all | OS / GPU vendor |
 | Vulkan + DRM, `gbm` | Vulkan driver, libgbm (dlopen'd) | OS / Mesa / vendor |
 | GLES + WSI | libEGL, libGLESv2 (dlopen'd) | OS / Mesa / vendor |
@@ -3424,8 +3426,12 @@ stacks with no surfaceless platform, which renders offscreen and scans nothing
 out. And the GLES + DRM cell would need it. A pure-Rust GBM is not realistic —
 Mesa's embeds per-driver allocation heuristics that would have to be
 reimplemented and kept in sync — so `libgbm.so.1` is dlopen'd, loaded only when
-one of those is instantiated. MoltenVK remains the only non-Rust component the
-project itself ships, on Apple platforms only.
+one of those is instantiated. The Vulkan loader and KosmicKrisp remain the only
+non-Rust components the project itself ships, on Apple platforms only: LunarG
+recommends embedding both in an application bundle rather than relying on a
+system-wide install. KosmicKrisp is Mesa's Vulkan-on-Metal driver, conformant
+and an ordinary driver to the loader, not MoltenVK, which is a portability
+driver (`on-a-mac.md`).
 
 ## Testing model
 
