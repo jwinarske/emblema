@@ -6485,28 +6485,57 @@ draw that samples a texture. The advanced draw inside the layer is not
 needed for it: with that draw blending `SrcOver`, it still fails.
 
 A draw that samples a texture with an advanced equation is not enough by
-itself, though. A C program with nothing of emblema's in it
-(`~/.cache/emblema-board-runs/repro-426/v3d-advanced-blend.c` on the
-development host) draws a 64x64 texture over a cleared target by
-`multiply`, `difference`, `overlay` and `screen`. On the Pi 4 every one
-matched the extension's equations within a level, in 50 renders of 50:
-sampled, computed in the shader with nothing sampled, and with a larger
-shader meant to make the compiler spill. V3D did not spill that one. Of the
-renderer's fragment variants in the failing scene, one spills, with 7
-spills and 10 fills at 2 threads; whether it is the composite, and whether
-the spill matters, is not shown.
+itself, though. Three C programs with nothing of emblema's in them, in
+`~/.cache/emblema-board-runs/repro-426/` on the development host, were right
+on the Pi 4. `v3d-advanced-blend.c` draws a 64x64 texture over a cleared
+target by `multiply`, `difference`, `overlay` and `screen`, within a level in
+50 renders of 50; it included a shader written to make the compiler spill,
+and V3D did not spill it. `v3d-advanced-blend-frame.c` takes the shape of the
+catalog's `blend/blend-mode-src-alpha-*` plates: 0 of 20 frames wrong.
+`v3d-advanced-blend-quad.c` draws `screen` and `multiply` as one triangle and
+as a two-triangle quad, over an opaque backdrop and over the failing test's
+translucent one: 0 of 20 renders wrong in every case, so neither the geometry
+nor the backdrop is it.
 
-A second C program (`v3d-advanced-blend-frame.c`, beside the first) takes
-the shape of the catalog's `blend/blend-mode-src-alpha-*` plates, which fail
-with the extension kept. Each frame it renders a layer on the GPU, draws a
-gradient into a new target, composites the layer at half alpha by the
-advanced equation, reads the target back and deletes both textures. That
-was also right on the Pi 4: 0 of 20 frames wrong for `multiply`, `screen`,
-`difference` and `overlay`, with new objects every frame and with one set
-reused. So the GL sequence alone, in the shape the renderer issues it, does
-not show it, and what is left is the renderer's own fragment shader, which
-Mesa compiles together with the lowered equation. Whether the shader does
-something undefined or V3D compiles it wrong is still open.
+**The renderer's own shader is what reaches it, and the fault is the
+driver's.** An apitrace capture of
+`every_advanced_mode_composites_a_group_by_its_equation`, with the extension
+kept, replays headless with `eglretrace` (surfaceless) to exactly the failing
+run's pixels. The failing draw is one quad over a 16x16 RGBA8 target cleared
+to `(0.264, 0.396, 0.616, 0.88)`, sampling a uniform 16x16 layer
+`[211, 94, 35, 235]`, with `glBlendFuncSeparate(ONE, ZERO, ONE, ZERO)` and
+an advanced equation: one color attachment, single-sampled. The program
+declares `blend_support_all_equations`, and the driver offers the coherent
+form, so no barrier is needed.
+
+`v3d-advanced-blend-traced.c`, beside the others, replays that draw with the
+traced vertex and fragment shaders, vertex, index and uniform data, and
+nothing else. Its `add` row blends with `GL_FUNC_ADD` instead, which shows the
+shader's own output; that is exact, so the error is in applying the
+equation:
+
+| | Pi 4, Mesa 26.2.8 | Pi 4, Mesa main 42ebaf851fe | Pi 5, Mesa 26.2.2 |
+|---|---|---|---|
+| the shader alone (`add`) | exact | exact | exact |
+| `screen` | 224 of 256 pixels wrong, worst 77 levels | the same | 62 of 256 wrong in the first wrong render, worst 77 |
+| `multiply` | 224 of 256 wrong, worst 102 | not run | not run |
+| `difference` | 224 of 256 wrong, worst 123 | the same | 62 of 256 wrong in the first wrong render, worst 123 |
+
+On the Pi 4 the reproducer is wrong the same way every render; the
+renderer's full scene varied between renders, which this one draw does not.
+The middle pixel under `screen` reads `[223, 158, 93, 243]` against the
+equation's `[223, 158, 170, 253]`, and `blend_modes` reported the same wrong
+value, against its own `[223, 158, 171, 253]`. On the Pi 5 it differs between
+renders: 2 of 9 renders differ from the first under `screen`, 8 of 9 under
+`difference`. The wrong pixels are mostly in rectangular blocks: on the Pi 4
+all but one 8x4 block, and on the Pi 5 mostly blocks of 8x4 and 4x2.
+
+One difference between this shader and the ones that work is that it
+spills, though it differs in size, loops, uniforms and samplers as well. V3D's
+shader-db reports 2511 instructions, 2 threads and **7 spills and 10 fills**
+on the Pi 4, and 2219 instructions with **33 spills and 20 fills** on the
+Pi 5. That the spilling is what interacts with the lowered equation is a
+reading, not a tested one.
 
 With the extension kept (`EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND=1`), the
 existing suites see it on both boards:
@@ -6535,15 +6564,12 @@ keeps the extension, for measuring a later Mesa. With that, on both boards:
 The cost is one full-target redraw per advanced draw, which the shader path
 always costs. How much frame time that is on a Pi was not measured.
 
-**Not yet shown:** whether the driver is at fault or the renderer's GL
-sequence for the composite is one the extension leaves undefined. Nothing
-in it looks undefined: one color attachment, single-sampled, the output
-declared with the blend-support qualifier, and a barrier before each
-advanced draw where the coherent form is absent. A C reproducer that shows
-the fault without the renderer is what settles it, and what a report to
-Mesa needs; the simple one above does not.
+**Reported:** not yet. A Mesa issue is drafted from the traced reproducer,
+in #336 with the other driver faults, and the results and the reproducer's
+source are on #426.
 
-Logs: `~/.cache/emblema-board-runs/{rpi4,rpi5}-2026-12-07-426/` on the
+Logs: `~/.cache/emblema-board-runs/{rpi4,rpi5}-2026-12-07-426/`, the trace
+in `rpi4-2026-12-07-426/trace/`, and the reproducers in `repro-426/`, on the
 development host.
 
 ## Every image is one texel wide on Vivante's Vulkan, measured 2026-12-07
