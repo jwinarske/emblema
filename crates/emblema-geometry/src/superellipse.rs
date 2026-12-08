@@ -31,6 +31,35 @@
 use crate::path::{Path, PathBuilder, Rect};
 use glam::Vec2;
 
+/// The transcendental functions the outline is built from, the same on every
+/// target.
+///
+/// `f32::powf` and the rest are the system's C library: Apple's libm on macOS,
+/// glibc's on Linux, the CRT on Windows. None promises correct rounding, and
+/// they do not agree in the last bit, so the one shape had different control
+/// points on different machines -- harmless to a picture, and enough to move a
+/// vertex count where a decision downstream sat on a boundary (#444). These
+/// are the `libm` crate's, which is Rust and so the same arithmetic wherever it
+/// is compiled. Every value the outline depends on goes through here; square
+/// roots do not need to, being correctly rounded by IEEE 754 everywhere.
+mod math {
+    pub fn powf(x: f32, y: f32) -> f32 {
+        libm::powf(x, y)
+    }
+
+    pub fn atan2(y: f32, x: f32) -> f32 {
+        libm::atan2f(y, x)
+    }
+
+    pub fn sin_cos(x: f32) -> (f32, f32) {
+        libm::sincosf(x)
+    }
+
+    pub fn tan(x: f32) -> f32 {
+        libm::tanf(x)
+    }
+}
+
 /// Upstream's epsilon, and used here everywhere it is used there.
 const CLOSE_ENOUGH: f32 = 1e-3;
 
@@ -199,7 +228,7 @@ fn circle_center_through(a: Vec2, b: Vec2, r: f32) -> Vec2 {
 
 /// The signed angle from `from` to `to`, as `AngleTo` computes it upstream.
 fn angle_between(from: Vec2, to: Vec2) -> f32 {
-    to.y.atan2(to.x) - from.y.atan2(from.x)
+    math::atan2(to.y, to.x) - math::atan2(from.y, from.x)
 }
 
 fn compute_octant(center: Vec2, a: f32, radius: f32) -> Octant {
@@ -222,12 +251,12 @@ fn compute_octant(center: Vec2, a: f32, radius: f32) -> Octant {
 
     let (n, xj_over_a) = n_and_xj(ratio);
     let xj = xj_over_a * a;
-    let yj = (1.0 - xj_over_a.powf(n)).powf(1.0 / n) * a;
+    let yj = math::powf(1.0 - math::powf(xj_over_a, n), 1.0 / n) * a;
 
     // Where the superellipse hands over to the circle, the two must share a
     // tangent, and that is what fixes the circle's radius rather than a
     // choice.
-    let tan_phij = (xj / yj).powf(n - 1.0);
+    let tan_phij = math::powf(xj / yj, n - 1.0);
     let d = (xj - tan_phij * yj) / (1.0 - tan_phij);
     let r = (a - d - g) * std::f32::consts::SQRT_2;
 
@@ -300,7 +329,7 @@ fn octant_contains(param: &Octant, p: Vec2) -> bool {
     }
     if p.x <= param.circle_start.x {
         let p_se = p / param.se_a;
-        return p_se.x.powf(param.se_n) + p_se.y.powf(param.se_n) <= 1.0;
+        return math::powf(p_se.x, param.se_n) + math::powf(p_se.y, param.se_n) <= 1.0;
     }
     let circle_radius = param.circle_start.distance_squared(param.circle_center);
     (p - param.circle_center).length_squared() < circle_radius
@@ -412,15 +441,15 @@ fn superellipse_conics(param: &Octant, yj_over_a: f32) -> SuperellipseConics {
     let yh_over_a = (1.0 * yh_proportion + yj_over_a) / (yh_proportion + 1.0);
 
     let h = Vec2::new(
-        (1.0 - yh_over_a.powf(param.se_n)).powf(1.0 / param.se_n) * param.se_a,
+        math::powf(1.0 - math::powf(yh_over_a, param.se_n), 1.0 / param.se_n) * param.se_a,
         yh_over_a * param.se_a,
     );
 
     // The control points are where the tangents meet, which is what makes the
     // joins smooth rather than merely continuous.
     let k_a = 0.0;
-    let k_j = -(j.x / j.y).powf(param.se_n - 1.0);
-    let k_h = -(h.x / h.y).powf(param.se_n - 1.0);
+    let k_j = -math::powf(j.x / j.y, param.se_n - 1.0);
+    let k_h = -math::powf(h.x / h.y, param.se_n - 1.0);
 
     SuperellipseConics {
         a: a_point,
@@ -436,7 +465,7 @@ fn superellipse_conics(param: &Octant, yj_over_a: f32) -> SuperellipseConics {
 /// The circular arc as a cubic: start, two controls, end.
 fn circular_arc_points(param: &Octant) -> [Vec2; 4] {
     let start_vector = param.circle_start - param.circle_center;
-    let (sin, cos) = (-param.circle_max_angle).sin_cos();
+    let (sin, cos) = math::sin_cos(-param.circle_max_angle);
     let end_vector = Vec2::new(
         start_vector.x * cos - start_vector.y * sin,
         start_vector.x * sin + start_vector.y * cos,
@@ -444,7 +473,7 @@ fn circular_arc_points(param: &Octant) -> [Vec2; 4] {
     let circle_end = param.circle_center + end_vector;
     let start_tangent = Vec2::new(start_vector.y, -start_vector.x).normalize();
     let end_tangent = Vec2::new(-end_vector.y, end_vector.x).normalize();
-    let bezier_factor = (param.circle_max_angle / 4.0).tan() * 4.0 / 3.0;
+    let bezier_factor = math::tan(param.circle_max_angle / 4.0) * 4.0 / 3.0;
     let radius = start_vector.length();
 
     [

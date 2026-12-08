@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 glam = { workspace = true }
+libm = { workspace = true }
 lyon_tessellation = { workspace = true }
 earcutr = { workspace = true }
 

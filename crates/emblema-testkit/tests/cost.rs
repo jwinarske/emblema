@@ -43,7 +43,9 @@
 //! midpoints that agreed to all but a few bits: moving the shape's corners
 //! by two ulps gave five different counts. It now uses the difference's
 //! closed form, every one of those shapes gives the same count, and the row
-//! is 302 and 894 (#444).
+//! is 302 and 894. And the superellipse takes its `powf`, `atan2`, `sin`,
+//! `cos` and `tan` from the `libm` crate rather than the system, so its
+//! control points are the same arithmetic on every target as well (#444).
 //!
 //! # Why the corpus and not the catalog
 //!

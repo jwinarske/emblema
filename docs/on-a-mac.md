@@ -150,7 +150,9 @@ in the last bit of a `powf`, and the conic splitting in
 `PathBuilder::conic_to` turned that into a vertex: it measured its error by
 subtracting two midpoints that agreed to all but a few bits, so the decision
 was mostly rounding. It now uses the difference's closed form, and the count
-no longer moves with the last bit of its input.
+no longer moves with the last bit of its input. The superellipse also takes
+its transcendental functions from the `libm` crate, not the system's, so its
+outline is the same arithmetic on macOS, Linux and Windows.
 
 Most of the skips are the software reference and GLES, which a Mac has
 neither of: the comparisons against a software device have nothing to compare

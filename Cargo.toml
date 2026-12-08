@@ -85,6 +85,11 @@ lyon_tessellation = "1.0.21"
 earcutr = "0.5.0"
 swash = "0.1"
 glam = "0.27"
+# The superellipse's powf, atan2, sin, cos and tan, computed by the same Rust
+# code on every target rather than taken from each system's C library, whose
+# answers differ in the last bit (#444). Already in the graph through
+# earcutr's num-traits; pure Rust, from the Rust project's compiler-builtins.
+libm = "0.2.16"
 bytemuck = "1"
 half = "2"
 parking_lot = "0.12"
