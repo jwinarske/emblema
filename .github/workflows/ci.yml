@@ -403,6 +403,83 @@ jobs:
         # device and validation-layer guards above are what keep a run from
         # skipping its way to green.
 
+  macos:
+    name: macos on apple silicon (KosmicKrisp)
+    # GitHub's Apple-silicon macOS 26 runner: KosmicKrisp needs Apple silicon
+    # and macOS 26 or later, for Metal 4.
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings
+      SDK_VERSION: 1.4.363.1
+      # LunarG's published SHA-256 for that version's macOS archive, checked
+      # before the installer in it is run.
+      SDK_SHA256: a65c707cf0a32bf8c2ca6b9af1985b7af61dbadfc19b352dae51a323f3a547a6
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned toolchain
+        run: rustup show
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-arm64-
+      # The workspace less the DRM/KMS crate, as on Windows: it is Linux's, and
+      # turns on dma-buf and sync_file, which refuse to compile here.
+      - name: Build
+        run: cargo build --workspace --exclude emblema-present-drm --all-targets --locked
+      - name: Clippy
+        run: cargo clippy --workspace --exclude emblema-present-drm --all-targets --locked
+      # KosmicKrisp is in the SDK's core from 1.4.363.1. Installed without its
+      # window and without the system-wide component, which needs sudo; the
+      # variables `setup-env.sh` would set are written out for later steps.
+      # `VK_DRIVER_FILES` names KosmicKrisp alone: the SDK installs MoltenVK
+      # too, and a VM where KosmicKrisp has no device but MoltenVK has one
+      # would otherwise run the suite on the driver this job is not about.
+      - name: Install the Vulkan SDK (loader, validation layer, KosmicKrisp)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/sdk.zip" \
+            "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/mac/vulkansdk-macos-$SDK_VERSION.zip"
+          echo "$SDK_SHA256  $RUNNER_TEMP/sdk.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk-installer"
+          "$RUNNER_TEMP/sdk-installer/vulkansdk-macOS-$SDK_VERSION.app/Contents/MacOS/vulkansdk-macOS-$SDK_VERSION" \
+            --root "$RUNNER_TEMP/VulkanSDK" --accept-licenses --default-answer \
+            --confirm-command install com.lunarg.vulkan.core
+          sdk="$RUNNER_TEMP/VulkanSDK/macOS"
+          {
+            echo "VULKAN_SDK=$sdk"
+            echo "DYLD_LIBRARY_PATH=$sdk/lib"
+            echo "VK_ADD_LAYER_PATH=$sdk/share/vulkan/explicit_layer.d"
+            echo "VK_DRIVER_FILES=$sdk/share/vulkan/icd.d/libkosmickrisp_icd.json"
+          } >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      # Nothing published says KosmicKrisp works inside a hosted runner's
+      # virtual machine, whose Metal may not be Metal 4 (#387). So this asks
+      # first, and where there is no device says so in a warning and runs no
+      # suite -- rather than running one that skips every device test and
+      # reads as green.
+      - name: Report the device
+        id: device
+        run: |
+          vulkaninfo --summary || true
+          cargo xtask report | tee devices.txt
+          if grep -q '^vulkan:' devices.txt; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning title=No KosmicKrisp device::KosmicKrisp made no Vulkan device on this runner, so the suites were not run. They have been run on an Apple-silicon Mac; see docs/on-a-mac.md."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      # The census, so a pass says what it skipped. `verify` leaves the DRM
+      # crate out off Linux by itself.
+      - name: Test on KosmicKrisp
+        if: steps.device.outputs.found == 'true'
+        run: cargo xtask verify --locked
+
   supply-chain:
     name: supply chain
     runs-on: ubuntu-latest
