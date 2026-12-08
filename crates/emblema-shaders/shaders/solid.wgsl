@@ -372,6 +372,20 @@ fn to_gradient_space(clip: vec3<f32>) -> vec2<f32> {
 /// Done here rather than through the sampler's address mode so that one
 /// sampler serves every draw: the modes are a property of the paint, and
 /// baking them into samplers would mean one sampler per combination.
+
+/// The width and height in texels of the texture an image or a mesh samples.
+///
+/// Read from the paint block, where the backend writes it at submission,
+/// rather than asked of the texture. Vivante's Vulkan driver (GC7000UL)
+/// answered `textureDimensions` with one by one for a four-by-four image at
+/// each of its levels, which held every coordinate half a texel inside a
+/// one-texel image: every sample landed at the center, and a checkerboard
+/// drew as its average color (#433). Only an image or a mesh calls this, and only those two kinds
+/// have the slot written; see `layout::TEXTURE_SIZE`.
+fn texture_size() -> vec2<f32> {
+    return paint.stops[3].xy;
+}
+
 /// Snap a coordinate to the center of the texel it falls in, if this paint
 /// asked for nearest sampling.
 ///
@@ -380,9 +394,8 @@ fn to_gradient_space(clip: vec3<f32>) -> vec2<f32> {
 /// texel's center has all its weight on that texel. So nearest sampling is a
 /// coordinate adjustment rather than a second binding.
 ///
-/// Sized from the texture rather than passed in, because the recorder that
-/// built this material has never seen the texture and cannot know how large it
-/// is.
+/// Sized from the texture the backend bound, which the recorder that built
+/// this material has never seen; see `texture_size`.
 fn snapped(coord: vec2<f32>) -> vec2<f32> {
     // Bounded on both sides. Written as `>= 0.5` it would be correct only
     // because the cubic path returns before reaching here, and the next
@@ -391,7 +404,7 @@ fn snapped(coord: vec2<f32>) -> vec2<f32> {
     if (paint.params.z < 0.5 || paint.params.z > 1.5) {
         return coord;
     }
-    let size = vec2<f32>(textureDimensions(image_texture));
+    let size = texture_size();
     return (floor(coord * size) + vec2<f32>(0.5)) / size;
 }
 
@@ -448,7 +461,7 @@ fn cubic_weight(x: f32) -> f32 {
 /// narrower answer and is worse: it removes exactly the overshoot that does the
 /// sharpening, which is this filter's whole reason for existing.
 fn cubic(coord: vec2<f32>, low: vec2<f32>, high: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(image_texture));
+    let size = texture_size();
     // Texel centers sit at half-integers, so the coordinate is shifted by half
     // a texel before flooring. Without the shift the sixteen texels chosen are
     // the ones around a corner rather than around the sample.
@@ -567,7 +580,7 @@ fn sample_mesh(uv: vec2<f32>) -> vec4<f32> {
     let tile = paint.geometry.yz;
     var texel = sampled(
         tile_uv(uv, tile),
-        uv * vec2<f32>(textureDimensions(image_texture)),
+        uv * texture_size(),
         vec2<f32>(0.0),
         vec2<f32>(1.0),
     );
@@ -605,7 +618,7 @@ fn sample_image(clip: vec3<f32>) -> vec4<f32> {
     //
     // For the whole image this changes nothing, because the sampler already
     // clamps to the edge and reading the border texel twice is what it does.
-    let half_texel = 0.5 / vec2<f32>(textureDimensions(image_texture));
+    let half_texel = 0.5 / texture_size();
     let low = min(source.xy + half_texel, source.zw - half_texel);
     let high = max(source.xy + half_texel, source.zw - half_texel);
     coord = clamp(coord, low, high);
@@ -613,7 +626,7 @@ fn sample_image(clip: vec3<f32>) -> vec4<f32> {
     // In texels, from the coordinate before it was tiled and after the source
     // rectangle scaled it: a sprite selected from a sheet covers as many texels
     // as the selection is wide, not as many as the sheet is.
-    let size = vec2<f32>(textureDimensions(image_texture));
+    let size = texture_size();
     let texels = (source.xy + uv * (source.zw - source.xy)) * size;
     var texel = sampled(coord, texels, low, high);
     if (decaled(uv, tile)) {

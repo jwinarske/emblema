@@ -605,6 +605,10 @@ impl BatchDraw {
     /// only the backend knows: a recording is built without one, and the same
     /// recording is drawn into an eight-bit surface and a float one. It decides
     /// the dither, and nothing else here.
+    ///
+    /// It leaves [`TEXTURE_SIZE`](crate::material::layout::TEXTURE_SIZE) at
+    /// zero, which an image or a mesh cannot be drawn with: a backend packs
+    /// those through [`to_uniform_sampling`](Self::to_uniform_sampling).
     pub fn to_uniform(&self, target: crate::PixelFormat) -> [f32; crate::MATERIAL_FLOATS] {
         let mut out = self.material.to_uniform();
         // A caller's program owns the block up to its mapping, and the mapping
@@ -652,6 +656,32 @@ impl BatchDraw {
         } else {
             0.0
         };
+        out
+    }
+
+    /// [`to_uniform`](Self::to_uniform), with the size of the texture an image
+    /// or a mesh samples written where the shader reads it.
+    ///
+    /// `extent_of` answers for a slot with the extent of the texture bound
+    /// there, which only the backend knows. Every other material ignores it.
+    /// A slot it cannot answer for leaves the size at zero, and the backend
+    /// has already refused a batch that names a slot nobody supplied.
+    ///
+    /// See [`TEXTURE_SIZE`](crate::material::layout::TEXTURE_SIZE) for why the
+    /// shader does not ask the texture itself.
+    pub fn to_uniform_sampling(
+        &self,
+        target: crate::PixelFormat,
+        extent_of: impl Fn(u32) -> Option<Extent2D>,
+    ) -> [f32; crate::MATERIAL_FLOATS] {
+        let mut out = self.to_uniform(target);
+        if let Material::Image { slot, .. } | Material::Mesh { slot, .. } = &self.material {
+            if let Some(extent) = extent_of(*slot) {
+                let at = crate::material::layout::TEXTURE_SIZE;
+                out[at] = extent.width as f32;
+                out[at + 1] = extent.height as f32;
+            }
+        }
         out
     }
 }
@@ -1372,6 +1402,55 @@ mod tests {
             &wide[..crate::RUNTIME_FLOATS]
         );
         assert_eq!(block.bytes.len(), 256 + crate::EFFECT_BYTES);
+    }
+
+    /// An image and a mesh carry the size of the texture bound at their slot,
+    /// which the shader reads instead of asking the texture (#433). Another
+    /// material, and a slot the backend cannot answer for, leave the floats as
+    /// `to_uniform` packed them.
+    #[test]
+    fn an_image_and_a_mesh_carry_the_size_of_their_texture() {
+        use crate::material::{layout::TEXTURE_SIZE, Sampling, TileMode};
+        let eight_bit = crate::PixelFormat::Rgba8Unorm;
+        let sizes = [
+            Extent2D {
+                width: 4,
+                height: 2,
+            },
+            Extent2D {
+                width: 300,
+                height: 7,
+            },
+        ];
+        let extent_of = |slot: u32| sizes.get(slot as usize).copied();
+        let size_of = |material: Material| {
+            let packed = draw_of(material).to_uniform_sampling(eight_bit, extent_of);
+            [packed[TEXTURE_SIZE], packed[TEXTURE_SIZE + 1]]
+        };
+        let image = |slot| Material::Image {
+            to_local: [0.0; 12],
+            slot,
+            alpha: 1.0,
+            tile: [TileMode::Clamp; 2],
+            sampling: Sampling::Linear,
+            source: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0; 4],
+        };
+        let mesh = |slot| Material::Mesh {
+            slot,
+            alpha: 1.0,
+            tint: [1.0; 4],
+            tile: [TileMode::Clamp; 2],
+            sampling: Sampling::Linear,
+        };
+        assert_eq!(size_of(image(0)), [4.0, 2.0]);
+        assert_eq!(size_of(mesh(1)), [300.0, 7.0]);
+        assert_eq!(size_of(image(5)), [0.0, 0.0]);
+        let gradient = draw_of(wash());
+        assert_eq!(
+            gradient.to_uniform_sampling(eight_bit, extent_of),
+            gradient.to_uniform(eight_bit)
+        );
     }
 
     /// A batch with no effect still has bytes to bind, and only a vector.

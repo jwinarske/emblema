@@ -107,6 +107,17 @@ pub mod layout {
     /// color, and this is how a draw that blends a color of its own into that
     /// one fades. One for every other draw. See `BatchDraw::opacity`.
     pub const OPACITY: usize = 63;
+    /// For an image or a mesh only: the width and height, in texels, of the
+    /// texture the draw samples, in the last stop color's first two floats.
+    /// Neither kind has a fourth stop.
+    ///
+    /// Written by the backend at submission, as [`DITHER`] is, because the
+    /// texture is bound there and a recording is made without it. The shader
+    /// reads the size from here rather than asking the texture, since
+    /// Vivante's Vulkan driver (GC7000UL) answered `OpImageQuerySizeLod` with
+    /// one by one for a four-by-four image at each of its three levels, which
+    /// put every sample at the image's center (#433).
+    pub const TEXTURE_SIZE: usize = STOPS + 12;
 
     /// For a runtime effect only: clip space to the draw's own space, packed as
     /// [`TO_LOCAL`] is, in the last three vectors of the block.
