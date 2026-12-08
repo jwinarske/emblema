@@ -147,6 +147,74 @@ mod tests {
         }
     }
 
+    /// No function passes a member of a structure parameter to another.
+    ///
+    /// A driver workaround with teeth. Run without an inlining layer,
+    /// Vivante's Vulkan compiler (GC7000UL) gave `sample_image` the same
+    /// `in.clip` at every fragment when `shade` passed that member of its
+    /// `VertexOutput` parameter directly, and `blend_tint` a wrong tint when
+    /// `fs_main` passed `in.tint`. Ninety-one of the 94 tests that failed
+    /// there pass once each argument is copied into a `var` first (#438). A
+    /// whole structure and a component of a vector parameter both arrived
+    /// intact, so this looks only at members of a structure: a parameter, or
+    /// the one an entry point builds from its inputs.
+    ///
+    /// It follows a member through extracts, shuffles and access chains only,
+    /// not through a copy, a select, a phi or a pointer parameter, because
+    /// naga emits none of those for `f(in.member)`. It reads the built SPIR-V
+    /// rather than the WGSL, because what matters is what naga emitted.
+    #[test]
+    fn the_shader_passes_no_member_of_a_parameter_to_a_call() {
+        for (name, words) in super::MODULES {
+            let mut structures = Vec::new();
+            let mut parameters = Vec::new();
+            let mut extracted = Vec::new();
+            let mut found = 0;
+            let mut i = 5;
+            while i < words.len() {
+                let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+                if count == 0 {
+                    break;
+                }
+                match op {
+                    // OpTypeStruct
+                    30 => structures.push(words[i + 1]),
+                    // A structure parameter, or a structure an entry point
+                    // builds from its inputs: OpFunctionParameter,
+                    // OpCompositeConstruct.
+                    55 | 80 if structures.contains(&words[i + 1]) => {
+                        parameters.push(words[i + 2]);
+                    }
+                    // A piece of a parameter, or of a piece of one: extract,
+                    // shuffle, access chain.
+                    81 | 79 | 65 | 66 if count >= 4 => {
+                        if words[i + 3..i + count]
+                            .iter()
+                            .any(|o| parameters.contains(o) || extracted.contains(o))
+                        {
+                            extracted.push(words[i + 2]);
+                        }
+                    }
+                    // OpFunctionCall: type, result, function, arguments.
+                    57 if count >= 5 => {
+                        found += words[i + 4..i + count]
+                            .iter()
+                            .filter(|a| extracted.contains(a))
+                            .count();
+                    }
+                    _ => {}
+                }
+                i += count;
+            }
+            assert_eq!(
+                found, 0,
+                "{name} passes {found} member(s) of a structure parameter to \
+                 a call, which one driver's compiler passes wrongly. Put the \
+                 argument in a `var` first, as `shade` does."
+            );
+        }
+    }
+
     /// No stage of any shader here keeps a variable at module scope.
     ///
     /// A driver workaround with teeth. The built-in fragment stage carried a

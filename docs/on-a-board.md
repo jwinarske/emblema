@@ -6650,6 +6650,58 @@ changes, has the same trouble was not shown.
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-07-432/` on the
 development host.
 
+## A member of a structure is passed wrongly on Vivante's stock Vulkan compiler, measured 2026-12-08
+
+The i.MX 8M Plus image carries an implicit Vulkan layer,
+`VK_LAYER_viv_spv_inline` ("Work around Vivante GC7000UL shader compiler and
+driver defects"), which inlines every shader module before the driver sees
+it. `VIV_SPV_INLINE_DISABLE=1` turns it off, and the driver then compiles
+emblema's SPIR-V itself. fl-engine found images drawing as flat colors that
+way in 0.8.1 (#438), as if #434 were not there.
+
+`public_api` on the board, Vulkan. The last row fails the same three tests
+both ways:
+
+| build | with the layer | without it |
+|---|---|---|
+| main before #434 (cca7ce8) | -- | 201 of 301 |
+| main (2382e51) | 299 of 302 | 208 of 302 |
+| `shade` passing its arguments through `var`s | 299 of 302 | 296 of 302 |
+| and `fs_main` passing the tint through one | 299 of 302 | **299 of 302** |
+
+So #434 did not cause it: a hundred failed before it. It did change which.
+Twelve passed after it and six others failed, layers and filters among them,
+and all six pass with the change below. The three that fail with the layer
+are older and unrelated: a difference clip two pixels off, a runtime effect
+under a transform, and a sprite one level off.
+
+A probe drew a 4x4 image of four colored quadrants at 128x128 and returned
+intermediate values in place of the color. Without the layer, the texture's
+size, the source rectangle and the clamp bounds all came out as they did with
+it. The coordinate did not: `to_gradient_space(clip)` gave the same value at
+every fragment, so the clamp held it at one texel. `shade` had passed
+`in.clip`, a member of its `VertexOutput` parameter, straight to
+`sample_image`. Gradients reach the same `to_gradient_space` through
+`gradient_space(in)`, which takes the whole structure, and they passed.
+
+Copying `in.clip` and `in.uv` into `var`s before `shade`'s switch fixed the
+probe pixel for pixel and 88 of the 94 failing tests: images, meshes, blurs,
+morphology, layers and the shapes measured from the vertex. Three of the six
+left were atlas tests, where `fs_main` passed `in.tint` to `blend_tint`; a
+`var` fixed those too. A component of a vector parameter, as `tile_uv`
+passes `uv.x`, arrived intact, and so did a whole structure.
+
+`the_shader_passes_no_member_of_a_parameter_to_a_call` reads the built SPIR-V
+and fails if a call's argument is once again a member of a structure
+parameter, or of the structure an entry point builds from its inputs. Without
+these changes it finds ten.
+
+Whether the layer is still needed for anything else was not measured: these
+runs crashed nowhere without it.
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-438/` on the
+development host.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.
