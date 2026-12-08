@@ -7,6 +7,109 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.8.0 — 2026-12-07
+
+Twenty-three merges past 0.7.1: #395, #398 to #400, #402 to #404, #406 to
+#409, #412 to #418, #420, #421, #424, #425 and #429. emblema now builds on
+Windows, and Linux-only code moved behind Cargo features. For a crate that
+depends on `emblema-hal`, `emblema-hal-vulkan`, `emblema-hal-gles` or
+`emblema-present-vk` directly, that removes API or window surfaces unless a
+feature is turned on, so this is 0.8.0. The `emblema` facade turns on the Linux
+capabilities and surfaces for Linux, so its API there is what it was. Also: a
+probe of what a device does with a stencil write mask, Flutter GPU textures
+that keep their image views, wide circle and oval strokes filled, Vivante's
+GLES drawing again, and V3D's GLES advanced blends declined.
+
+**What breaks, for a direct dependent.**
+- `emblema-hal`: `ExternalImageDesc`, `DmaBufPlane`,
+  `TextureDescriptor::external` and `HalContext`'s `export_texture`,
+  `import_texture` and `import_sampled_texture` need the `dma-buf` feature;
+  `HalFence::export_sync_file` needs `sync-file` (#395).
+- `emblema-hal-vulkan`: the `external` module, dedicated texture memory and
+  `VulkanContext`'s `create_exportable_texture`, `import_texture`,
+  `import_sampled_texture`, `texture_modifier` and `export_texture` need
+  `dma-buf`. Without it, `create_exportable_texture` called through
+  `HalContext` returns `Error::Unsupported`, on Linux too (#395).
+- `emblema-hal-vulkan` and `emblema-present-vk`: `surface_extensions()` lists a
+  window system's surface extension only with its feature, `wayland`, `x11`
+  (xcb and xlib), `win32`, `metal-surface` or `android`, where it always listed
+  Wayland's and X11's. Without one, `create_window_surface` returns
+  `Error::Unsupported`. `VK_EXT_headless_surface` is always listed (#395).
+- `emblema-hal-gles`: `DisplayTarget::Gbm` reports the target unsupported
+  without the new `gbm` feature, and libgbm is loaded only with it (#395).
+- Each feature is refused with a `compile_error!` on a target that cannot have
+  it.
+- Through the facade, Android gets `dma-buf`, `sync-file` and the Android
+  surface: `DisplayTarget::Gbm` is unsupported there, and the Wayland and X11
+  surface extensions are not listed. On macOS the facade no longer has
+  `Context::import_image` or the dma-buf types (#395).
+
+**What answers differently.**
+- On a GLES context whose `GL_RENDERER` begins `V3D ` (Raspberry Pi 4 and 5),
+  `Capabilities::advanced_blend` is false. A canvas made
+  `with_advanced_blends_in_shader` blends those modes in the shader; a
+  recording that draws one without it gets `Error::Unsupported`, where the
+  picture was wrong. `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND` keeps the driver's
+  blends, for measurement only (#429).
+- On Vivante's GLES (i.MX 8M Plus), solid colors, gradients, images, meshes and
+  the blur and morphology passes drew nothing, and now draw (#420).
+- A circle stroked at least as wide as its diameter, and an oval at least as
+  wide as its shorter axis, are filled out to the stroke's outer edge. Their
+  pixels change, a solid antialiased one's too; a dashed stroke and one under a
+  pixel wide stay strokes (#417, #418).
+- With the `gpu` feature, the first draw that writes stencil through a mask
+  holding bits back, or through a back mask unlike the front's, measures its
+  depth and stencil format if that has not been measured: one small
+  submission, waited for, with the open recording set aside meanwhile. A
+  device found to have a fault has those draws refused, where only the two
+  drivers named for it did, and `gpu_limits` says what was measured (#414).
+- A refused DRM commit leaves the frame acquired and its fence kept, where the
+  fence was dropped and the slot looked free while the GPU drew into it. A
+  retry waits on the CPU. `HalFence` may refuse a second export, and a Vulkan
+  fence's sync_file does. A frame drawn again keeps the fences it replaced and
+  retires them with the last. `cpu_waits` counts only commits the display
+  took. A fence wait that ran out before a commit is `Error::Timeout`, where
+  the half-drawn buffer went to the display (#399).
+
+**Windows.** The workspace, without `emblema-present-drm`, builds and passes
+clippy natively on `aarch64-pc-windows-msvc` in CI, and its tests run there on
+lavapipe; a Linux job type-checks it for that target. The facade picks
+capabilities and surfaces per target. `emblema-present-vk`'s
+`create_window_surface`, reached as `emblema::wsi::create_window_surface`, makes
+a `VkSurfaceKHR` for a `raw-window-handle` window. `docs/architecture.md` has a
+table of platforms and the README how to build on Windows; `docs/on-a-board.md`
+has a run on a Snapdragon X through Dozen. The C API's exports are read with
+`object`, so an MSVC build's are checked (#395, #398, #400, #402, #403, #406,
+#407, #409). Android is type-checked in CI for both its targets (#425).
+
+**Measuring stencil write masks.** `VulkanContext::gpu_measure_stencil_write_masks`
+measures, ahead of time, each of S8, D24S8 and D32S8 that the device draws into
+and that has not been measured, for a caller that would rather pay before its
+first frame. The probe draws into a small target of the format and reads back
+what each mask did. A probe that cannot see what it drew, or that the device
+will not be set up for, is taken as both faults. One that times out, or finds
+the device lost or out of memory, is the caller's error, and that format is
+measured again when next asked for (#414, #415).
+
+**A Flutter GPU texture keeps its views.** With the `gpu` feature, a texture
+keeps one image view for each level and slice attached and one to sample
+through, and the context keeps a framebuffer for each set of attachments,
+where each pass made them again. On lavapipe, a pass begun behind a long draw
+took about 2.5 s and takes about 4 microseconds. `gpu_framebuffer_count` says
+how many are kept (#408, #405). What still waits on lavapipe of Mesa 26.2, and
+does not on Mesa main, is in `docs/on-a-board.md` (#413, #416).
+
+**Vivante's GLES.** The built-in fragment shader carried coverage in a
+module-scope variable, which the GC7000UL's compiler reads as zero after a call
+to a function that has a store to it anywhere, taken or not. It is a local now;
+nothing computed changes. `emblema_shaders::GLSL_SOURCES` lists every GLSL ES
+source the crate emits (#420, #419).
+
+**Also.** The C API's design for device loss is in `docs/architecture.md`
+(#412). Paths past a wait that times out are tested (#421). A GLES difference
+on radeonsi was traced, by measurement, to its inline-uniforms variant (#424).
+Two board tests that were wrong were corrected (#404).
+
 ## 0.7.1 — 2026-12-05
 
 Five merges past 0.7.0: #386 and #388 to #391. Nothing breaks: each addition is
