@@ -27,3 +27,14 @@ emblema-present = { workspace = true }
 # out-of-workspace `playground` rather than an example here.
 ash-window = { workspace = true }
 raw-window-handle = { workspace = true }
+
+# A `CAMetalLayer` for the swapchain tests to present into on macOS, where
+# KosmicKrisp offers no headless surface. A layer with no window behind it
+# still hands out drawables, so it stands in for one as the headless surface
+# does elsewhere. `objc` is already in the macOS graph, through ash-window's
+# raw-window-metal, and builds without a C toolchain.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc = "0.2.7"
+# And the surface extension on the instance, which only the facade otherwise
+# turns on.
+emblema-hal-vulkan = { workspace = true, features = ["metal-surface"] }

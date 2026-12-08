@@ -1,7 +1,9 @@
 //! The swapchain presentation path, against a surface with no window.
 //!
 //! `VK_EXT_headless_surface` is what makes this a real test rather than a
-//! compile check. Everything the presentation target does — querying what the
+//! compile check -- and on macOS, where KosmicKrisp has no headless surface, a
+//! `CAMetalLayer` with no window behind it; see `test_surface`. Everything the
+//! presentation target does — querying what the
 //! surface allows, negotiating a format, acquiring, presenting, recreating —
 //! runs exactly as it would against a window, and needs no display, no
 //! compositor, and no window system library.
@@ -15,6 +17,10 @@
 // exemption does not see it. A failed assumption in a test should stop the
 // run; the workspace denies these because a *library* must not.
 #![allow(clippy::panic)]
+// `objc` 0.2's `msg_send!` tests a `cargo-clippy` feature this crate does not
+// declare, and the lint lands on the call site and cannot be allowed there.
+// macOS alone uses it, for the layer the tests present into.
+#![cfg_attr(target_os = "macos", allow(unexpected_cfgs))]
 
 use emblema_hal::{Batch, BlendMode, Extent2D, Material, PassDescriptor, PixelFormat, Vertex};
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanHal};
@@ -45,13 +51,96 @@ fn setup() -> Option<(VulkanContext, ash::vk::SurfaceKHR)> {
             return None;
         }
     };
-    match create_headless_surface(&ctx) {
+    match test_surface(&ctx) {
         Ok(surface) => Some((ctx, surface)),
         Err(e) => {
-            eprintln!("skipping: no headless surface ({e})");
+            eprintln!("skipping: no surface to present to ({e})");
             None
         }
     }
+}
+
+/// A surface with no window behind it: headless where the instance has it.
+#[cfg(not(target_os = "macos"))]
+fn test_surface(ctx: &VulkanContext) -> emblema_hal::Result<ash::vk::SurfaceKHR> {
+    create_headless_surface(ctx)
+}
+
+/// What a window resize does to the surface: nothing, for a headless one,
+/// which leaves its size to the swapchain.
+#[cfg(not(target_os = "macos"))]
+fn resize_surface(_to: Extent2D) {}
+
+/// A surface with no window behind it: on macOS, a `CAMetalLayer` of its own.
+///
+/// KosmicKrisp offers no headless surface, and MoltenVK, which LunarG's SDK
+/// installs beside it, does -- so the instance can have the extension while
+/// the device it chose cannot make a swapchain on such a surface. A layer
+/// needs no window to hand out drawables, so it serves here as the headless
+/// surface does elsewhere, and is the path `create_metal_surface` documents
+/// besides.
+///
+/// Unlike a headless surface it has a size of its own, and the surface
+/// dictates it as a window's does: its bounds, at a scale of one. A layer
+/// left at its default bounds of nothing reports no current extent, and then
+/// KosmicKrisp calls every present suboptimal against the empty bounds, so
+/// every frame rebuilt the swapchain. The bounds are `SIZE` here, and
+/// [`resize_surface`] is the window being resized.
+///
+/// The layer is never released: a few hundred bytes for each test, in a
+/// process that ends when the suite does, against a release that has to be
+/// ordered after every swapchain on it in every path out of every test.
+#[cfg(target_os = "macos")]
+fn test_surface(ctx: &VulkanContext) -> emblema_hal::Result<ash::vk::SurfaceKHR> {
+    use objc::{msg_send, sel, sel_impl};
+
+    // QuartzCore is loaded by the time a Vulkan context exists on macOS --
+    // KosmicKrisp links it -- so the class is there to be found.
+    let Some(class) = objc::runtime::Class::get("CAMetalLayer") else {
+        return Err(emblema_hal::Error::Unsupported("CAMetalLayer"));
+    };
+    // SAFETY: `+new` on a class returns a retained instance or nil.
+    let layer: *mut objc::runtime::Object = unsafe { msg_send![class, new] };
+    let Some(layer) = std::ptr::NonNull::new(layer) else {
+        return Err(emblema_hal::Error::Unsupported("a CAMetalLayer"));
+    };
+    LAYER.with(|cell| cell.set(Some(layer)));
+    resize_surface(SIZE);
+    // SAFETY: a live layer, never released, so it outlives the surface.
+    unsafe { emblema_present_vk::create_metal_surface(ctx, layer.cast()) }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The layer this test's surface was made on. Each test runs on a thread
+    /// of its own and makes one surface, so this is that test's.
+    static LAYER: std::cell::Cell<Option<std::ptr::NonNull<objc::runtime::Object>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What a window resize does to the surface: the layer's bounds change, and
+/// the surface's current extent with them.
+#[cfg(target_os = "macos")]
+fn resize_surface(to: Extent2D) {
+    use objc::{msg_send, sel, sel_impl};
+
+    /// `CGRect`: an origin and a size, two doubles each.
+    #[repr(C)]
+    struct CgRect([f64; 4]);
+    // SAFETY: four doubles, laid out as `CGRect` is.
+    unsafe impl objc::Encode for CgRect {
+        fn encode() -> objc::Encoding {
+            // SAFETY: the encoding of `CGRect`.
+            unsafe { objc::Encoding::from_str("{CGRect={CGPoint=dd}{CGSize=dd}}") }
+        }
+    }
+    let Some(layer) = LAYER.with(std::cell::Cell::get) else {
+        return;
+    };
+    let bounds = CgRect([0.0, 0.0, f64::from(to.width), f64::from(to.height)]);
+    // SAFETY: the layer is live, never having been released, and
+    // `setBounds:` takes a `CGRect` by value.
+    let () = unsafe { msg_send![layer.as_ptr(), setBounds: bounds] };
 }
 
 /// Run `body` with a target, tearing everything down afterwards.
@@ -89,9 +178,11 @@ fn with_target(mode: PresentMode, body: impl FnOnce(&mut VulkanContext, &mut Swa
         .into_iter()
         .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
         .collect();
-    assert!(errors.is_empty(), "validation errors: {errors:?}");
+    // Before the assertion, for the reason the unwind above is caught: a
+    // surface left to `vkDestroyInstance` is a second, louder report.
     // SAFETY: the swapchain built on it has just been destroyed.
     unsafe { destroy_surface(&ctx, surface) };
+    assert!(errors.is_empty(), "validation errors: {errors:?}");
 }
 
 #[test]
@@ -395,9 +486,11 @@ fn reconfiguring_rebuilds_at_the_new_size() {
         // request is ignored — the reason the extent is read back afterwards
         // rather than assumed.
         let before = target.extent();
-        target
-            .reconfigure(ctx, Extent2D::new(before.width * 2, before.height / 2))
-            .expect("reconfigure");
+        let wanted = Extent2D::new(before.width * 2, before.height / 2);
+        // And where the surface dictates, the window is resized first, which
+        // is what a caller reconfiguring after a resize event has done.
+        resize_surface(wanted);
+        target.reconfigure(ctx, wanted).expect("reconfigure");
         assert_ne!(target.extent(), before, "the swapchain did not change size");
 
         // And it still works afterwards: the old images are gone and the new
@@ -623,6 +716,23 @@ fn presenting_a_frame_drawn_the_generic_way_is_refused() {
             target.present(ctx).is_err(),
             "a frame drawn without the target's own submit was presented"
         );
+        // The validation layer sees the same misuse this test commits on
+        // purpose -- the image written with acquisition's semaphore never
+        // waited on -- and the 1.4.363 layer says so, by this name. That one
+        // report is this test's own doing and is set aside; anything else is
+        // still an error for `with_target` to find.
+        let errors: Vec<_> = ctx
+            .validation_messages()
+            .into_iter()
+            .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+            .collect();
+        assert!(
+            errors
+                .iter()
+                .all(|m| m.id == "UNASSIGNED-non-acquired-swapchain-image-used"),
+            "validation errors: {errors:?}"
+        );
+        ctx.acknowledge_validation();
 
         // And the frame is still recoverable: drawing it properly presents.
         target
