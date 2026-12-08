@@ -5625,6 +5625,72 @@ fn a_path_clip_confines_drawing_to_the_path() {
     assert!(!lit(64, 110), "below the triangle was drawn");
 }
 
+/// A path clip right after an unclipped draw, the order every frame with a
+/// background has (#432).
+///
+/// The unclipped draw sets the stencil reference to zero under the content
+/// pipeline, and the clip's narrowing draw compares against zero too, so a
+/// backend that sets the reference only when its value changes skips it for
+/// the clip's pipeline. On Vivante's Vulkan driver (GC7000UL) the clip then admitted
+/// nothing and the clipped draw was lost. `a_path_clip_confines_drawing_to_the_path`
+/// does not see that: its clip is the pass's first draw.
+#[test]
+fn a_path_clip_after_an_unclipped_draw_still_admits_its_inside() {
+    let Some(mut ctx) = context() else { return };
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::linear(0.0, 0.0, 0.0, 1.0));
+    // Anything unclipped will do, and it need not touch the clip's area.
+    canvas
+        .draw_rect(
+            Rect::new(120.0, 120.0, 128.0, 128.0),
+            &Paint::fill(Color::linear(0.0, 0.0, 1.0, 1.0)),
+        )
+        .expect("unclipped");
+
+    let mut builder = PathBuilder::new();
+    builder
+        .move_to(Vec2::new(64.0, 16.0))
+        .line_to(Vec2::new(112.0, 100.0))
+        .line_to(Vec2::new(16.0, 100.0))
+        .close();
+    let triangle = builder.build();
+    for i in 0..2u8 {
+        // Twice, with an unclipped draw between, so the second clip follows
+        // an unclipped draw inside the same pass as well.
+        canvas.save();
+        canvas.clip_path(&triangle).expect("clip");
+        canvas
+            .draw_rect(
+                Rect::from_size(128.0, 128.0),
+                &Paint::fill(Color::linear(1.0, 1.0, 1.0, 1.0)),
+            )
+            .expect("clipped");
+        canvas.restore();
+        // Somewhere new each time: one covered by a later opaque draw is
+        // split away to nothing, and the second clip would then follow the
+        // first one's restore instead.
+        let x = 8.0 * f32::from(i);
+        canvas
+            .draw_rect(
+                Rect::new(x, 120.0, x + 8.0, 128.0),
+                &Paint::fill(Color::linear(0.0, 0.0, 1.0, 1.0)),
+            )
+            .expect("unclipped between");
+    }
+
+    let pixels = render(&mut ctx, canvas);
+    assert_eq!(
+        pixel(&pixels, 64, 80),
+        [255, 255, 255, 255],
+        "the middle of the clip was not drawn"
+    );
+    assert_eq!(
+        pixel(&pixels, 20, 20),
+        [0, 0, 0, 255],
+        "outside the clip was drawn"
+    );
+}
+
 #[test]
 fn a_path_clip_intersects_with_a_rectangular_one() {
     let Some(mut ctx) = context() else { return };
