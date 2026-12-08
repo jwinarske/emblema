@@ -7,6 +7,43 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.8.1 — 2026-12-07
+
+Two merges past 0.8.0: #434 and #435. Both fix drawing on the i.MX 8M Plus's
+GC7000UL under Vivante's Vulkan driver, found running Flutter's new_gallery
+through fl-engine: images were sampled at their center, and a path clip drawn
+right after an unclipped draw admitted nothing. With both, new_gallery's frame
+there matches RADV's to within edge antialiasing. Nothing changes for a caller
+of `emblema`, `Canvas` and the backends here. One change breaks a renderer
+backend written outside this workspace; none is known, so this is 0.8.1 and not
+0.9.0, and it is listed first.
+
+**What breaks, for a backend outside this workspace.**
+- The shader no longer asks a texture its size: it reads the new
+  `layout::TEXTURE_SIZE`, which `BatchDraw::to_uniform` leaves at zero. An
+  image or a mesh draw packed with `to_uniform` still compiles and draws
+  wrongly. Pack those with the new `BatchDraw::to_uniform_sampling`, which
+  writes the bound texture's size, as both backends here do (#434).
+
+**An image's texture size comes from the paint block.** The shader read each
+texture's size with `textureDimensions`, and on the GC7000UL Vivante's driver
+answered one by one for a four-by-four image at each of its three levels, so
+every sample landed at the image's center: a checkerboard drew as its average
+color. Both backends now write the width and height of the texture bound at an
+image's or a mesh's slot into `layout::TEXTURE_SIZE` (`stops[3].xy`, which
+neither kind uses) at submission, and `solid.wgsl` reads it from there. One
+shader still serves every backend (#433, #434).
+
+**A path clip after an unclipped draw, on Vivante's Vulkan.** The Vulkan
+backend set the stencil reference only when its value changed. Once a pass has
+a stencil buffer, an unclipped draw and a clip at the first depth both use
+reference 0 with different pipelines, so the set was skipped for the clip's.
+Vulkan keeps that state across a bind, but on the GC7000UL the clip then
+admitted nothing. The backend now sets the reference again after every
+pipeline bind, at most one command per bind on every device. The new test
+`a_path_clip_after_an_unclipped_draw_still_admits_its_inside` covers that
+order (#432, #435).
+
 ## 0.8.0 — 2026-12-07
 
 Twenty-three merges past 0.7.1: #395, #398 to #400, #402 to #404, #406 to
