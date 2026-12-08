@@ -133,25 +133,24 @@ reconfiguring.
 `cargo xtask verify` with both drivers installed and none named:
 
 ```
-1346 passed, 1 failed
+1348 passed, 0 failed
     compared 29 of 29 blend modes against the equations on vulkan/auto, 0 in the shader
     compared 30 group composites against the equations on vulkan/auto
     drew 438 of 438 catalog scenes across 1 device(s)
-    FAILED  every_corpus_scene_costs_what_it_was_recorded_as
 527 skipped
 ```
 
 No validation errors. The same with `VK_DRIVER_FILES` naming KosmicKrisp
 alone.
 
-The one failure is `every_corpus_scene_costs_what_it_was_recorded_as`, and
-it is CPU-side: `round-superellipse` records 304 vertices and 900 indices
-where the baseline has 305 and 903, and every other row matches. It is the
-same aarch64 as the Pi 5, where the table matched, so the suspect is the
-platform's libm. The superellipse is built from `powf` and `atan2`, and Rust
-takes those from Apple's C library here and from glibc on the Pi. That is not
-yet shown, so the test is left failing rather than made to pass; `cost.rs`
-says the same.
+Until #444 one test failed here, and only here:
+`every_corpus_scene_costs_what_it_was_recorded_as` had `round-superellipse`
+at 304 vertices where Linux recorded 305. Apple's libm and glibc can differ
+in the last bit of a `powf`, and the conic splitting in
+`PathBuilder::conic_to` turned that into a vertex: it measured its error by
+subtracting two midpoints that agreed to all but a few bits, so the decision
+was mostly rounding. It now uses the difference's closed form, and the count
+no longer moves with the last bit of its input.
 
 Most of the skips are the software reference and GLES, which a Mac has
 neither of: the comparisons against a software device have nothing to compare
@@ -167,3 +166,7 @@ on GitHub's Apple-silicon macOS 26 runner, installs the SDK, and asks
 a hosted runner's virtual machine, whose Metal may not be Metal 4. Where it
 finds a device the job runs the suite. Where it does not, it says so in a
 warning and stops, rather than passing a suite that did not run.
+
+On its first run, on #443, it found none: KosmicKrisp makes no Vulkan device
+on the hosted runner, so CI covers the macOS build and nothing that draws.
+Running the suites needs a self-hosted Apple-silicon runner (#445).

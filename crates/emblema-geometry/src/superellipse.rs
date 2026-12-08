@@ -713,6 +713,40 @@ mod tests {
         }
     }
 
+    /// The outline's segment count is a property of the shape, not of the last
+    /// bit of its corners.
+    ///
+    /// The corpus scene's clamped shape, with each corner coordinate moved by
+    /// up to two ulps either way: 625 shapes that no rasterizer could tell
+    /// apart. Deciding whether to split a conic by subtracting two midpoints
+    /// gave five different counts across them, which a libm differing from
+    /// glibc in the last bit was enough to reach, and macOS recorded one
+    /// vertex fewer than Linux (#444).
+    #[test]
+    fn the_outline_does_not_depend_on_the_last_bit_of_the_corners() {
+        fn nudge(x: f32, ulps: i32) -> f32 {
+            f32::from_bits(x.to_bits().wrapping_add_signed(ulps))
+        }
+        let segments = |min: Vec2, max: Vec2| {
+            RoundSuperellipse::with_radius(Rect::new(min, max), 400.0)
+                .to_path()
+                .segments()
+                .count()
+        };
+        let expected = segments(Vec2::new(12.0, 72.0), Vec2::new(116.0, 116.0));
+        for a in -2..=2 {
+            for b in -2..=2 {
+                for c in -2..=2 {
+                    for d in -2..=2 {
+                        let min = Vec2::new(nudge(12.0, a), nudge(72.0, b));
+                        let max = Vec2::new(nudge(116.0, c), nudge(116.0, d));
+                        assert_eq!(segments(min, max), expected, "{min:?} {max:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Transcribed from upstream's `NoCornerRoundSuperellipseContains`.
     ///
     /// Zero radii are the one case that is not a superellipse at all, and the

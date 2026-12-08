@@ -458,7 +458,7 @@ impl PathBuilder {
     /// rounded superellipse octant emits conics at weights around 0.7 and 8.3;
     /// under the weight criterion those became thirty-two and sixty-four
     /// quadratics, and the corpus scene cost 1340 vertices where a circle
-    /// costs 40. It is 305 now, and the stroked one 274 against 922.
+    /// costs 40. It is 302 now, and the stroked one 274 against 922.
     ///
     /// The error itself is four lines: a rational quadratic and its weight-one
     /// counterpart differ most at their midpoints, both midpoints have closed
@@ -517,10 +517,25 @@ impl PathBuilder {
         // than an absolute length. That is what keeps the bound *relative* --
         // the property the note above is about, and the reason this can be
         // decided here rather than during flattening where the scale is known.
-        let conic_mid = (from + ctrl * (2.0 * weight) + to) / (2.0 * (1.0 + weight));
-        let quad_mid = (from + ctrl * 2.0 + to) * 0.25;
-        let chord = (to - from).length();
-        if chord > 0.0 && (conic_mid - quad_mid).length() <= RELATIVE_ERROR * chord {
+        //
+        // The difference of the two midpoints has a closed form,
+        // `(w - 1) / (4 (1 + w)) * (2 ctrl - from - to)`, and it is computed
+        // that way, from offsets relative to `from`, rather than by building
+        // both midpoints and subtracting. The subtraction canceled: for a
+        // short conic far from the origin -- a chord of four hundredths at
+        // x = 116, where an f32 ulp is eight millionths -- the two midpoints
+        // agree to all but their last few bits, and the error being tested
+        // was mostly rounding. Mirror-image conics of one superellipse then
+        // split on one side and not the other, and moving the corpus shape's
+        // corners by two ulps gave five vertex counts between 169 and 174.
+        // A libm whose `powf` differs in the last bit was enough to move the
+        // count, which is how macOS came to record one vertex fewer than
+        // Linux (#444).
+        let to_rel = to - from;
+        let second_difference = (ctrl - from) * 2.0 - to_rel;
+        let error = ((weight - 1.0).abs() / (4.0 * (1.0 + weight))) * second_difference.length();
+        let chord = to_rel.length();
+        if chord > 0.0 && error <= RELATIVE_ERROR * chord {
             self.quad_to(ctrl, to);
             return;
         }
