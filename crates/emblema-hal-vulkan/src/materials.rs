@@ -108,6 +108,7 @@ pub fn build(
     ctx: &mut VulkanContext,
     batch: &Batch,
     target_format: emblema_hal::PixelFormat,
+    textures: &[&crate::VulkanTexture],
 ) -> Result<(StagedBuffer, Materials)> {
     let stride = stride_for(ctx);
     let draws = batch.draw_count().max(1);
@@ -117,7 +118,9 @@ pub fn build(
     // nothing reads a gap that was never initialized.
     let mut bytes = vec![0u8; (draws as u64 * stride) as usize];
     for (index, draw) in batch.draws().iter().enumerate() {
-        let packed = draw.to_uniform(target_format);
+        let packed = draw.to_uniform_sampling(target_format, |slot| {
+            textures.get(slot as usize).map(|texture| texture.extent())
+        });
         let at = index * stride as usize;
         let words = cast_bytes(&packed);
         bytes[at..at + words.len()].copy_from_slice(words);

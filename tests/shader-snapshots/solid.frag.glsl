@@ -133,14 +133,19 @@ vec2 gradient_space(VertexOutput in_2) {
     return _e14;
 }
 
+vec2 texture_size() {
+    vec4 _e3 = _group_1_binding_0_fs.stops[3];
+    return _e3.xy;
+}
+
 vec2 snapped(vec2 coord) {
     float _e4 = _group_1_binding_0_fs.params.z;
     float _e10 = _group_1_binding_0_fs.params.z;
     if (((_e4 < 0.5) || (_e10 > 1.5))) {
         return coord;
     }
-    vec2 size = vec2(uvec2(textureSize(_group_0_binding_0_fs, 0).xy));
-    return ((floor((coord * size)) + vec2(0.5)) / size);
+    vec2 _e14 = texture_size();
+    return ((floor((coord * _e14)) + vec2(0.5)) / _e14);
 }
 
 float cubic_weight(float x) {
@@ -158,56 +163,56 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
     vec4 total = vec4(0.0);
     int j = -1;
     int i_1 = 0;
-    vec2 size_1 = vec2(uvec2(textureSize(_group_0_binding_0_fs, 0).xy));
-    vec2 position_1 = ((coord_1 * size_1) - vec2(0.5));
+    vec2 _e3 = texture_size();
+    vec2 position_1 = ((coord_1 * _e3) - vec2(0.5));
     vec2 base = floor(position_1);
     vec2 offset = (position_1 - base);
     bool loop_init_1 = true;
     while(true) {
         if (!loop_init_1) {
-            int _e57 = j;
-            j = (_e57 + 1);
+            int _e55 = j;
+            j = (_e55 + 1);
         }
         loop_init_1 = false;
-        int _e17 = j;
-        if ((_e17 <= 2)) {
+        int _e15 = j;
+        if ((_e15 <= 2)) {
         } else {
             break;
         }
         {
-            int _e20 = j;
-            float _e24 = cubic_weight((float(_e20) - offset.y));
+            int _e18 = j;
+            float _e22 = cubic_weight((float(_e18) - offset.y));
             i_1 = -1;
             bool loop_init_2 = true;
             while(true) {
                 if (!loop_init_2) {
-                    int _e54 = i_1;
-                    i_1 = (_e54 + 1);
+                    int _e52 = i_1;
+                    i_1 = (_e52 + 1);
                 }
                 loop_init_2 = false;
-                int _e27 = i_1;
-                if ((_e27 <= 2)) {
+                int _e25 = i_1;
+                if ((_e25 <= 2)) {
                 } else {
                     break;
                 }
                 {
-                    int _e30 = i_1;
-                    float _e34 = cubic_weight((float(_e30) - offset.x));
-                    float weight = (_e34 * _e24);
-                    int _e36 = i_1;
-                    int _e38 = j;
-                    vec2 texel_2 = clamp((((base + vec2(float(_e36), float(_e38))) + vec2(0.5)) / size_1), low, high);
-                    vec4 _e47 = total;
-                    vec4 _e51 = textureLod(_group_0_binding_0_fs, vec2(texel_2), 0.0);
-                    total = (_e47 + (_e51 * weight));
+                    int _e28 = i_1;
+                    float _e32 = cubic_weight((float(_e28) - offset.x));
+                    float weight = (_e32 * _e22);
+                    int _e34 = i_1;
+                    int _e36 = j;
+                    vec2 texel_2 = clamp((((base + vec2(float(_e34), float(_e36))) + vec2(0.5)) / _e3), low, high);
+                    vec4 _e45 = total;
+                    vec4 _e49 = textureLod(_group_0_binding_0_fs, vec2(texel_2), 0.0);
+                    total = (_e45 + (_e49 * weight));
                 }
             }
         }
     }
-    float _e61 = total.w;
-    float alpha_1 = clamp(_e61, 0.0, 1.0);
-    vec4 _e65 = total;
-    return vec4(clamp(_e65.xyz, vec3(0.0), vec3(alpha_1)), alpha_1);
+    float _e59 = total.w;
+    float alpha_1 = clamp(_e59, 0.0, 1.0);
+    vec4 _e63 = total;
+    return vec4(clamp(_e63.xyz, vec3(0.0), vec3(alpha_1)), alpha_1);
 }
 
 float level_of(vec2 texels) {
@@ -261,17 +266,18 @@ vec4 sample_mesh(vec2 uv_5) {
     vec4 _e3 = _group_1_binding_0_fs.geometry;
     vec2 tile_4 = _e3.yz;
     vec2 _e5 = tile_uv(uv_5, tile_4);
-    vec4 _e14 = sampled(_e5, (uv_5 * vec2(uvec2(textureSize(_group_0_binding_0_fs, 0).xy))), vec2(0.0), vec2(1.0));
-    texel = _e14;
-    bool _e16 = decaled(uv_5, tile_4);
-    if (_e16) {
+    vec2 _e6 = texture_size();
+    vec4 _e12 = sampled(_e5, (uv_5 * _e6), vec2(0.0), vec2(1.0));
+    texel = _e12;
+    bool _e14 = decaled(uv_5, tile_4);
+    if (_e14) {
         texel = vec4(0.0);
     }
     vec4 tint_1 = _group_1_binding_0_fs.stops[0];
     vec4 premultiplied_1 = vec4((tint_1.xyz * tint_1.w), tint_1.w);
-    vec4 _e28 = texel;
-    float _e33 = _group_1_binding_0_fs.geometry.x;
-    return ((_e28 * premultiplied_1) * _e33);
+    vec4 _e26 = texel;
+    float _e31 = _group_1_binding_0_fs.geometry.x;
+    return ((_e26 * premultiplied_1) * _e31);
 }
 
 vec4 sample_image(vec3 clip_2) {
@@ -285,25 +291,26 @@ vec4 sample_image(vec3 clip_2) {
     vec4 source_1 = _group_1_binding_0_fs.stops[0];
     vec2 _e13 = coord_3;
     coord_3 = (source_1.xy + (_e13 * (source_1.zw - source_1.xy)));
-    vec2 half_texel = (vec2(0.5) / vec2(uvec2(textureSize(_group_0_binding_0_fs, 0).xy)));
+    vec2 _e19 = texture_size();
+    vec2 half_texel = (vec2(0.5) / _e19);
     vec2 low_2 = min((source_1.xy + half_texel), (source_1.zw - half_texel));
     vec2 high_2 = max((source_1.xy + half_texel), (source_1.zw - half_texel));
-    vec2 _e35 = coord_3;
-    coord_3 = clamp(_e35, low_2, high_2);
-    vec2 size_2 = vec2(uvec2(textureSize(_group_0_binding_0_fs, 0).xy));
-    vec2 texels_2 = ((source_1.xy + (_e1 * (source_1.zw - source_1.xy))) * size_2);
-    vec2 _e47 = coord_3;
-    vec4 _e48 = sampled(_e47, texels_2, low_2, high_2);
-    texel_1 = _e48;
-    bool _e50 = decaled(_e1, tile_5);
-    if (_e50) {
+    vec2 _e33 = coord_3;
+    coord_3 = clamp(_e33, low_2, high_2);
+    vec2 _e35 = texture_size();
+    vec2 texels_2 = ((source_1.xy + (_e1 * (source_1.zw - source_1.xy))) * _e35);
+    vec2 _e43 = coord_3;
+    vec4 _e44 = sampled(_e43, texels_2, low_2, high_2);
+    texel_1 = _e44;
+    bool _e46 = decaled(_e1, tile_5);
+    if (_e46) {
         texel_1 = vec4(0.0);
     }
     vec4 tint_2 = _group_1_binding_0_fs.stops[1];
     vec4 premultiplied_2 = vec4((tint_2.xyz * tint_2.w), tint_2.w);
-    vec4 _e62 = texel_1;
-    float _e67 = _group_1_binding_0_fs.geometry.z;
-    return ((_e62 * premultiplied_2) * _e67);
+    vec4 _e58 = texel_1;
+    float _e63 = _group_1_binding_0_fs.geometry.z;
+    return ((_e58 * premultiplied_2) * _e63);
 }
 
 float coverage_of(float distance_, float per_pixel, float width) {
