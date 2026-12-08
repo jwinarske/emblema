@@ -20,12 +20,15 @@
 //! Both exist for the sake of the DRM presentation path, and both are here
 //! before any DRM code, because retrofitting either is a breaking redesign:
 //!
-//! 1. **External render targets** — [`ExternalImageDesc`] lets the renderer
+//! 1. **External render targets** — `ExternalImageDesc` lets the renderer
 //!    draw into images it did not allocate, carrying dma-buf fd, DRM fourcc,
-//!    and format modifier.
-//! 2. **Exportable sync** — [`HalFence::export_sync_file`] converts GPU
+//!    and format modifier. Behind the `dma-buf` feature.
+//! 2. **Exportable sync** — `HalFence::export_sync_file` converts GPU
 //!    completion into a `sync_file` fd that can ride an atomic commit as
-//!    `IN_FENCE_FD`.
+//!    `IN_FENCE_FD`. Behind the `sync-file` feature.
+//!
+//! Named in code rather than linked: both are Linux and Android only, and a
+//! link to either does not resolve in a macOS or Windows build of these docs.
 //!
 //! # Branch on capabilities, never on backend identity
 //!

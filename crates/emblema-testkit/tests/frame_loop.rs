@@ -339,6 +339,20 @@ fn cases() -> u32 {
         .unwrap_or(48)
 }
 
+/// The Vulkan context the frame loop runs on: the software device, and the
+/// default one where there is none.
+///
+/// The comparison is a device against itself, so any device will do; the
+/// software one is preferred because it is what CI has. A Mac has no
+/// software Vulkan and no GLES, and with the software device alone both
+/// tests here ran nothing there -- the control below said so, as it is meant
+/// to.
+fn vulkan() -> Option<Validated> {
+    Validated::new(DevicePreference::Software)
+        .or_else(|_| Validated::new(DevicePreference::Auto))
+        .ok()
+}
+
 proptest! {
     // Each case is up to five renders on each of two backends, and three
     // contexts more where GLES differs.
@@ -351,7 +365,7 @@ proptest! {
         subject in scene("subject"),
         others in prop::collection::vec(scene("other"), 1..4),
     ) {
-        if let Ok(mut vulkan) = Validated::new(DevicePreference::Software) {
+        if let Some(mut vulkan) = vulkan() {
             if let Some(worst) = repeat::<VulkanHal>(&mut vulkan, &subject, &others) {
                 // Exact. This backend is stable against itself for every scene
                 // this generates.
@@ -426,9 +440,9 @@ fn the_frame_loop_actually_renders() {
     );
 
     let mut ran = 0usize;
-    if let Ok(mut vulkan) = Validated::new(DevicePreference::Software) {
+    if let Some(mut vulkan) = vulkan() {
         let worst = repeat::<VulkanHal>(&mut vulkan, &subject, std::slice::from_ref(&other))
-            .expect("the software reference renders a clipped rectangle");
+            .expect("vulkan renders a clipped rectangle");
         assert_eq!(worst, 0, "vulkan left state behind");
         ran += 1;
     }

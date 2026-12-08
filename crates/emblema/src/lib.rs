@@ -87,8 +87,9 @@ pub use emblema_hal::{
 // it. `unix` would be wrong -- it is true on macOS, where dma-buf is off.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use emblema_hal::{DmaBufPlane, ExternalImageDesc};
-/// What [`Context::import_image`] takes: a dma-buf's planes, its DRM format
-/// and its layout.
+/// What `Context::import_image` takes, on Linux and Android: a dma-buf's
+/// planes, its DRM format and its layout. Named rather than linked, since the
+/// method is not there to link to on macOS or Windows.
 pub use emblema_hal::{Fourcc, Modifier};
 
 /// Draw a recording into a texture this crate did not create.

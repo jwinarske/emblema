@@ -104,6 +104,17 @@ fn normalize(line: &str) -> String {
     }
 }
 
+/// What `--workspace` leaves out on this host: on any but Linux, the DRM/KMS
+/// crate, which is no more a member of a macOS or Windows build than CI's
+/// Windows jobs make it. Empty on Linux, where everything builds.
+pub fn excluded_off_linux() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &[]
+    } else {
+        &["--exclude", "emblema-present-drm"]
+    }
+}
+
 /// Run the suite, with any variables the caller wants in the child's
 /// environment.
 ///
@@ -131,9 +142,17 @@ pub fn run_with_env(extra: &[String], env: &[(&str, String)]) -> Outcome {
     // is turned on here for the same one: its tests run nowhere otherwise.
     // On the facade as well as the backend: a test of a `gpu` texture drawn
     // by the renderer is the facade's, behind the facade's feature.
-    command
-        .arg("--features")
-        .arg("emblema-present-drm/gbm,emblema-hal-vulkan/gpu,emblema/gpu");
+    //
+    // Off Linux the DRM crate is left out altogether, and `gbm` with it: it
+    // is KMS scanout, and turns on dma-buf and sync_file, which refuse to
+    // compile anywhere else. Without this the suite did not build on a Mac
+    // and the census read "0 passed, 0 failed". See [`excluded_off_linux`].
+    command.args(excluded_off_linux());
+    command.arg("--features").arg(if cfg!(target_os = "linux") {
+        "emblema-present-drm/gbm,emblema-hal-vulkan/gpu,emblema/gpu"
+    } else {
+        "emblema-hal-vulkan/gpu,emblema/gpu"
+    });
     // Every target runs even after one fails, because this is a census: a run
     // that stops at the first failing binary reports the skips of the targets
     // it reached and says nothing about the rest, which is the same partial
