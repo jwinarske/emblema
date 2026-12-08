@@ -225,6 +225,14 @@ pub fn surface_extensions() -> &'static [&'static str] {
     ]
 }
 
+/// The loader's own instance extension for enumerating portability drivers
+/// -- MoltenVK is one -- which it otherwise hides. See `with_memory`.
+const PORTABILITY_ENUMERATION: &str = "VK_KHR_portability_enumeration";
+
+/// Core from 1.1; asked for by name below it only for a portability device,
+/// whose subset extension depends on it.
+const PROPERTIES_2: &str = "VK_KHR_get_physical_device_properties2";
+
 /// Semaphores a submission waits on and signals.
 ///
 /// Grouped rather than passed loose so that adding a timeline value or a second
@@ -345,6 +353,11 @@ mod ext {
     /// two became core.
     pub const DEPTH_STENCIL_RESOLVE: &str = "VK_KHR_depth_stencil_resolve";
     pub const CREATE_RENDERPASS_2: &str = "VK_KHR_create_renderpass2";
+    /// What a portability driver says it falls short of the specification
+    /// in. Not asked for like the rest: the specification requires it
+    /// enabled on any device that offers it, so it is enabled whenever
+    /// offered. MoltenVK offers it; KosmicKrisp, being conformant, does not.
+    pub const PORTABILITY_SUBSET: &str = "VK_KHR_portability_subset";
 }
 
 /// Extensions left out on a device whose API version is 1.0.
@@ -1075,6 +1088,35 @@ impl VulkanContext {
                 );
             }
         }
+        // Portability drivers enumerated too, wherever the loader can. Not for
+        // what they draw with -- KosmicKrisp is an ordinary driver and needs
+        // none of this -- but because the loader's extension list is every
+        // driver's, a portability driver's included, while the drivers an
+        // instance gets exclude those unless this is asked for. LunarG's macOS
+        // SDK installs MoltenVK beside KosmicKrisp, MoltenVK offers the
+        // headless surface and KosmicKrisp does not, so the surface loop above
+        // asked for an extension the instance then refused, and no context
+        // could be made on that Mac at all. With it, the two agree, and
+        // `select_physical_device` prefers the conformant driver.
+        let portability = instance_extension_available(&entry, PORTABILITY_ENUMERATION);
+        if portability {
+            instance_extensions.push(
+                CString::new(PORTABILITY_ENUMERATION)
+                    .expect("no interior NUL in an extension or layer name"),
+            );
+            // What `VK_KHR_portability_subset`, which such a device is made
+            // with, depends on below 1.1, where it is not yet core. A context
+            // capped at 1.0 on MoltenVK would otherwise make a device the
+            // specification calls invalid.
+            if instance_version < ApiVersion::V1_1
+                && instance_extension_available(&entry, PROPERTIES_2)
+            {
+                instance_extensions.push(
+                    CString::new(PROPERTIES_2)
+                        .expect("no interior NUL in an extension or layer name"),
+                );
+            }
+        }
         let ext_ptrs: Vec<*const c_char> = instance_extensions.iter().map(|s| s.as_ptr()).collect();
         let instance_extensions_enabled: HashSet<String> = instance_extensions
             .iter()
@@ -1108,6 +1150,9 @@ impl VulkanContext {
             .application_info(&app_info)
             .enabled_layer_names(&layer_ptrs)
             .enabled_extension_names(&ext_ptrs);
+        if portability {
+            create_info = create_info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         if sync_validation_available {
             create_info = create_info.push_next(&mut validation_features);
         }
@@ -1256,6 +1301,11 @@ impl VulkanContext {
         // module's caller turns its viewport over with it.
         if !device_1_1 && available.contains(ext::MAINTENANCE1) {
             enabled.insert(ext::MAINTENANCE1.to_string());
+        }
+        // Required wherever offered, so never subject to `wanted` or to
+        // withholding.
+        if available.contains(ext::PORTABILITY_SUBSET) {
+            enabled.insert(ext::PORTABILITY_SUBSET.to_string());
         }
         let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
         let gpu = probe_gpu_features(
@@ -2579,16 +2629,25 @@ fn select_physical_device(
             backend: "vulkan",
             detail: format!("device index {i} out of range ({} present)", devices.len()),
         }),
+        // By kind of device, and among devices of one kind, a conformant
+        // driver over a portability one. Both of an Apple-silicon Mac's are
+        // the same integrated GPU, one through KosmicKrisp and one through
+        // MoltenVK, and the enumeration order between them is the loader's.
+        // `max_by_key` keeps the last of equals, so the order would otherwise
+        // decide.
         DevicePreference::Auto => Ok(*devices
             .iter()
             .max_by_key(|pd| {
                 let props = unsafe { instance.get_physical_device_properties(**pd) };
-                match props.device_type {
+                let kind = match props.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 3,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
                     vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                     _ => 0,
-                }
+                };
+                let conformant = device_extensions(instance, **pd)
+                    .is_ok_and(|exts| !exts.contains(ext::PORTABILITY_SUBSET));
+                (kind, conformant)
             })
             .expect("non-empty")),
         DevicePreference::Software => devices
@@ -2815,8 +2874,15 @@ fn detect_capabilities(
     // additionally needs explicit modifiers.
     // Asked before the struct is built, because whether anything can be
     // exported is part of the answer and not a field beside it.
-    let fd = enabled.contains(ext::EXTERNAL_MEMORY_FD);
+    // And the build has to have the feature, or there is no API to use the
+    // answer with. That is not only tidiness: KosmicKrisp on macOS offers
+    // the fd extensions, Mesa's common code being what it is, so without
+    // these a macOS build said it could export a `sync_file` it has no call
+    // to export with -- and made every deferred submission's semaphore
+    // exportable for nobody.
+    let fd = cfg!(feature = "dma-buf") && enabled.contains(ext::EXTERNAL_MEMORY_FD);
     let dma_buf = enabled.contains(ext::EXTERNAL_MEMORY_DMA_BUF);
+    let sync_file = cfg!(feature = "sync-file");
     // Modifier queries need the extension enabled; without it the only honest
     // answer about layouts is that nothing is known.
     let modifiers = enabled.contains(ext::IMAGE_DRM_FORMAT_MODIFIER);
@@ -2894,12 +2960,14 @@ fn detect_capabilities(
             // one came back with `VUID-VkExportSemaphoreCreateInfo-handleTypes-01124`
             // -- eight of nine in `sync.rs`, including ones that never export.
             // The device is asked instead.
-            export_sync_file: enabled.contains(ext::EXTERNAL_SEMAPHORE_FD)
+            export_sync_file: sync_file
+                && enabled.contains(ext::EXTERNAL_SEMAPHORE_FD)
                 && exports_sync_file(instance, pd),
             // Import is the other direction — taking an out-fence from a
             // display commit and waiting on it — which is a fence operation,
             // and asked of the device for the same reason.
-            import_sync_file: enabled.contains(ext::EXTERNAL_FENCE_FD)
+            import_sync_file: sync_file
+                && enabled.contains(ext::EXTERNAL_FENCE_FD)
                 && imports_sync_file(instance, pd),
         },
         render_formats: exportable_formats,

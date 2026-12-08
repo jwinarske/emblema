@@ -198,15 +198,18 @@ fn the_sync_flags_say_what_the_device_says() {
 
         instance.destroy_instance(None);
 
+        // A build without the feature has no call to use either with, and
+        // says no whatever the device would answer.
+        let built = cfg!(feature = "sync-file");
         assert_eq!(
             caps.sync.export_sync_file,
-            ctx.has_extension("VK_KHR_external_semaphore_fd") && device_exports,
+            built && ctx.has_extension("VK_KHR_external_semaphore_fd") && device_exports,
             "export_sync_file disagrees with the device: extension {}, device {device_exports}",
             ctx.has_extension("VK_KHR_external_semaphore_fd")
         );
         assert_eq!(
             caps.sync.import_sync_file,
-            ctx.has_extension("VK_KHR_external_fence_fd") && device_imports,
+            built && ctx.has_extension("VK_KHR_external_fence_fd") && device_imports,
             "import_sync_file disagrees with the device: extension {}, device {device_imports}",
             ctx.has_extension("VK_KHR_external_fence_fd")
         );
