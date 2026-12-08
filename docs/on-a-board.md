@@ -6728,6 +6728,42 @@ runs crashed nowhere without it.
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-438/` on the
 development host.
 
+## A compiler warning filed as an error on the VisionFive 2's GLES, measured 2026-12-08
+
+On the VisionFive 2 (PowerVR B-Series BXE-4-32), Imagination's GLES driver
+(`GL_VERSION` "OpenGL ES 3.2 build 1.19@6345021", the newest in StarFive's
+driver repository on 2026-12-08) failed 5 of `frame_loop`'s 6 tests, built
+for the board with `DisplayTarget::Gbm` substituted: each on "driver
+reported errors" when its checked context was dropped, though what they drew
+was right (#428). Every message listed was "For Shader N, WARNING: 0:3:
+Interface block type in this shader".
+
+A probe compiling emblema's GLSL on the board found it. No source compiles
+with a warning as emitted; the warning comes from
+`layout(blend_support_all_equations) out;`, which `with_advanced_blend`
+inserts after the version line so `GL_KHR_blend_equation_advanced` may
+blend the shader. Every legal spelling of the declaration gets it, and its
+info log stops at "in this shader" too. Putting the qualifier on the output
+variable is a compile error. With every debug message turned on, the driver
+files that warning from `GL_DEBUG_SOURCE_SHADER_COMPILER` with
+`GL_DEBUG_TYPE_OTHER` at high severity, which the checked context counts as
+an error. Without every message turned on it does not file it at all.
+
+**What the backend does.** `kept` in `crates/emblema-hal-gles/src/debug.rs`
+keeps that one message, from that source and type, as a warning, on the
+renderer named exactly "PowerVR B-Series BXE-4-32", as it already does for
+one note on the Adreno 640. Anything else at high severity is still an
+error. With that, `frame_loop` passes 6 of 6 on the board. The GLES
+backend's `render` (15) and `context` (12) tests passed there before and
+after: they never build the advanced-blend program.
+
+Mesa is no alternative on this board for GLES: it has no PowerVR GLES
+driver, and its Vulkan driver needs the upstream `powervr` kernel driver,
+where the board runs Imagination's `pvrsrvkm`.
+
+Logs: the two `vf2-2026-12-08-428` files in `~/.cache/emblema-board-runs/`
+on the development host.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.
