@@ -7,7 +7,7 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## 0.8.1 — 2026-12-07
+## 0.8.1 — 2026-12-08
 
 Two merges past 0.8.0: #434 and #435. Both fix drawing on the i.MX 8M Plus's
 GC7000UL under Vivante's Vulkan driver, found running Flutter's new_gallery
