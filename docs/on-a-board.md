@@ -6728,6 +6728,37 @@ runs crashed nowhere without it.
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-438/` on the
 development host.
 
+## A vertex stage reading zeros on the GC7000UL's Vulkan, measured 2026-12-08
+
+On the i.MX 8M Plus (Vivante GC7000UL, Vulkan driver `6.4.11.p4.1190909`),
+every runtime effect read its own position as (0, 0), so
+`a_runtime_effect_reads_its_own_position_under_a_transform` failed there on
+Vulkan, with the inlining layer loaded and without it (#440). GLES on the same
+board drew it right.
+
+Probes, each a scratch copy of that test with a mode number in the caller's
+floats, placed it. The effect's draw landed and its fragment stage read its
+floats. A constant written to the `local` varying arrived intact. But the
+vertex stage read every float as zero through `effect_mapping`, the vertex
+stage's view of the paint buffer, which `solid.wgsl` declares at set 1,
+binding 0 next to the fragment stage's `paint`. Read through `paint`, the same
+floats came out right. Each entry point uses only its own variable, which
+Vulkan allows; the driver does not serve the second.
+
+**What the backend does.** `build.rs` emits `SOLID_VS_SPV`, `vs_main` alone,
+which naga writes with only the variables it uses, and `build_pipeline` takes
+every vertex stage from it. The variants keep both stages: their fragment
+stage reads `paint`, which arrives intact. A test in `emblema-shaders` fails if
+that module ever declares a binding twice or holds more than the vertex stage.
+
+With it, `public_api` passes 300 of 302 on the board's Vulkan, with the
+inlining layer loaded and with it turned off, where main passed 299; the
+runtime effect test is the one that changed. The two left, the rotated
+difference clip and the sprite, are #440's precision questions.
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-440/` on the development
+host.
+
 ## A compiler warning filed as an error on the VisionFive 2's GLES, measured 2026-12-08
 
 On the VisionFive 2 (PowerVR B-Series BXE-4-32), Imagination's GLES driver

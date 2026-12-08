@@ -147,6 +147,67 @@ mod tests {
         }
     }
 
+    /// The vertex stage Vulkan draws with has one variable at each binding,
+    /// and is the vertex stage alone.
+    ///
+    /// A driver workaround with teeth. `solid.wgsl` declares the paint buffer
+    /// twice at set 1, binding 0: `paint` for the fragment stage and
+    /// `effect_mapping` for the vertex stage. With both in one module,
+    /// Vivante's Vulkan driver (GC7000UL) read the vertex stage's as zeros,
+    /// and every runtime effect was handed the position (0, 0) (#440).
+    /// `SOLID_VS_SPV` exists so that the vertex stage comes from a module
+    /// without the other; this fails if it ever carries both again.
+    #[test]
+    fn the_vertex_module_declares_each_binding_once() {
+        let words = super::SOLID_VS_SPV;
+        let mut sets = Vec::new();
+        let mut bindings = Vec::new();
+        let mut entry_points = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+            assert!(count > 0, "a zero-length instruction at word {i}");
+            match op {
+                // OpEntryPoint: execution model, function, name.
+                15 => entry_points.push(words[i + 1]),
+                // OpDecorate: target, DescriptorSet (34) or Binding (33).
+                71 if count >= 4 && words[i + 2] == 34 => sets.push((words[i + 1], words[i + 3])),
+                71 if count >= 4 && words[i + 2] == 33 => {
+                    bindings.push((words[i + 1], words[i + 3]))
+                }
+                _ => {}
+            }
+            i += count;
+        }
+        // Vertex is execution model 0.
+        assert_eq!(entry_points, [0], "the module should hold vs_main alone");
+        let mut slots: Vec<(u32, u32)> = bindings
+            .iter()
+            .map(|&(target, binding)| {
+                let set = sets
+                    .iter()
+                    .find(|&&(t, _)| t == target)
+                    .map(|&(_, set)| set)
+                    .expect("a binding without a descriptor set");
+                (set, binding)
+            })
+            .collect();
+        assert!(
+            slots.contains(&(1, 0)),
+            "the vertex stage no longer reads the paint buffer, so this \
+             check has nothing to check"
+        );
+        let declared = slots.len();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(
+            slots.len(),
+            declared,
+            "two variables share a binding in the vertex module, which one \
+             driver reads as zeros"
+        );
+    }
+
     /// No function passes a member of a structure parameter to another.
     ///
     /// A driver workaround with teeth. Run without an inlining layer,
