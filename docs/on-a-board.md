@@ -6753,8 +6753,18 @@ that module ever declares a binding twice or holds more than the vertex stage.
 
 With it, `public_api` passes 300 of 302 on the board's Vulkan, with the
 inlining layer loaded and with it turned off, where main passed 299; the
-runtime effect test is the one that changed. The two left, the rotated
-difference clip and the sprite, are #440's precision questions.
+runtime effect test is the one that changed.
+
+The two left were precision, and pass 302 of 302 both ways since. The sprite's
+two-texel check allows two levels since #443, for lavapipe and KosmicKrisp,
+which round the same 15.47 apart; the board's 16 is inside that. The rotated
+difference clip removed 1598 pixels where 1600 centers lie inside it: the
+board's Vulkan driver reports `subPixelPrecisionBits` 4, the least Vulkan
+allows, and at that snapping 24 of those centers are near enough an edge to
+go either way. The test now counts them and allows that many, on every
+device; a bounding box is off by about 1150.
+
+Logs for that run: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-440b/`.
 
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-440/` on the development
 host.
