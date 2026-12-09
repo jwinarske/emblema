@@ -290,8 +290,10 @@ fn variant_label(variant: SolidVariant) -> String {
     if variant.tint_blends {
         parts.push("tint blends".into());
     }
-    if variant.destination {
-        parts.push("destination".into());
+    match variant.destination {
+        Destination::None => {}
+        Destination::Fetched => parts.push("destination".into()),
+        Destination::Sampled => parts.push("sampled destination".into()),
     }
     format!("[{}]", parts.join(", "))
 }

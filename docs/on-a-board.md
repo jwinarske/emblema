@@ -6844,6 +6844,81 @@ where the board runs Imagination's `pvrsrvkm`.
 Logs: the two `vf2-2026-12-08-428` files in `~/.cache/emblema-board-runs/`
 on the development host.
 
+## Advanced modes blended in the shader on the GC7000UL's Vulkan, measured 2026-12-09
+
+On the i.MX 8M Plus's Vulkan (Vivante GC7000UL, driver `6.4.11.p4.1190909`),
+`frame_loop`'s generated-scene property failed: a layer at 0.3 opacity
+compositing `Multiply` rendered differently after another frame, by 125
+levels (#452). It had never run there before #443, since `vulkan()` asked only
+for a software device.
+
+The device has no `VK_EXT_blend_operation_advanced`, so the canvas blends the
+advanced modes in the shader. It cuts the pass and has the draw read the cut
+back as its destination. Every such draw was wrong on every render, and the
+property saw only the pixels that also changed between renders. `blend_modes`
+failed four tests there on main: every Vulkan equation check and the three
+shader-blend tests. A scratch probe found two separate faults, each present
+with the inlining layer loaded and with `VIV_SPV_INLINE_DISABLE=1`:
+
+| probe, Screen with an opaque black source, which returns the destination | inside the draw |
+|---|---|
+| main | `(0, 255, 0, 255)` over every background but red, which gave black |
+| the shader's output replaced by the destination it read | the background of the render before, in another context |
+| as above, the background painted by a draw instead of the clear | right |
+| `blend_tint`'s two `select`s written as `if`s | right where the background was painted; stale where it was cleared |
+| the clear made by `vkCmdClearAttachments` instead of the load op | unchanged |
+| the destination sampled at the pixel's center instead of fetched | right |
+| both changes | right, every background, every mode tried |
+
+1. **A fetch reads under a clear.** `textureLoad` of pixels a pass's clear
+   wrote returned the memory under the clear, which was whatever an earlier
+   render left there. A sampled read of the same texture was right, which is
+   why the cut redrawn by an ordinary composite came out right around the
+   draw. This fits a fast clear that the fetch path ignores, but that is a
+   guess.
+2. **A `select` between vectors gives the wrong one.** In `blend_tint`,
+   `select(dst.rgb / da, vec3(0.0), da <= 0.0)` came out as zero or green
+   whatever `dst` was. Dividing into a `let` first made no difference, and
+   neither did a `select` on the undivided color. The `select`s in
+   `rounded_rect_space` and `gradient_space` choose on a uniform and draw
+   right there; why this one differs is not known.
+
+**What the renderer does.** `blend_tint` unpremultiplies with an `if` for
+each operand, on every device; it gives what the `select`s gave, and a
+defined zero where alpha is NaN. The destination read is a choice of variant,
+`emblema_shaders::Destination`: `Fetched` is the exact read every device
+keeps, and `Sampled` reads with `textureSampleLevel`. The Vulkan backend asks
+for `Sampled` only on this driver (`fetches_under_clears`, by vendor, device
+and driver version, as the stencil write mask's workaround is), and
+`only_the_fetched_destination_variants_fetch` holds each variant to its read.
+
+The sampled read was first written for every device, at `position.xy`
+divided by the texture's queried size. A review found the risk in that: a
+coordinate a rounding step short of a texel's center, under a filter that
+truncates, weighs in the neighbor, where a fetch is exact. So it became this
+driver's alone. Then one-pixel stripes showed the size query itself was
+wrong there: the driver answered one by one, as it did for the images of
+#434, and every fragment read the same pixel. The uniform backgrounds every
+earlier check used could not show it. The coordinate now comes from the
+clip position, which is the pixel's place in the target with no size asked.
+A pass that reads a destination draws the cut back over its whole target
+first, so it is never narrowed to a viewport, and that is the pixel's place
+in the destination too. `a_destination_read_in_the_shader_lands_on_each_pixel` draws
+the stripes at 1366 wide and 1080 tall, on both backends with the blend unit's
+modes withheld, and on Vulkan a second time with
+`ContextConfig::sample_destination`, which asks for the sampled read on any
+device, so that path is tested off this board too.
+
+| on the board's Vulkan | fetch (main) | sampled at the queried size | sampled at the clip position |
+|---|---|---|---|
+| `blend_modes` | 9 of 13 | 13 of 13 | 14 of 14, with the stripes test |
+| `public_api`, `--test-threads=1` | -- | 302 of 302 | 302 of 302 |
+| `frame_loop` | fails, 125 levels | 6 of 6 | 6 of 6 |
+| stripes, 128 to 1920 wide and 1080 to 1366 tall | -- | half of every picture wrong | exact |
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-09-452/` on the development
+host.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.

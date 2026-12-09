@@ -997,7 +997,11 @@ fn solid_variant(variant: ShaderVariant) -> SolidVariant {
         kinds,
         filters: variant.filters,
         tint_blends: variant.tint_blends,
-        destination: variant.reads_destination,
+        destination: if variant.reads_destination {
+            emblema_shaders::Destination::Fetched
+        } else {
+            emblema_shaders::Destination::None
+        },
     }
 }
 

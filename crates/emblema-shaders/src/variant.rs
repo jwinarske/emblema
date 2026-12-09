@@ -33,6 +33,43 @@ impl SolidKinds {
     ];
 }
 
+/// Whether a variant blends with what is under the draw, and how it reads it.
+///
+/// For an advanced mode the device's blend unit cannot do, the draw reads the
+/// target as it stood before the draw from a texture holding a copy of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Destination {
+    /// Reads nothing under the draw.
+    None,
+    /// Fetches the pixel under the fragment: exact on every device that
+    /// fetches correctly, and what every backend asks for by default.
+    Fetched,
+    /// Samples the texture at the pixel's center, at level zero, placed by
+    /// the fragment's clip position rather than the texture's size.
+    ///
+    /// For a device whose fetch is wrong. Vivante's Vulkan driver on a
+    /// GC7000UL fetched, from pixels a pass's clear wrote, the memory under the
+    /// clear, while a sampled read was right (#452). Not exact in general: the
+    /// interpolated position can land a rounding step off the center, and
+    /// under a linear filter that truncates the neighbor would then count.
+    Sampled,
+}
+
+impl Destination {
+    /// Every value, in the order the variants are laid out.
+    pub const ALL: [Destination; 3] = [
+        Destination::None,
+        Destination::Fetched,
+        Destination::Sampled,
+    ];
+
+    /// Whether the variant reads the destination at all.
+    pub const fn reads(self) -> bool {
+        !matches!(self, Destination::None)
+    }
+}
+
 /// One translation of the built-in shader, with only the parts a draw needs.
 ///
 /// Each part left out is code a driver does not compile. The whole shader
@@ -46,13 +83,13 @@ pub struct SolidVariant {
     /// Blends the tint by a mode other than `Modulate`.
     pub tint_blends: bool,
     /// Blends with what is under the draw, read from a texture, for an
-    /// advanced mode the device's blend unit cannot do.
-    pub destination: bool,
+    /// advanced mode the device's blend unit cannot do; see [`Destination`].
+    pub destination: Destination,
 }
 
 impl SolidVariant {
     /// How many variants there are.
-    pub const COUNT: usize = SolidKinds::ALL.len() * 8;
+    pub const COUNT: usize = SolidKinds::ALL.len() * Destination::ALL.len() * 4;
 
     /// The variant a draw with a solid color, a gradient or a glyph needs,
     /// unfiltered and tinted by `Modulate`: what most of a frame draws with.
@@ -60,7 +97,7 @@ impl SolidVariant {
         kinds: SolidKinds::Core,
         filters: false,
         tint_blends: false,
-        destination: false,
+        destination: Destination::None,
     };
 
     /// Where this variant sits among [`SolidVariant::every`].
@@ -72,8 +109,13 @@ impl SolidVariant {
             SolidKinds::Shapes => 3,
             SolidKinds::Passes => 4,
         };
-        kinds * 8
-            + (self.destination as usize) * 4
+        let destination = match self.destination {
+            Destination::None => 0,
+            Destination::Fetched => 1,
+            Destination::Sampled => 2,
+        };
+        kinds * Destination::ALL.len() * 4
+            + destination * 4
             + (self.filters as usize) * 2
             + self.tint_blends as usize
     }
@@ -81,7 +123,7 @@ impl SolidVariant {
     /// Every variant, in index order.
     pub fn every() -> impl Iterator<Item = SolidVariant> {
         SolidKinds::ALL.into_iter().flat_map(|kinds| {
-            [false, true].into_iter().flat_map(move |destination| {
+            Destination::ALL.into_iter().flat_map(move |destination| {
                 [(false, false), (false, true), (true, false), (true, true)].map(
                     move |(filters, tint_blends)| SolidVariant {
                         kinds,
@@ -95,7 +137,7 @@ impl SolidVariant {
     }
 
     /// The value of each of `solid.wgsl`'s overrides for this variant.
-    pub fn overrides(self) -> [(&'static str, bool); 7] {
+    pub fn overrides(self) -> [(&'static str, bool); 8] {
         [
             ("IMAGES", self.kinds == SolidKinds::Images),
             ("MESHES", self.kinds == SolidKinds::Meshes),
@@ -103,7 +145,8 @@ impl SolidVariant {
             ("PASSES", self.kinds == SolidKinds::Passes),
             ("FILTERS", self.filters),
             ("TINT_BLENDS", self.tint_blends),
-            ("DST_READ", self.destination),
+            ("DST_READ", self.destination.reads()),
+            ("DST_SAMPLED", self.destination == Destination::Sampled),
         ]
     }
 }

@@ -123,6 +123,10 @@ override TINT_BLENDS: bool = true;
 // An advanced blend mode computed here against what is under the draw, read
 // from `destination_texture`, where the device's blend unit has no such mode.
 override DST_READ: bool = true;
+// With `DST_READ`: sample that texture at the pixel's center rather than fetch
+// the pixel, for a device whose fetch is wrong (`Destination::Sampled`). Off
+// in the whole shader, as on every device but that one.
+override DST_SAMPLED: bool = false;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1368,16 +1372,22 @@ fn blend_tint(mode: i32, src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     // triangle is brought to the triangle's edge before the mode is evaluated.
     // The fourteen modes above are linear, have no such domain, and never reach
     // this line.
-    let cs = clamp(
-        select(src.rgb / sa, vec3<f32>(0.0), sa <= 0.0),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    let cb = clamp(
-        select(dst.rgb / da, vec3<f32>(0.0), da <= 0.0),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
+    //
+    // Unpremultiplied by branching rather than by `select`. On the GC7000UL's
+    // Vulkan driver (6.4.11.p4.1190909, with or without the inlining layer) a
+    // `select` here, choosing between two vectors on an alpha, gave the wrong
+    // vector: the backdrop came out as zero or green whatever was under the
+    // draw, so every advanced mode blended in the shader was wrong there
+    // (#452). Dividing into a `let` first did not help. The other `select`s in
+    // this file draw right in that driver's suites, so only these two changed.
+    var cs = vec3<f32>(0.0);
+    if (sa > 0.0) {
+        cs = clamp(src.rgb / sa, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    var cb = vec3<f32>(0.0);
+    if (da > 0.0) {
+        cb = clamp(dst.rgb / da, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     var mixed: vec3<f32>;
     if (mode >= 25) {
         mixed = nonseparable_b(mode, cb, cs);
@@ -1524,7 +1534,34 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // fragment comes out between the destination and the full blend by
         // exactly its coverage. The texture is the target's size and place,
         // so the fragment's own pixel is the one to read.
-        let under = textureLoad(destination_texture, vec2<i32>(in.position.xy), 0);
+        var under: vec4<f32>;
+        if (DST_SAMPLED) {
+            // On the GC7000UL's Vulkan driver a fetch of pixels a pass's clear
+            // wrote returned the memory under the clear, whatever an earlier
+            // render left there, while a sampled read of the same texture was
+            // right (#452). Only the Vulkan backend there asks for this: the
+            // interpolated coordinate can land a rounding step off the texel's
+            // center, and a filter that truncates would weigh in the neighbor,
+            // where a fetch is exact.
+            //
+            // Where the pixel is, as a fraction of the target, from the clip
+            // position rather than from `position` and the texture's size:
+            // that driver answers a size query with one by one, here as for
+            // the images of #434. The destination is the target's size and
+            // place, and a pass that reads one draws the cut back over the
+            // whole target first, so it is never narrowed to a viewport: the
+            // pixel's place in clip space is its place in the texture, y
+            // running down the texture and up clip space.
+            let ndc = in.clip.xy / in.clip.z;
+            under = textureSampleLevel(
+                destination_texture,
+                image_sampler,
+                vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y),
+                0.0,
+            );
+        } else {
+            under = textureLoad(destination_texture, vec2<i32>(in.position.xy), 0);
+        }
         tinted = blend_tint(packed_modes / 32, tinted, under);
     }
     // Through a `var` too, though nothing measured failed this way, so that

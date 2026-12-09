@@ -75,8 +75,13 @@ pub(crate) struct PipelineKey {
 /// The translation of the built-in shader that carries a variant's parts.
 ///
 /// A caller's program keeps only the vertex stage, which every variant shares,
-/// so it takes the smallest.
-pub(crate) fn solid_variant(variant: ShaderVariant) -> emblema_shaders::SolidVariant {
+/// so it takes the smallest. `samples_destination` is the device's; see
+/// `fetches_under_clears`.
+pub(crate) fn solid_variant(
+    variant: ShaderVariant,
+    samples_destination: bool,
+) -> emblema_shaders::SolidVariant {
+    use emblema_shaders::Destination;
     use emblema_shaders::SolidKinds;
     let kinds = match variant.material {
         MaterialVariant::Core | MaterialVariant::Runtime => SolidKinds::Core,
@@ -89,7 +94,11 @@ pub(crate) fn solid_variant(variant: ShaderVariant) -> emblema_shaders::SolidVar
         kinds,
         filters: variant.filters,
         tint_blends: variant.tint_blends,
-        destination: variant.reads_destination,
+        destination: match (variant.reads_destination, samples_destination) {
+            (false, _) => Destination::None,
+            (true, false) => Destination::Fetched,
+            (true, true) => Destination::Sampled,
+        },
     }
 }
 
@@ -1134,6 +1143,7 @@ impl VulkanContext {
             Some(id) => Some(self.runtime_program(id)?.to_vec()),
             None => None,
         };
+        let built_in = solid_variant(key.shader, self.samples_destination).spirv();
         let cache = self.driver_cache()?;
         // A 32-bit float target the device cannot blend is written instead,
         // as `Capabilities::writes_without_blending` says for both backends.
@@ -1149,7 +1159,7 @@ impl VulkanContext {
             key,
             render_pass,
             layout,
-            fragment.as_deref(),
+            fragment.as_deref().unwrap_or(built_in),
             blends,
         )?;
         self.pipeline_cache_mut().pipelines.insert(key, pipeline);
@@ -1468,7 +1478,7 @@ fn build_pipeline(
     key: PipelineKey,
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
-    fragment: Option<&[u32]>,
+    fragment: &[u32],
     blends: bool,
 ) -> Result<vk::Pipeline> {
     // The vertex stage is always this renderer's own: a runtime effect
@@ -1487,7 +1497,7 @@ fn build_pipeline(
             .map_err(|e| backend_err("create_shader_module", e))
     };
     let vs_module = create(emblema_shaders::SOLID_VS_SPV)?;
-    let fs_module = match create(fragment.unwrap_or(solid_variant(key.shader).spirv())) {
+    let fs_module = match create(fragment) {
         Ok(module) => module,
         Err(e) => {
             unsafe { device.destroy_shader_module(vs_module, None) };

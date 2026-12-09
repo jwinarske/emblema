@@ -13,7 +13,7 @@
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
 mod variant;
-pub use variant::{SolidKinds, SolidVariant};
+pub use variant::{Destination, SolidKinds, SolidVariant};
 
 impl SolidVariant {
     /// This variant's SPIR-V, both stages.
@@ -143,6 +143,49 @@ mod tests {
                  segfaults one driver's pipeline compiler. Put the operand in \
                  a `var` first, as the rest of {name} does.",
                 found.len()
+            );
+        }
+    }
+
+    /// How many texels a module fetches (`OpImageFetch`).
+    fn fetches(words: &[u32]) -> usize {
+        let mut fetches = 0;
+        let mut i = 5;
+        while i < words.len() {
+            let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+            if count == 0 {
+                break;
+            }
+            if op == 95 {
+                fetches += 1;
+            }
+            i += count;
+        }
+        fetches
+    }
+
+    /// A variant that samples its destination fetches nothing, and one that
+    /// fetches it does exactly that.
+    ///
+    /// A driver workaround with teeth. On Vivante's Vulkan driver (GC7000UL),
+    /// fetching pixels that a pass's clear wrote returned the memory under the
+    /// clear, left there by an earlier render, while sampling the same texture
+    /// was right (#452). The Vulkan backend asks that device for the sampled
+    /// variants, so a fetch left in one would bring the fault back there; and
+    /// every other device keeps the exact fetch. Like the tests above, it reads
+    /// the built SPIR-V.
+    #[test]
+    fn only_the_fetched_destination_variants_fetch() {
+        use super::{Destination, SolidVariant};
+        for variant in SolidVariant::every() {
+            let wanted = usize::from(variant.destination == Destination::Fetched);
+            assert_eq!(
+                fetches(variant.spirv()),
+                wanted,
+                "{variant:?} fetches a texel {} time(s), and should {wanted} time(s). \
+                 Its destination is read as `Destination` says, and nothing else \
+                 in solid.wgsl fetches.",
+                fetches(variant.spirv()),
             );
         }
     }
@@ -352,7 +395,7 @@ mod tests {
             // draw blending with its destination, so a variant that does
             // either carries it whether or not it blends a tint.
             ("vec4 blend_tint(", |v: SolidVariant| {
-                v.tint_blends || v.filters || v.destination
+                v.tint_blends || v.filters || v.destination.reads()
             }),
         ];
         let mut seen = 0;

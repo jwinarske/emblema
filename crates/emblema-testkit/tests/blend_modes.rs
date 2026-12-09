@@ -16,7 +16,9 @@ use emblema_hal::{
 use emblema_hal_gles::Validated as GlesValidated;
 use emblema_hal_gles::{DisplayTarget, GlesHal};
 use emblema_hal_vulkan::Validated;
-use emblema_hal_vulkan::{DevicePreference, VulkanHal};
+use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanHal};
+use emblema_testkit::scene::Fill;
+use emblema_testkit::{render_scene, Item, Node, Scene, Shape};
 use googletest::prelude::*;
 
 const SIZE: Extent2D = Extent2D {
@@ -873,6 +875,104 @@ fn a_canvas_blends_advanced_modes_in_the_shader_when_asked() {
             "{mode} drew on a device without the modes from a canvas not asked to blend them"
         );
     }
+}
+
+/// Stripes a pixel wide, with an opaque black `Screen` and `Difference` drawn
+/// over all of them, blended in the shader: both return what is under them,
+/// so the picture is the stripes to the byte.
+///
+/// What a uniform destination cannot show: that each fragment reads its own
+/// pixel. On the GC7000UL's Vulkan, where the backend samples the destination
+/// (#452), a coordinate from the texture's queried size read one pixel for
+/// all of them, since the driver answered one by one, and every test above
+/// still passed. Sizes that are not powers of two, in both directions, and on
+/// Vulkan both reads: the fetch every device makes, and the sampled read
+/// `ContextConfig::sample_destination` asks for where the driver would not.
+#[gtest]
+fn a_destination_read_in_the_shader_lands_on_each_pixel() {
+    fn stripes(width: u32, height: u32, columns: bool, over: Option<BlendMode>) -> Scene {
+        let count = if columns { width } else { height };
+        let mut items: Vec<Node> = (0..count)
+            .step_by(2)
+            .map(|k| {
+                let k = k as f32;
+                let (min, max) = if columns {
+                    ([k, 0.0], [k + 1.0, height as f32])
+                } else {
+                    ([0.0, k], [width as f32, k + 1.0])
+                };
+                let white = Fill::Solid([1.0, 1.0, 1.0, 1.0]);
+                Node::Draw(Box::new(Item::filled(Shape::Rect { min, max }, white)))
+            })
+            .collect();
+        if let Some(mode) = over {
+            let all = Shape::Rect {
+                min: [0.0, 0.0],
+                max: [width as f32, height as f32],
+            };
+            let black = Fill::Solid([0.0, 0.0, 0.0, 1.0]);
+            items.push(Node::Draw(Box::new(
+                Item::filled(all, black).with_blend(mode),
+            )));
+        }
+        let mut scene = Scene::tree("stripes", items).with_samples(1);
+        scene.size = Extent2D { width, height };
+        scene
+    }
+
+    fn check<H: Hal>(ctx: &mut H::Context, backend: &str)
+    where
+        H::Context: HalContext<Hal = H>,
+    {
+        for (width, height) in [(1366, 8), (8, 1080)] {
+            for columns in [true, false] {
+                let plain = render_scene::<H>(ctx, &stripes(width, height, columns, None));
+                for mode in [BlendMode::Screen, BlendMode::Difference] {
+                    let over = stripes(width, height, columns, Some(mode));
+                    let blended = render_scene::<H>(ctx, &over);
+                    let (Ok(plain), Ok(blended)) = (&plain, blended) else {
+                        expect_true!(false, "{backend} {width}x{height} {mode}: refused");
+                        continue;
+                    };
+                    let wrong = plain
+                        .pixels
+                        .chunks(4)
+                        .zip(blended.pixels.chunks(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    expect_eq!(
+                        wrong,
+                        0,
+                        "{backend} {width}x{height} {} {mode}: pixels that are not \
+                         the stripes under the draw",
+                        if columns { "columns" } else { "rows" }
+                    );
+                }
+            }
+        }
+    }
+
+    let mut ran = Vec::new();
+    if let Ok(mut ctx) = Validated::without(DevicePreference::Auto, Capability::AdvancedBlend) {
+        check::<VulkanHal>(&mut ctx, "vulkan");
+        ran.push("vulkan");
+    }
+    if let Ok(mut ctx) = Validated::with_config(ContextConfig {
+        device: DevicePreference::Auto,
+        withheld: Capability::AdvancedBlend.into(),
+        sample_destination: true,
+        ..ContextConfig::default()
+    }) {
+        check::<VulkanHal>(&mut ctx, "vulkan, sampled");
+        ran.push("vulkan, sampled");
+    }
+    if let Ok(mut ctx) =
+        GlesValidated::without(DisplayTarget::Surfaceless, Capability::AdvancedBlend)
+    {
+        check::<GlesHal>(&mut ctx, "gles");
+        ran.push("gles");
+    }
+    eprintln!("checked where the shader's destination read lands on {ran:?}");
 }
 
 /// Two advanced draws that overlap blend with each other in the shader: the
