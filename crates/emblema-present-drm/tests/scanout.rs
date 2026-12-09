@@ -23,7 +23,7 @@ use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanH
 use emblema_present::PresentTarget;
 use emblema_present_drm::{
     output::{CommitRequest, DmaBufPlanes, OutputEvent, ScanoutOutput},
-    DrmScanoutTarget, FbHandle, Mode,
+    DrmScanoutTarget, FbHandle, FrameSerial, Mode,
 };
 use std::sync::{Arc, Mutex};
 
@@ -915,6 +915,143 @@ fn is_lost<T>(result: Result<T>, what: &str) {
         Err(e) => panic!("{what}: refused with {e} rather than as lost"),
         Ok(_) => panic!("{what}: went ahead on a lost device"),
     }
+}
+
+/// Each submission is numbered, failed calls take no number, and what has
+/// finished is said without waiting and never runs ahead of what was
+/// submitted.
+///
+/// What it cannot show is the not-yet-finished answer for certain: whether a
+/// submission is still running when it is asked is the GPU's business, so
+/// every answer is held only to its bounds here, and the arithmetic over
+/// unfinished submissions is the unit tests' (`serial_tests`).
+#[test]
+fn frame_serials_name_each_submission_and_say_which_have_finished() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    let bounded = |target: &DrmScanoutTarget<VulkanHal, FakeOutput>,
+                   ctx: &VulkanContext,
+                   since: FrameSerial| {
+        let done = target.completed_serial(ctx).expect("completed serial");
+        assert!(
+            since <= done && done <= target.last_serial(),
+            "{done:?} is outside {since:?} to {:?}",
+            target.last_serial()
+        );
+        done
+    };
+
+    assert_eq!(target.last_serial(), FrameSerial::NONE);
+    assert_eq!(bounded(&target, &ctx, FrameSerial::NONE), FrameSerial::NONE);
+
+    // A submission with no frame acquired is refused and takes no serial.
+    let recording = emblema_core::Canvas::new(target.extent()).finish();
+    assert!(target.submit_recording(&mut ctx, &recording, &[]).is_err());
+    assert_eq!(target.last_serial(), FrameSerial::NONE);
+
+    // One serial a frame, recorded with `set_frame_fence` here and with
+    // `submit_recording` below, over more frames than the ring is deep so
+    // that slots retire what they held. What has finished never goes back.
+    let mut done = FrameSerial::NONE;
+    for n in 1..=5u64 {
+        frame(&mut ctx, &mut target, &batch).expect("frame");
+        assert_eq!(target.last_serial().get(), n);
+        done = bounded(&target, &ctx, done);
+    }
+
+    // Waiting for a serial is what finishes it.
+    target
+        .wait_for_serial(&ctx, target.last_serial())
+        .expect("wait for the latest");
+    assert_eq!(bounded(&target, &ctx, done), target.last_serial());
+
+    // A frame drawn again after its present failed takes a serial for each
+    // drawing, and both are finished once the second's wait is.
+    log.lock().unwrap().commits_to_refuse = 1;
+    let before = target.last_serial().get();
+    let image = target.acquire(&mut ctx).expect("acquire");
+    let fence = ctx
+        .submit_batch_deferred(image, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("submit");
+    target.set_frame_fence(fence).expect("first drawing");
+    assert!(target.present(&mut ctx).is_err(), "the display refused it");
+    let mut canvas = emblema_core::Canvas::new(target.extent());
+    canvas.clear(emblema_core::Color::linear(0.2, 0.4, 0.6, 1.0));
+    canvas
+        .draw_rect(
+            emblema_core::Rect::new(2.0, 2.0, 20.0, 20.0),
+            &emblema_core::Paint::fill(emblema_core::Color::linear(1.0, 1.0, 1.0, 1.0)),
+        )
+        .expect("rect");
+    let drawn = canvas.finish();
+    target
+        .submit_recording(&mut ctx, &drawn, &[])
+        .expect("second drawing");
+    assert_eq!(target.last_serial().get(), before + 2);
+    target
+        .present(&mut ctx)
+        .expect("present the second drawing");
+    target
+        .wait_for_serial(&ctx, target.last_serial())
+        .expect("wait for the second drawing");
+    assert_eq!(bounded(&target, &ctx, done), target.last_serial());
+
+    // A frame that draws nothing is drawn before the call returns: it takes
+    // a serial, and with nothing before it in flight it has finished at once.
+    let _ = target.acquire(&mut ctx).expect("acquire");
+    target
+        .submit_recording(&mut ctx, &recording, &[])
+        .expect("an empty frame");
+    assert_eq!(target.last_serial().get(), before + 3);
+    assert_eq!(bounded(&target, &ctx, done), target.last_serial());
+    target.present(&mut ctx).expect("present the empty frame");
+
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// A lost device is the answer, and a recovery finishes everything before it.
+#[test]
+fn a_recovery_finishes_every_serial_issued_before_it() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, _log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    for _ in 0..2 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame before the loss");
+    }
+    // Drawn and not presented, so its fence is certainly still held.
+    let image = target.acquire(&mut ctx).expect("acquire");
+    let fence = ctx
+        .submit_batch_deferred(image, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("submit");
+    target.set_frame_fence(fence).expect("fence");
+    let before = target.last_serial();
+    assert_eq!(before.get(), 3);
+
+    ctx.mark_lost();
+    is_lost(target.completed_serial(&ctx), "asking what has finished");
+    is_lost(target.wait_for_serial(&ctx, before), "waiting for a serial");
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+
+    assert_eq!(target.last_serial(), before, "a recovery issues nothing");
+    assert_eq!(target.completed_serial(&ctx).expect("after"), before);
+    // And serials go on rising from where they were.
+    frame(&mut ctx, &mut target, &batch).expect("a frame after the recovery");
+    assert_eq!(target.last_serial().get(), before.get() + 1);
+
+    target.destroy(&mut ctx);
 }
 
 #[test]
