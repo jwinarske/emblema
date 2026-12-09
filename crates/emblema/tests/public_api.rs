@@ -13494,21 +13494,50 @@ fn a_difference_clip_removes_the_rectangle_and_nothing_else() {
     );
 
     // Under a rotation the rectangle is a quadrilateral, and a difference clip
-    // has to remove that rather than a box around it. Its area is what a
-    // rotation preserves, so the count is the same as the unrotated case even
-    // though the shape is not -- and a bounding box would take out half as much
-    // again. The transform is undone before the fill, so what is missing from
-    // the frame is the quadrilateral alone.
+    // has to remove that rather than a box around it. 1600 pixel centers fall
+    // inside it, the same as its area, where its bounding box holds about 2750.
+    // The transform is undone before the fill, so what is missing from the
+    // frame is the quadrilateral alone.
+    //
+    // To within the centers the rasterizer may put on either side. Its edges
+    // are no longer on pixel boundaries, and a GPU snaps each vertex to a grid
+    // of 2^subPixelPrecisionBits a pixel, at least four bits in Vulkan and GL
+    // alike, rounding however it likes. A vertex then moves up to a sixteenth
+    // of a pixel along each axis, and an edge at angle t up to a sixteenth of
+    // |cos t| + |sin t| across itself, so a center that near an edge can go
+    // either way. Twenty-four are here, counted rather than assumed. On the
+    // GC7000UL, whose Vulkan driver reports four bits, 1598 were removed
+    // (#440); the other devices it has been run on removed 1600.
+    let (angle, cut) = (0.4f32, Rect::new(30.0, 10.0, 70.0, 50.0));
     let turned = lit(&mut ctx, &|c: &mut Canvas| {
-        c.rotate(0.4);
-        c.clip_out_rect(Rect::new(30.0, 10.0, 70.0, 50.0))
-            .expect("out");
-        c.rotate(-0.4);
+        c.rotate(angle);
+        c.clip_out_rect(cut).expect("out");
+        c.rotate(-angle);
     });
-    assert_eq!(
-        turned,
-        whole - 40 * 40,
-        "a rotated difference clip should remove the quadrilateral's own area"
+    let (sin, cos) = (angle as f64).sin_cos();
+    let reach = (cos.abs() + sin.abs()) / 16.0;
+    let (mut inside, mut either) = (0usize, 0usize);
+    for py in 0..SIZE.height {
+        for px in 0..SIZE.width {
+            let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
+            // Into the rectangle's own space; a rotation keeps distances, so
+            // the nearest edge's distance there is its distance on the screen.
+            let (u, v) = (cos * x + sin * y, -sin * x + cos * y);
+            let edge = (u - cut.left as f64)
+                .min(cut.right as f64 - u)
+                .min(v - cut.top as f64)
+                .min(cut.bottom as f64 - v);
+            inside += usize::from(edge > 0.0);
+            either += usize::from(edge.abs() < reach);
+        }
+    }
+    assert_eq!(inside, 40 * 40, "the quadrilateral's own pixel centers");
+    let removed = whole - turned;
+    assert!(
+        removed.abs_diff(inside) <= either,
+        "a rotated difference clip should remove the quadrilateral's own \
+         {inside} pixels, give or take the {either} that four bits of snapping \
+         can move across its edge; it removed {removed}"
     );
 }
 
