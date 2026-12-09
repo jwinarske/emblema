@@ -484,6 +484,17 @@ impl GlesContext {
             // Which program is bound, tracked like the blend and the scissor:
             // a run of draws sharing one costs a single call, and switching is
             // the direct analog of binding a different pipeline.
+            //
+            // Unbound first, so the pass's first draw binds its program from
+            // none, even when the last pass ended on the same one. On the
+            // GC7000UL (driver 6.4.11.p4.1190909), without this, a `Multiply`
+            // draw and then a `Multiply` draw in a layer at 0.3 opacity gave
+            // alpha 112 where 255 is right, on every render after a context's
+            // first (#427). Unbinding here, one call per pass, made every render
+            // right; resetting the blend equation, factors or enable did not.
+            // Relinking the programs did too, and linking leaves none bound,
+            // which fits. Why the driver needs it is not known.
+            gl.use_program(None);
             let mut bound_program: Option<(Option<u32>, ShaderVariant, bool)> = None;
             let mut stencil_state: Option<ClipState> = None;
             let mut bound_texture: Option<[Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES]> = None;

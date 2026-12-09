@@ -6728,6 +6728,45 @@ runs crashed nowhere without it.
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-438/` on the
 development host.
 
+## A program rebound while still bound on the GC7000UL's GLES, measured 2026-12-08
+
+On the i.MX 8M Plus's GLES (Vivante GC7000UL, driver `6.4.11.p4.1190909`), a
+`Multiply` draw on the frame and then a `Multiply` draw in a layer at 0.3
+opacity read alpha 255 at (10, 10) the first time a context rendered them and
+112 every time after (#427). emblema makes and frees its layer targets every
+render, which is VIV-5's workaround, and the fault stayed.
+
+Changes made at the start of every submit, in a scratch copy:
+
+| change | every render after the first |
+|---|---|
+| none | 112 |
+| `glFinish` | 112 |
+| relink every program, or only the advanced-blend ones, or one of them, at any pass | 255 |
+| create and delete a program object | 112 |
+| link a small unrelated program | 112 |
+| `glBlendEquation(FUNC_ADD)`, `glBlendFunc(ONE, ZERO)` or `glDisable(BLEND)` | 112 |
+| `glUseProgram(0)` | **255** |
+
+Each pass binds its first program anew, but that program was usually still
+bound from the pass before; linking leaves none bound, which fits the relinks.
+Why the driver needs it is not known.
+
+**What the backend does.** `submit_batch_textured` unbinds the program before
+its draw loop. With that, every variant of the probe reads 255 on every
+render. It is not VIV-5: that fault's raw-GL probe reads 31 in `stencil` and
+`under-draw` with the unbind as without it, and fresh framebuffers, which cure
+VIV-5, do not cure this.
+
+`frame_loop` runs on this board's GLES without editing it: asked for the
+surfaceless display, the backend takes GBM where Mesa's platform is absent,
+built with the `gbm` feature. Its generated-scene property passed 200 cases
+at 60 ms on GLES with and without the change, because the generator did not
+draw this scene in that run; the probe is the evidence.
+
+Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-08-427/` on the development
+host.
+
 ## A vertex stage reading zeros on the GC7000UL's Vulkan, measured 2026-12-08
 
 On the i.MX 8M Plus (Vivante GC7000UL, Vulkan driver `6.4.11.p4.1190909`),
