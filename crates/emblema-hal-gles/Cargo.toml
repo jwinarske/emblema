@@ -15,8 +15,9 @@ categories = ["graphics", "rendering::graphics-api"]
 # A GLES display obtained from a DRM render node through libgbm, for drivers
 # (Vivante, Adreno) that ship libgbm and advertise EGL_KHR_platform_gbm while
 # having no surfaceless EGL platform. dlopens libgbm and opens a render node by
-# fd -- both Linux-side -- so off by default, refused off Linux/Android (see the
-# `compile_error!` in lib.rs), and the `emblema` facade turns it on there. A
+# fd -- both Linux-side -- so off by default, refused off Linux, Android
+# included (see the `compile_error!` in lib.rs), and the `emblema` facade
+# turns it on there. A
 # build without it still has `DisplayTarget::Gbm`; it reports the target
 # unsupported rather than carrying the libgbm code.
 gbm = ["dep:libloading"]
