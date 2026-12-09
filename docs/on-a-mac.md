@@ -170,5 +170,56 @@ finds a device the job runs the suite. Where it does not, it says so in a
 warning and stops, rather than passing a suite that did not run.
 
 On its first run, on #443, it found none: KosmicKrisp makes no Vulkan device
-on the hosted runner, so CI covers the macOS build and nothing that draws.
-Running the suites needs a self-hosted Apple-silicon runner (#445).
+on the hosted runner. So that job builds, and the suites run in a second one.
+
+### The self-hosted runner
+
+`macos-suites` runs `cargo xtask report` and `cargo xtask verify` on a real
+Apple-silicon Mac, with KosmicKrisp named alone (#445). It targets a runner
+labeled `kosmickrisp` and is off until the repository variable
+`KOSMICKRISP_RUNNER` is `true`. A job whose runner is missing waits a day in
+the queue and holds every pull request open meanwhile, so the variable is how
+the Mac is added and how it is taken away.
+
+It runs for pushes to `main`, manual runs, and pull requests from branches in
+this repository. A fork's pull request skips it altogether. A self-hosted
+runner executes whatever the workflow says, on somebody's machine, with its
+account's access, so the runner gets an account of its own.
+
+Setting one up:
+
+1. **A standard macOS account for the runner alone**, not an administrator,
+   in System Settings, Users & Groups. Nothing of yours goes in it: no SSH
+   keys, no credentials, no access to your home directory.
+2. **Logged in, and kept logged in.** Metal reaches the GPU only from a
+   logged-in session. A runner started outside one finds no device, and the
+   job fails saying so. Fast user switching keeps the session alive alongside
+   your own. Keep the Mac awake while it serves CI.
+3. **The tools, in that account.** The Xcode command-line tools are system-wide
+   and already there if `xcode-select -p` answers. Install `rustup` in the
+   runner account (`curl --proto '=https' -sSf https://sh.rustup.rs | sh`). The
+   job installs the pinned toolchain itself, and the SDK on its first run,
+   into `~/ci-cache` (about 1.5 GB), after checking LunarG's SHA-256.
+4. **Register it.** In the repository's Settings, Actions, Runners, New
+   self-hosted runner, macOS, ARM64: follow the download steps in the runner
+   account, then configure it with the extra label:
+
+   ```sh
+   ./config.sh --url https://github.com/jwinarske/emblema --token <token> \
+     --labels kosmickrisp
+   ./svc.sh install && ./svc.sh start
+   ```
+
+   `self-hosted`, `macOS` and `ARM64` are added by default. `svc.sh` installs a
+   launch agent, which runs in the account's logged-in session, as Metal needs.
+5. **Turn the job on.** Settings, Secrets and variables, Actions, Variables:
+   `KOSMICKRISP_RUNNER` = `true`.
+6. **Hold forks back anyway.** Settings, Actions, General: require approval
+   for workflow runs from outside contributors. The job already skips forks;
+   this covers a workflow change that forgets to.
+7. **Check it.** Run the `ci` workflow by hand on `main`. The job's "Report
+   the device" step should list KosmicKrisp, and "Test on KosmicKrisp" ends
+   with the census.
+
+To take the Mac away, unset `KOSMICKRISP_RUNNER` first, then stop the service
+(`./svc.sh stop`).
