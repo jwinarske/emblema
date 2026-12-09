@@ -37,6 +37,8 @@ use std::ffi::CStr;
 fn modules() -> Vec<(&'static str, &'static [u32])> {
     vec![
         ("solid", emblema_shaders::SOLID_SPV),
+        // The vertex stage alone, which is what the renderer draws with (#440).
+        ("solid-vs", emblema_shaders::SOLID_VS_SPV),
         ("effect", emblema_shaders::EFFECT_SPV),
         ("effect-image", emblema_shaders::EFFECT_IMAGE_SPV),
         ("effect-mesh-uv", emblema_shaders::EFFECT_MESH_UV_SPV),
@@ -194,7 +196,9 @@ fn compile(device: &ash::Device, vs_spv: &[u32], fs_spv: &[u32]) -> Result<(), v
         .binding(0)
         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
         .descriptor_count(1)
-        .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        // Both stages, as `materials.rs` has it: the vertex stage reads a runtime
+        // effect's mapping from this buffer.
+        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
     let material = unsafe {
         device.create_descriptor_set_layout(
             &vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings),

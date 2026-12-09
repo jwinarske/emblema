@@ -161,6 +161,7 @@ fn snapshotted_shaders() -> usize {
 #[test]
 fn the_translated_spirv_is_what_it_was() {
     check("solid.spv.txt", &digest(emblema_shaders::SOLID_SPV));
+    check("solid_vs.spv.txt", &digest(emblema_shaders::SOLID_VS_SPV));
     check("effect.spv.txt", &digest(emblema_shaders::EFFECT_SPV));
     check(
         "effect_mesh_uv.spv.txt",

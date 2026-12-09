@@ -1475,27 +1475,32 @@ fn build_pipeline(
     // replaces what a fragment does with a paint, not how geometry reaches
     // clip space, and letting it replace the latter would mean every effect
     // restating a convention it has no reason to know.
-    let module_info = vk::ShaderModuleCreateInfo::default().code(solid_variant(key.shader).spirv());
-    let module = unsafe { device.create_shader_module(&module_info, None) }
-        .map_err(|e| backend_err("create_shader_module", e))?;
-    let fragment_module = match fragment {
-        Some(code) => {
-            let info = vk::ShaderModuleCreateInfo::default().code(code);
-            Some(
-                unsafe { device.create_shader_module(&info, None) }
-                    .map_err(|e| backend_err("create_shader_module", e))?,
-            )
-        }
-        None => None,
+    //
+    // It comes from a module holding `vs_main` alone, not from the variant's,
+    // which also declares the fragment stage's view of the paint at the same
+    // binding. With both in one module, the GC7000UL's driver reads the vertex
+    // stage's view as zeros, and every runtime effect was handed the position
+    // (0, 0) (#440).
+    let create = |code: &[u32]| {
+        let info = vk::ShaderModuleCreateInfo::default().code(code);
+        unsafe { device.create_shader_module(&info, None) }
+            .map_err(|e| backend_err("create_shader_module", e))
     };
-    let fs_module = fragment_module.unwrap_or(module);
+    let vs_module = create(emblema_shaders::SOLID_VS_SPV)?;
+    let fs_module = match create(fragment.unwrap_or(solid_variant(key.shader).spirv())) {
+        Ok(module) => module,
+        Err(e) => {
+            unsafe { device.destroy_shader_module(vs_module, None) };
+            return Err(e);
+        }
+    };
 
     let vs_name = c"vs_main";
     let fs_name = c"fs_main";
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
-            .module(module)
+            .module(vs_module)
             .name(vs_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
@@ -1664,9 +1669,9 @@ fn build_pipeline(
     let created = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
 
     // The shader modules are only needed during creation.
-    unsafe { device.destroy_shader_module(module, None) };
-    if let Some(fragment) = fragment_module {
-        unsafe { device.destroy_shader_module(fragment, None) };
+    unsafe {
+        device.destroy_shader_module(vs_module, None);
+        device.destroy_shader_module(fs_module, None);
     }
 
     match created {

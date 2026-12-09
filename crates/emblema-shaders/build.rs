@@ -66,6 +66,7 @@ fn main() {
         let name = stem.to_uppercase().replace('-', "_");
         generated.push_str(&format!("    (\"{stem}.wgsl\", {name}_SPV),\n"));
         if stem == VARIANT_SOURCE {
+            generated.push_str(&format!("    (\"{stem}.wgsl vs_main\", {name}_VS_SPV),\n"));
             for variant in SolidVariant::every() {
                 generated.push_str(&format!(
                     "    (\"{stem}.wgsl {}\", {name}_VARIANT_SPV[{}]),\n",
@@ -165,9 +166,40 @@ fn compile(path: &Path) -> String {
     let mut out = emit(&whole, &whole_info, stem, &name, path);
 
     if stem == VARIANT_SOURCE {
+        out.push_str(&emit_vertex(&whole, &whole_info, stem, &name, path));
         out.push_str(&emit_variants(&module, &info, stem, &name, path));
     }
     out
+}
+
+/// The vertex stage alone, as a module of its own, for Vulkan.
+///
+/// `solid.wgsl` declares two variables at set 1, binding 0: `paint`, which
+/// the fragment stage reads, and `effect_mapping`, the vertex stage's view of
+/// the same buffer. Each entry point uses only its own, which Vulkan allows.
+/// Vivante's Vulkan driver on the GC7000UL (6.4.11.p4.1190909) reads zeros
+/// through `effect_mapping` when both are in the module, so every runtime
+/// effect got the position (0, 0) (#440). The writer emits only the variables
+/// the chosen entry point uses, so this module has one variable at that
+/// binding, and the same read through it is right there: `public_api` went
+/// from 299 to 300 of 302 on that board, that test the one that changed. The variants keep both stages: their fragment stage reads `paint`,
+/// which arrives intact there.
+fn emit_vertex(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    stem: &str,
+    name: &str,
+    path: &Path,
+) -> String {
+    let only = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Vertex,
+        entry_point: "vs_main".into(),
+    };
+    let words = spirv_for(module, info, Some(&only), path);
+    format!(
+        "/// SPIR-V for `{stem}.wgsl`'s `vs_main` alone, with only the variables it uses.\npub static {name}_VS_SPV: &[u32] = &{};\n\n",
+        words_literal(&words)
+    )
 }
 
 /// The SPIR-V and the two GLSL stages for one resolved module.
@@ -265,6 +297,16 @@ fn variant_label(variant: SolidVariant) -> String {
 }
 
 fn spirv(module: &naga::Module, info: &naga::valid::ModuleInfo, path: &Path) -> Vec<u32> {
+    spirv_for(module, info, None, path)
+}
+
+/// [`spirv`], with every entry point or with only the one `only` names.
+fn spirv_for(
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    only: Option<&naga::back::spv::PipelineOptions>,
+    path: &Path,
+) -> Vec<u32> {
     // naga's defaults but for one: no `OpName` on the varyings. The
     // specification gives a name no meaning, and Adreno's compiler takes
     // one to be a symbol. Qualcomm's Vulkan 1.1.128 on an SA8155P stops
@@ -277,7 +319,7 @@ fn spirv(module: &naga::Module, info: &naga::valid::ModuleInfo, path: &Path) -> 
     options
         .flags
         .remove(naga::back::spv::WriterFlags::LABEL_VARYINGS);
-    naga::back::spv::write_vec(module, info, &options, None)
+    naga::back::spv::write_vec(module, info, &options, only)
         .unwrap_or_else(|e| panic!("spirv for {}: {e}", path.display()))
 }
 
