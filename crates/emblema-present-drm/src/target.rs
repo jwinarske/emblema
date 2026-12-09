@@ -13,6 +13,45 @@ use emblema_present::{negotiate, PresentTarget, PREFERRED_FORMATS};
 /// cost of one more buffer and one frame of latency.
 pub const DEFAULT_RING_DEPTH: usize = 3;
 
+/// One submission recorded on a [`DrmScanoutTarget`], by
+/// [`DrmScanoutTarget::submit_recording`] or
+/// [`DrmScanoutTarget::set_frame_fence`].
+///
+/// For telling when the GPU is done with what a frame used, without waiting:
+/// tag what is to be freed with [`DrmScanoutTarget::last_serial`] once the
+/// last frame that uses it is submitted, and free it once
+/// [`DrmScanoutTarget::completed_serial`] has reached the tag.
+///
+/// Each submission is one more than the one before, starting from one after
+/// [`FrameSerial::NONE`]. Serials mean something only to the target that
+/// issued them: a new target starts again from `NONE`.
+///
+/// When a target goes, so do its serials, and what was tagged against them
+/// is safe to free only once their work has finished. Destroying the target
+/// ([`PresentTarget::destroy`]) waits for each submission for as long as the
+/// standard frame-loop wait and then retires it, and says nothing about
+/// whether the wait ran out. Dropping it without destroying it waits for
+/// nothing, and its buffers and fences are never released: only the output
+/// lets go of what it holds, as [`crate::KmsOutput`] does when it drops. So
+/// before replacing a target, call
+/// [`DrmScanoutTarget::wait_for_serial`] with its
+/// [`DrmScanoutTarget::last_serial`], and then destroy it: an `Ok` from the
+/// wait is what makes everything tagged against it free to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FrameSerial(u64);
+
+impl FrameSerial {
+    /// Before any submission, and so always finished: what
+    /// [`DrmScanoutTarget::last_serial`] says of a target nothing was
+    /// submitted to, and less than every serial a submission gets.
+    pub const NONE: FrameSerial = FrameSerial(0);
+
+    /// The serial as a number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// One buffer in the ring, and what is currently true of it.
 struct Slot<H: Hal> {
     texture: H::Texture,
@@ -32,20 +71,8 @@ struct Slot<H: Hal> {
     /// The ring must never hand back a buffer in this state: the display is
     /// still reading it, and drawing into it produces tearing or worse.
     on_screen: bool,
-    /// The submission that last rendered into this buffer, if it has not been
-    /// retired yet.
-    fence: Option<H::Fence>,
-    /// Earlier submissions into this buffer that a later one replaced before
-    /// the frame was shown, as drawing a frame again after a failed present
-    /// replaces it.
-    ///
-    /// Kept because replacing a fence does not finish its work: the GPU may
-    /// still be drawing it, and what it holds is released only by retiring
-    /// it. They are waited on and retired wherever `fence` is. The commit
-    /// carries `fence` alone, which is enough for the display: a queue runs
-    /// its submissions in order, so the last one into the buffer is the one
-    /// that completes it.
-    superseded: Vec<H::Fence>,
+    /// The submissions into this buffer that have not been retired.
+    submissions: Submissions<H::Fence>,
     /// Layer targets the submissions above composited into this buffer.
     ///
     /// They cannot travel with a fence, which is handed to a display commit
@@ -60,24 +87,103 @@ struct Slot<H: Hal> {
     retained: Vec<H::Texture>,
 }
 
-impl<H: Hal> Slot<H> {
-    /// Every submission into this buffer that has not been retired, oldest
-    /// first.
-    fn fences(&self) -> impl Iterator<Item = &H::Fence> {
-        self.superseded.iter().chain(&self.fence)
+/// The submissions into one buffer that have not been retired, each with
+/// its serial.
+///
+/// Generic over the fence so the bookkeeping can be tested without a device:
+/// which serial goes with which fence is what [`DrmScanoutTarget::completed_serial`]
+/// answers from, and a serial paired with the wrong fence would say a frame
+/// had finished while it was still drawing.
+struct Submissions<F> {
+    /// The submission that last rendered into the buffer.
+    ///
+    /// Taken out for a commit, which hands it to the display, and put back
+    /// after: see [`Self::take_latest`].
+    latest: Option<F>,
+    /// The serial of `latest`, kept here rather than beside it because the
+    /// fence leaves for a commit and comes back. Meaningless while `latest`
+    /// is `None`.
+    latest_serial: u64,
+    /// Earlier submissions into the buffer that a later one replaced before
+    /// the frame was shown, as drawing a frame again after a failed present
+    /// replaces it.
+    ///
+    /// Kept because replacing a fence does not finish its work: the GPU may
+    /// still be drawing it, and what it holds is released only by retiring
+    /// it. They are waited on and retired wherever `latest` is. The commit
+    /// carries `latest` alone, which is enough for the display: a queue runs
+    /// its submissions in order, so the last one into the buffer is the one
+    /// that completes it.
+    superseded: Vec<(u64, F)>,
+}
+
+impl<F> Submissions<F> {
+    const fn new() -> Self {
+        Self {
+            latest: None,
+            latest_serial: 0,
+            superseded: Vec::new(),
+        }
     }
 
-    /// Take every one of them out, to be retired.
-    fn take_fences(&mut self) -> impl Iterator<Item = H::Fence> {
-        std::mem::take(&mut self.superseded)
+    /// Every one, oldest first.
+    fn fences(&self) -> impl Iterator<Item = &F> {
+        self.serial_fences().map(|(_, fence)| fence)
+    }
+
+    /// The same, each with its serial.
+    fn serial_fences(&self) -> impl Iterator<Item = (u64, &F)> {
+        self.superseded
+            .iter()
+            .map(|(serial, fence)| (*serial, fence))
+            .chain(
+                self.latest
+                    .as_ref()
+                    .map(|fence| (self.latest_serial, fence)),
+            )
+    }
+
+    /// Take every one out, each with its serial, to be retired.
+    fn take_all(&mut self) -> Vec<(u64, F)> {
+        let mut all = std::mem::take(&mut self.superseded);
+        all.extend(self.latest.take().map(|fence| (self.latest_serial, fence)));
+        all
+    }
+
+    /// Make `fence`, submission `serial`, the one that completes the buffer,
+    /// keeping the one it replaces until it can be retired.
+    fn replace(&mut self, serial: u64, fence: F) {
+        if let Some(earlier) = self.latest.replace(fence) {
+            self.superseded.push((self.latest_serial, earlier));
+        }
+        self.latest_serial = serial;
+    }
+
+    /// Take the latest out for a commit. Put it back with
+    /// [`Self::restore_latest`], which keeps its serial: the serial never
+    /// leaves.
+    fn take_latest(&mut self) -> Option<F> {
+        self.latest.take()
+    }
+
+    /// Put back what [`Self::take_latest`] took.
+    fn restore_latest(&mut self, fence: Option<F>) {
+        self.latest = fence;
+    }
+
+    /// Take out the superseded submissions `done` says have finished, and the
+    /// latest too if every one has. Returns those, and whether every one has.
+    fn take_finished(&mut self, mut done: impl FnMut(&F) -> bool) -> (Vec<F>, bool) {
+        let (finished, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.superseded)
             .into_iter()
-            .chain(self.fence.take())
-    }
-
-    /// Make `fence` the submission that completes this buffer, keeping the
-    /// one it replaces until it can be retired.
-    fn replace_fence(&mut self, fence: H::Fence) {
-        self.superseded.extend(self.fence.replace(fence));
+            .partition(|(_, fence)| done(fence));
+        self.superseded = pending;
+        let mut finished: Vec<F> = finished.into_iter().map(|(_, fence)| fence).collect();
+        let all = self.superseded.is_empty() && self.latest.as_ref().is_none_or(&mut done);
+        if all {
+            finished.extend(self.latest.take());
+        }
+        (finished, all)
     }
 }
 
@@ -164,6 +270,14 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// The context's recovery count when the ring was made. A different
     /// count now means the ring is from a device since replaced.
     made_at: u64,
+    /// The serial of the latest submission recorded; see [`FrameSerial`].
+    last_serial: u64,
+    /// The oldest serial a rebuild or a release retired without knowing it
+    /// had finished, as when its wait ran out; see [`retire_waited`].
+    ///
+    /// Nothing can ask that submission again, so what has finished is said
+    /// to stop short of it until a recovery replaces the device it ran on.
+    retired_unfinished: Option<u64>,
 }
 
 impl<H: Hal, O: ScanoutOutput> DrmScanoutTarget<H, O>
@@ -206,6 +320,8 @@ where
             held: Vec::new(),
             depth: depth.max(2),
             made_at: ctx.recoveries(),
+            last_serial: 0,
+            retired_unfinished: None,
             #[cfg(feature = "gbm")]
             gbm: None,
         };
@@ -278,6 +394,8 @@ where
             held: Vec::new(),
             depth: depth.max(2),
             made_at: ctx.recoveries(),
+            last_serial: 0,
+            retired_unfinished: None,
             gbm: Some(GbmRing {
                 allocator,
                 fourcc: chosen.fourcc,
@@ -354,8 +472,7 @@ where
                 texture,
                 fb,
                 on_screen: false,
-                fence: None,
-                superseded: Vec::new(),
+                submissions: Submissions::new(),
                 retained: Vec::new(),
                 #[cfg(feature = "gbm")]
                 _gbm: None,
@@ -437,8 +554,7 @@ where
                 texture,
                 fb,
                 on_screen: false,
-                fence: None,
-                superseded: Vec::new(),
+                submissions: Submissions::new(),
                 retained: Vec::new(),
                 _gbm: Some(allocated),
             });
@@ -519,7 +635,7 @@ where
             // A slot whose previous submission has not completed is not free
             // either: drawing into it would race the GPU still reading it.
             let mut finished = true;
-            for fence in self.slots[i].fences() {
+            for fence in self.slots[i].submissions.fences() {
                 match noticed(ctx, self.made_at, fence.is_signaled()) {
                     Ok(true) => {}
                     // A lost device is the one answer that never becomes a
@@ -534,7 +650,7 @@ where
             if !finished {
                 continue;
             }
-            for fence in self.slots[i].take_fences() {
+            for (_, fence) in self.slots[i].submissions.take_all() {
                 ctx.retire_fence(fence);
             }
             for layer in std::mem::take(&mut self.slots[i].retained) {
@@ -565,20 +681,13 @@ where
         // call that draws or presents next, and retired by the recovery.
         let done =
             |fence: &H::Fence| matches!(noticed(ctx, made_at, fence.is_signaled()), Ok(true));
-        let (finished, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut slot.superseded)
-            .into_iter()
-            .partition(&done);
-        slot.superseded = pending;
-        let all = slot.superseded.is_empty() && slot.fence.as_ref().is_none_or(&done);
+        let (finished, all) = slot.submissions.take_finished(done);
         for fence in finished {
             ctx.retire_fence(fence);
         }
         // The layers are sampled by every drawing since the slot was taken,
         // and which by which is not kept, so they go when all of those have.
         if all {
-            if let Some(fence) = slot.fence.take() {
-                ctx.retire_fence(fence);
-            }
             for layer in std::mem::take(&mut slot.retained) {
                 ctx.destroy_texture(layer);
             }
@@ -592,8 +701,9 @@ where
     /// signals. Waiting for a display event in the second case waits for
     /// something that is not coming.
     fn slot_awaiting_gpu(&self) -> Option<usize> {
-        (0..self.slots.len())
-            .find(|i| !self.slots[*i].on_screen && self.slots[*i].fences().next().is_some())
+        (0..self.slots.len()).find(|i| {
+            !self.slots[*i].on_screen && self.slots[*i].submissions.fences().next().is_some()
+        })
     }
 }
 
@@ -650,7 +760,7 @@ where
                 // Every submission into the slot, not only the last: a slot
                 // is free when all of them have finished, and waiting on one
                 // that has would spin here until the deadline.
-                for fence in self.slots[index].fences() {
+                for fence in self.slots[index].submissions.fences() {
                     // Bounded by the same deadline rather than by a timeout of
                     // its own, so the whole wait answers to one clock. Waiting
                     // the full five seconds here and then reporting the slot
@@ -697,7 +807,7 @@ where
         // The fence for this frame's rendering was stored by the caller through
         // `submit`; without one there is nothing to attach and nothing to gate
         // reuse on.
-        let fence = self.slots[index].fence.take();
+        let fence = self.slots[index].submissions.take_latest();
         // A modeset commit does not carry the fence. Attaching one to a commit
         // that also reconfigures the pipeline is what the virtual KMS driver
         // never completes a flip for, and a modeset happens on the first frame
@@ -754,7 +864,7 @@ where
         };
         #[cfg(unix)]
         if let Some(e) = wait_failed {
-            self.slots[index].fence = fence;
+            self.slots[index].submissions.restore_latest(fence);
             self.acquired = Some(index);
             return Err(e);
         }
@@ -772,7 +882,7 @@ where
         // fence holds never released. The display took nothing, so the frame
         // can be presented again, or drawn again and then presented.
         if let Err(e) = self.output.commit(request) {
-            self.slots[index].fence = fence;
+            self.slots[index].submissions.restore_latest(fence);
             self.acquired = Some(index);
             return Err(e);
         }
@@ -783,7 +893,7 @@ where
         self.flip_pending = true;
         self.mode_set = true;
         self.slots[index].on_screen = true;
-        self.slots[index].fence = fence;
+        self.slots[index].submissions.restore_latest(fence);
         Ok(())
     }
 
@@ -854,10 +964,11 @@ where
             // Waiting first: the display may still be reading a buffer, and
             // releasing a framebuffer out from under a live scanout is the
             // failure that shows up as a screen full of garbage.
-            for fence in slot.take_fences() {
-                let _ = fence.wait(FRAME_WAIT_TIMEOUT);
-                ctx.retire_fence(fence);
-            }
+            retire_waited(
+                ctx,
+                slot.submissions.take_all(),
+                &mut self.retired_unfinished,
+            );
             for layer in std::mem::take(&mut slot.retained) {
                 ctx.destroy_texture(layer);
             }
@@ -902,16 +1013,20 @@ where
         if ctx.is_lost() {
             return Err(Error::DeviceLost);
         }
+        // Whether the context's device was replaced since the ring was made,
+        // so that whatever the ring submitted ran on a device now gone.
+        let replaced = self.made_at != ctx.recoveries();
         let depth = self.depth;
         for mut slot in self.slots.drain(..) {
             // The lost device was waited idle when it was marked lost, so
             // this does not block. A target recovered on a context that never
             // was lost still has its frames in flight, and waits for them as
             // a release does.
-            for fence in slot.take_fences() {
-                let _ = fence.wait(FRAME_WAIT_TIMEOUT);
-                ctx.retire_fence(fence);
-            }
+            retire_waited(
+                ctx,
+                slot.submissions.take_all(),
+                &mut self.retired_unfinished,
+            );
             for layer in std::mem::take(&mut slot.retained) {
                 ctx.destroy_texture(layer);
             }
@@ -927,6 +1042,11 @@ where
             }
         }
         self.acquired = None;
+        // A submission retired unfinished on a device since replaced is not
+        // running any more: the device it ran on is gone.
+        if replaced {
+            self.retired_unfinished = None;
+        }
 
         let modifiers = [self.modifier];
         #[cfg(feature = "gbm")]
@@ -1005,11 +1125,15 @@ where
     /// fence the same way. The one before it is kept and retired with the
     /// slot, so the caller neither waits for the first drawing nor retires
     /// it.
+    ///
+    /// The fence is the next [`FrameSerial`], which [`Self::last_serial`]
+    /// reads. A call that fails records nothing and takes no serial.
     pub fn set_frame_fence(&mut self, fence: H::Fence) -> Result<()> {
         let Some(index) = self.acquired else {
             return Err(Error::Unsupported("no frame is currently acquired"));
         };
-        self.slots[index].replace_fence(fence);
+        let serial = self.next_serial();
+        self.slots[index].submissions.replace(serial, fence);
         Ok(())
     }
 
@@ -1023,6 +1147,11 @@ where
     /// The layer targets stay with the slot rather than being returned, because
     /// the fence they are tied to is handed on to the commit and the caller
     /// would have nothing left to time their release against.
+    ///
+    /// The submission is the next [`FrameSerial`], which [`Self::last_serial`]
+    /// reads, a frame that draws nothing included: that one is drawn before
+    /// this returns, so it has finished at once. A call that fails takes no
+    /// serial, and `images` are then the caller's to free as before it.
     pub fn submit_recording(
         &mut self,
         ctx: &mut H::Context,
@@ -1038,12 +1167,9 @@ where
             // deferred form: it is waited for, and the commit carries no
             // fence, as a frame the caller rendered and waited for carries
             // none.
-            return emblema_core::execute::<H>(
-                ctx,
-                &mut self.slots[index].texture,
-                recording,
-                images,
-            );
+            emblema_core::execute::<H>(ctx, &mut self.slots[index].texture, recording, images)?;
+            self.next_serial();
+            return Ok(());
         }
         let (fence, transient) = emblema_core::execute_deferred::<H>(
             ctx,
@@ -1054,8 +1180,143 @@ where
         // Added to what the slot holds, not put in its place: a frame drawn
         // again after a present that failed still has its first drawing in
         // flight, sampling the layers that one made.
-        self.slots[index].replace_fence(fence);
+        let serial = self.next_serial();
+        self.slots[index].submissions.replace(serial, fence);
         self.slots[index].retained.extend(transient.into_textures());
+        Ok(())
+    }
+
+    /// Whether the serial queries can answer for this ring on `ctx`.
+    ///
+    /// Not on a lost context, which a fence's query alone may not show: the
+    /// device was waited idle when it was marked lost, so its fences read as
+    /// finished. And not with a ring from before a recovery, whose fences are
+    /// the old device's. A ring a failed rebuild left empty answers: the
+    /// rebuild retired everything first, so everything has finished.
+    fn answerable(&self, ctx: &H::Context) -> Result<()> {
+        if ctx.is_lost() || (!self.slots.is_empty() && self.made_at != ctx.recoveries()) {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
+    }
+
+    /// Take the next serial, for a submission just recorded.
+    fn next_serial(&mut self) -> u64 {
+        self.last_serial += 1;
+        self.last_serial
+    }
+
+    /// The serial of the latest submission recorded, or [`FrameSerial::NONE`]
+    /// if there has been none.
+    ///
+    /// Read right after [`Self::submit_recording`] or
+    /// [`Self::set_frame_fence`], it names that submission. To free
+    /// something a frame reads, such as an image nothing refers to any more,
+    /// tag it with this once the last frame that reads it is submitted, and
+    /// free it when [`Self::completed_serial`] reaches the tag.
+    pub fn last_serial(&self) -> FrameSerial {
+        FrameSerial(self.last_serial)
+    }
+
+    /// The newest serial whose submission, and every one before it, has
+    /// finished on the GPU, without waiting.
+    ///
+    /// Finished means the GPU no longer reads or writes anything that
+    /// submission used, so what the caller gave it, `images` and the like,
+    /// can be written or destroyed. Only the GPU's own fences are asked:
+    /// whether a frame has been presented, flipped to or replaced on screen
+    /// does not enter into it. It covers the submissions recorded on this
+    /// target and no other work on the context. What the target keeps for
+    /// itself, layer targets and the ring, it frees on its own.
+    ///
+    /// Each drawing has its own serial, so a frame drawn again after a
+    /// present that failed has two, and the first is finished only once its
+    /// own work is. After [`Self::recover`] on a recovered context, every
+    /// serial issued before it has finished: the lost device's work is gone
+    /// with it. Serials go on rising across it.
+    ///
+    /// A resize or a recovery on a context that was not lost waits for what
+    /// the ring holds before rebuilding it, as destroying it does, for as
+    /// long as the standard frame-loop wait. A submission still drawing after
+    /// that is let go unfinished, and this answer then stops short of it
+    /// until a recovery replaces the device, rather than say it finished.
+    ///
+    /// The cost is one fence query, with no wait, for each submission the
+    /// ring has not retired yet: at most a few, a ring holding one for each
+    /// of its buffers plus any frame drawn again. Cheap enough for every
+    /// frame.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeviceLost`] while the context is lost, or while the ring
+    /// is from before a recovery of it, and if a fence's query finds the
+    /// device lost, which is recorded on `ctx`. Recover the context and then
+    /// this target. Otherwise whatever a fence's query reports, such as
+    /// [`Error::Backend`].
+    pub fn completed_serial(&self, ctx: &H::Context) -> Result<FrameSerial> {
+        self.answerable(ctx)?;
+        // Never past one retired before it was known to have finished.
+        let last = self
+            .retired_unfinished
+            .map_or(self.last_serial, |unfinished| unfinished - 1);
+        completed_through(
+            last,
+            self.slots
+                .iter()
+                .flat_map(|slot| slot.submissions.serial_fences()),
+            |fence| noticed(ctx, self.made_at, fence.is_signaled()),
+        )
+        .map(FrameSerial)
+    }
+
+    /// Wait until [`Self::completed_serial`] has reached `serial`.
+    ///
+    /// For bounding what a caller holds for frames still in flight: where
+    /// what waits to be freed grows too large, wait for the newest of it
+    /// rather than for everything.
+    ///
+    /// Before destroying the target with what a frame used still to be
+    /// freed, wait for [`Self::last_serial`] here: destroying it waits for
+    /// its submissions, but only as long as the standard frame-loop wait
+    /// and without saying whether they finished, and dropping it without
+    /// destroying it waits for nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a serial above [`Self::last_serial`],
+    /// which this target has not issued and so would never finish.
+    /// [`Error::Timeout`] if a submission is still drawing after the
+    /// standard frame-loop wait, which bounds the wait for each submission
+    /// rather than the whole call, or was let go unfinished as
+    /// [`Self::completed_serial`] describes. [`Error::DeviceLost`] as that
+    /// reports it, and otherwise whatever waiting on a fence reports.
+    pub fn wait_for_serial(&self, ctx: &H::Context, serial: FrameSerial) -> Result<()> {
+        self.answerable(ctx)?;
+        if serial.0 > self.last_serial {
+            return Err(Error::Unsupported(
+                "a frame serial this target has not issued",
+            ));
+        }
+        if self
+            .retired_unfinished
+            .is_some_and(|unfinished| unfinished <= serial.0)
+        {
+            return Err(Error::Timeout {
+                what: "a submission the ring retired before it was known to have finished",
+            });
+        }
+        for slot in &self.slots {
+            for (submitted, fence) in slot.submissions.serial_fences() {
+                if submitted > serial.0 {
+                    continue;
+                }
+                if !noticed(ctx, self.made_at, fence.wait(FRAME_WAIT_TIMEOUT))? {
+                    return Err(Error::Timeout {
+                        what: "a submitted frame to finish drawing",
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1076,7 +1337,7 @@ where
     /// context, having none: pass it on with [`HalContext::mark_lost`].
     pub fn wait_for_rendering(&self) -> Result<()> {
         for slot in &self.slots {
-            for fence in slot.fences() {
+            for fence in slot.submissions.fences() {
                 if !fence.wait(FRAME_WAIT_TIMEOUT)? {
                     return Err(Error::Timeout {
                         what: "a submitted frame to finish drawing",
@@ -1086,6 +1347,61 @@ where
         }
         Ok(())
     }
+}
+
+/// Wait for each of `submissions` and retire it, as a ring being released or
+/// rebuilt does, noting in `unfinished` the oldest whose finish the wait did
+/// not see.
+///
+/// The wait is bounded, so that a release cannot hang on a GPU that stopped,
+/// and retiring does not promise to wait: Vulkan's does, but the trait's
+/// default and GLES's let the fence go as it is. A submission whose wait ran
+/// out, or failed other than by a lost device, is then gone from the ring
+/// without being known to have finished, and
+/// [`DrmScanoutTarget::completed_serial`] must not say it has. A lost device
+/// runs nothing more, so what was on it counts as finished.
+fn retire_waited<C: HalContext>(
+    ctx: &mut C,
+    submissions: Vec<(u64, <C::Hal as Hal>::Fence)>,
+    unfinished: &mut Option<u64>,
+) {
+    for (serial, fence) in submissions {
+        let finished = match fence.wait(FRAME_WAIT_TIMEOUT) {
+            Ok(true) | Err(Error::DeviceLost) => true,
+            Ok(false) | Err(_) => ctx.is_lost(),
+        };
+        if !finished {
+            *unfinished = Some(unfinished.map_or(serial, |oldest| oldest.min(serial)));
+        }
+        ctx.retire_fence(fence);
+    }
+}
+
+/// The newest serial at or below `last` whose submission and every earlier
+/// one have finished, given the submissions not retired yet.
+///
+/// A retired submission has finished, which is why only these are asked.
+/// They come in no particular order -- slot by slot, a frame drawn again
+/// leaving an older one behind in its slot -- so the answer is one below the
+/// oldest that has not finished, whichever slot holds it. Each is asked at
+/// most once, and not at all when an older one is already known to be
+/// unfinished.
+fn completed_through<F>(
+    last: u64,
+    pending: impl IntoIterator<Item = (u64, F)>,
+    mut finished: impl FnMut(F) -> Result<bool>,
+) -> Result<u64> {
+    let mut oldest_unfinished = None::<u64>;
+    for (serial, fence) in pending {
+        if oldest_unfinished.is_some_and(|oldest| oldest < serial) {
+            continue;
+        }
+        if !finished(fence)? {
+            oldest_unfinished = Some(serial);
+        }
+    }
+    // A serial is at least 1, so one below it is never below NONE.
+    Ok(oldest_unfinished.map_or(last, |oldest| oldest - 1))
 }
 
 /// Pass `result` on, recording a lost device on the context first.
@@ -1199,5 +1515,138 @@ mod format_tests {
                 PixelFormat::Rgb10A2Unorm
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::{completed_through, Submissions};
+    use emblema_hal::{Error, Result};
+
+    /// A stand-in fence: a name, and whether its work has finished.
+    type Fence = (&'static str, bool);
+
+    fn pairs(submissions: &Submissions<Fence>) -> Vec<(u64, &'static str)> {
+        submissions
+            .serial_fences()
+            .map(|(serial, fence)| (serial, fence.0))
+            .collect()
+    }
+
+    fn completed_of(last: u64, submissions: &Submissions<Fence>) -> u64 {
+        completed_through(last, submissions.serial_fences(), |fence| Ok(fence.1))
+            .expect("no fence failed")
+    }
+
+    #[test]
+    fn a_drawing_replaced_keeps_its_own_serial() {
+        let mut submissions = Submissions::new();
+        submissions.replace(5, ("first", false));
+        submissions.replace(6, ("second", true));
+        submissions.replace(7, ("third", true));
+        // Each fence with the serial it was recorded under, oldest first. A
+        // replaced fence tagged with its replacement's serial would let the
+        // answer pass it while it was still drawing.
+        assert_eq!(
+            pairs(&submissions),
+            [(5, "first"), (6, "second"), (7, "third")]
+        );
+        assert_eq!(completed_of(7, &submissions), 4);
+    }
+
+    #[test]
+    fn the_latest_keeps_its_serial_through_a_commit() {
+        let mut submissions = Submissions::new();
+        submissions.replace(3, ("drawn", false));
+        let taken = submissions.take_latest();
+        assert!(pairs(&submissions).is_empty(), "the commit holds it");
+        submissions.restore_latest(taken);
+        assert_eq!(pairs(&submissions), [(3, "drawn")]);
+        // A later drawing replaces it with its serial intact.
+        submissions.replace(4, ("again", true));
+        assert_eq!(pairs(&submissions), [(3, "drawn"), (4, "again")]);
+    }
+
+    #[test]
+    fn settling_takes_what_finished_and_keeps_what_did_not() {
+        let mut submissions = Submissions::new();
+        submissions.replace(1, ("a", true));
+        submissions.replace(2, ("b", false));
+        submissions.replace(3, ("c", true));
+        let (finished, all) = submissions.take_finished(|fence| fence.1);
+        assert!(!all);
+        assert_eq!(finished, [("a", true)]);
+        // The latest stays while an earlier one is drawing, and both keep
+        // their serials.
+        assert_eq!(pairs(&submissions), [(2, "b"), (3, "c")]);
+        assert_eq!(completed_of(3, &submissions), 1);
+
+        let (finished, all) = submissions.take_finished(|_| true);
+        assert!(all);
+        assert_eq!(finished, [("b", false), ("c", true)]);
+        assert!(pairs(&submissions).is_empty());
+    }
+
+    #[test]
+    fn taking_everything_keeps_each_serial_with_its_fence() {
+        let mut submissions = Submissions::new();
+        submissions.replace(8, ("x", false));
+        submissions.replace(9, ("y", false));
+        assert_eq!(
+            submissions.take_all(),
+            [(8, ("x", false)), (9, ("y", false))]
+        );
+        assert!(pairs(&submissions).is_empty());
+        assert!(submissions.take_all().is_empty());
+    }
+
+    /// Each entry is a submission not yet retired: its serial, and whether
+    /// its fence has signaled.
+    fn completed(last: u64, pending: &[(u64, bool)]) -> u64 {
+        completed_through(last, pending.iter().copied(), Ok).expect("no fence failed")
+    }
+
+    #[test]
+    fn with_nothing_in_flight_every_submission_has_finished() {
+        assert_eq!(completed(0, &[]), 0);
+        assert_eq!(completed(7, &[]), 7);
+        assert_eq!(completed(7, &[(5, true), (6, true), (7, true)]), 7);
+    }
+
+    #[test]
+    fn the_answer_stops_below_the_oldest_unfinished_whichever_slot_holds_it() {
+        // Slots in ring order, which is not submission order: the oldest
+        // unfinished submission is in the last slot asked.
+        assert_eq!(completed(9, &[(8, false), (9, false), (7, false)]), 6);
+        assert_eq!(completed(9, &[(8, true), (9, false), (7, true)]), 8);
+        // A later submission finishing does not carry an earlier one with it.
+        assert_eq!(completed(9, &[(7, false), (8, true), (9, true)]), 6);
+    }
+
+    #[test]
+    fn a_frame_drawn_again_finishes_drawing_by_drawing() {
+        // A slot holding a superseded drawing (5) beside the one that replaced
+        // it (6): the first is its own submission, not covered by the second.
+        assert_eq!(completed(6, &[(5, false), (6, true)]), 4);
+        assert_eq!(completed(6, &[(5, true), (6, false)]), 5);
+    }
+
+    #[test]
+    fn a_submission_known_to_be_later_than_an_unfinished_one_is_not_asked() {
+        let mut asked = Vec::new();
+        let answer = completed_through(9, [(4, 0u8), (8, 1), (6, 2), (3, 3)], |fence| {
+            asked.push(fence);
+            Ok(fence == 1)
+        })
+        .expect("no fence failed");
+        // 4 is unfinished, so 8 and 6 cannot lower the answer; 3 can.
+        assert_eq!(answer, 2);
+        assert_eq!(asked, [0, 3]);
+    }
+
+    #[test]
+    fn a_failed_query_is_the_answer() {
+        let result: Result<u64> = completed_through(3, [(3, ())], |()| Err(Error::DeviceLost));
+        assert!(matches!(result, Err(Error::DeviceLost)), "{result:?}");
     }
 }
