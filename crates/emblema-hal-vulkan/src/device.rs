@@ -143,6 +143,15 @@ pub struct ContextConfig {
     /// that version does. [`VulkanContext::api_version`] says what the
     /// context runs at.
     pub max_api_version: Option<ApiVersion>,
+    /// Have the built-in shader sample the destination an advanced mode
+    /// blends against, rather than fetch it, on any device.
+    ///
+    /// Off by default, and the context turns it on by itself for a driver
+    /// whose fetch is wrong: VeriSilicon's on a GC7000UL fetched, from pixels a
+    /// pass's clear wrote, the memory under the clear (#452). This is for
+    /// testing that path on a device that does not need it; a fetch is exact
+    /// and a sampled read may be a rounding step off a pixel's center.
+    pub sample_destination: bool,
 }
 
 /// Names one device of a context's, as [`VulkanContext::recover`] replaces it.
@@ -188,6 +197,7 @@ pub(crate) enum Maker {
 struct Recipe {
     withheld: emblema_hal::Withheld,
     robust_buffer_access: bool,
+    sample_destination: bool,
     instance_version: ApiVersion,
     blocks: emblema_hal::MemoryBlocks,
 }
@@ -647,7 +657,6 @@ fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
 }
 
 /// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
-#[cfg(feature = "gpu")]
 const VENDOR_ID_VSI: u32 = 0x10002;
 
 /// Whether the device reports an UpdateAfterBind descriptor limit below the
@@ -740,7 +749,6 @@ fn reports_update_after_bind_below_ordinary(
 }
 /// The i.MX 8M Plus's GC7000UL, as VeriSilicon's driver reports it: the
 /// chip and its revision, 0x6204.
-#[cfg(feature = "gpu")]
 const DEVICE_ID_GC7000UL: u32 = 0x7000_6204;
 
 /// The latest of VeriSilicon's GC7000UL drivers measured to ignore stencil
@@ -748,6 +756,34 @@ const DEVICE_ID_GC7000UL: u32 = 0x7000_6204;
 /// `VK_MAKE_VERSION(6, 4, 11)`.
 #[cfg(feature = "gpu")]
 const GC7000UL_IGNORES_WRITE_MASKS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
+
+/// Whether this driver's texel fetch reads, from pixels a pass's clear wrote,
+/// the memory under the clear.
+///
+/// VeriSilicon's own (measured on an i.MX 8M Plus's GC7000UL, driver
+/// 6.4.11.p4.1190909, Vulkan 1.3.0): a texture a pass cleared and stored,
+/// then fetched by the next pass's fragment stage, read what an earlier render
+/// had left in that memory where the clear had written, and right where a draw
+/// had. Sampling the same texture read the clear. Clearing with
+/// `vkCmdClearAttachments` instead of the load operation made no difference,
+/// and the validation layer says nothing (#452).
+///
+/// The one fetch this renderer makes is of the destination an advanced mode
+/// blends against in the shader, which is such a texture, so where this holds
+/// the backend asks for the variants that sample it
+/// (`emblema_shaders::Destination::Sampled`). Named by vendor, device and
+/// driver version together, as `ignores_stencil_write_masks` is, for the
+/// same reasons. A later driver that still has it fails
+/// `every_advanced_mode_blends_in_the_shader_where_the_device_cannot`.
+fn fetches_under_clears(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_VSI
+        && device.device_id == DEVICE_ID_GC7000UL
+        && device.driver_version <= GC7000UL_FETCHES_UNDER_CLEARS_UP_TO
+}
+
+/// The latest of VeriSilicon's GC7000UL drivers measured to fetch under a
+/// clear: 6.4.11 (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
+const GC7000UL_FETCHES_UNDER_CLEARS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
 
 /// Whether this driver writes both faces' stencil through the front face's
 /// write mask.
@@ -979,6 +1015,10 @@ pub struct VulkanContext {
     /// [`shares_the_front_stencil_write_mask`].
     #[cfg(feature = "gpu")]
     pub(crate) stencil_write_mask_per_face: bool,
+    /// The built-in shader samples its destination rather than fetching it:
+    /// [`ContextConfig::sample_destination`], or a device for which
+    /// [`fetches_under_clears`] holds.
+    pub(crate) samples_destination: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     /// Whether the device has been lost; see [`Self::is_lost`].
@@ -1203,6 +1243,7 @@ impl VulkanContext {
             Recipe {
                 withheld: config.withheld,
                 robust_buffer_access: config.robust_buffer_access,
+                sample_destination: config.sample_destination,
                 instance_version,
                 blocks,
             },
@@ -1229,6 +1270,7 @@ impl VulkanContext {
         let Recipe {
             withheld,
             robust_buffer_access,
+            sample_destination,
             instance_version,
             blocks,
         } = recipe;
@@ -1328,6 +1370,10 @@ impl VulkanContext {
                 !shares_the_front_stencil_write_mask(&props),
             )
         };
+        let samples_destination = sample_destination
+            || fetches_under_clears(&unsafe {
+                instance.get_physical_device_properties(physical_device)
+            });
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -1543,6 +1589,7 @@ impl VulkanContext {
             stencil_write_mask,
             #[cfg(feature = "gpu")]
             stencil_write_mask_per_face,
+            samples_destination,
             api_version: api,
             recipe,
             owns_instance,
