@@ -337,6 +337,7 @@ version = "0.8.1"
 dependencies = [
  "earcutr",
  "glam",
+ "libm",
  "lyon_tessellation",
  "proptest",
 ]

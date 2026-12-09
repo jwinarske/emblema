@@ -34,13 +34,18 @@
 //! worth suppressing.
 //!
 //! One has. On macOS on an Apple M5 Pro, 2026-12-08, `round-superellipse`
-//! records 304 vertices and 900 indices where the baseline has 305 and 903,
-//! and every other row matches. The same aarch64 as the Pi, so not the
-//! architecture: the suspect is the platform's libm, since the superellipse
-//! is built from `powf` and `atan2` and Rust takes those from the system's C
-//! library -- Apple's there, glibc's on the Pi -- and one answer a last bit
-//! apart can move a segment count by one. Not yet shown to be that, so this
-//! fails on a Mac and is left failing (#387).
+//! recorded 304 vertices and 900 indices where the baseline had 305 and 903.
+//! The same aarch64 as the Pi, so not the architecture: the superellipse is
+//! built from `powf` and `atan2`, which Rust takes from the system's libm,
+//! Apple's there and glibc's on the Pi, and the two can differ in the last
+//! bit. What turned a last bit into a vertex was the conic splitting in
+//! `PathBuilder::conic_to`, which measured its error by subtracting two
+//! midpoints that agreed to all but a few bits: moving the shape's corners
+//! by two ulps gave five different counts. It now uses the difference's
+//! closed form, every one of those shapes gives the same count, and the row
+//! is 302 and 894. And the superellipse takes its `powf`, `atan2`, `sin`,
+//! `cos` and `tan` from the `libm` crate rather than the system, so its
+//! control points are the same arithmetic on every target as well (#444).
 //!
 //! # Why the corpus and not the catalog
 //!
