@@ -58,7 +58,11 @@ pub enum Destination {
 
 impl Destination {
     /// Every value, in the order the variants are laid out.
-    pub const ALL: [Destination; 3] = [Destination::None, Destination::Fetched, Destination::Sampled];
+    pub const ALL: [Destination; 3] = [
+        Destination::None,
+        Destination::Fetched,
+        Destination::Sampled,
+    ];
 
     /// Whether the variant reads the destination at all.
     pub const fn reads(self) -> bool {
