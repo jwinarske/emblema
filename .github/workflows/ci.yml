@@ -471,7 +471,7 @@ jobs:
           if grep -q '^vulkan:' devices.txt; then
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning title=No KosmicKrisp device::KosmicKrisp made no Vulkan device on this runner, so the suites were not run. They have been run on an Apple-silicon Mac; see docs/on-a-mac.md."
+            echo "::warning title=No KosmicKrisp device::KosmicKrisp made no Vulkan device on this hosted runner, so the suites were not run here. The macos-suites job runs them on a self-hosted Apple-silicon Mac; see docs/on-a-mac.md."
             echo "found=false" >> "$GITHUB_OUTPUT"
           fi
       # The census, so a pass says what it skipped. `verify` leaves the DRM
@@ -479,6 +479,101 @@ jobs:
       - name: Test on KosmicKrisp
         if: steps.device.outputs.found == 'true'
         run: cargo xtask verify --locked
+
+  macos-suites:
+    name: macos suites on KosmicKrisp (self-hosted)
+    # The hosted job above builds and stops: KosmicKrisp makes no Vulkan device
+    # in GitHub's macOS VMs (#443), so the suites need a real Apple-silicon Mac
+    # (#445). `kosmickrisp` is a label of our own, so this lands only on a
+    # runner registered for it and never on some other self-hosted Mac.
+    runs-on: [self-hosted, macOS, ARM64, kosmickrisp]
+    # Off until a runner exists: a job whose runner is not there waits a day in
+    # the queue and holds every pull request's checks open meanwhile. Setting
+    # the repository variable KOSMICKRISP_RUNNER to `true` is what turns it on,
+    # and unsetting it is how a Mac goes away without blocking anyone.
+    #
+    # And never for a fork. A self-hosted runner executes whatever the workflow
+    # says on a machine somebody owns, so it takes pushes to main, manual runs
+    # and pull requests from branches in this repository -- people who can push
+    # here already -- and a fork's pull request is skipped, not queued for
+    # approval. `pull_request`, not `pull_request_target`, so a fork could not
+    # reach the runner with this repository's token either.
+    if: >-
+      vars.KOSMICKRISP_RUNNER == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    # Read-only: the job reads the repository and writes nothing back.
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings
+      SDK_VERSION: 1.4.363.1
+      SDK_SHA256: a65c707cf0a32bf8c2ca6b9af1985b7af61dbadfc19b352dae51a323f3a547a6
+    steps:
+      # No token left in the checkout's git config for a later step, or a later
+      # run, to find.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup show
+      # Pinned and reused rather than installed per run: one SDK per version
+      # under the runner account's own cache, installed once after the archive's
+      # SHA-256 checks, and used read-only after that. A directory left half
+      # written by an interrupted install has no `.installed` marker and is
+      # installed again.
+      - name: Install the Vulkan SDK once per version
+        run: |
+          root="$HOME/ci-cache/VulkanSDK/$SDK_VERSION"
+          if [ ! -f "$root/.installed" ]; then
+            rm -rf "$root"
+            work="$(mktemp -d)"
+            curl -sSfL -o "$work/sdk.zip" \
+              "https://sdk.lunarg.com/sdk/download/$SDK_VERSION/mac/vulkansdk-macos-$SDK_VERSION.zip"
+            echo "$SDK_SHA256  $work/sdk.zip" | shasum -a 256 -c -
+            unzip -q "$work/sdk.zip" -d "$work/installer"
+            "$work/installer/vulkansdk-macOS-$SDK_VERSION.app/Contents/MacOS/vulkansdk-macOS-$SDK_VERSION" \
+              --root "$root" --accept-licenses --default-answer \
+              --confirm-command install com.lunarg.vulkan.core
+            touch "$root/.installed"
+            rm -rf "$work"
+          fi
+          sdk="$root/macOS"
+          {
+            echo "VULKAN_SDK=$sdk"
+            echo "DYLD_LIBRARY_PATH=$sdk/lib"
+            echo "VK_ADD_LAYER_PATH=$sdk/share/vulkan/explicit_layer.d"
+            echo "VK_DRIVER_FILES=$sdk/share/vulkan/icd.d/libkosmickrisp_icd.json"
+            # Outside the checkout, which `actions/checkout` wipes on every
+            # run: kept here, a run rebuilds what changed rather than the
+            # whole workspace. Cargo fingerprints what it reuses.
+            echo "CARGO_TARGET_DIR=$HOME/ci-cache/target"
+          } >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      # Here a missing device is a fault, where on the hosted runner it is the
+      # expected answer: this machine is here to have one. The usual cause is a
+      # runner started outside a logged-in session, where Metal has no GPU.
+      - name: Report the device, and refuse a run with none
+        run: |
+          mkdir -p target
+          cargo xtask report | tee target/devices.txt
+          if ! grep -q '^vulkan:' target/devices.txt; then
+            echo "::error title=No KosmicKrisp device::This runner made no Vulkan device. It has to run in a logged-in session of its account for Metal to reach the GPU; see docs/on-a-mac.md."
+            exit 1
+          fi
+      - name: Test on KosmicKrisp
+        run: cargo xtask verify --locked
+      # As on Linux: the census is a summary, and this machine is somebody's.
+      - name: Keep the test output
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verify-log-macos
+          path: |
+            target/verify.log
+            target/devices.txt
+          if-no-files-found: warn
 
   supply-chain:
     name: supply chain
