@@ -213,11 +213,16 @@ says from where, and what they do not cover. The driver library holds Mesa code
 beyond KosmicKrisp's own, so check them against LunarG's licensing registry
 before shipping.
 
-A windowed app bundles the same way. The playground was bundled too and not
-launched from its bundle: the shell that tried ran in launchd's `Background`
-domain rather than the desktop's `Aqua` one, where KosmicKrisp still drew
-offscreen but no window could open, by hand or through `open`. So the windowed
-case rests on the same loader and driver the `showcase` run loaded.
+A windowed app bundles the same way. The playground, bundled and launched with
+`open` as a user would launch it, with nothing in launchd's environment naming
+the SDK, loaded the bundle's loader and KosmicKrisp and ran its resize sweep
+with the same counts as through the SDK, and the seven frames it captured were
+byte for byte the ones captured through the SDK (2026-12-10).
+
+A shell has to be in the desktop's `Aqua` session to try that. One in
+launchd's `Background` domain, as a session started from elsewhere can be, still
+draws offscreen on KosmicKrisp, and can open no window, by hand or through
+`open`; `launchctl managername` says which it is.
 
 ## What the suite says
 
