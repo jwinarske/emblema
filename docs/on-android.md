@@ -1,0 +1,186 @@
+# Building for Android
+
+emblema builds and links for Android with the NDK, and its suites run on the
+Android emulator. That is as far as it goes so far (#423): it has not run on
+an Android phone or board, nothing has presented to an Android window, and the
+GLES backend has no display it can open there.
+
+Everything below was measured on 2026-12-09 with NDK r28c (28.2.13676358),
+against an API 34 x86-64 emulator image (`sdk_gphone64_x86_64`, Android 14),
+emulator 37.2.12.0.
+
+## What it needs
+
+- **The NDK, r28c.** CI pins the same version. r28 aligns shared libraries to
+  16 KB by default, which current Android requires of an APK's libraries.
+- **API level 29 or later.** Android requires Vulkan 1.1 of 64-bit devices
+  from Android 10 (API 29), and the renderer asks for 1.1, so that is the
+  floor. The NDK's clang wrappers carry the level in their names.
+- **The Rust targets**: `rustup target add aarch64-linux-android
+  x86_64-linux-android`. The first is the device target and the second is
+  what an emulator on an x86-64 host runs.
+
+## Building
+
+No `cargo-ndk` and no `.cargo/config.toml` entry: cargo is pointed at the
+NDK's clang through the environment, which is what CI does too.
+
+```sh
+ndk=$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android29-clang \
+       CC_aarch64_linux_android=$ndk/aarch64-linux-android29-clang \
+       AR_aarch64_linux_android=$ndk/llvm-ar
+cargo build --workspace --all-targets --target aarch64-linux-android
+```
+
+For the emulator, the same with `x86_64` in place of `aarch64`. The whole
+workspace builds and links for both targets with warnings refused, clippy
+included, and so does every feature axis of the facade.
+
+### The C library
+
+`libimpeller.so` comes out with every `LOAD` segment aligned to 16 KB,
+`libc.so` and `libdl.so` as its only dependencies, and `ImpellerGetVersion`
+exported. rustc gives a `cdylib` no soname. Bionic's notes for NDK developers
+say every native library must have one from API level 23, so the C API's
+`build.rs` names it `libimpeller.so` on Android, and only there.
+
+A small C program built with the NDK's clang `dlopen`s the library on the
+emulator, finds `ImpellerGetVersion` and gets `0x20404000` back. It does so
+with and without the soname: the soname is there for the rule, not for a
+failure seen.
+
+## Running the suites on the emulator
+
+There is no `cargo test` on Android. As on the boards, the test binaries are
+cross-built, pushed with `adb` to `/data/local/tmp`, and run from the shell,
+which reaches Vulkan without an activity.
+
+```sh
+emulator -avd <avd> -no-window -no-audio -no-boot-anim -no-snapshot -gpu host
+cargo test --workspace --no-run --target x86_64-linux-android
+cargo test -p emblema --features gpu --no-run --target x86_64-linux-android
+cargo test -p emblema-hal-vulkan --features gpu --no-run --target x86_64-linux-android
+```
+
+Strip the binaries before pushing them (`llvm-strip` from the NDK): unstripped
+they come to 2.8 GB, stripped to 420 MB. Run each binary with
+`--test-threads=1`, with `TMPDIR=/data/local/tmp`. Suites that read files
+from the source tree need them pushed and named, as on the boards:
+
+```sh
+EMBLEMA_SHADER_SNAPSHOTS=/data/local/tmp/e/tree/shader-snapshots \
+EMBLEMA_GOLDEN_IMAGES=/data/local/tmp/e/tree/golden \
+EMBLEMA_COST_BASELINE=/data/local/tmp/e/tree/cost-baseline.txt
+```
+
+### What the emulator offers
+
+With `-gpu host` the guest's Vulkan is gfxstream, forwarding to the host's
+driver. `cargo xtask report`, cross-built and run in the guest, says:
+
+```
+vulkan:0 (vulkan)
+  device            AMD Ryzen 9 9950X 16-Core Processor (RADV RAPHAEL_MENDOCINO)
+  driver            vulkan 1.3.0
+  max texture       16384
+  sample counts     1, 2, 4, 8
+  advanced blend    no
+  dma-buf           import no, export no, modifiers no
+  sync_file         export yes, import yes
+  scanout           no
+  float targets     yes
+  render formats    0
+```
+
+The host offers 1.4.354; gfxstream offers the guest 1.3. dma-buf import and
+export are absent, as #423 expected of Android drivers. The suites that need
+them say `skipping: this device cannot allocate exportable images` and count
+as passed, as on any device without them. There is no `gles` entry: see
+below.
+
+### What the suite says
+
+120 test binaries, 1,915 tests. 1,884 pass, the named skips among them. The
+31 that fail are the four
+suites that check the repository on the build host -- `documentation` (21),
+`xtask` (5), `licensing` (3) and `dependencies` (2) -- reading `docs/`,
+`crates/` and the manifests, which are not on the device. They are host
+checks and have nothing to say on a target.
+
+The Vulkan suites pass on gfxstream: `gpu` 7/7, `gpu_draw` 63/63,
+`gpu_image` 7/7, the device-loss suites, and the 2D renderer's `end_to_end`.
+
+The golden corpus does not run. It compares against the software
+rasterizer's images and asks for a software device, and gfxstream reports the
+host's GPU as hardware. The test says `skipping: no software reference` and
+passes, as it does on any board without lavapipe.
+
+`-gpu swiftshader_indirect`, the mode a machine without a GPU would use,
+crashed the emulator (a segfault in `qemu-system-x86_64-headless`) twice on
+this host before the guest finished booting, so its Vulkan is unmeasured.
+
+## Presenting to a window
+
+`android/` is a NativeActivity that presents a frame to the activity's
+`ANativeWindow` through the facade alone: `wsi::create_window_surface` and a
+`SwapchainTarget`. It is outside the workspace, as the playground is, because
+the glue it needs (`android-activity`) is no business of the library's.
+`android/build-apk.sh` builds, packages and signs it with no Gradle, and
+`android/README.md` says how to install and run it.
+
+On the API 34 emulator it presents at 1080x2400 in portrait and 2272x1080 in
+landscape, upright both ways. The context is made once. When the activity
+goes to the background Android takes the window away, and the swapchain and
+surface are destroyed with it; when it comes back they are made again on the
+new window, with the same context.
+
+**Rotation.** The swapchain used to pass the surface's `currentTransform` as
+its `preTransform`. On a display turned to landscape that is a 90-degree
+rotation, and passing it on says the frame was drawn already rotated. The
+renderer draws upright, so the compositor rotated it a second time and
+stretched it to fit. The swapchain now asks for the identity transform
+wherever the surface offers it, which every Android surface does, and the
+compositor does the rotating, at the cost of a pass on a rotated display.
+
+Android then reports every frame suboptimal while the display stays rotated,
+since the swapchain's transform is not the display's. Rebuilding on that
+rebuilt the swapchain before every frame: 120 rebuilds in 120 frames in
+landscape, 3.3 s where portrait took 2.0. So a suboptimal report is let go
+when the chosen transform is all that differs and the size has not changed,
+and rebuilds otherwise, as before. Drawing 120 frames back to back again
+after the change: landscape rebuilds once, at the turn itself, and then not
+at all, and takes 2.2 s; portrait is unchanged.
+
+## What is not done
+
+- **GLES.** The backend opens a display through
+  `EGL_MESA_platform_surfaceless` or GBM, and Android has neither: Mesa's
+  surfaceless platform is not Android's EGL, and an application has no libgbm
+  and no render node. The GLES backend's `gbm` feature is refused on Android
+  for that reason. Offscreen GLES there needs a third display target on the
+  default display.
+- **Drawing pre-rotated.** The compositor rotates the frame on a rotated
+  display (see above), which costs it a pass. Drawing rotated to save it is
+  not done.
+- **A real device.** The emulator's Vulkan is the host's driver behind
+  gfxstream. Adreno, Mali, PowerVR, and Mesa's Turnip and PanVK on Android are
+  unmeasured, and the aarch64 build has not run anywhere.
+- **The emulator in CI.** Whether a hosted runner's emulator offers enough
+  Vulkan is still open (see the `-gpu swiftshader_indirect` crash above).
+- **`AHardwareBuffer`**, Android's own buffer sharing
+  (`VK_ANDROID_external_memory_android_hardware_buffer`), is not used and is
+  out of #423's scope.
+
+## CI
+
+The `android` job in `.github/workflows/ci.yml` installs NDK r28c through the
+SDK manager, then for `aarch64-linux-android` and `x86_64-linux-android`:
+
+- builds and links the workspace, every Cargo target of every crate;
+- builds every feature axis of the facade, and `gbm`;
+- runs clippy with warnings refused;
+- reads `libimpeller.so` and fails unless every `LOAD` segment is aligned to
+  16 KB, its soname is `libimpeller.so`, and it exports `ImpellerGetVersion`.
+
+It runs nothing. The emulator results above were run by hand.

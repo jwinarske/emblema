@@ -347,13 +347,16 @@ target it does not belong to.
 Linux and Windows are built here, and Windows is run on a device -- an Adreno
 X1-85 through Dozen, in `on-a-board.md`. macOS is built and run on an
 Apple M5 Pro through KosmicKrisp, in `on-a-mac.md` (#387).
-Android is type-checked in CI for `aarch64-linux-android` and
-`x86_64-linux-android`, the whole workspace with warnings refused, and no
-more than that: nothing is linked, and it has not run on a device (#423).
+Android is built and linked with the NDK in CI for `aarch64-linux-android`
+and `x86_64-linux-android`, the whole workspace with warnings refused, and its
+suites run by hand on the API 34 emulator, in `on-android.md`. It has not run
+on an Android device, presented to a window, or drawn through GLES (#423).
 wasm shares the same per-target wiring and is not built here. The empty
 capability cells are the feature gating working rather than a gap: dma-buf,
 `sync_file` and GBM are Linux-kernel mechanisms behind Cargo features that only
-a Linux or Android target turns on, so no other target compiles them -- and a
+a Linux or Android target turns on (the GLES backend's GBM display only Linux:
+an Android application has no libgbm), so no other target compiles them --
+and a
 device that lacks one reports it absent, which is the same answer a Linux board
 with no exporter gives.
 
@@ -2605,9 +2608,11 @@ independently; cloned versus extended policy belongs to the application.
 **Rotated panels are not handled — planned.** The intent is to use the KMS
 plane rotation property where the hardware supports the needed rotation for the
 chosen format and modifier, and to pre-rotate via a transform on the root
-canvas otherwise, choosing on capability. None of it is written: the string
-`rotation` does not appear in the presentation crates at all, and there is no
-pre-rotation path either. A panel mounted rotated comes out rotated.
+canvas otherwise, choosing on capability. None of it is written: there is no
+KMS rotation in the presentation crates and no pre-rotation path either. A
+panel mounted rotated comes out rotated. (A window is another matter. The
+Vulkan swapchain asks for the identity transform, so a rotated Android
+display is rotated by its compositor (#423).)
 
 Hotplug and modeset, in the paragraph above, *are* built — `OutputEvent::Reconfigured`
 and `DrmScanoutTarget::reconfigure` are real — which is why this one is worth

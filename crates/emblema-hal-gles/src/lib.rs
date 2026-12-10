@@ -29,10 +29,12 @@ pub use render::GlesTexture;
 // GBM dlopens libgbm and opens a DRM render node, so the `gbm` feature is
 // refused off a target that has them, caught here rather than at a puzzling
 // `std::os::fd` error. The `emblema` facade selects it per target, so this
-// fires only on an explicit wrong-target `--features`. Android is a Linux
-// kernel and has GBM. (`sync-file` needs no guard here: it only forwards to
+// fires only on an explicit wrong-target `--features`. Android is refused as
+// well: its kernel has DRM, but an application has no libgbm to load and no
+// render node it may open, which is why the facade's Android table leaves
+// this off (#423). (`sync-file` needs no guard here: it only forwards to
 // `emblema-hal/sync-file`, whose own `compile_error!` fires first.)
-#[cfg(all(feature = "gbm", not(any(target_os = "linux", target_os = "android"))))]
+#[cfg(all(feature = "gbm", not(target_os = "linux")))]
 compile_error!(
-    "feature \"gbm\" needs a Linux or Android target: libgbm and DRM render nodes are Linux-side"
+    "feature \"gbm\" needs a Linux target: libgbm and DRM render nodes are Linux-side, and an Android application has neither"
 );

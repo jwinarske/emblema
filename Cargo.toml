@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "xtask"]
-# A desktop tool for looking at scenes, kept out of the graph this workspace
-# makes promises about. See playground/Cargo.toml for why.
-exclude = ["playground"]
+# A desktop tool for looking at scenes, and an Android app that presents a
+# frame, both kept out of the graph this workspace makes promises about. See
+# playground/Cargo.toml and android/Cargo.toml for why.
+exclude = ["playground", "android"]
 
 [workspace.package]
 version = "0.8.1"

@@ -267,12 +267,20 @@ jobs:
           cargo check --workspace --exclude emblema-present-drm \
             --target aarch64-pc-windows-msvc --locked
 
-  android-cross:
-    name: cross-check (${{ matrix.target }})
+  android:
+    name: android (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -D warnings
+      # Pinned rather than whatever the image calls latest, so a new image
+      # cannot change the linker under a green run. r28 aligns shared
+      # libraries to 16 KB by default, which current Android requires; the
+      # last step checks that rather than trusting it.
+      NDK_VERSION: 28.2.13676358
+      # The floor: Vulkan 1.1 is required of 64-bit devices from Android 10,
+      # and the renderer asks for 1.1 (#423).
+      ANDROID_API: 29
     strategy:
       fail-fast: false
       matrix:
@@ -282,40 +290,94 @@ jobs:
           - x86_64-linux-android
     steps:
       - uses: actions/checkout@v7
+      # A debug build of every target of every crate is gigabytes, as the
+      # `verify` job found. The SDK under /usr/local/lib/android stays: the
+      # NDK is in it.
+      - name: Make room
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY" || true
+          echo "free before: $before, after: $(df --output=avail -BG / | tail -1)"
       - name: Add the target
         run: rustup target add ${{ matrix.target }}
-      # `check`, not `build`: this job has no NDK, and linking for Android
-      # needs one. What it holds is the per-target wiring -- the Android
-      # dependency table in `crates/emblema/Cargo.toml`, the `android` surface
-      # feature, and the `cfg`s that say "Linux or Android" -- which checked
-      # clean, warnings included, the first time anyone tried it (#423) and
-      # had no job to keep it so. Nothing here links, loads or runs: that an
-      # Android device draws anything is still unshown, and #423 is where
-      # that work is.
-      #
-      # Every member of the workspace and every Cargo target of each. Android
-      # is a Linux kernel, so unlike the Windows check no crate is excluded;
-      # `xtask` is checked without its DRM lane, which its manifest keeps to
-      # Linux.
-      - name: Check the workspace
+      # The image carries the SDK manager and usually this NDK; installing an
+      # installed version is a no-op, and a missing one comes from Google's
+      # repository, whose packages the SDK manager checks.
+      - name: Install the NDK and point cargo at its clang
         run: |
-          cargo check --workspace --all-targets \
+          # `yes` dies of SIGPIPE when the SDK manager exits, which is 141
+          # and not a failure; anything else is.
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" > /dev/null || [ $? -eq 141 ]
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/clang" || { echo "no NDK clang at $bin" >&2; exit 1; }
+          triple=${{ matrix.target }}
+          upper=$(echo "${triple//-/_}" | tr a-z A-Z)
+          lower=${triple//-/_}
+          {
+            echo "CARGO_TARGET_${upper}_LINKER=$bin/$triple$ANDROID_API-clang"
+            echo "CC_${lower}=$bin/$triple$ANDROID_API-clang"
+            echo "AR_${lower}=$bin/llvm-ar"
+            echo "NDK_BIN=$bin"
+          } >> "$GITHUB_ENV"
+      # Every member of the workspace and every Cargo target of each, built
+      # and linked: test binaries, examples and the C library included.
+      # Android is a Linux kernel, so unlike the Windows build no crate is
+      # excluded; `xtask` builds without its DRM lane, which its manifest
+      # keeps to Linux.
+      - name: Build the workspace
+        run: |
+          cargo build --workspace --all-targets \
             --target ${{ matrix.target }} --locked
       # The workspace alone resolves the facade to its defaults, which leaves
       # `gpu`, `drm` and `present-egl` off, and the `cross` job above says why
-      # that will not do: a check that never turns a feature on cannot notice
+      # that will not do: a build that never turns a feature on cannot notice
       # what turning it on does. So every axis, as there.
-      - name: Check every axis of the facade
+      - name: Build every axis of the facade
         run: |
-          cargo check -p emblema --all-targets --no-default-features \
+          cargo build -p emblema --all-targets --no-default-features \
             --features vulkan,gles,drm,present-wsi,present-egl,gpu \
             --target ${{ matrix.target }} --locked
-      # GBM by name. The Android table does not turn it on, and its
-      # `compile_error!` admits Android, so nothing above compiles it there.
-      - name: Check GBM
+      # The facade's `gbm` by name: DRM scanout from GBM buffers, which
+      # nothing above turns on. It builds here and is not reachable from an
+      # application, which has no libgbm and no DRM master; what this holds is
+      # that it compiles. The GLES backend's own `gbm` is a different feature,
+      # Linux-only and refused here by its `compile_error!` (#423).
+      - name: Build GBM
         run: |
-          cargo check -p emblema --features gbm \
+          cargo build -p emblema --features gbm \
             --target ${{ matrix.target }} --locked
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets \
+            --target ${{ matrix.target }} --locked -- -D warnings
+      # The NativeActivity in android/, outside the workspace and with its
+      # own lockfile: what a consumer on Android reaches through the facade,
+      # so a change there that breaks it is seen here. Built, not packaged
+      # or run; android/build-apk.sh does that by hand.
+      - name: Build the frame app
+        run: |
+          cargo clippy --locked --manifest-path android/Cargo.toml \
+            --target ${{ matrix.target }} --target-dir target -- -D warnings
+          cargo build --locked --manifest-path android/Cargo.toml \
+            --target ${{ matrix.target }} --target-dir target
+      # What an APK needs of the shared library, read from the file: every
+      # LOAD segment aligned to 16 KB, a soname (`build.rs` in the C API
+      # crate), and the C API's entry point exported. Nothing here runs it;
+      # docs/on-android.md says where it has run.
+      - name: Check the C library
+        run: |
+          so=target/${{ matrix.target }}/debug/libimpeller.so
+          aligns=$("$NDK_BIN/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+          test -n "$aligns" || { echo "$so has no LOAD segments" >&2; exit 1; }
+          for a in $aligns; do
+            (( a >= 16384 )) || { echo "$so has a LOAD segment aligned to $a" >&2; exit 1; }
+          done
+          "$NDK_BIN/llvm-readelf" -dW "$so" | grep -q 'SONAME.*\[libimpeller\.so\]' \
+            || { echo "$so has no soname libimpeller.so" >&2; exit 1; }
+          "$NDK_BIN/llvm-nm" -D --defined-only "$so" | grep -q ' T ImpellerGetVersion$' \
+            || { echo "$so does not export ImpellerGetVersion" >&2; exit 1; }
 
   windows:
     name: windows on arm64 (native)

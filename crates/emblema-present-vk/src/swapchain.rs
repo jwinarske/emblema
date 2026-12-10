@@ -143,6 +143,10 @@ pub struct SwapchainTarget {
     /// Set when the engine reported the swapchain no longer matches its
     /// surface, so the next acquisition rebuilds before trying.
     stale: bool,
+    /// The transform the swapchain was made with, which on a rotated
+    /// display differs from the surface's on purpose (see
+    /// [`choose_transform`]).
+    transform: vk::SurfaceTransformFlagsKHR,
 }
 
 impl SwapchainTarget {
@@ -236,6 +240,7 @@ impl SwapchainTarget {
             presented: 0,
             cpu_waits: 0,
             stale: false,
+            transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
         };
         if let Err(e) = target.rebuild(ctx, Some(extent)) {
             // All of it, not only the slots: a rebuild can fail after making
@@ -327,6 +332,7 @@ impl SwapchainTarget {
         };
 
         let extent = resolve_extent(&capabilities, requested.unwrap_or(self.extent));
+        let transform = choose_transform(&capabilities);
         if extent.width == 0 || extent.height == 0 {
             // A minimized window reports a zero extent, and a swapchain of that
             // size is invalid. Reporting rather than creating one lets a frame
@@ -363,7 +369,7 @@ impl SwapchainTarget {
                     | vk::ImageUsageFlags::TRANSFER_DST,
             )
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(capabilities.current_transform)
+            .pre_transform(transform)
             .composite_alpha(choose_composite_alpha(&capabilities))
             .present_mode(present_mode)
             // Pixels the window system obscures may be undefined, which is what
@@ -411,8 +417,34 @@ impl SwapchainTarget {
         self.format = format;
         self.vk_format = vk_format;
         self.color_space = color_space;
+        self.transform = transform;
         self.stale = false;
         Ok(())
+    }
+
+    /// Whether a suboptimal acquisition or presentation calls for a rebuild.
+    ///
+    /// Android reports every frame suboptimal while the swapchain's transform
+    /// differs from the display's, and on a rotated display it differs on
+    /// purpose. Rebuilding on that rebuilt the swapchain, draining the device,
+    /// before every frame: 120 rebuilds in 120 frames in landscape on the API
+    /// 34 emulator, at 3.3 s where portrait took 2.0 (#423). So the surface is
+    /// asked, and the report is let go only when that deliberate difference is
+    /// all there is to it. Anything else rebuilds as it always did, including
+    /// a surface that cannot be asked.
+    fn suboptimal_needs_rebuild(&self, ctx: &VulkanContext) -> bool {
+        // SAFETY: the surface and physical device are the ones this
+        // swapchain was made for.
+        let capabilities = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
+        };
+        match capabilities {
+            Ok(capabilities) => {
+                !only_the_chosen_transform_differs(&capabilities, self.extent, self.transform)
+            }
+            Err(_) => true,
+        }
     }
 
     /// Refuse a context whose device is lost, or is not the one this target
@@ -682,7 +714,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 // drop a frame that is merely imperfect. The rebuild happens
                 // on the next acquisition instead.
                 Ok((index, suboptimal)) => {
-                    self.stale = suboptimal;
+                    self.stale = suboptimal && self.suboptimal_needs_rebuild(ctx);
                     // No wait here at all: the render will wait on the
                     // semaphore acquisition signals, on the device.
                     self.acquired = Some(Acquired {
@@ -751,7 +783,9 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         let result = unsafe { self.loader.queue_present(ctx.raw_queue(), &info) };
         match result {
             Ok(suboptimal) => {
-                self.stale |= suboptimal;
+                if suboptimal && self.suboptimal_needs_rebuild(ctx) {
+                    self.stale = true;
+                }
                 self.presented += 1;
                 Ok(())
             }
@@ -889,6 +923,47 @@ fn choose_composite_alpha(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Comp
         }
     }
     vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+/// The transform the swapchain's images are presented with.
+///
+/// Identity wherever the surface allows it, which every Android surface does,
+/// and not the surface's `current_transform`. Passing that on says the frame
+/// was drawn already rotated to match the display, and the renderer draws
+/// upright: on a rotated Android display the compositor then rotated the
+/// frame a second time and stretched it to fit (#423). Asking for identity
+/// leaves the rotation to the compositor, which costs it a pass on a rotated
+/// display and is right on every one. Drawing rotated to save that pass would
+/// need the renderer and every caller to apply the transform, and is not done.
+///
+/// The surface's own transform where identity is not offered, since nothing
+/// else is valid there.
+fn choose_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTransformFlagsKHR {
+    if capabilities
+        .supported_transforms
+        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else {
+        capabilities.current_transform
+    }
+}
+
+/// Whether a suboptimal report is only the transform this swapchain chose.
+///
+/// True when the swapchain's transform is not the surface's current one,
+/// would still be chosen today, and the size has not changed: the state a
+/// rotated Android display is in for as long as it stays rotated. A surface
+/// whose transform matches has nothing of the kind to explain, so its
+/// report stands.
+fn only_the_chosen_transform_differs(
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+    extent: Extent2D,
+    transform: vk::SurfaceTransformFlagsKHR,
+) -> bool {
+    transform != capabilities.current_transform
+        && choose_transform(capabilities) == transform
+        && resolve_extent(capabilities, extent) == extent
 }
 
 /// A driver's error from the swapchain's own calls, telling the context
@@ -1038,6 +1113,81 @@ mod tests {
         assert_eq!(
             choose_composite_alpha(&with(vk::CompositeAlphaFlagsKHR::INHERIT)),
             vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+    }
+
+    #[test]
+    fn a_rotated_display_is_not_rebuilt_for_the_transform_it_was_given() {
+        let rotated = |width, height| vk::SurfaceCapabilitiesKHR {
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
+                | vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            current_extent: vk::Extent2D { width, height },
+            ..Default::default()
+        };
+        let identity = vk::SurfaceTransformFlagsKHR::IDENTITY;
+        let landscape = Extent2D::new(2272, 1080);
+        // Landscape, unchanged: the report is the transform, and stands down.
+        assert!(only_the_chosen_transform_differs(
+            &rotated(2272, 1080),
+            landscape,
+            identity
+        ));
+        // Resized while rotated: a real change, and rebuilt.
+        assert!(!only_the_chosen_transform_differs(
+            &rotated(1800, 1080),
+            landscape,
+            identity
+        ));
+        // A surface whose transform matches has no such explanation, so a
+        // suboptimal report from it is rebuilt as before -- Wayland's among
+        // them, which says nothing of its size.
+        let upright = vk::SurfaceCapabilitiesKHR {
+            supported_transforms: identity,
+            current_transform: identity,
+            current_extent: vk::Extent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 4096,
+                height: 4096,
+            },
+            ..Default::default()
+        };
+        assert!(!only_the_chosen_transform_differs(
+            &upright, landscape, identity
+        ));
+    }
+
+    #[test]
+    fn a_rotated_display_is_presented_upright_and_rotated_by_the_compositor() {
+        let with = |supported, current| vk::SurfaceCapabilitiesKHR {
+            supported_transforms: supported,
+            current_transform: current,
+            ..Default::default()
+        };
+        // An Android display turned to landscape: the surface reports the
+        // rotation, and the frame is still drawn upright.
+        assert_eq!(
+            choose_transform(&with(
+                vk::SurfaceTransformFlagsKHR::IDENTITY | vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            )),
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        );
+        // A surface that cannot take identity gets its own transform, the
+        // only one it allows.
+        assert_eq!(
+            choose_transform(&with(
+                vk::SurfaceTransformFlagsKHR::ROTATE_180,
+                vk::SurfaceTransformFlagsKHR::ROTATE_180,
+            )),
+            vk::SurfaceTransformFlagsKHR::ROTATE_180
         );
     }
 }
