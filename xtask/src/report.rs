@@ -37,8 +37,18 @@ pub fn gather() -> Vec<Device> {
     // them. Enumeration stops at the first index that does not exist, which is
     // also how the backend reports running out.
     for index in 0..16 {
-        let Ok(ctx) = VulkanContext::new(DevicePreference::Index(index)) else {
-            break;
+        let ctx = match VulkanContext::new(DevicePreference::Index(index)) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                // The first failure says why there is no Vulkan at all, which
+                // "no rendering device" alone hid: on the self-hosted Mac it
+                // was the loader not found, and it read as a missing GPU
+                // (#445). Later indices end the enumeration, and say nothing.
+                if index == 0 {
+                    eprintln!("vulkan: {e}");
+                }
+                break;
+            }
         };
         devices.push(Device {
             selector: format!("vulkan:{index}"),
