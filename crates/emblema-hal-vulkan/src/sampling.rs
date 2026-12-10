@@ -18,6 +18,10 @@
 //! a different one. The shader does the wrapping arithmetic itself and the
 //! sampler stays fixed at clamp-to-edge, which also keeps repeat and decal from
 //! depending on filtering behavior at the seam.
+//!
+//! Every set carries a second sampler as well, the base level's nearest, for
+//! the one read that must not filter: the destination's, where it is sampled
+//! (`DESTINATION_SAMPLER_BINDING`).
 
 use crate::device::VulkanContext;
 use crate::resource::{backend_err, VulkanTexture};
@@ -33,9 +37,11 @@ use emblema_hal::{Batch, Error, Result};
 /// The sampler is binding one and every image binding is another number, which
 /// is why the images are not zero through three: binding zero is the texture
 /// this renderer's own shader reads, one is the sampler they all share, and two
-/// upward are the extra textures a caller's program may declare. A layout may
-/// carry bindings a shader never mentions, so the solid pipeline is built
-/// against this unchanged.
+/// upward are the extra textures a caller's program may declare. Past those is
+/// a second sampler, the nearest one the built-in shader's sampled destination
+/// read goes through (`DESTINATION_SAMPLER_BINDING`). A layout may carry
+/// bindings a shader never mentions, so the solid pipeline is built against
+/// this unchanged.
 pub fn create_descriptor_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout> {
     let mut bindings = vec![
         vk::DescriptorSetLayoutBinding::default()
@@ -58,10 +64,28 @@ pub fn create_descriptor_layout(device: &ash::Device) -> Result<vk::DescriptorSe
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         );
     }
+    bindings.push(
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(DESTINATION_SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    );
     let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     unsafe { device.create_descriptor_set_layout(&info, None) }
         .map_err(|e| backend_err("create_descriptor_set_layout", e))
 }
+
+/// The binding of the sampler the built-in shader reads its destination
+/// through where it samples it (`Destination::Sampled`): past every image
+/// binding, so a caller's program never meets it.
+///
+/// Its own, and always the base level's nearest, because the destination is the
+/// target's size and place and is read at the pixel's center: a sampler that
+/// filters mixes in the neighbor wherever the coordinate lands a hair off that
+/// center, and on a Mali-G57 and on SwiftShader it did, by a level (#460).
+/// Nearest has half a texel of room where a filter has none.
+pub const DESTINATION_SAMPLER_BINDING: u32 = emblema_hal::MAX_EFFECT_TEXTURES as u32 + 1;
 
 /// Which binding number the `index`th texture a program declares occupies.
 ///
@@ -82,8 +106,9 @@ pub fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sa
     create_sampler_to(device, filter, vk::LOD_CLAMP_NONE)
 }
 
-/// The sampler a caller's program asking for nearest reads binds: the nearest
-/// texel of the base level, and no other level.
+/// The sampler a caller's program asking for nearest reads binds, and the
+/// built-in shader's sampled destination read: the nearest texel of the base
+/// level, and no other level.
 ///
 /// Impeller's nearest (`MipFilter::kBase`), and what the GLES backend's
 /// sampler object does with a minifying filter of `NEAREST`. The context's
@@ -211,6 +236,7 @@ pub fn create_placeholder_binding(
     image: vk::Image,
     layout: vk::DescriptorSetLayout,
     sampler: vk::Sampler,
+    destination_sampler: vk::Sampler,
 ) -> Result<(vk::DescriptorPool, vk::ImageView, vk::DescriptorSet)> {
     // Every image binding the layout declares, not one: a set allocated from
     // this pool is a set against that layout, so the pool has to have room for
@@ -221,7 +247,7 @@ pub fn create_placeholder_binding(
             .descriptor_count(emblema_hal::MAX_EFFECT_TEXTURES as u32),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLER)
-            .descriptor_count(1),
+            .descriptor_count(2),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(1)
@@ -266,6 +292,7 @@ pub fn create_placeholder_binding(
         .image_view(view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let sampler_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+    let destination_info = [vk::DescriptorImageInfo::default().sampler(destination_sampler)];
     // Every image binding, all of them this one texture. A pipeline must have
     // each binding it declares bound however unreachable the branch reading it,
     // and this set is what a draw sampling nothing gets -- so all four point at
@@ -285,6 +312,13 @@ pub fn create_placeholder_binding(
             .dst_binding(1)
             .descriptor_type(vk::DescriptorType::SAMPLER)
             .image_info(&sampler_info),
+    );
+    writes.push(
+        vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(DESTINATION_SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&destination_info),
     );
     // SAFETY: the set comes from the pool above and nothing reads it yet.
     unsafe { device.update_descriptor_sets(&writes, &[]) };
@@ -337,6 +371,7 @@ pub fn build(
     // first use and so needs the context mutably.
     let layout = ctx.descriptor_layout()?;
     let sampler = ctx.sampler()?;
+    let destination_sampler = ctx.base_nearest_sampler()?;
     // Only made where a texture needs it: a set holding an image the device
     // cannot filter binds the nearest sampler, which is valid for it where the
     // linear one is not. The images it shares the set with are read at the
@@ -354,11 +389,7 @@ pub fn build(
     } else {
         None
     };
-    let base_nearest = if asked {
-        Some(ctx.base_nearest_sampler()?)
-    } else {
-        None
-    };
+    let base_nearest = asked.then_some(destination_sampler);
     let device = ctx.raw_device().clone();
 
     // Every distinct tuple the batch asks for. An ordinary draw contributes a
@@ -386,7 +417,7 @@ pub fn build(
             .descriptor_count(count * emblema_hal::MAX_EFFECT_TEXTURES as u32),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::SAMPLER)
-            .descriptor_count(count),
+            .descriptor_count(count * 2),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(count)
@@ -478,6 +509,7 @@ pub fn build(
             _ => sampler,
         };
         let sampler_info = [vk::DescriptorImageInfo::default().sampler(chosen)];
+        let destination_info = [vk::DescriptorImageInfo::default().sampler(destination_sampler)];
         let mut writes: Vec<vk::WriteDescriptorSet> = image_infos
             .iter()
             .enumerate()
@@ -495,6 +527,13 @@ pub fn build(
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&sampler_info),
+        );
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(DESTINATION_SAMPLER_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&destination_info),
         );
         // SAFETY: the sets come from the pool above, the views outlive the
         // submission that reads them, and every binding written is one the

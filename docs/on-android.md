@@ -163,8 +163,8 @@ The other failure is
 one only the GC7000UL's driver uses (#452). The read goes through the linear
 sampler and picks up about 1/255 of the neighboring pixel once the
 coordinate passes about a quarter of the target. Mali itself fetches the
-destination, which is exact, so nothing it draws is affected; the sampled
-path is #460.
+destination, which is exact, so nothing it draws is affected. The sampled
+read now goes through a nearest sampler of its own (#460).
 
 The frame app (`android/build-apk.sh arm64-v8a`) presents at 1200x2000 in
 portrait and 2000x1200 in landscape, upright both ways. With the tablet
@@ -260,15 +260,18 @@ layer, so the suites that use one say so and run unchecked, as on the
 tablet.
 
 SwiftShader found four tests that fail there and nowhere CI ran before. The
-job skips them by exact name, each until its issue is fixed:
+job skips the ones still open by exact name, each until its issue is fixed:
 
-- `a_destination_read_in_the_shader_lands_on_each_pixel`: the sampled
-  destination read, as on the Mali tablet (#460).
 - `a_texture_is_placed_in_a_device_block_on_any_device`: an 8 MiB texture gets
   an allocation of its own (#462).
 - `a_baked_ramp_is_the_coarser_of_the_two_routes` and
   `the_routes_agree_over_generated_gradients`: the two gradient routes differ
   by two levels (#463).
+
+`a_destination_read_in_the_shader_lands_on_each_pixel` failed in its sampled
+arm, as on the Mali tablet (#460): the sampled destination read went through
+the linear sampler and mixed in the neighboring pixel. It now has a nearest
+sampler of its own, and the test runs here.
 
 It also found the golden corpus taking SwiftShader for its reference. The
 corpus asks for a software device, and its images are lavapipe's renders, at
