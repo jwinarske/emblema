@@ -421,8 +421,11 @@ jobs:
         run: rustup target add "$TARGET"
       - name: Install the NDK and point cargo at its clang
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "ndk;$NDK_VERSION" > /dev/null || [ $? -eq 141 ]
+          # `yes` fails when the SDK manager stops reading, with SIGPIPE (141)
+          # or, where that signal is ignored, a write error (1). Under
+          # pipefail either would fail the step, so it is not allowed to.
+          { yes || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" > /dev/null
           bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
           test -x "$bin/clang" || { echo "no NDK clang at $bin" >&2; exit 1; }
           {
@@ -481,8 +484,7 @@ jobs:
           done
           mkdir -p "$ANDROID_AVD_HOME"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
-          yes | "$sdk/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null \
-            || [ $? -eq 141 ]
+          { yes || true; } | "$sdk/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null
           echo no | "$sdk/avdmanager" create avd -n suites -k "$IMAGE" -d pixel_6
           # Read whole, not piped into `grep -q`, which can close the pipe
           # early and, under pipefail, fail a step that found what it wanted.
