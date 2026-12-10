@@ -835,6 +835,23 @@ jobs:
         run: |
           export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
           cargo xtask verify --locked
+      # An app that brings its own loader and driver (#447): the showcase
+      # bundled with `xtask bundle-macos`, then run with every variable that
+      # could point at the SDK removed. Its picture has to match the one drawn
+      # with the SDK, and dyld has to name the bundle's loader, not some other.
+      - name: Bundle an app and run it with no SDK in sight
+        run: |
+          cargo build --release --locked -p emblema --example showcase
+          showcase="$CARGO_TARGET_DIR/release/examples/showcase"
+          app="$RUNNER_TEMP/Emblema Showcase.app"
+          cargo xtask bundle-macos "$showcase" "$app"
+          DYLD_LIBRARY_PATH="$VULKAN_SDK/lib" "$showcase" "$RUNNER_TEMP/with-sdk.ppm"
+          env -u VULKAN_SDK -u VK_DRIVER_FILES -u VK_ICD_FILENAMES \
+            -u VK_ADD_LAYER_PATH -u VK_LAYER_PATH DYLD_PRINT_LIBRARIES=1 \
+            "$app/Contents/MacOS/showcase" "$RUNNER_TEMP/bundled.ppm" 2> "$RUNNER_TEMP/dyld.log"
+          grep -F "$app/Contents/Frameworks/libvulkan.1.dylib" "$RUNNER_TEMP/dyld.log"
+          grep -F "$app/Contents/Frameworks/libvulkan_kosmickrisp.dylib" "$RUNNER_TEMP/dyld.log"
+          cmp "$RUNNER_TEMP/with-sdk.ppm" "$RUNNER_TEMP/bundled.ppm"
       # As on Linux: the census is a summary, and this machine is somebody's.
       - name: Keep the test output
         if: failure()
