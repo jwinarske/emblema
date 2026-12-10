@@ -495,7 +495,20 @@ jobs:
       # Each binary's output is printed in a group of its own, and the step
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
+      #
+      # Four tests fail on SwiftShader and are skipped here by exact name,
+      # each until its issue is fixed. They still run in every other job.
+      # - the sampled destination read mixes in a neighbor (#460);
+      # - a texture gets an allocation of its own, not a device block (#462);
+      # - the two gradient routes differ by two levels (#463), twice.
       - name: Run the suites
+        env:
+          SKIP: >-
+            --skip a_destination_read_in_the_shader_lands_on_each_pixel
+            --skip a_texture_is_placed_in_a_device_block_on_any_device
+            --skip a_baked_ramp_is_the_coarser_of_the_two_routes
+            --skip the_routes_agree_over_generated_gradients
+            --exact
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           dir=/data/local/tmp/e
@@ -509,7 +522,7 @@ jobs:
           for exe in suites/bin/*; do
             name=$(basename "$exe")
             echo "::group::$name"
-            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1"; then
+            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1 $SKIP"; then
               echo "::endgroup::"
             else
               echo "::endgroup::"
