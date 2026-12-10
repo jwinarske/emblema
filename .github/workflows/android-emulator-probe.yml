@@ -158,15 +158,16 @@ jobs:
           "$adb" push probe /data/local/tmp/probe > /dev/null
           "$adb" shell chmod 755 '/data/local/tmp/probe/*'
           run() {
-            echo "::group::$1"
-            "$adb" shell "cd /data/local/tmp/probe && TMPDIR=/data/local/tmp $*" \
-              > "out-$1.txt" 2>&1 || echo "exit $?" >> "out-$1.txt"
-            cat "out-$1.txt"
+            out="out-$1.txt"
+            echo "::group::$*"
+            "$adb" shell "cd /data/local/tmp/probe && TMPDIR=/data/local/tmp ./$*" \
+              > "$out" 2>&1 || echo "exit $?" >> "$out"
+            cat "$out"
             echo "::endgroup::"
           }
-          run ./xtask report
-          run ./gpu --test-threads=1
-          run ./end_to_end --test-threads=1
+          run xtask report
+          run gpu --test-threads=1
+          run end_to_end --test-threads=1
           grep -h -E '^(  device|  driver|test result|exit )' out-*.txt || true
       - name: Emulator log
         if: always()
