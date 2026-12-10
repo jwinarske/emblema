@@ -379,6 +379,152 @@ jobs:
           "$NDK_BIN/llvm-nm" -D --defined-only "$so" | grep -q ' T ImpellerGetVersion$' \
             || { echo "$so does not export ImpellerGetVersion" >&2; exit 1; }
 
+  # The suites on Android, in an emulator on the runner (#423). The runner has
+  # no GPU, and the emulator brings its own software Vulkan: with
+  # `-gpu swiftshader_indirect` the guest's device is SwiftShader, a second
+  # CPU implementation beside the lavapipe the `verify` job runs on.
+  # `-gpu guest` and `-gpu host` were tried too, and both gave the guest the
+  # emulator's bundled lavapipe, which `verify` already covers.
+  #
+  # As on a board, the test binaries are cross-built, pushed with adb and run
+  # from the shell, one thread each. Four suites are left out: `documentation`,
+  # `licensing`, `dependencies` and `xtask` read the repository on the build
+  # host, and the device has none of it.
+  android-emulator:
+    name: android emulator (x86_64, SwiftShader)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings
+      NDK_VERSION: 28.2.13676358
+      ANDROID_API: 29
+      TARGET: x86_64-linux-android
+      # API 34, the image the suites were first run on by hand.
+      IMAGE: system-images;android-34;google_apis;x86_64
+      # Named, so that avdmanager writes the AVD where the emulator looks for
+      # it: left to themselves, the two disagreed on the runner.
+      ANDROID_AVD_HOME: /home/runner/.android/avd
+    steps:
+      - uses: actions/checkout@v7
+      - name: Make room
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            "$AGENT_TOOLSDIRECTORY" || true
+          echo "free before: $before, after: $(df --output=avail -BG / | tail -1)"
+      - name: Add the target
+        run: rustup target add "$TARGET"
+      - name: Install the NDK and point cargo at its clang
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" > /dev/null || [ $? -eq 141 ]
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/clang" || { echo "no NDK clang at $bin" >&2; exit 1; }
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$bin/$TARGET$ANDROID_API-clang"
+            echo "CC_x86_64_linux_android=$bin/$TARGET$ANDROID_API-clang"
+            echo "AR_x86_64_linux_android=$bin/llvm-ar"
+            echo "NDK_BIN=$bin"
+          } >> "$GITHUB_ENV"
+      # The workspace's test binaries, and the facade's and the Vulkan
+      # backend's again with `gpu`, which the workspace leaves off. Stripped:
+      # 2.8 GB with symbols, about 400 MB without.
+      - name: Build the suites
+        run: |
+          list() {
+            cargo test --locked --no-run --target "$TARGET" --message-format=json "$@" \
+              | jq -r 'select(.profile.test == true and .executable != null) | .executable'
+          }
+          { list --workspace
+            list -p emblema --features gpu
+            list -p emblema-hal-vulkan --features gpu
+          } | sort -u > binaries.txt
+          mkdir -p suites/bin suites/tree
+          while read -r exe; do
+            case "$(basename "$exe")" in
+              documentation-*|licensing-*|dependencies-*|xtask-*) continue ;;
+            esac
+            "$NDK_BIN/llvm-strip" -o "suites/bin/$(basename "$exe")" "$exe"
+          done < binaries.txt
+          cp -r tests/shader-snapshots tests/golden suites/tree/
+          cp crates/emblema-testkit/tests/cost-baseline.txt suites/tree/
+          echo "$(ls suites/bin | wc -l) binaries, $(du -sh suites | cut -f1)"
+          rm -rf target
+      - name: Open /dev/kvm to the runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # qemu links libpulse whether or not audio is asked for, and the
+      # runner's image does not carry it.
+      - name: Install the emulator
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libpulse0
+          mkdir -p "$ANDROID_AVD_HOME"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$sdk/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null \
+            || [ $? -eq 141 ]
+          echo no | "$sdk/avdmanager" create avd -n suites -k "$IMAGE" -d pixel_6
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx suites \
+            || { echo "the AVD is not where the emulator looks" >&2; exit 1; }
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Boot
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$ANDROID_HOME/emulator/emulator" -avd suites -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+            > emulator.log 2>&1 &
+          pid=$!
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$pid" 2> /dev/null; then
+              echo "the emulator exited before it booted" >&2
+              tail -60 emulator.log >&2
+              exit 1
+            fi
+            if [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+              echo "booted"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "the emulator did not boot in ten minutes" >&2
+          tail -60 emulator.log >&2
+          exit 1
+      # Each binary's output is printed in a group of its own, and the step
+      # fails at the end if any binary did, so one failure does not hide the
+      # rest. A binary gets fifteen minutes; a hang fails it, not the job.
+      - name: Run the suites
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          dir=/data/local/tmp/e
+          "$adb" push suites "$dir" > /dev/null
+          "$adb" shell "chmod 755 $dir/bin/*"
+          env="TMPDIR=/data/local/tmp \
+            EMBLEMA_SHADER_SNAPSHOTS=$dir/tree/shader-snapshots \
+            EMBLEMA_GOLDEN_IMAGES=$dir/tree/golden \
+            EMBLEMA_COST_BASELINE=$dir/tree/cost-baseline.txt"
+          failed=()
+          for exe in suites/bin/*; do
+            name=$(basename "$exe")
+            echo "::group::$name"
+            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::$name failed"
+              failed+=("$name")
+            fi
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            echo "failed: ${failed[*]}" >&2
+            exit 1
+          fi
+      - name: Emulator log
+        if: failure()
+        run: tail -100 emulator.log || true
+
   windows:
     name: windows on arm64 (native)
     # GitHub's hosted Windows 11 Arm64 runner (Cobalt 100). The target this is
