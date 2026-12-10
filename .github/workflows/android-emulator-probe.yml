@@ -30,6 +30,9 @@ env:
   NDK_VERSION: 28.2.13676358
   ANDROID_API: 29
   TARGET: x86_64-linux-android
+  # Named, so that avdmanager writes the AVD where the emulator looks for it:
+  # left to themselves, the two disagreed on this image.
+  ANDROID_AVD_HOME: /home/runner/.android/avd
 
 jobs:
   build:
@@ -105,13 +108,22 @@ jobs:
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
           sleep 2
           vulkaninfo --summary 2>&1 | grep -E "deviceName|driverName|apiVersion" || true
+      # qemu links libpulse whether or not audio is asked for, and the
+      # runner's image does not carry it.
+      - name: Install the emulator's libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libpulse0
       - name: Install the emulator and an API 34 image
         run: |
+          mkdir -p "$ANDROID_AVD_HOME"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           yes | "$sdk/sdkmanager" emulator platform-tools \
             "system-images;android-34;google_apis;x86_64" > /dev/null || [ $? -eq 141 ]
           echo no | "$sdk/avdmanager" create avd -n probe \
             -k "system-images;android-34;google_apis;x86_64" -d pixel_6
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx probe \
+            || { echo "the AVD is not where the emulator looks" >&2; exit 1; }
           "$ANDROID_HOME/emulator/emulator" -version | head -1
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Boot
