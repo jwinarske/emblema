@@ -120,6 +120,38 @@ passes, as it does on any board without lavapipe.
 crashed the emulator (a segfault in `qemu-system-x86_64-headless`) twice on
 this host before the guest finished booting, so its Vulkan is unmeasured.
 
+## Presenting to a window
+
+`android/` is a NativeActivity that presents a frame to the activity's
+`ANativeWindow` through the facade alone: `wsi::create_window_surface` and a
+`SwapchainTarget`. It is outside the workspace, as the playground is, because
+the glue it needs (`android-activity`) is no business of the library's.
+`android/build-apk.sh` builds, packages and signs it with no Gradle, and
+`android/README.md` says how to install and run it.
+
+On the API 34 emulator it presents at 1080x2400 in portrait and 2272x1080 in
+landscape, upright both ways. The context is made once. When the activity
+goes to the background Android takes the window away, and the swapchain and
+surface are destroyed with it; when it comes back they are made again on the
+new window, with the same context.
+
+**Rotation.** The swapchain used to pass the surface's `currentTransform` as
+its `preTransform`. On a display turned to landscape that is a 90-degree
+rotation, and passing it on says the frame was drawn already rotated. The
+renderer draws upright, so the compositor rotated it a second time and
+stretched it to fit. The swapchain now asks for the identity transform
+wherever the surface offers it, which every Android surface does, and the
+compositor does the rotating, at the cost of a pass on a rotated display.
+
+Android then reports every frame suboptimal while the display stays rotated,
+since the swapchain's transform is not the display's. Rebuilding on that
+rebuilt the swapchain before every frame: 120 rebuilds in 120 frames in
+landscape, 3.3 s where portrait took 2.0. So a suboptimal report is let go
+when the chosen transform is all that differs and the size has not changed,
+and rebuilds otherwise, as before. Drawing 120 frames back to back again
+after the change: landscape rebuilds once, at the turn itself, and then not
+at all, and takes 2.2 s; portrait is unchanged.
+
 ## What is not done
 
 - **GLES.** The backend opens a display through
@@ -128,9 +160,9 @@ this host before the guest finished booting, so its Vulkan is unmeasured.
   and no render node. The GLES backend's `gbm` feature is refused on Android
   for that reason. Offscreen GLES there needs a third display target on the
   default display.
-- **Presenting.** Nothing has drawn to an `ANativeWindow`. Pre-rotation and
-  the surface being destroyed and made again across the activity lifecycle
-  are unhandled and untested.
+- **Drawing pre-rotated.** The compositor rotates the frame on a rotated
+  display (see above), which costs it a pass. Drawing rotated to save it is
+  not done.
 - **A real device.** The emulator's Vulkan is the host's driver behind
   gfxstream. Adreno, Mali, PowerVR, and Mesa's Turnip and PanVK on Android are
   unmeasured, and the aarch64 build has not run anywhere.

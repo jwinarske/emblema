@@ -1,0 +1,34 @@
+# Deliberately not a member of the workspace beside it, for the playground's
+# reason and one of its own.
+#
+# The workspace bans `cc`, `cmake` and `pkg-config` from its dependency graph
+# and holds what it depends on to a short list; an Android application needs
+# glue that the library has no business carrying. `android-activity` is that
+# glue: it is what an `ANativeWindow` and the activity's lifecycle come from.
+# Nothing here is reachable from a workspace build, `cargo deny`, the MSRV job
+# or the cross-compile jobs.
+#
+# The facade alone, as the playground does: this is the check that what a
+# consumer on Android can reach is enough to put a frame on the screen.
+[package]
+name = "emblema-android-frame"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+license = "BSD-3-Clause"
+
+[lib]
+# `main`, because that is the library NativeActivity loads unless the manifest
+# names another, and a cdylib because that is what it loads.
+name = "main"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+emblema = { path = "../crates/emblema" }
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", default-features = false, features = ["rwh_06"] }
+ash = "0.38"
+raw-window-handle = "0.6"
+log = "0.4"
+android_logger = { version = "0.15", default-features = false }

@@ -2608,9 +2608,11 @@ independently; cloned versus extended policy belongs to the application.
 **Rotated panels are not handled — planned.** The intent is to use the KMS
 plane rotation property where the hardware supports the needed rotation for the
 chosen format and modifier, and to pre-rotate via a transform on the root
-canvas otherwise, choosing on capability. None of it is written: the string
-`rotation` does not appear in the presentation crates at all, and there is no
-pre-rotation path either. A panel mounted rotated comes out rotated.
+canvas otherwise, choosing on capability. None of it is written: there is no
+KMS rotation in the presentation crates and no pre-rotation path either. A
+panel mounted rotated comes out rotated. (A window is another matter. The
+Vulkan swapchain asks for the identity transform, so a rotated Android
+display is rotated by its compositor (#423).)
 
 Hotplug and modeset, in the paragraph above, *are* built — `OutputEvent::Reconfigured`
 and `DrmScanoutTarget::reconfigure` are real — which is why this one is worth

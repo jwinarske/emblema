@@ -352,6 +352,16 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets \
             --target ${{ matrix.target }} --locked -- -D warnings
+      # The NativeActivity in android/, outside the workspace and with its
+      # own lockfile: what a consumer on Android reaches through the facade,
+      # so a change there that breaks it is seen here. Built, not packaged
+      # or run; android/build-apk.sh does that by hand.
+      - name: Build the frame app
+        run: |
+          cargo clippy --locked --manifest-path android/Cargo.toml \
+            --target ${{ matrix.target }} --target-dir target -- -D warnings
+          cargo build --locked --manifest-path android/Cargo.toml \
+            --target ${{ matrix.target }} --target-dir target
       # What an APK needs of the shared library, read from the file: every
       # LOAD segment aligned to 16 KB, a soname (`build.rs` in the C API
       # crate), and the C API's entry point exported. Nothing here runs it;
