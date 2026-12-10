@@ -212,6 +212,16 @@ Setting one up:
 
    `self-hosted`, `macOS` and `ARM64` are added by default. `svc.sh` installs a
    launch agent, which runs in the account's logged-in session, as Metal needs.
+
+   Run all of this in a Terminal opened in the runner account's own desktop
+   session, reached by fast user switching, not through `su`, `sudo -u` or
+   ssh from yours. The runner keeps the `PATH` it was configured with in
+   `~/actions-runner/.path`. Configured from your shell, it carries your home
+   directory into every job, and a job log that names it (a `permission
+   denied` on a path under your home) is the sign. Writing the runner
+   account's own environment back, by running `./env.sh` from that Terminal
+   (it rewrites `.path` and `.env`) and then `./svc.sh stop` and `start`,
+   puts it right.
 5. **Turn the job on.** Settings, Secrets and variables, Actions, Variables:
    `KOSMICKRISP_RUNNER` = `true`.
 6. **Hold forks back anyway.** Settings, Actions, General: require approval
@@ -223,3 +233,22 @@ Setting one up:
 
 To take the Mac away, unset `KOSMICKRISP_RUNNER` first, then stop the service
 (`./svc.sh stop`).
+
+### When the job finds no device
+
+"Report the device" prints the reason under `cargo xtask report`'s output.
+Two have been seen:
+
+- **The loader is not found.** `ash` loads `libvulkan.dylib` by name, and
+  here `DYLD_LIBRARY_PATH` is what points that at the SDK. macOS strips `DYLD_*` variables
+  from the environment of a system binary, and every step runs `/bin/bash`,
+  so the variable set through `GITHUB_ENV` never reached cargo: the first
+  runs on this Mac failed this way, and read as a missing GPU (#445). The steps
+  now export it inside their own scripts, after bash has started. By hand,
+  `source setup-env.sh` does the same. The hosted runner's "no device" is not
+  this: its `vulkaninfo`, which finds the loader through its own rpath, finds
+  no GPU either.
+- **Metal has no GPU**, in a runner started outside a logged-in session, or
+  after a reboot before the runner account has logged in again. Automatic
+  login for the runner account avoids the second; macOS does not allow it
+  while FileVault is on.

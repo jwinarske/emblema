@@ -513,9 +513,12 @@ jobs:
             --root "$RUNNER_TEMP/VulkanSDK" --accept-licenses --default-answer \
             --confirm-command install com.lunarg.vulkan.core
           sdk="$RUNNER_TEMP/VulkanSDK/macOS"
+          # Not DYLD_LIBRARY_PATH: macOS strips DYLD_* from the environment
+          # of a system binary, and the steps run /bin/bash, so a value set
+          # here never reaches cargo and `ash` finds no loader (#445). The
+          # steps that need it export it inside their own scripts.
           {
             echo "VULKAN_SDK=$sdk"
-            echo "DYLD_LIBRARY_PATH=$sdk/lib"
             echo "VK_ADD_LAYER_PATH=$sdk/share/vulkan/explicit_layer.d"
             echo "VK_DRIVER_FILES=$sdk/share/vulkan/icd.d/libkosmickrisp_icd.json"
           } >> "$GITHUB_ENV"
@@ -528,6 +531,7 @@ jobs:
       - name: Report the device
         id: device
         run: |
+          export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
           vulkaninfo --summary || true
           cargo xtask report | tee devices.txt
           if grep -q '^vulkan:' devices.txt; then
@@ -540,7 +544,9 @@ jobs:
       # crate out off Linux by itself.
       - name: Test on KosmicKrisp
         if: steps.device.outputs.found == 'true'
-        run: cargo xtask verify --locked
+        run: |
+          export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
+          cargo xtask verify --locked
 
   macos-suites:
     name: macos suites on KosmicKrisp (self-hosted)
@@ -602,9 +608,12 @@ jobs:
             rm -rf "$work"
           fi
           sdk="$root/macOS"
+          # Not DYLD_LIBRARY_PATH: macOS strips DYLD_* from the environment
+          # of a system binary, and the steps run /bin/bash, so a value set
+          # here never reaches cargo and `ash` finds no loader (#445). The
+          # steps that need it export it inside their own scripts.
           {
             echo "VULKAN_SDK=$sdk"
-            echo "DYLD_LIBRARY_PATH=$sdk/lib"
             echo "VK_ADD_LAYER_PATH=$sdk/share/vulkan/explicit_layer.d"
             echo "VK_DRIVER_FILES=$sdk/share/vulkan/icd.d/libkosmickrisp_icd.json"
             # Outside the checkout, which `actions/checkout` wipes on every
@@ -614,18 +623,23 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$sdk/bin" >> "$GITHUB_PATH"
       # Here a missing device is a fault, where on the hosted runner it is the
-      # expected answer: this machine is here to have one. The usual cause is a
-      # runner started outside a logged-in session, where Metal has no GPU.
+      # expected answer: this machine is here to have one. The step's own
+      # output says why (`xtask report` prints the backend's error): the
+      # loader not found, or a runner started outside a logged-in session,
+      # where Metal has no GPU.
       - name: Report the device, and refuse a run with none
         run: |
+          export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
           mkdir -p target
           cargo xtask report | tee target/devices.txt
           if ! grep -q '^vulkan:' target/devices.txt; then
-            echo "::error title=No KosmicKrisp device::This runner made no Vulkan device. It has to run in a logged-in session of its account for Metal to reach the GPU; see docs/on-a-mac.md."
+            echo "::error title=No KosmicKrisp device::This runner made no Vulkan device; the step's output says why. See docs/on-a-mac.md."
             exit 1
           fi
       - name: Test on KosmicKrisp
-        run: cargo xtask verify --locked
+        run: |
+          export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib"
+          cargo xtask verify --locked
       # As on Linux: the census is a summary, and this machine is somebody's.
       - name: Keep the test output
         if: failure()
