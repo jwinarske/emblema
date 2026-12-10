@@ -349,8 +349,9 @@ X1-85 through Dozen, in `on-a-board.md`. macOS is built and run on an
 Apple M5 Pro through KosmicKrisp, in `on-a-mac.md` (#387).
 Android is built and linked with the NDK in CI for `aarch64-linux-android`
 and `x86_64-linux-android`, the whole workspace with warnings refused, and its
-suites run by hand on the API 34 emulator, in `on-android.md`. It has not run
-on an Android device, presented to a window, or drawn through GLES (#423).
+suites run by hand on the API 34 emulator and on a Mali-G57 tablet, presenting
+to a window on both, in `on-android.md`. It does not draw through GLES
+(#423).
 wasm shares the same per-target wiring and is not built here. The empty
 capability cells are the feature gating working rather than a gap: dma-buf,
 `sync_file` and GBM are Linux-kernel mechanisms behind Cargo features that only
