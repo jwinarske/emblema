@@ -24,6 +24,7 @@
 //! See `live.rs`.
 
 mod live;
+mod sweep;
 
 use emblema::present::PresentTarget;
 use emblema::vulkan::{DevicePreference, VulkanContext, VulkanHal, VulkanTexture};
@@ -59,6 +60,8 @@ struct App {
     animating: bool,
     time: f32,
     stage: Option<Stage>,
+    /// A resize sweep, when `EMBLEMA_PLAYGROUND_SWEEP` asks for one.
+    sweep: Option<sweep::Sweep>,
 }
 
 /// Everything that needs a window, built when one arrives.
@@ -79,6 +82,9 @@ struct Stage {
     /// is sixteen texels and the alternative is a lazily-created resource
     /// whose absence is a rendering bug rather than an allocation saved.
     sheet: Option<VulkanTexture>,
+    /// Where to write the next frame, read back from the swapchain image
+    /// after drawing and before presenting; see `sweep`.
+    capture: Option<std::path::PathBuf>,
 }
 
 enum View {
@@ -105,6 +111,7 @@ impl App {
             animating: true,
             time: 0.0,
             stage: None,
+            sweep: sweep::Sweep::from_env(),
         }
     }
 
@@ -200,6 +207,10 @@ impl App {
         let Some(stage) = &mut self.stage else {
             return;
         };
+        if let Some(sweep) = &self.sweep {
+            let size = stage.window.inner_size();
+            stage.capture = sweep.capture_path(size.width, size.height);
+        }
         match (scene, draw) {
             (Some(scene), _) => stage.show_corpus(&scene),
             (None, Some(draw)) => {
@@ -218,6 +229,21 @@ impl App {
                 stage.sheet = sheet;
             }
             (None, None) => {}
+        }
+        if let Some(sweep) = &mut self.sweep {
+            let next = sweep.frame(|| {
+                let size = stage.window.inner_size();
+                sweep::Reading {
+                    window: Extent2D::new(size.width, size.height),
+                    swapchain: stage.target.extent(),
+                    presented: stage.target.presented_frames(),
+                    stale_rebuilds: stage.target.stale_rebuilds(),
+                    throttle_waits: stage.target.throttle_waits(),
+                }
+            });
+            if let Some(size) = next {
+                let _ = stage.window.request_inner_size(size);
+            }
         }
     }
 }
@@ -317,8 +343,11 @@ impl Stage {
             .submit_recording(&mut self.ctx, &recording, &images)
         {
             eprintln!("submit: {e}");
-        } else if let Err(e) = self.target.present(&mut self.ctx) {
-            eprintln!("present: {e}");
+        } else {
+            self.capture_if_asked();
+            if let Err(e) = self.target.present(&mut self.ctx) {
+                eprintln!("present: {e}");
+            }
         }
         let extent = Extent2D::new(scene.size.width, scene.size.height);
         self.scene_texture = Some((texture, extent));
@@ -334,8 +363,31 @@ impl Stage {
         {
             return eprintln!("submit: {e}");
         }
+        self.capture_if_asked();
         if let Err(e) = self.target.present(&mut self.ctx) {
             eprintln!("present: {e}");
+        }
+    }
+
+    /// Write the frame just drawn, if one was asked for: the swapchain image
+    /// itself, read back before it is presented, so what is written is what
+    /// the window was given at the window's own size.
+    fn capture_if_asked(&mut self) {
+        let Some(path) = self.capture.take() else {
+            return;
+        };
+        let result = self.target.acquired_image().and_then(|image| {
+            let (extent, format) = (image.extent(), image.format());
+            self.ctx
+                .read_texture(image)
+                .map(|bytes| (extent, format, bytes))
+        });
+        match result {
+            Ok((extent, format, bytes)) => match sweep::write_ppm(&path, extent, format, &bytes) {
+                Ok(()) => eprintln!("captured {}", path.display()),
+                Err(e) => eprintln!("capture {}: {e}", path.display()),
+            },
+            Err(e) => eprintln!("capture: {e}"),
         }
     }
 }
@@ -414,14 +466,26 @@ impl ApplicationHandler for App {
             surface,
             scene_texture: None,
             sheet,
+            capture: None,
         });
         self.announce();
+        if let (Some(sweep), Some(stage)) = (&mut self.sweep, &self.stage) {
+            eprintln!(
+                "sweeping {} sizes, {} frames each",
+                sweep::SIZE_COUNT,
+                sweep::FRAMES_PER_SIZE
+            );
+            let _ = stage.window.request_inner_size(sweep.first());
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                if let Some(sweep) = &mut self.sweep {
+                    sweep.reconfigures += 1;
+                }
                 if let Some(stage) = &mut self.stage {
                     let extent = Extent2D::new(size.width.max(1), size.height.max(1));
                     if let Err(e) = stage.target.reconfigure(&mut stage.ctx, extent) {
@@ -453,7 +517,17 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(sweep) = &self.sweep {
+            // The report is printed in `exiting`, which runs once: this runs
+            // again after `exit` is asked for, until the loop stops.
+            if sweep.done {
+                return event_loop.exit();
+            }
+            // Drawn continuously while sweeping, still scene or not: the
+            // frames are what is being counted.
+            return self.request_redraw();
+        }
         // A moving scene asks for the next frame itself; a still one waits for
         // an event, so the tool costs nothing while it sits there.
         if self.is_moving() {
@@ -462,6 +536,9 @@ impl ApplicationHandler for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(sweep) = &self.sweep {
+            eprint!("{}", sweep.report());
+        }
         // Torn down in the order the objects depend on each other: the scene
         // texture and the swapchain belong to the context, and the surface
         // outlives the swapchain built on it.

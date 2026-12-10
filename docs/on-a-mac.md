@@ -99,8 +99,9 @@ What it does not offer, and what that means here:
   enable.
 - **No `VK_EXT_headless_surface`.** The swapchain tests present into a
   `CAMetalLayer` instead, one with no window behind it, through
-  `emblema_present_vk::create_metal_surface`; see below. The facade's own
-  swapchain test, `wsi_reachable`, uses the headless surface and skips.
+  `emblema_present_vk::create_metal_surface`; see below. So does the
+  facade's own swapchain test, `wsi_reachable`, which skipped here until
+  #446.
 - **No dma-buf, and no `sync_file`.** Both are Linux-kernel mechanisms, and
   the `emblema` facade turns their features on for Linux and Android only.
   KosmicKrisp does offer `VK_KHR_external_fence_fd` and
@@ -128,6 +129,42 @@ window has the window's bounds and does not meet this. The tests give theirs
 bounds, and resize it, as a window resize would, where they test
 reconfiguring.
 
+### A real window
+
+The playground opens a `winit` window and presents to it through
+`create_window_surface` on KosmicKrisp. Its resize sweep,
+`EMBLEMA_PLAYGROUND_SWEEP=1 cargo run` from `playground/`, resizes the window
+through seven sizes, draws 30 frames at each, and prints what presenting cost.
+On the M5 Pro, 2026-12-09 (#446):
+
+```
+      asked      window   swapchain presented stale rebuilds      throttle   reconfigures
+   1024x640    1024x640    1024x640        30              0            28              2
+    400x900     400x900     400x900        60              0            56              3
+  1600x1000   1600x1000   1600x1000        90              0            84              4
+    333x217     333x217     333x217       120              0           112              5
+   1280x720    1280x720    1280x720       150              0           140              6
+    900x400     900x400     900x400       180              0           168              7
+    768x768     768x768     768x768       210              0           196              8
+```
+
+The swapchain follows the window at every size, and the presentation engine
+never called it stale: `SwapchainTarget::stale_rebuilds` stays at zero over
+210 frames, where a rebuild before every frame is what the zero-bounds layer
+and Android in landscape (#423) both did. Each resize costs the one
+reconfigure the playground asks for; the first is the `Resized` winit sends
+at startup. The throttle waits are FIFO pacing to the display's 120 Hz.
+
+The picture is right at every size, too. With `EMBLEMA_PLAYGROUND_CAPTURE` set
+the sweep writes the last frame at each size, read back from the swapchain
+image before it is presented. The scene, `rect-fill`, is fitted into the
+window at its own aspect and centered, and its white rectangle lands where that
+puts it to within its antialiased edge: x 273 to 750 and y 81 to 558 at 1024 by
+640, where a scale of five puts it at 272 to 752 and 80 to 560, and likewise at
+the other six sizes.
+
+The display was an LG at 2560 by 1440 and a scale of one, so a Retina scale of
+two is not measured here, nor is moving the window between displays.
 ## What the suite says
 
 `cargo xtask verify` with both drivers installed and none named:
