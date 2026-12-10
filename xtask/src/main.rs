@@ -12,6 +12,8 @@
 //!   comparison in the suite can see a scene both implementations get wrong the
 //!   same way.
 //! - `gate` -- everything that has to pass before a commit, as one exit code.
+//! - `bundle-macos` -- a program, the Vulkan loader and KosmicKrisp in an app
+//!   bundle that runs with no SDK installed.
 //!
 //! Planned:
 //!
@@ -32,6 +34,7 @@
 //! desktop must survive a failed test run.
 
 mod bench;
+mod bundle;
 mod ci;
 mod drivers;
 mod drm;
@@ -84,6 +87,16 @@ Commands:
                     stopping at the first failure. Exits non-zero if any step
                     did not pass.
                     --software  as for verify, above.
+  bundle-macos <program> <Name.app>
+                    Put a program, the Vulkan loader and KosmicKrisp in an app
+                    bundle that runs on a Mac with no SDK installed, with their
+                    licenses, and sign it. Takes the SDK from VULKAN_SDK.
+                    macOS only; see docs/on-a-mac.md.
+                    --id ID         the bundle identifier, default
+                                    org.emblema.<name>.
+                    --sign IDENTITY sign with this identity rather than ad
+                                    hoc, the dylibs too (untested here).
+                    --sdk DIR       the SDK's macOS directory.
   help              This text.
 ";
 
@@ -386,6 +399,13 @@ fn main() {
                 }
             }
         }
+        Some("bundle-macos") => match bundle::parse(&rest).and_then(|o| bundle::run(&o)) {
+            Ok(text) => print!("{text}"),
+            Err(text) => {
+                eprintln!("bundle-macos: {text}");
+                std::process::exit(1);
+            }
+        },
         Some("help") | Some("--help") | Some("-h") | None => print!("{USAGE}"),
         Some(other) => {
             // Named rather than merely refused, and alongside what does exist,

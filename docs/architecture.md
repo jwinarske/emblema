@@ -3414,7 +3414,7 @@ project ships and what the OS provides:
 | Cell | Non-Rust runtime components | Provider |
 |---|---|---|
 | Vulkan + WSI | Vulkan loader and driver | OS / GPU vendor |
-| Vulkan + WSI (Apple) | Vulkan loader and KosmicKrisp (Mesa, MIT) | **Bundled by us** |
+| Vulkan + WSI (Apple) | Vulkan loader (Apache-2.0) and KosmicKrisp (Mesa, MIT), in the app bundle | **Bundled by us** (`cargo xtask bundle-macos`) |
 | **Vulkan + DRM** | Vulkan driver only — no userspace display library at all | OS / GPU vendor |
 | Vulkan + DRM, `gbm` | Vulkan driver, libgbm (dlopen'd) | OS / Mesa / vendor |
 | GLES + WSI | libEGL, libGLESv2 (dlopen'd) | OS / Mesa / vendor |
@@ -3436,7 +3436,11 @@ reimplemented and kept in sync — so `libgbm.so.1` is dlopen'd, loaded only whe
 one of those is instantiated. The Vulkan loader and KosmicKrisp remain the only
 non-Rust components the project itself ships, on Apple platforms only: LunarG
 recommends embedding both in an application bundle rather than relying on a
-system-wide install. KosmicKrisp is Mesa's Vulkan-on-Metal driver, conformant
+system-wide install, and `cargo xtask bundle-macos` does that, with their
+licenses, for any program built on emblema. Nothing in the renderer changes
+for it: `ash` opens the loader by name and dyld finds it through the
+executable's rpath, and the loader finds the driver's manifest in the bundle's
+resources (#447). KosmicKrisp is Mesa's Vulkan-on-Metal driver, conformant
 and an ordinary driver to the loader, not MoltenVK, which is a portability
 driver (`on-a-mac.md`).
 

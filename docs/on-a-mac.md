@@ -165,6 +165,60 @@ the other six sizes.
 
 The display was an LG at 2560 by 1440 and a scale of one, so a Retina scale of
 two is not measured here, nor is moving the window between displays.
+## Shipping an app
+
+An app built on emblema can carry the Vulkan loader and KosmicKrisp inside its
+bundle and run on a Mac with no SDK installed, as LunarG recommends (#447).
+Nothing in emblema changes for it. `ash` opens the loader by its bare name,
+`libvulkan.dylib`, and dyld looks a bare name up in the executable's rpaths;
+the loader looks for driver manifests in the bundle's
+`Contents/Resources/vulkan/icd.d`, which is how the SDK's own `vkcube.app`
+finds MoltenVK. So the layout is all there is to it:
+
+```
+Name.app/Contents/
+  Info.plist
+  MacOS/<program>                          rpath @executable_path/../Frameworks
+  Frameworks/libvulkan.1.dylib             the loader
+  Frameworks/libvulkan.dylib               -> libvulkan.1.dylib, the name ash opens
+  Frameworks/libvulkan_kosmickrisp.dylib   KosmicKrisp
+  Resources/vulkan/icd.d/libkosmickrisp_icd.json
+  Resources/licenses/                      the loader's and KosmicKrisp's
+```
+
+`cargo xtask bundle-macos <program> <Name.app>` makes it from a built program
+and the SDK `VULKAN_SDK` names, and signs it ad hoc. KosmicKrisp depends on
+nothing outside macOS, so the two libraries are all that travels. MoltenVK is
+not bundled: the app gets the conformant driver and only that one.
+
+Tried on the M5 Pro with the `showcase` example, run with every variable that
+could point at the SDK removed and no loader anywhere else on the machine.
+dyld loaded the bundle's `libvulkan.1.dylib` and the loader the bundle's
+KosmicKrisp, and the picture was byte for byte the one drawn through the SDK.
+The `macos-suites` CI job does the same on every run.
+
+**Signing.** Ad hoc, which is what was tried, the two libraries keep LunarG's
+signatures and only the app is signed. A Developer ID build is different, and
+untested here for want of an identity: LunarG signs both libraries with its
+own team and with library validation, and an app with a hardened runtime, which
+notarization requires, refuses a library from another team. So
+`--sign <identity>` signs the libraries with the app's identity as well. The
+alternative is the `com.apple.security.cs.disable-library-validation`
+entitlement, which weakens the app's own protection for the sake of two files.
+
+**Licenses.** The loader is Apache-2.0 and KosmicKrisp MIT, and each bundle
+carries both texts in `Resources/licenses`. LunarG's SDK ships no license
+texts, so they were taken from upstream; `xtask/assets/macos-bundle/README.md`
+says from where, and what they do not cover. The driver library holds Mesa code
+beyond KosmicKrisp's own, so check them against LunarG's licensing registry
+before shipping.
+
+A windowed app bundles the same way. The playground was bundled too and not
+launched from its bundle: the shell that tried ran in launchd's `Background`
+domain rather than the desktop's `Aqua` one, where KosmicKrisp still drew
+offscreen but no window could open, by hand or through `open`. So the windowed
+case rests on the same loader and driver the `showcase` run loaded.
+
 ## What the suite says
 
 `cargo xtask verify` with both drivers installed and none named:
