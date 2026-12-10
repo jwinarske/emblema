@@ -260,14 +260,12 @@ layer, so the suites that use one say so and run unchecked, as on the
 tablet.
 
 SwiftShader found four tests that fail there and nowhere CI ran before. The
-job skips the ones still open by exact name, each until its issue is fixed:
+job skips the one still open by exact name until its issue is fixed:
 
 - `a_destination_read_in_the_shader_lands_on_each_pixel`: the sampled
   destination read, as on the Mali tablet (#460).
-- `a_texture_is_placed_in_a_device_block_on_any_device`: an 8 MiB texture gets
-  an allocation of its own (#462).
 
-The other two were `gradient_routes`, whose two routes differed by two levels
+Two more were in `gradient_routes`, whose two routes differed by two levels
 (#463). SwiftShader snaps vertices to a sixteenth of a pixel, the coarsest
 Vulkan allows, where lavapipe snaps to a 256th, and the interpolated route has
 a vertex at every stop. The tests now allow what the device's own grid can move
@@ -276,6 +274,14 @@ a stop by, which on lavapipe is under a level, and run here.
 On a Linux host the emulator's SwiftShader also runs as an ordinary Vulkan
 driver: `VK_ICD_FILENAMES=$ANDROID_HOME/emulator/lib64/vulkan/vk_swiftshader_icd.json`
 puts it under any suite. #463 was reproduced and fixed that way.
+
+`a_texture_is_placed_in_a_device_block_on_any_device` failed too: an 8 MiB
+texture got an allocation of its own (#462). gfxstream over SwiftShader lists
+two memory types, one the host maps and one it cannot, and a color image may
+use only the first. The context sized its blocks from the types the device lists,
+saw one the host cannot map, and kept the host's small block size for the type
+every texture lands in. It now asks a small image which types a texture can
+reach, and the test runs here.
 
 It also found the golden corpus taking SwiftShader for its reference. The
 corpus asks for a software device, and its images are lavapipe's renders, at

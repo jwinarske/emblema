@@ -1474,22 +1474,20 @@ impl VulkanContext {
 
         // The allocator sizes a block by its memory type: the host's size for
         // a type the host can map, the device's for one it cannot. A device
-        // with no type of the second kind, V3D's one type or lavapipe's, would
-        // take its textures from host blocks, and with a small host size give
-        // every texture larger than it an allocation of its own, made in the
-        // frame that first draws with it. There the larger size is both.
+        // whose textures cannot reach a type of the second kind, V3D's one
+        // type or lavapipe's, would take them from host blocks, and with a
+        // small host size give every texture larger than it an allocation of
+        // its own, made in the frame that first draws with it. There the
+        // larger size is both.
+        //
+        // Which types a texture can reach, not which the device lists: an
+        // Android emulator's gfxstream over SwiftShader lists a device-only
+        // type that no color image may use, and its textures took host blocks
+        // (#462).
         let blocks = {
             // SAFETY: the instance and the physical device are live.
             let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-            let device_only = memory.memory_types[..memory.memory_type_count as usize]
-                .iter()
-                .any(|ty| {
-                    !ty.property_flags
-                        .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-                        && !ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
-                });
+            let device_only = textures_reach_device_only_memory(&device, &memory);
             if device_only {
                 blocks
             } else {
@@ -3022,6 +3020,63 @@ fn detect_capabilities(
         driver_name: format!("vulkan {}", api_version_string(props.api_version)),
         software: props.device_type == vk::PhysicalDeviceType::CPU,
     }
+}
+
+/// Whether a texture can be placed in device memory the host cannot map.
+///
+/// Asked of a small image made the way `create_texture` makes a render target,
+/// and destroyed at once: the memory types an image may use are not every type
+/// the device lists. One image answers for every texture because the spec makes
+/// `memoryTypeBits` the same for color images of the same tiling, create flags
+/// and external handle types, whatever their format, usage or sample count;
+/// `create_texture` makes them all optimal, with no flags and no handle types.
+/// Depth and stencil formats are not covered by that, and are not asked.
+///
+/// If the image cannot be made, every type the device lists is taken instead,
+/// which is what this decided from before #462.
+fn textures_reach_device_only_memory(
+    device: &ash::Device,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+) -> bool {
+    let device_only = |index: usize| {
+        // Device-local as well as unmapped: the allocator places a texture
+        // in a device-local type, so that is the kind whose block size counts.
+        let flags = memory.memory_types[index].property_flags;
+        flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            && !flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+    };
+    let count = memory.memory_type_count as usize;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D {
+            width: 16,
+            height: 16,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(
+            vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        )
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: the device is live, and the image is destroyed before return
+    // without memory ever being bound to it.
+    let reachable = unsafe {
+        device.create_image(&info, None).ok().map(|image| {
+            let bits = device.get_image_memory_requirements(image).memory_type_bits;
+            device.destroy_image(image, None);
+            bits
+        })
+    };
+    let reachable = reachable.unwrap_or(u32::MAX);
+    (0..count).any(|i| reachable & (1 << i) != 0 && device_only(i))
 }
 
 fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
