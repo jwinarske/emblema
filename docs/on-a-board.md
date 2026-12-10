@@ -6907,7 +6907,9 @@ in the destination too. `a_destination_read_in_the_shader_lands_on_each_pixel` d
 the stripes at 1366 wide and 1080 tall, on both backends with the blend unit's
 modes withheld, and on Vulkan a second time with
 `ContextConfig::sample_destination`, which asks for the sampled read on any
-device, so that path is tested off this board too.
+device, so that path is tested off this board too. Off it, the sampled read
+is not always exact: on a Mali-G57 its linear filter mixes in about 1/255 of
+the neighboring pixel (`on-android.md`, #460).
 
 | on the board's Vulkan | fetch (main) | sampled at the queried size | sampled at the clip position |
 |---|---|---|---|

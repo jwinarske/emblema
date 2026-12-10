@@ -1,13 +1,14 @@
 # Building for Android
 
-emblema builds and links for Android with the NDK, and its suites run on the
-Android emulator. That is as far as it goes so far (#423): it has not run on
-an Android phone or board, nothing has presented to an Android window, and the
-GLES backend has no display it can open there.
+emblema builds and links for Android with the NDK, its suites run on the
+Android emulator and on a Mali tablet, and a NativeActivity presents to an
+Android window on both (#423). The GLES backend has no display it can open
+there.
 
-Everything below was measured on 2026-12-09 with NDK r28c (28.2.13676358),
-against an API 34 x86-64 emulator image (`sdk_gphone64_x86_64`, Android 14),
-emulator 37.2.12.0.
+The emulator figures below were measured on 2026-12-09 with NDK r28c
+(28.2.13676358), against an API 34 x86-64 emulator image
+(`sdk_gphone64_x86_64`, Android 14), emulator 37.2.12.0. The device figures
+are in [On a device](#on-a-device).
 
 ## What it needs
 
@@ -120,6 +121,54 @@ passes, as it does on any board without lavapipe.
 crashed the emulator (a segfault in `qemu-system-x86_64-headless`) twice on
 this host before the guest finished booting, so its Vulkan is unmeasured.
 
+## On a device
+
+An Amazon Fire Max 11 (`KFSNWI`): MediaTek MT8188, Android 11 (API 30), with
+a Mali-G57 MC2 on Arm's own driver, libmali r26p0. The same day, the same NDK,
+for `aarch64-linux-android`: this is the first place the aarch64 build ran.
+The binaries were pushed and run as on the emulator above. `cargo xtask
+report`, cross-built and run on the tablet, says:
+
+```
+vulkan:0 (vulkan)
+  device            Mali-G57 MC2
+  driver            vulkan 1.1.131
+  max texture       16383
+  sample counts     1, 4, 8
+  advanced blend    no
+  dma-buf           import no, export no, modifiers yes
+  sync_file         export no, import no
+  scanout           no
+  float targets     yes
+  render formats    0
+```
+
+Vulkan 1.1, the floor the renderer asks for. The tablet has no validation
+layer, so the suites that use it say `the validation layer is unavailable,
+so API use went unchecked`.
+
+120 test binaries, 1,917 tests: the emulator's 1,915 and the two swapchain
+tests that presenting added. 1,885 pass, the named skips among them; the
+golden corpus skips for want of a software device, as on the emulator. 31 of
+the 32 failures are the host checks the emulator fails too: `documentation`
+(21), `xtask` (5), `licensing` (3) and `dependencies` (2). The Vulkan suites
+pass: `gpu` 7/7, `gpu_draw` 63/63, `gpu_image` 7/7, `end_to_end` 9/9, and the
+device-loss suites.
+
+The other failure is
+`blend_modes::a_destination_read_in_the_shader_lands_on_each_pixel`, in its
+`vulkan, sampled` arm only. That arm forces the sampled destination read, the
+one only the GC7000UL's driver uses (#452). The read goes through the linear
+sampler and picks up about 1/255 of the neighboring pixel once the
+coordinate passes about a quarter of the target. Mali itself fetches the
+destination, which is exact, so nothing it draws is affected; the sampled
+path is #460.
+
+The frame app (`android/build-apk.sh arm64-v8a`) presents at 1200x2000 in
+portrait and 2000x1200 in landscape, upright both ways. With the tablet
+locked it presented four frames, lost the window to the lock screen, and kept
+its context: the lock screen takes the window as going to the background does.
+
 ## Presenting to a window
 
 `android/` is a NativeActivity that presents a frame to the activity's
@@ -163,9 +212,8 @@ at all, and takes 2.2 s; portrait is unchanged.
 - **Drawing pre-rotated.** The compositor rotates the frame on a rotated
   display (see above), which costs it a pass. Drawing rotated to save it is
   not done.
-- **A real device.** The emulator's Vulkan is the host's driver behind
-  gfxstream. Adreno, Mali, PowerVR, and Mesa's Turnip and PanVK on Android are
-  unmeasured, and the aarch64 build has not run anywhere.
+- **Other GPUs.** One Mali on Arm's driver is measured. Adreno, PowerVR,
+  and Mesa's Turnip and PanVK on Android are not.
 - **The emulator in CI.** Whether a hosted runner's emulator offers enough
   Vulkan is still open (see the `-gpu swiftshader_indirect` crash above).
 - **`AHardwareBuffer`**, Android's own buffer sharing
@@ -183,4 +231,4 @@ SDK manager, then for `aarch64-linux-android` and `x86_64-linux-android`:
 - reads `libimpeller.so` and fails unless every `LOAD` segment is aligned to
   16 KB, its soname is `libimpeller.so`, and it exports `ImpellerGetVersion`.
 
-It runs nothing. The emulator results above were run by hand.
+It runs nothing. The emulator and device results above were run by hand.

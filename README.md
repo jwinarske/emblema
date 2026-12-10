@@ -342,7 +342,8 @@ where parity is partial and how it is verified.
 - [`docs/on-a-mac.md`](https://github.com/jwinarske/emblema/blob/main/docs/on-a-mac.md) -- running the suite on
   Apple-silicon macOS through KosmicKrisp, Mesa's Vulkan-on-Metal driver.
 - [`docs/on-android.md`](https://github.com/jwinarske/emblema/blob/main/docs/on-android.md) -- building for
-  Android with the NDK, and running the suite on the emulator.
+  Android with the NDK, running the suite on the emulator and a Mali tablet,
+  and presenting to a window.
 - [`docs/parity.md`](https://github.com/jwinarske/emblema/blob/main/docs/parity.md) and
   [`docs/non-parity.md`](https://github.com/jwinarske/emblema/blob/main/docs/non-parity.md) -- what this draws compared
   with `dart:ui`, and where it knowingly differs from upstream Impeller.
