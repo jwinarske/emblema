@@ -15,10 +15,11 @@
 //! Set `UPDATE_GOLDEN_IMAGES=1` to rewrite them. That is the reviewed event and the diff is
 //! the claim, exactly as `UPDATE_COST_BASELINE` and `UPDATE_SHADER_SNAPSHOTS` are.
 //!
-//! Pinned to the software reference, which is the device `docs/architecture.md` names for this
-//! rung and the one CI has. A hardware device is not held to these: the tolerances below are
-//! wide enough for a conformant driver and no wider, and `conformance.rs` is what compares
-//! hardware against software.
+//! Pinned to the software reference, lavapipe, which is the device `docs/architecture.md`
+//! names for this rung and the one CI has, by name: another CPU rasterizer is skipped. A
+//! hardware device is not held to these: the tolerances below are wide enough for a
+//! conformant driver and no wider, and `conformance.rs` is what compares hardware against
+//! software.
 
 // A golden that does not match is a failure and a panic is how a test reports one. The
 // comparison runs from helpers, so clippy's test-code exemption does not reach them.
@@ -134,6 +135,16 @@ fn every_corpus_scene_matches_its_golden() {
             return;
         }
     };
+    // Any CPU device answers `Software`, and lavapipe is not the only one: an Android
+    // emulator's SwiftShader is another, and differs from these images at antialiased edges
+    // and in the shader-blended modes by far more than the tolerances, which are lavapipe's.
+    // The images are lavapipe's renders, so another rasterizer is skipped rather than held to
+    // them; `conformance.rs` is what compares devices (#423).
+    let name = ctx.capabilities().device_name.clone();
+    if !name.starts_with("llvmpipe") {
+        eprintln!("skipping: the software device is {name}, and the images are lavapipe's");
+        return;
+    }
     let scenes = corpus();
     let honors_scissor = honors_scissor_when_multisampled(&mut ctx);
 
