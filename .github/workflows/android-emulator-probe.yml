@@ -1,0 +1,161 @@
+# A probe, not a check: can a hosted runner's Android emulator give the
+# suites a Vulkan device? (#423)
+#
+# The runner has no GPU, so the guest's Vulkan has to come from software.
+# There are three ways to get it, and each gets its own job:
+#
+# - swiftshader_indirect: the emulator's own software renderer, on the host
+#   side. It crashed twice before boot on a workstation, which is why this
+#   is a probe at all.
+# - guest: rendering inside the guest, with no host GPU at all.
+# - host: gfxstream forwarding to the host's Vulkan, which on a runner is
+#   Mesa's lavapipe, the device the `verify` job already runs the suites on.
+#
+# Each job boots an API 34 x86-64 image, then runs `xtask report` and two
+# Vulkan suites and prints what it got. A failed suite does not fail the job;
+# only a boot that never finishes does. Runs on pushes to this branch only.
+
+name: android emulator probe
+
+on:
+  push:
+    branches: [android-emulator-423]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: 28.2.13676358
+  ANDROID_API: 29
+  TARGET: x86_64-linux-android
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Add the target
+        run: rustup target add "$TARGET"
+      - name: Install the NDK and point cargo at its clang
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" > /dev/null || [ $? -eq 141 ]
+          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "$bin/clang" || { echo "no NDK clang at $bin" >&2; exit 1; }
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$bin/$TARGET$ANDROID_API-clang"
+            echo "CC_x86_64_linux_android=$bin/$TARGET$ANDROID_API-clang"
+            echo "AR_x86_64_linux_android=$bin/llvm-ar"
+            echo "NDK_BIN=$bin"
+          } >> "$GITHUB_ENV"
+      - name: Build the probe's binaries
+        run: |
+          mkdir -p probe
+          cargo build -p xtask --target "$TARGET" --locked
+          cp "target/$TARGET/debug/xtask" probe/
+          for spec in "emblema-hal-vulkan --features gpu --test gpu" \
+                      "emblema-renderer --test end_to_end"; do
+            # shellcheck disable=SC2086
+            exe=$(cargo test --locked -p $spec --no-run --target "$TARGET" \
+                    --message-format=json \
+                  | jq -r 'select(.executable != null) | .executable')
+            test -n "$exe" || { echo "no test binary for $spec" >&2; exit 1; }
+            cp "$exe" "probe/$(basename "${spec##* }")"
+          done
+          for f in probe/*; do "$NDK_BIN/llvm-strip" "$f"; done
+          ls -l probe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: probe
+          path: probe/
+
+  emulator:
+    name: emulator (-gpu ${{ matrix.gpu }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        gpu: [swiftshader_indirect, guest, host]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: probe
+          path: probe
+      - name: Open /dev/kvm to the runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      # For -gpu host: the host's GL and Vulkan, both Mesa's software
+      # drivers, and an X server for the emulator's GL context.
+      - name: Install Mesa and Xvfb
+        if: matrix.gpu == 'host'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 xvfb vulkan-tools
+          Xvfb :99 -screen 0 1280x1024x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          sleep 2
+          vulkaninfo --summary 2>&1 | grep -E "deviceName|driverName|apiVersion" || true
+      - name: Install the emulator and an API 34 image
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$sdk/sdkmanager" emulator platform-tools \
+            "system-images;android-34;google_apis;x86_64" > /dev/null || [ $? -eq 141 ]
+          echo no | "$sdk/avdmanager" create avd -n probe \
+            -k "system-images;android-34;google_apis;x86_64" -d pixel_6
+          "$ANDROID_HOME/emulator/emulator" -version | head -1
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Boot
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$ANDROID_HOME/emulator/emulator" -avd probe -no-window -no-audio \
+            -no-boot-anim -no-snapshot -gpu ${{ matrix.gpu }} \
+            > emulator.log 2>&1 &
+          pid=$!
+          echo "EMULATOR_PID=$pid" >> "$GITHUB_ENV"
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$pid" 2> /dev/null; then
+              echo "the emulator exited before boot" >&2
+              tail -60 emulator.log >&2
+              exit 1
+            fi
+            if [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+              echo "booted"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "no boot in ten minutes" >&2
+          tail -60 emulator.log >&2
+          exit 1
+      - name: Probe
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" shell getprop ro.hardware.vulkan
+          "$adb" shell getprop ro.hardware.egl
+          "$adb" shell pm list features | grep -i vulkan || true
+          "$adb" push probe /data/local/tmp/probe > /dev/null
+          "$adb" shell chmod 755 '/data/local/tmp/probe/*'
+          run() {
+            echo "::group::$1"
+            "$adb" shell "cd /data/local/tmp/probe && TMPDIR=/data/local/tmp $*" \
+              > "out-$1.txt" 2>&1 || echo "exit $?" >> "out-$1.txt"
+            cat "out-$1.txt"
+            echo "::endgroup::"
+          }
+          run ./xtask report
+          run ./gpu --test-threads=1
+          run ./end_to_end --test-threads=1
+          grep -h -E '^(  device|  driver|test result|exit )' out-*.txt || true
+      - name: Emulator log
+        if: always()
+        run: tail -100 emulator.log || true
