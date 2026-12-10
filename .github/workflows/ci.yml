@@ -532,16 +532,13 @@ jobs:
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
       #
-      # Three tests fail on SwiftShader and are skipped here by exact name,
-      # each until its issue is fixed. They still run in every other job.
-      # - a texture gets an allocation of its own, not a device block (#462);
-      # - the two gradient routes differ by two levels (#463), twice.
+      # One test fails on SwiftShader and is skipped here by exact name until
+      # its issue is fixed. It still runs in every other job.
+      # - a texture gets an allocation of its own, not a device block (#462).
       - name: Run the suites
         env:
           SKIP: >-
             --skip a_texture_is_placed_in_a_device_block_on_any_device
-            --skip a_baked_ramp_is_the_coarser_of_the_two_routes
-            --skip the_routes_agree_over_generated_gradients
             --exact
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
