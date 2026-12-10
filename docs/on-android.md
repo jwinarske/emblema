@@ -260,15 +260,22 @@ layer, so the suites that use one say so and run unchecked, as on the
 tablet.
 
 SwiftShader found four tests that fail there and nowhere CI ran before. The
-job skips them by exact name, each until its issue is fixed:
+job skips the ones still open by exact name, each until its issue is fixed:
 
 - `a_destination_read_in_the_shader_lands_on_each_pixel`: the sampled
   destination read, as on the Mali tablet (#460).
 - `a_texture_is_placed_in_a_device_block_on_any_device`: an 8 MiB texture gets
   an allocation of its own (#462).
-- `a_baked_ramp_is_the_coarser_of_the_two_routes` and
-  `the_routes_agree_over_generated_gradients`: the two gradient routes differ
-  by two levels (#463).
+
+The other two were `gradient_routes`, whose two routes differed by two levels
+(#463). SwiftShader snaps vertices to a sixteenth of a pixel, the coarsest
+Vulkan allows, where lavapipe snaps to a 256th, and the interpolated route has
+a vertex at every stop. The tests now allow what the device's own grid can move
+a stop by, which on lavapipe is under a level, and run here.
+
+On a Linux host the emulator's SwiftShader also runs as an ordinary Vulkan
+driver: `VK_ICD_FILENAMES=$ANDROID_HOME/emulator/lib64/vulkan/vk_swiftshader_icd.json`
+puts it under any suite. #463 was reproduced and fixed that way.
 
 It also found the golden corpus taking SwiftShader for its reference. The
 corpus asks for a software device, and its images are lavapipe's renders, at

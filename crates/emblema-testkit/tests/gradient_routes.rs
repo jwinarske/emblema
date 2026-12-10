@@ -29,6 +29,16 @@
 //! interpolates in the rasterizer's precision and the other evaluates in the
 //! shader's. One level is what the hand-written case measures; if a generated
 //! one exceeds it, the interesting question is which input did.
+//!
+//! # And what the device's snapping adds
+//!
+//! The interpolated route has a vertex at every stop, and the rasterizer snaps
+//! vertices to its sub-pixel grid, which Vulkan lets be as coarse as a
+//! sixteenth of a pixel. On a steep gradient a stop moved that far is levels
+//! of difference. lavapipe's grid is fine enough that it never reaches one;
+//! SwiftShader's is the coarsest allowed, and does (#463). So each bound here
+//! is the measured one plus what the device's own grid can move a stop by:
+//! see `snap` and `allowed`.
 
 use emblema_hal::BlendMode;
 use emblema_hal_vulkan::validation::Validated;
@@ -237,6 +247,78 @@ fn scenes(case: &Case) -> (Scene, Scene) {
     (interpolated, per_fragment)
 }
 
+/// A step of the device's sub-pixel grid, in pixels. `allowed` says what it is
+/// used for and how far that goes.
+///
+/// The interpolated route puts a vertex at every stop, inside the rectangle,
+/// and the rasterizer snaps each to `subPixelPrecisionBits`. The per-fragment
+/// route has only the rectangle's corners, and works out where a stop falls
+/// in the shader. So a stop of the interpolated route can sit up to half a grid
+/// step from where the other route puts it. Vulkan allows as few as four bits,
+/// a sixteenth of a pixel. lavapipe snaps to eight, which is why this file's
+/// bounds were measured as one level and zero; SwiftShader snaps to four, and
+/// a spike a pixel and a half wide came out two levels apart (#463).
+fn snap(ctx: &Validated) -> f32 {
+    // SAFETY: the instance and the physical device are the context's, and live.
+    let limits = unsafe {
+        ctx.raw_instance()
+            .get_physical_device_properties(ctx.raw_physical_device())
+    }
+    .limits;
+    1.0 / (1u32 << limits.sub_pixel_precision_bits.min(16)) as f32
+}
+
+/// The steepest the gradient climbs, in levels per pixel of its axis: the
+/// largest change of a channel between two stops, over the distance between
+/// them. A stop moved by `snap` moves the picture by this much per pixel moved.
+fn steepest(fill: &Fill) -> f32 {
+    let Fill::LinearGradient {
+        start, end, stops, ..
+    } = fill
+    else {
+        return 0.0;
+    };
+    let axis = ((end[0] - start[0]).powi(2) + (end[1] - start[1]).powi(2)).sqrt();
+    stops
+        .windows(2)
+        .filter(|pair| {
+            // A hard edge has no slope to bound: snapped, it moves a pixel
+            // the whole of its change. Nothing here makes one with a change
+            // across it, and a case that did would need its own bound.
+            let flat = pair[0].color == pair[1].color;
+            assert!(
+                pair[1].offset > pair[0].offset || flat,
+                "a hard edge at {}, which `steepest` cannot bound",
+                pair[0].offset
+            );
+            pair[1].offset > pair[0].offset
+        })
+        .map(|pair| {
+            let change = (0..4)
+                .map(|c| (pair[1].color[c] - pair[0].color[c]).abs())
+                .fold(0.0f32, f32::max);
+            change * 255.0 / ((pair[1].offset - pair[0].offset) * axis)
+        })
+        .fold(0.0f32, f32::max)
+}
+
+/// The most the two routes may disagree by, in levels: `floor`, plus a whole
+/// grid step of the steepest slope, rounded down.
+///
+/// What that covers, and what it does not. A rasterizer that rounds a vertex to
+/// the nearest grid point moves it by at most half a step, and from a level
+/// up, a whole step rounded down is never less than half a step rounded up: so
+/// there this is a bound. The spec does not fix the rounding, though, and one
+/// that truncated could move a vertex nearly a whole step, which this does not
+/// cover. And below a level it adds nothing, so what holds there is the
+/// measured floor: lavapipe's step moves a stop by under a level in every case
+/// this file makes (at most 255 levels a pixel, over 256), and SwiftShader's
+/// passed thousands of generated cases. Rounding up instead would cover both,
+/// and would loosen every lavapipe bound by a level for nothing it showed.
+fn allowed(floor: i32, steepest: f32, snap: f32) -> i32 {
+    floor + (steepest * snap).floor() as i32
+}
+
 fn device() -> Option<Validated> {
     match Validated::new(DevicePreference::Software) {
         Ok(ctx) => Some(ctx),
@@ -251,7 +333,8 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
 
     /// Whatever the stops, the axis, the tile mode or the blend, the two routes
-    /// agree to a level.
+    /// agree to a level, and to what the device's snapping of a stop allows
+    /// beyond it.
     #[test]
     fn the_routes_agree_over_generated_gradients(case in case()) {
         // No ramp on either side, which is what makes this an equality rather
@@ -305,12 +388,14 @@ proptest! {
                 at = i;
             }
         }
+        let bound = allowed(1, steepest(&case.fill), snap(&ctx));
         prop_assert!(
-            worst <= 1,
-            "the two gradient routes disagree by {} levels at byte {} of {}",
+            worst <= bound,
+            "the two gradient routes disagree by {} levels at byte {} of {}, past {}",
             worst,
             at,
-            a.pixels.len()
+            a.pixels.len(),
+            bound
         );
     }
 }
@@ -383,7 +468,9 @@ fn a_baked_ramp_is_the_coarser_of_the_two_routes() {
     let Some(mut ctx) = device() else { return };
     let black = [0.0f32, 0.0, 0.0, 1.0];
     let blue = [0.0f32, 0.0, 0.48, 1.0];
-    let measure = |stops: Vec<Stop>, ctx: &mut Validated| -> (usize, i32) {
+    let snap = snap(&ctx);
+    // The ramps found, the worst difference, and what snapping a stop allows.
+    let measure = |stops: Vec<Stop>, ctx: &mut Validated| -> (usize, i32, i32) {
         let case = Case {
             min: [4.0, 4.0],
             max: [45.807266, 28.0],
@@ -409,11 +496,11 @@ fn a_baked_ramp_is_the_coarser_of_the_two_routes() {
             .map(|(x, y)| (*x as i32 - *y as i32).abs())
             .max()
             .unwrap_or(0);
-        (ramps, worst)
+        (ramps, worst, allowed(0, steepest(&case.fill), snap))
     };
 
     // A spike about one and a half pixels wide, inside the paint block.
-    let (ramps, worst) = measure(
+    let (ramps, worst, snapping) = measure(
         vec![
             Stop::new(black, 0.0),
             Stop::new(blue, 0.167_503),
@@ -423,13 +510,19 @@ fn a_baked_ramp_is_the_coarser_of_the_two_routes() {
         &mut ctx,
     );
     assert_eq!(ramps, 0, "four stops fit the paint block");
-    assert_eq!(
-        worst, 0,
-        "both routes walk the same list, so they agree exactly"
+    // Exactly, where the device snaps finely enough: both routes walk the same
+    // list. Where it snaps coarsely, a stop's vertex moves and the spike's
+    // flanks, about eighty levels a pixel, move with it (#463).
+    assert!(
+        worst <= snapping,
+        "both routes walk the same list, so they agree to the snapping: {worst} past {snapping}"
     );
+    // The coarser route has to come out coarser than this one measured, not
+    // than the most this one is allowed.
+    let walked = worst;
 
     // The same spike, with a fifth stop that forces the ramp.
-    let (ramps, worst) = measure(
+    let (ramps, worst, _) = measure(
         vec![
             Stop::new(black, 0.0),
             Stop::new(black, 0.0),
@@ -441,12 +534,12 @@ fn a_baked_ramp_is_the_coarser_of_the_two_routes() {
     );
     assert_eq!(ramps, 1, "five stops bake one");
     assert!(
-        worst > 1,
+        worst > walked.max(1),
         "the ramp should lose a feature this narrow, got {worst}"
     );
 
     // And where the features are wide the ramp resolves them.
-    let (ramps, worst) = measure(
+    let (ramps, worst, snapping) = measure(
         vec![
             Stop::new(black, 0.0),
             Stop::new(black, 0.0),
@@ -458,7 +551,7 @@ fn a_baked_ramp_is_the_coarser_of_the_two_routes() {
     );
     assert_eq!(ramps, 1);
     assert!(
-        worst <= 1,
+        worst <= 1 + snapping,
         "a ramp resolves a gradient this smooth, got {worst}"
     );
 }
