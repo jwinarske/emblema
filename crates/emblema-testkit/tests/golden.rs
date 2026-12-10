@@ -16,9 +16,10 @@
 //! the claim, exactly as `UPDATE_COST_BASELINE` and `UPDATE_SHADER_SNAPSHOTS` are.
 //!
 //! Pinned to the software reference, lavapipe, which is the device `docs/architecture.md`
-//! names for this rung and the one CI has, by name: another CPU rasterizer is skipped. A hardware device is not held to these: the tolerances below are
-//! wide enough for a conformant driver and no wider, and `conformance.rs` is what compares
-//! hardware against software.
+//! names for this rung and the one CI has, by name: another CPU rasterizer is skipped. A
+//! hardware device is not held to these: the tolerances below are wide enough for a
+//! conformant driver and no wider, and `conformance.rs` is what compares hardware against
+//! software.
 
 // A golden that does not match is a failure and a panic is how a test reports one. The
 // comparison runs from helpers, so clippy's test-code exemption does not reach them.

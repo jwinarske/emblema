@@ -1,8 +1,9 @@
 # Building for Android
 
-emblema builds and links for Android with the NDK, its suites run on the
+emblema builds and links for Android with the NDK. Its suites run on the
 Android emulator, in CI as well as by hand, and on a Mali tablet, and a
-NativeActivity presents to an Android window on both (#423). The GLES backend has no display it can open
+NativeActivity presents to an Android window on the emulator and the tablet
+(#423). The GLES backend has no display it can open
 there.
 
 The emulator figures below were measured on 2026-12-09 with NDK r28c
@@ -235,7 +236,10 @@ SDK manager, then for `aarch64-linux-android` and `x86_64-linux-android`:
 The `android-emulator` job runs them on every change, in an API 34 x86-64
 emulator on a hosted runner, which has KVM and no GPU. The guest's Vulkan
 comes from the emulator's own software renderers, and a probe on the runner
-on 2026-12-10 (emulator 37.3.10.0) found all three modes boot:
+on 2026-12-10 (emulator 37.3.10.0) found all three modes boot. The job takes
+whatever emulator and image the SDK offers when it runs, so this table can
+drift; the job checks by name that the guest's device is SwiftShader before
+it runs anything, and fails if not.
 
 | `-gpu` | guest's device | samples |
 |---|---|---|
@@ -251,7 +255,9 @@ advanced blending, dma-buf or `sync_file`.
 The job builds the test binaries as above, leaves out the four suites that
 read the repository (`documentation`, `licensing`, `dependencies` and
 `xtask`), boots the emulator, and runs the other 116 one thread each. Build,
-boot and run take about a quarter of an hour.
+boot and run took 16 minutes on the first run. The guest has no validation
+layer, so the suites that use one say so and run unchecked, as on the
+tablet.
 
 SwiftShader found four tests that fail there and nowhere CI ran before. The
 job skips them by exact name, each until its issue is fixed:

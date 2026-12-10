@@ -394,6 +394,11 @@ jobs:
     name: android emulator (x86_64, SwiftShader)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # pipefail throughout: a failed `cargo test --no-run` piped into jq
+    # would otherwise leave a short list and a green run of what built.
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
     env:
       RUSTFLAGS: -D warnings
       NDK_VERSION: 28.2.13676358
@@ -439,6 +444,7 @@ jobs:
             list -p emblema --features gpu
             list -p emblema-hal-vulkan --features gpu
           } | sort -u > binaries.txt
+          cargo build --locked -p xtask --target "$TARGET"
           mkdir -p suites/bin suites/tree
           while read -r exe; do
             case "$(basename "$exe")" in
@@ -448,7 +454,11 @@ jobs:
           done < binaries.txt
           cp -r tests/shader-snapshots tests/golden suites/tree/
           cp crates/emblema-testkit/tests/cost-baseline.txt suites/tree/
-          echo "$(ls suites/bin | wc -l) binaries, $(du -sh suites | cut -f1)"
+          "$NDK_BIN/llvm-strip" -o suites/xtask "target/$TARGET/debug/xtask"
+          count=$(ls suites/bin | wc -l)
+          echo "$count binaries, $(du -sh suites | cut -f1)"
+          # 116 when this was written. Far fewer means the list went wrong.
+          (( count >= 100 )) || { echo "only $count test binaries" >&2; exit 1; }
           rm -rf target
       - name: Open /dev/kvm to the runner
         run: |
@@ -460,14 +470,24 @@ jobs:
       # runner's image does not carry it.
       - name: Install the emulator
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libpulse0
+          # Capped and retried, as in `verify`, for the stall that job met.
+          for attempt in 1 2 3; do
+            if timeout 200 sudo apt-get update -q \
+              && timeout 300 sudo apt-get install -y -q --no-install-recommends libpulse0; then
+              break
+            fi
+            (( attempt < 3 )) || { echo "apt did not finish in three tries" >&2; exit 1; }
+            sleep 5
+          done
           mkdir -p "$ANDROID_AVD_HOME"
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           yes | "$sdk/sdkmanager" emulator platform-tools "$IMAGE" > /dev/null \
             || [ $? -eq 141 ]
           echo no | "$sdk/avdmanager" create avd -n suites -k "$IMAGE" -d pixel_6
-          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx suites \
+          # Read whole, not piped into `grep -q`, which can close the pipe
+          # early and, under pipefail, fail a step that found what it wanted.
+          avds=$("$ANDROID_HOME/emulator/emulator" -list-avds)
+          grep -qx suites <<< "$avds" \
             || { echo "the AVD is not where the emulator looks" >&2; exit 1; }
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: Boot
@@ -483,7 +503,8 @@ jobs:
               tail -60 emulator.log >&2
               exit 1
             fi
-            if [ "$("$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+            booted=$(timeout 10 "$adb" shell getprop sys.boot_completed 2> /dev/null || true)
+            if [ "${booted//$'\r'/}" = 1 ]; then
               echo "booted"
               exit 0
             fi
@@ -492,6 +513,19 @@ jobs:
           echo "the emulator did not boot in ten minutes" >&2
           tail -60 emulator.log >&2
           exit 1
+      # The suites skip and pass where no device answers, so a run with no
+      # Vulkan would be green and have rendered nothing. The emulator and its
+      # image are whatever the SDK offers now, so the device is checked by
+      # name before anything runs, as `verify` checks lavapipe.
+      - name: Report the device
+        run: |
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" push suites/xtask /data/local/tmp/xtask > /dev/null
+          "$adb" shell chmod 755 /data/local/tmp/xtask
+          report=$("$adb" shell "cd /data/local/tmp && TMPDIR=/data/local/tmp ./xtask report")
+          echo "$report"
+          grep -q 'device *SwiftShader' <<< "$report" \
+            || { echo "the guest's Vulkan device is not SwiftShader" >&2; exit 1; }
       # Each binary's output is printed in a group of its own, and the step
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
