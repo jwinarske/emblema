@@ -330,6 +330,55 @@ fn present_one(ctx: &mut VulkanContext, target: &mut SwapchainTarget) -> emblema
     target.present(ctx)
 }
 
+/// A surface that matches its swapchain is never rebuilt behind the caller's
+/// back.
+///
+/// `stale_rebuilds` counts the rebuilds the presentation engine forced. A
+/// layer with no bounds forced one before every frame on KosmicKrisp (#387),
+/// and Android in landscape did the same (#423); neither looked wrong, and
+/// both drained the device every frame.
+#[test]
+fn a_matching_surface_is_never_rebuilt_by_the_engine() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        for _ in 0..12 {
+            present_one(ctx, target).expect("present");
+        }
+        assert_eq!(target.presented_frames(), 12);
+        assert_eq!(target.stale_rebuilds(), 0, "the engine called it stale");
+    });
+}
+
+/// A layer resized under the swapchain, with no `reconfigure`, is found stale
+/// by the engine and rebuilt to follow it, and that rebuild is counted.
+///
+/// macOS only, because only a surface with a size of its own can be resized
+/// under a swapchain; a headless one leaves its size to the swapchain.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_layer_resized_under_the_swapchain_is_rebuilt_to_follow_it() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        present_one(ctx, target).expect("present");
+        assert_eq!(target.stale_rebuilds(), 0);
+
+        let resized = Extent2D::new(SIZE.width * 2, SIZE.height / 2);
+        resize_surface(resized);
+        // The engine says so at the next present or the one after, and the
+        // acquisition after that rebuilds. A few frames cover every order.
+        for _ in 0..4 {
+            present_one(ctx, target).expect("present");
+        }
+        assert!(
+            target.stale_rebuilds() >= 1,
+            "a resized layer was never rebuilt for"
+        );
+        assert_eq!(
+            target.extent(),
+            resized,
+            "the swapchain did not follow the layer"
+        );
+    });
+}
+
 #[test]
 fn a_swapchain_from_before_a_recovery_is_refused_then_made_again_on_the_surface() {
     let Some((mut ctx, surface)) = setup() else {

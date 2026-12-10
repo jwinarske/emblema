@@ -140,6 +140,8 @@ pub struct SwapchainTarget {
     mode: PresentMode,
     presented: u64,
     cpu_waits: u64,
+    /// Rebuilds the engine asked for; see [`SwapchainTarget::stale_rebuilds`].
+    engine_rebuilds: u64,
     /// Set when the engine reported the swapchain no longer matches its
     /// surface, so the next acquisition rebuilds before trying.
     stale: bool,
@@ -239,6 +241,7 @@ impl SwapchainTarget {
             mode,
             presented: 0,
             cpu_waits: 0,
+            engine_rebuilds: 0,
             stale: false,
             transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
         };
@@ -270,6 +273,20 @@ impl SwapchainTarget {
     /// drawing and presenting: both of those are semaphores.
     pub fn throttle_waits(&self) -> u64 {
         self.cpu_waits
+    }
+
+    /// How many times the swapchain was rebuilt because the presentation
+    /// engine said it no longer matched its surface: suboptimal, and not only
+    /// for the deliberate transform a rotated display has, or out of date.
+    ///
+    /// The ones a caller asks for with [`SwapchainTarget::reconfigure`] are not
+    /// counted; a resize is expected to rebuild once. This is the other kind,
+    /// and the one worth seeing: each drains the device, and a count that keeps
+    /// pace with the frames is a swapchain rebuilt before every one. Android in
+    /// landscape did that (#423), and a `CAMetalLayer` with no bounds did on
+    /// KosmicKrisp (#387).
+    pub fn stale_rebuilds(&self) -> u64 {
+        self.engine_rebuilds
     }
 
     /// How many images the engine gave us.
@@ -654,6 +671,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         }
         if self.stale {
             self.rebuild(ctx, None)?;
+            self.engine_rebuilds += 1;
         }
 
         // Before reusing this slot's semaphores, the frame that last used them
@@ -727,6 +745,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 }
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
                     self.rebuild(ctx, None)?;
+                    self.engine_rebuilds += 1;
                 }
                 Err(e) => return Err(driver_err(ctx, "acquire_next_image", e)),
             }

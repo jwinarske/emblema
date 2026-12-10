@@ -32,6 +32,26 @@ and a fixed comparison cannot.
 cd playground && cargo run
 ```
 
+## Resize sweep
+
+```sh
+cd playground && EMBLEMA_PLAYGROUND_SWEEP=1 cargo run
+```
+
+The window resizes itself through seven sizes, draws thirty frames at each,
+prints a table and quits. For each size it gives the window's size, the
+swapchain's, and three counts: frames presented, the rebuilds the presentation
+engine forced (`stale_rebuilds`, which should stay at zero on a window whose
+surface matches its swapchain), and the reconfigures the resizes asked for. It
+is the same sequence every run, so two machines, or two commits, can be
+compared row by row. `docs/on-a-mac.md` has a run on KosmicKrisp.
+
+`EMBLEMA_PLAYGROUND_CAPTURE=<dir>` beside it writes the last frame at each size
+to a PPM in that directory: the swapchain image itself, read back after
+drawing and before it is presented, so it is what the window was given at the
+window's size in pixels. It needs no screen-recording permission, and it is
+the frame, not a screenshot of it.
+
 ## Why it is not in the workspace
 
 The workspace bans `cc`, `cmake` and `pkg-config` from its dependency graph,

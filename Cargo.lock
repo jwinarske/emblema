@@ -299,6 +299,7 @@ dependencies = [
  "emblema-shaders",
  "googletest",
  "half",
+ "objc",
  "proptest",
 ]
 

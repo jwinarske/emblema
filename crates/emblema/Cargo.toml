@@ -70,6 +70,12 @@ proptest = { workspace = true }
 # `cargo test`, which is the only kind that gets run.
 emblema = { path = ".", features = ["gles"] }
 
+# A `CAMetalLayer` for `wsi_reachable` to present into on macOS, where
+# KosmicKrisp offers no headless surface. Already in the macOS graph through
+# ash-window's raw-window-metal, and pure Rust.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc = "0.2.7"
+
 [lints]
 workspace = true
 

@@ -12,6 +12,10 @@
 //! that named `emblema_present_vk` would pass with the feature still dead.
 
 #![cfg(feature = "present-wsi")]
+// `objc` 0.2's `msg_send!` tests a `cargo-clippy` feature this crate does not
+// declare, and the lint lands on the call site and cannot be allowed there.
+// macOS alone uses it, for the layer the test presents into.
+#![cfg_attr(target_os = "macos", allow(unexpected_cfgs))]
 
 use emblema::present::PresentTarget;
 use emblema::{BackendPreference, Context, Extent2D};
@@ -40,13 +44,20 @@ fn a_swapchain_can_be_reached_through_the_facade_alone() {
         return;
     };
 
-    // `VK_EXT_headless_surface` stands in for a window system, which a test
-    // has no business requiring. Where it is missing there is nothing to
-    // present to and the test says so rather than failing.
-    let surface = match emblema::wsi::create_headless_surface(vk) {
+    // A surface with no window behind it stands in for a window system, which
+    // a test has no business requiring: `VK_EXT_headless_surface`, and on
+    // macOS a layer of the test's own (see `metal_layer`). Where there is none
+    // there is nothing to present to and the test says so rather than failing.
+    #[cfg(not(target_os = "macos"))]
+    let surface = emblema::wsi::create_headless_surface(vk);
+    // SAFETY: a live layer, never released, so it outlives the surface.
+    #[cfg(target_os = "macos")]
+    let surface = metal_layer()
+        .and_then(|layer| unsafe { emblema::wsi::create_metal_surface(vk, layer.cast()) });
+    let surface = match surface {
         Ok(surface) => surface,
         Err(e) => {
-            eprintln!("skipping: no headless surface ({e})");
+            eprintln!("skipping: no surface to present to ({e})");
             return;
         }
     };
@@ -100,4 +111,43 @@ fn a_swapchain_can_be_reached_through_the_facade_alone() {
             panic!("a swapchain reached through the facade should build: {e}");
         }
     }
+}
+
+/// A `CAMetalLayer` of the test's own, for the facade's `create_metal_surface`.
+///
+/// KosmicKrisp has no headless surface, so this test skipped on every Mac and
+/// the facade's route to a swapchain went unexercised there (#446). A layer
+/// needs no window to hand out drawables. Its bounds are `SIZE`: a layer left at
+/// zero bounds has KosmicKrisp call every present suboptimal (#387). It is not
+/// released, as in `emblema-present-vk`'s tests: a few hundred bytes, in a
+/// process that ends with the suite.
+#[cfg(target_os = "macos")]
+fn metal_layer() -> emblema::Result<std::ptr::NonNull<objc::runtime::Object>> {
+    use objc::{msg_send, sel, sel_impl};
+
+    /// `CGRect`: an origin and a size, two doubles each.
+    #[repr(C)]
+    struct CgRect([f64; 4]);
+    // SAFETY: four doubles, laid out as `CGRect` is.
+    unsafe impl objc::Encode for CgRect {
+        fn encode() -> objc::Encoding {
+            // SAFETY: the encoding of `CGRect`.
+            unsafe { objc::Encoding::from_str("{CGRect={CGPoint=dd}{CGSize=dd}}") }
+        }
+    }
+
+    // QuartzCore is loaded by the time a Vulkan context exists on macOS, since
+    // KosmicKrisp links it, so the class is there to be found.
+    let Some(class) = objc::runtime::Class::get("CAMetalLayer") else {
+        return Err(emblema::Error::Unsupported("CAMetalLayer"));
+    };
+    // SAFETY: `+new` on a class returns a retained instance or nil.
+    let layer: *mut objc::runtime::Object = unsafe { msg_send![class, new] };
+    let Some(layer) = std::ptr::NonNull::new(layer) else {
+        return Err(emblema::Error::Unsupported("a CAMetalLayer"));
+    };
+    let bounds = CgRect([0.0, 0.0, f64::from(SIZE.width), f64::from(SIZE.height)]);
+    // SAFETY: a live layer, and `setBounds:` takes a `CGRect` by value.
+    let () = unsafe { msg_send![layer.as_ptr(), setBounds: bounds] };
+    Ok(layer)
 }
