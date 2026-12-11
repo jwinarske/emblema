@@ -7,6 +7,122 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.9.0 — 2026-12-10
+
+Twenty-one pull requests past 0.8.1: #439, #441 to #443, #448 to #451, #454 to
+#459, #461, #464 to #466 and #468 to #470. emblema now runs on Apple-silicon
+macOS through KosmicKrisp and on Android through the NDK, and a DRM scanout
+target says which of its frames the GPU has finished. Four fix drawing on the
+i.MX 8M Plus's GC7000UL (#439, #449, #451, #454), and with #450 public_api
+passes 302 of 302 on its Vulkan. Changes in `emblema-shaders` and
+`emblema-hal-vulkan` break a direct dependent, two of them found by
+`cargo semver-checks`, so this is 0.9.0. A caller of the `emblema` facade that
+builds `ContextConfig` with `..Default::default()` and does not use
+`emblema::vulkan::sampling` needs no change.
+
+**What breaks, for a direct dependent, or a caller using them through
+`emblema::vulkan`.**
+- `emblema-shaders`: `SolidVariant::destination` is an
+  `emblema_shaders::Destination`, not a `bool`. `SolidVariant::COUNT` is 60,
+  from 40, so `SOLID_VARIANT_SPV` and `SOLID_VARIANT_FS_GLSL` hold 60, and
+  `SolidVariant::index` numbers the variants afresh. `overrides()` has eight
+  entries, from seven (#454).
+- `emblema-hal-vulkan`: `ContextConfig` has a new public field,
+  `sample_destination`, so a struct literal without `..` stops compiling
+  (#454). `sampling::create_placeholder_binding` takes five parameters, from
+  four (#470).
+- `emblema-hal-vulkan`: the layout `sampling::create_descriptor_layout` makes
+  declares a second sampler at `sampling::DESTINATION_SAMPLER_BINDING` (5), and
+  `solid.wgsl` declares it too. A caller that allocates sets against that layout
+  sizes its pool for two samplers and writes binding 5; a backend outside this
+  workspace that builds its own layout for the built-in shader declares it
+  (#470).
+- On every platform, a build of `emblema-hal-vulkan` without `sync-file`
+  reports `export_sync_file` and `import_sync_file` false, and one without
+  `dma-buf` reports `dma_buf.import` and `foreign_acquire` false. KosmicKrisp
+  on macOS offers the fd extensions, which had made them look available. The
+  facade turns both features on for Linux (#443).
+
+**Added.**
+- `emblema-present-drm` (`emblema::drm`): `DrmScanoutTarget` numbers each
+  submission with a `FrameSerial`. `last_serial()` names the latest;
+  `completed_serial(ctx)` says, without waiting, the newest serial that has
+  finished along with every earlier one; and `wait_for_serial(ctx, serial)`
+  waits for one, bounded. A submit that fails takes no serial, and a frame
+  retired unfinished is never reported finished. Dropping a target waits for
+  nothing, and `destroy` waits a bounded time without saying whether it ran
+  out, so call `wait_for_serial(last_serial())` first (#456).
+- Android: emblema builds with the NDK (r28c, API 29 and up), presents to an
+  `ANativeWindow` upright in either orientation, and runs its suites in an
+  emulator and on a Mali-G57 tablet. The C library has a SONAME on Android only.
+  `emblema-hal-gles`'s `gbm` feature is refused there, as on every other
+  non-Linux target (#457, #461, #464).
+- macOS and iOS: `emblema_present_vk::create_metal_surface`, also
+  `emblema::wsi::create_metal_surface`, for a caller's `CAMetalLayer` (#443).
+- `SwapchainTarget::stale_rebuilds` counts the swapchain rebuilds the
+  presentation engine forced, not those asked for with `reconfigure`, so a
+  swapchain rebuilt before every frame can be seen (#459).
+- `emblema_shaders::Destination` (`None`, `Fetched`, `Sampled`; non-exhaustive)
+  (#454); `emblema_shaders::SOLID_VS_SPV`, the built-in shader's vertex stage
+  alone, also listed in `MODULES` (#449);
+  `emblema_hal_vulkan::sampling::DESTINATION_SAMPLER_BINDING` (#470).
+
+**What answers differently.**
+- `SwapchainTarget` asks for `preTransform = IDENTITY` wherever the surface
+  supports it, instead of `currentTransform`, so the compositor rotates a
+  rotated display. A suboptimal report caused only by that difference no longer
+  rebuilds the swapchain. On Linux, Windows and macOS the surface already
+  reports identity, so nothing changes there (#457).
+- Portability enumeration is enabled wherever the loader offers it, `Auto`
+  prefers a conformant driver over a portability one of the same kind, and
+  `VK_KHR_portability_subset` is enabled when offered, so a context can be made
+  with the Vulkan SDK's defaults on macOS. `create_headless_surface` refuses a
+  surface the device cannot present to (#443).
+- The host memory block size is raised to the device's unless a 16x16 RGBA8
+  optimal image can use a device-local type the host cannot map, where every
+  type the device lists was checked. On gfxstream over SwiftShader, a texture
+  larger than a host block now shares a block instead of taking an allocation
+  of its own (#469).
+- Where the destination is sampled (`Destination::Sampled`: the GC7000UL's
+  Vulkan driver, or `ContextConfig::sample_destination`), the read goes through
+  a nearest sampler at its own binding. Forced on a Mali-G57 and on SwiftShader,
+  the linear sampler had mixed in about 1/255 of the neighboring pixel. Not yet
+  run on the GC7000UL (#470).
+- A conic is split by the closed form of its midpoint error, not a
+  subtraction, and the rounded superellipse takes its transcendentals from the
+  `libm` crate, not the system's, so it is the same outline on every platform.
+  `round-superellipse` costs 302 vertices and 894 indices, from 305 and 903
+  (#448).
+- On the PowerVR BXE-4-32 (VisionFive 2), the GLES compiler's "Interface block
+  type in this shader" warning on the advanced-blend output is kept as a
+  warning, so a checked context no longer reports errors there (#442).
+
+**Fixed, on the i.MX 8M Plus's GC7000UL.**
+- On Vulkan, images drew as flat colors, and meshes, blurs, morphology and
+  layers failed: the solid shader passed a member of a structure parameter
+  straight to a call, which Vivante's compiler mishandles. It passes none now,
+  and a test reads the SPIR-V to keep it so (#439).
+- On Vulkan, every runtime effect read its own position as (0, 0). Each
+  pipeline's vertex stage now comes from a module holding only the vertex
+  entry point (#449).
+- On GLES, a Multiply layer read the wrong alpha after its first render. Each
+  pass now unbinds the program before its draws (#451).
+- On Vulkan, advanced blend modes blended in the shader were wrong on every
+  render. The destination is read with a sampled read placed by the fragment
+  position on that driver, and `blend_tint` unpremultiplies with an `if` per
+  operand on every device (#454).
+
+**Tooling and tests.** CI runs the suites on a self-hosted Apple-silicon Mac
+through KosmicKrisp and on Android in an x86-64 emulator under SwiftShader
+(#455, #458, #464). `cargo xtask verify` and `gate` build off Linux, and
+`cargo xtask report` prints the backend's error when no Vulkan device can be
+made (#443, #458). `cargo xtask bundle-macos` packages a built program as a
+macOS app with the Vulkan loader and KosmicKrisp bundled (#465, #466). The
+rotated difference clip allows the vertex snapping the specifications allow,
+and the gradient routes are bounded by the device's sub-pixel grid (#450,
+#468). docs/on-a-board.md records V3D's advanced blend fault as the driver's
+(#441).
+
 ## 0.8.1 — 2026-12-08
 
 Two merges past 0.8.0: #434 and #435. Both fix drawing on the i.MX 8M Plus's

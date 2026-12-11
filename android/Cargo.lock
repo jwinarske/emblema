@@ -253,7 +253,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emblema"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "emblema-core",
  "emblema-hal",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "emblema-core"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "emblema-geometry"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "earcutr",
  "glam",
@@ -300,14 +300,14 @@ dependencies = [
 
 [[package]]
 name = "emblema-hal"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "emblema-hal-vulkan"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "ash",
  "emblema-hal",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "emblema-present"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "emblema-hal",
  "log",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "emblema-present-vk"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "ash",
  "ash-window",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "emblema-renderer"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -347,14 +347,14 @@ dependencies = [
 
 [[package]]
 name = "emblema-shaders"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "emblema-text"
-version = "0.8.1"
+version = "0.9.0"
 
 [[package]]
 name = "env_filter"
