@@ -92,6 +92,11 @@ struct Paint {
 // second of a draw's texture slots, at the binding a layout gives the second
 // of a caller's program's textures; the placeholder for every other draw.
 @group(0) @binding(2) var destination_texture: texture_2d<f32>;
+// What the sampled read of that texture goes through: nearest at the base
+// level, past every image binding (`DESTINATION_SAMPLER_BINDING`). Only the
+// sampled read uses it, so a backend that never samples the destination never
+// meets it (#460).
+@group(0) @binding(5) var destination_sampler: sampler;
 
 // Which of this shader's optional parts a pipeline is built with. Each draw
 // asks for the set its material, filter and tint blend need, and the build
@@ -1539,10 +1544,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // On the GC7000UL's Vulkan driver a fetch of pixels a pass's clear
             // wrote returned the memory under the clear, whatever an earlier
             // render left there, while a sampled read of the same texture was
-            // right (#452). Only the Vulkan backend there asks for this: the
+            // right (#452). Only the Vulkan backend there asks for this. The
             // interpolated coordinate can land a rounding step off the texel's
-            // center, and a filter that truncates would weigh in the neighbor,
-            // where a fetch is exact.
+            // center, and the linear sampler this read went through mixed in
+            // the neighbor by a level wherever it did, on a Mali-G57 and on
+            // SwiftShader (#460). So it goes through a nearest sampler of its
+            // own, which has half a texel of room.
             //
             // Where the pixel is, as a fraction of the target, from the clip
             // position rather than from `position` and the texture's size:
@@ -1555,7 +1562,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             let ndc = in.clip.xy / in.clip.z;
             under = textureSampleLevel(
                 destination_texture,
-                image_sampler,
+                destination_sampler,
                 vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y),
                 0.0,
             );

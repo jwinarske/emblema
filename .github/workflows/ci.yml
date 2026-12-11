@@ -532,14 +532,10 @@ jobs:
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
       #
-      # One test fails on SwiftShader and is skipped here by exact name until
-      # its issue is fixed. It still runs in every other job.
-      # - the sampled destination read mixes in a neighbor (#460).
+      # Every test runs, none skipped: the four SwiftShader first failed
+      # (#460, #462, #463) are fixed. A test that cannot hold here would be
+      # skipped by exact name (`--skip NAME --exact`) with its issue noted.
       - name: Run the suites
-        env:
-          SKIP: >-
-            --skip a_destination_read_in_the_shader_lands_on_each_pixel
-            --exact
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           dir=/data/local/tmp/e
@@ -553,7 +549,7 @@ jobs:
           for exe in suites/bin/*; do
             name=$(basename "$exe")
             echo "::group::$name"
-            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1 $SKIP"; then
+            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1"; then
               echo "::endgroup::"
             else
               echo "::endgroup::"

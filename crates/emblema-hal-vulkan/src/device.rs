@@ -979,9 +979,11 @@ pub struct VulkanContext {
     /// float image the device cannot filter: made on first use, as the
     /// linear one is.
     nearest_sampler: Option<vk::Sampler>,
-    /// The base-level nearest sampler a caller's program asking for nearest
-    /// reads binds: see `sampling::create_base_nearest_sampler`. Made on first
-    /// use.
+    /// The base-level nearest sampler: what a caller's program asking for
+    /// nearest reads binds, and what every set binds for the destination read
+    /// (`sampling::DESTINATION_SAMPLER_BINDING`). See
+    /// `sampling::create_base_nearest_sampler`. Made with the placeholder set,
+    /// so in practice with the first draw.
     base_nearest_sampler: Option<vk::Sampler>,
     placeholder: Option<crate::resource::VulkanTexture>,
     /// Pool, view and set for the placeholder, owned by the context rather than
@@ -2065,11 +2067,13 @@ impl VulkanContext {
         let image = self.placeholder_texture()?;
         let layout = self.descriptor_layout()?;
         let sampler = self.sampler()?;
+        let destination_sampler = self.base_nearest_sampler()?;
         let binding = crate::sampling::create_placeholder_binding(
             &self.device.clone(),
             image,
             layout,
             sampler,
+            destination_sampler,
         )?;
         self.placeholder_binding = Some(binding);
         Ok(binding.2)

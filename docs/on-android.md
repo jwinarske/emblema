@@ -163,8 +163,8 @@ The other failure is
 one only the GC7000UL's driver uses (#452). The read goes through the linear
 sampler and picks up about 1/255 of the neighboring pixel once the
 coordinate passes about a quarter of the target. Mali itself fetches the
-destination, which is exact, so nothing it draws is affected; the sampled
-path is #460.
+destination, which is exact, so nothing it draws is affected. The sampled
+read now goes through a nearest sampler of its own (#460).
 
 The frame app (`android/build-apk.sh arm64-v8a`) presents at 1200x2000 in
 portrait and 2000x1200 in landscape, upright both ways. With the tablet
@@ -259,13 +259,10 @@ boot and run took 16 minutes on the first run. The guest has no validation
 layer, so the suites that use one say so and run unchecked, as on the
 tablet.
 
-SwiftShader found four tests that fail there and nowhere CI ran before. The
-job skips the one still open by exact name until its issue is fixed:
+SwiftShader found four tests that failed there and nowhere CI ran before. All
+four are fixed, and the job skips nothing.
 
-- `a_destination_read_in_the_shader_lands_on_each_pixel`: the sampled
-  destination read, as on the Mali tablet (#460).
-
-Two more were in `gradient_routes`, whose two routes differed by two levels
+Two were in `gradient_routes`, whose two routes differed by two levels
 (#463). SwiftShader snaps vertices to a sixteenth of a pixel, the coarsest
 Vulkan allows, where lavapipe snaps to a 256th, and the interpolated route has
 a vertex at every stop. The tests now allow what the device's own grid can move
@@ -282,6 +279,11 @@ use only the first. The context sized its blocks from the types the device lists
 saw one the host cannot map, and kept the host's small block size for the type
 every texture lands in. It now asks a small image which types a texture can
 reach, and the test runs here.
+
+`a_destination_read_in_the_shader_lands_on_each_pixel` failed in its sampled
+arm, as on the Mali tablet (#460): the sampled destination read went through
+the linear sampler and mixed in the neighboring pixel. It now has a nearest
+sampler of its own, and the test runs here.
 
 It also found the golden corpus taking SwiftShader for its reference. The
 corpus asks for a software device, and its images are lavapipe's renders, at
