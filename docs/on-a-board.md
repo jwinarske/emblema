@@ -6922,6 +6922,13 @@ through a nearest sampler of its own (`on-android.md`, #460).
 Logs: `~/.cache/emblema-board-runs/imx8mp-2026-12-09-452/` on the development
 host.
 
+The table is from before the nearest sampler (#470). With it, on 2026-12-15 at
+406823f, `blend_modes` still passes 14 of 14, the stripes test on `vulkan`,
+`vulkan, sampled` and `gles` among them, and `public_api` 302 of 302. The tests
+were built with `DisplayTarget::Gbm` for `Surfaceless`; `frame_loop` and the
+wider stripes were not run again. Logs:
+`~/.cache/emblema-board-runs/imx8mp-2026-12-15-460/`.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.
