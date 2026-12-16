@@ -164,7 +164,9 @@ one only the GC7000UL's driver uses (#452). The read goes through the linear
 sampler and picks up about 1/255 of the neighboring pixel once the
 coordinate passes about a quarter of the target. Mali itself fetches the
 destination, which is exact, so nothing it draws is affected. The sampled
-read now goes through a nearest sampler of its own (#460).
+read now goes through a nearest sampler of its own (#460). With that, on
+2026-12-15 at 406823f, `blend_modes` passes 14 of 14 here, the named skips
+among them, and the stripes are exact in the `vulkan, sampled` arm too.
 
 The frame app (`android/build-apk.sh arm64-v8a`) presents at 1200x2000 in
 portrait and 2000x1200 in landscape, upright both ways. With the tablet
