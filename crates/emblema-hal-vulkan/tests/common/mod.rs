@@ -62,3 +62,19 @@ pub fn no_vulkan(why: impl Display) {
 pub fn is_lavapipe(device_name: &str) -> bool {
     device_name.contains("llvmpipe")
 }
+
+/// `ctx`, once one of the `gpu` module's textures has been made and gone.
+///
+/// On V3DV the first makes another, of one pixel, which the context keeps.
+/// Made here, it is in what a test finds in use before it starts, and not
+/// taken for a leak after.
+#[cfg(feature = "gpu")]
+pub fn with_a_texture_made(
+    mut ctx: emblema_hal_vulkan::Validated,
+) -> emblema_hal_vulkan::Validated {
+    use emblema_hal_vulkan::gpu::{PixelFormat, TextureDescriptor};
+    let desc = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 1, 1);
+    let texture = ctx.gpu_create_texture(&desc).expect("a texture");
+    ctx.gpu_destroy_texture(texture);
+    ctx
+}

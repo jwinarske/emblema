@@ -17,9 +17,9 @@ use emblema_hal_vulkan::gpu::{
     DepthStencilAttachment, Draw, DrawState, IndexBinding, IndexType, LoadAction, MinMagFilter,
     MipFilter, PassTarget, PixelFormat, PolygonMode, Program, SamplerAddressMode,
     SamplerDescriptor, Scissor, Shader, ShaderStage, StencilOperation, StorageMode, StoreAction,
-    Texture, TextureBinding, TextureDescriptor, TextureType, UniformBinding, VertexAttribute,
-    VertexBufferBinding, VertexBufferLayout, VertexFormat, VertexLayout, VertexStep, Viewport,
-    WindingOrder,
+    Texture, TextureBinding, TextureDescriptor, TextureRegion, TextureType, UniformBinding,
+    VertexAttribute, VertexBufferBinding, VertexBufferLayout, VertexFormat, VertexLayout,
+    VertexStep, Viewport, WindingOrder,
 };
 use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, Validated};
 
@@ -39,7 +39,7 @@ fn contexts() -> Vec<Validated> {
                 max_api_version: cap,
                 ..Default::default()
             }) {
-                Ok(ctx) => all.push(ctx),
+                Ok(ctx) => all.push(common::with_a_texture_made(ctx)),
                 Err(e) => common::unmade(device, e),
             }
         }
@@ -2940,17 +2940,31 @@ fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
         );
         let source = target(&mut ctx, SOURCE, SOURCE);
         let color = target(&mut ctx, WIDE, WIDE);
+        let other = target(&mut ctx, SIZE, SIZE);
         let quad = buffer_of(&mut ctx, &full(0.5, RED));
         let sides = [BLUE, RED].map(|c| buffer_of(&mut ctx, &full(0.5, c)));
         let texels = [0u8, 255].map(|v| vec![v; (SOURCE * SOURCE * 4) as usize]);
         let state = DrawState::default();
         let mut wrong = Vec::new();
-        for drawn in [false, true] {
-            for round in 0..24 {
+        // Filled by a write, by a pass submitted before or by one in the same
+        // recording; and read by the pass after it or by the second after it,
+        // whose own wait a first that reads no texture in its vertex stage
+        // must not use up.
+        let written = (false, "written");
+        let drawn = (true, "drawn before");
+        let here = (true, "drawn in the same recording");
+        let cases = [written, drawn, here].map(|how| [(how, false), (how, true)]);
+        for ((drawn, how), behind) in cases.into_iter().flatten() {
+            let same = how == here.1;
+            for round in 0..16 {
                 let right = round % 2;
                 let mut before = None;
+                if !drawn {
+                    ctx.gpu_write_texture(&source, 0, 0, &texels[right])
+                        .expect("its texels");
+                }
+                let mut encoder = ctx.gpu_begin().unwrap();
                 if drawn {
-                    let mut encoder = ctx.gpu_begin().unwrap();
                     record_flat(
                         &mut ctx,
                         &mut encoder,
@@ -2958,12 +2972,14 @@ fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
                         &sides[right],
                         &source,
                     );
-                    before = Some(ctx.gpu_submit_deferred(encoder).expect("submitted"));
-                } else {
-                    ctx.gpu_write_texture(&source, 0, 0, &texels[right])
-                        .expect("its texels");
                 }
-                let mut encoder = ctx.gpu_begin().unwrap();
+                if drawn && !same {
+                    before = Some(ctx.gpu_submit_deferred(encoder).expect("submitted"));
+                    encoder = ctx.gpu_begin().unwrap();
+                }
+                if behind {
+                    record_flat(&mut ctx, &mut encoder, &flat.program, &quad, &other);
+                }
                 ctx.gpu_begin_pass(
                     &mut encoder,
                     &PassTarget {
@@ -3013,21 +3029,125 @@ fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
                     })
                     .count();
                 if off != 0 {
-                    wrong.push((if drawn { "drawn" } else { "written" }, round, off));
+                    let pass = if behind { "second pass" } else { "first pass" };
+                    wrong.push((how, pass, round, off));
                 }
             }
         }
         assert!(
             wrong.is_empty(),
-            "{}: (how the texture was filled, round, pixels wrong): {wrong:?}",
+            "{}: (how the texture was filled, what read it, round, pixels wrong): {wrong:?}",
             ctx.capabilities().device_name
         );
         for buffer in sides.into_iter().chain([quad]) {
             ctx.gpu_destroy_buffer(buffer);
         }
         ctx.gpu_destroy_texture(source);
+        ctx.gpu_destroy_texture(other);
         ctx.gpu_destroy_texture(color);
         placed.destroy(&mut ctx);
+        flat.destroy(&mut ctx);
+    }
+}
+
+/// A draw reads the vertices the submission before it copied into their
+/// buffer, with nothing waited for between them, as
+/// `a_vertex_stage_reads_what_the_submission_before_it_wrote` does a
+/// texture's texels: they are the last of a large copy, and put the geometry
+/// in the other half of the target every time (#474).
+#[test]
+fn a_draw_reads_the_vertices_the_submission_before_it_copied() {
+    const WIDE: u32 = 256;
+    const SOURCE: u32 = 1024;
+    for mut ctx in contexts() {
+        let flat = flat(&mut ctx);
+        let color = target(&mut ctx, WIDE, WIDE);
+        let size = (SOURCE * SOURCE * 4) as usize;
+        let halves = [
+            rect(-1.0, -1.0, 0.0, 1.0, 0.5, RED),
+            rect(0.0, -1.0, 1.0, 1.0, 0.5, RED),
+        ];
+        let first = size - halves[0].len();
+        let sources = halves.map(|vertices| {
+            let mut texels = vec![0u8; size];
+            texels[first..].copy_from_slice(&vertices);
+            let source = target(&mut ctx, SOURCE, SOURCE);
+            ctx.gpu_write_texture(&source, 0, 0, &texels)
+                .expect("its texels");
+            source
+        });
+        let vertices = buffer_of(&mut ctx, &vec![0u8; size]);
+        let state = DrawState::default();
+        let mut wrong = Vec::new();
+        for round in 0..16 {
+            let right = round % 2;
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_copy_texture_to_buffer(
+                &mut encoder,
+                &sources[right],
+                TextureRegion::whole(&sources[right], 0, 0),
+                &vertices,
+                0,
+            )
+            .expect("a copy");
+            let copy = ctx.gpu_submit_deferred(encoder).expect("submitted");
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &flat.program,
+                    state: &state,
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &vertices,
+                        offset: first as u64,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            )
+            .expect("a draw");
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+            let after = ctx.gpu_submit_deferred(encoder).expect("submitted");
+            for submission in [copy, after] {
+                ctx.gpu_retire(submission).expect("retired");
+            }
+            let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+            let off = (0..WIDE * WIDE)
+                .filter(|i| {
+                    let (x, y) = (i % WIDE, i / WIDE);
+                    let covered = (x >= WIDE / 2) == (right == 1);
+                    texel(&pixels, WIDE, x, y) != bytes_of(if covered { RED } else { BLUE })
+                })
+                .count();
+            if off != 0 {
+                wrong.push((round, off));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}: (round, pixels wrong): {wrong:?}",
+            ctx.capabilities().device_name
+        );
+        ctx.gpu_destroy_buffer(vertices);
+        for texture in sources.into_iter().chain([color]) {
+            ctx.gpu_destroy_texture(texture);
+        }
         flat.destroy(&mut ctx);
     }
 }

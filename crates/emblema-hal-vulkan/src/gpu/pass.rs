@@ -806,6 +806,7 @@ impl VulkanContext {
                 },
             })
             .clear_values(&clears);
+        self.hold_back_binning(encoder.work().cmd);
         // SAFETY: the pass, framebuffer and views are alive until the
         // submission is, and the images are in the layouts the pass names.
         unsafe {

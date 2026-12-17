@@ -6944,11 +6944,41 @@ pass could bin its geometry from the old texels. Mesa fixed it in a1afc781189,
 model: what the vertex stage reads decides which half of the target a quad
 lands in, and changes every round.
 
-**What the renderer does.** On Broadcom's vendor id, each command buffer of the
-`gpu` module's opens with one barrier over all memory, and so does a 2D frame
-that draws a texture of that module's. The frame was not seen to go wrong
-without it; its own barrier does not name the copy, so it leans on the lost one
-all the same.
+A pass's outgoing dependency is the same trouble by another way. V3DV does not
+lose it; it never acts on a dependency outside the pass, with that fix or
+without. So a driver that has the fix still needs what follows after a pass.
+
+**What the renderer does.** On Broadcom's vendor id, each recording of the `gpu`
+module's opens with a barrier for every stage but the vertex ones, and so does a
+2D frame that draws a texture of that module's. The frame was not seen to go
+wrong without it; its own barrier does not name the copy, so it leans on the
+lost one all the same.
+
+The vertex stages have a barrier of their own before each pass, and it names one
+image. V3DV runs a pass in two parts, the binning of its geometry and then the
+rendering. Told that memory changed for the vertex stages, it holds back the
+binning of any draw that reads a vertex or a uniform, which is every draw. Told
+that an image did, it holds back a pass only if a vertex stage in it samples a
+texture. Which image makes no difference, so it is the context's one-pixel one.
+While a copy into a buffer is not known to be over, the barrier covers all
+memory again, since a draw may read that buffer for its vertices.
+
+The first form of this was one barrier over all memory for every stage. What the
+narrower ones gain, measured by fl-engine on a Pi 5 at 1280x1440, in display
+frames a second, with 3 runs each of fscene and 2 of Toon, all within 0.2:
+
+| 2026-12-17 | one barrier (c804b11) | the narrower ones (f4f66d6) | none |
+|---|---|---|---|
+| fscene (animated) | 33.6 | 34.1 | 42.1 |
+| Toon | 57.1 | 60.0, the display's limit | 60.0 |
+| new 3D pictures a second, fscene | 11.2 | 11.4 | 14.0 |
+| new 3D pictures a second, Toon | 20.0 | 20.9 | 22.4 |
+| the model | whole | whole | cut up, much of it missing |
+
+So the last column is not what the barriers cost: it leaves out much of the
+drawing. How much of fscene's difference is that, and how much is waiting, is
+not measured. Two pictures of each of five flutter_scene examples were whole
+with the narrower ones, which would not show a rare fault.
 
 | 2026-12-16 | without | with |
 |---|---|---|
@@ -6961,6 +6991,20 @@ all the same.
 The last row was measured by fl-engine with the same barrier patched into
 0.9.0, before this change. The Pi 5's logs are in
 `~/.cache/emblema-board-runs/pi5-2026-12-16-474/` on the development host.
+
+The narrower barriers, with and without the vertex stages' own.
+`a_draw_reads_the_vertices_the_submission_before_it_copied` is the same test for
+a buffer:
+
+| 2026-12-17 | without it | with it |
+|---|---|---|
+| Pi 4, a texture read by a vertex stage, 96 rounds | 95 wrong | right |
+| Pi 5, the same | 93 wrong | right |
+| a buffer read as vertices, 16 rounds, either board | 15 wrong | right |
+| `gpu_draw`, `gpu`, `memory` and `device_lost`, both boards | -- | 65, 7, 5 and 11, all passed |
+
+The logs are in `~/.cache/emblema-board-runs/pi4-2026-12-17-476/` and
+`pi5-2026-12-17-476/`.
 
 ## Windows on ARM64, through Dozen
 

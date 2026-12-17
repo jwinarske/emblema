@@ -1043,7 +1043,7 @@ pub struct VulkanContext {
     /// A barrier that ends a submission is lost before the next; see
     /// [`loses_pending_barriers`].
     #[cfg(feature = "gpu")]
-    loses_pending_barriers: bool,
+    pub(crate) loses_pending_barriers: bool,
     /// The built-in shader samples its destination rather than fetching it:
     /// [`ContextConfig::sample_destination`], or a device for which
     /// [`fetches_under_clears`] holds.
@@ -2054,10 +2054,18 @@ impl VulkanContext {
                 emblema_hal::Extent2D::new(1, 1),
                 emblema_hal::PixelFormat::Rgba8Unorm,
             ))?;
-            self.write_texture(&mut texture, &[255, 255, 255, 255])?;
+            let begun = self
+                .write_texture(&mut texture, &[255, 255, 255, 255])
+                .and_then(|()| self.begin_one_shot());
+            let cmd = match begun {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    self.destroy_texture(texture);
+                    return Err(e);
+                }
+            };
 
             let device = self.device.clone();
-            let cmd = self.begin_one_shot()?;
             crate::resource::transition_texture(
                 &device,
                 cmd,
@@ -2406,8 +2414,29 @@ impl VulkanContext {
         Ok(cmd)
     }
 
+    /// On a driver that loses pending barriers, make the image that
+    /// [`Self::hold_back_binning`] names.
+    ///
+    /// Called as each of the `gpu` module's textures is made, and so done by
+    /// the first. Making the image is waited for, with no time limit, and so
+    /// has to come before that module has submitted anything, which takes a
+    /// texture. Not with the context, which takes no memory ahead of use.
+    ///
+    /// Only a lost device is an error. Without the image the barrier is
+    /// slower, and not wrong.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn ready_for_lost_barriers(&mut self) -> Result<()> {
+        if self.loses_pending_barriers {
+            if let Err(Error::DeviceLost) = self.placeholder_texture() {
+                return Err(Error::DeviceLost);
+            }
+        }
+        Ok(())
+    }
+
     /// [`Self::begin_one_shot`] for commands that may follow a submission of
-    /// the `gpu` module's nothing waited for.
+    /// the `gpu` module's nothing waited for, and that may read a texture
+    /// with no transition first, as one that rests ready to be copied from.
     #[cfg(feature = "gpu")]
     pub(crate) fn begin_after_deferred(&self) -> Result<vk::CommandBuffer> {
         let cmd = self.begin_one_shot()?;
@@ -2419,27 +2448,117 @@ impl VulkanContext {
     /// submissions said, on a driver that has lost them; nothing on any other.
     ///
     /// The `gpu` module ends what it submits with the barriers the next
-    /// submission relies on, whether a transition to the layout a texture
-    /// rests in, a pass's outgoing dependency or a copied buffer's. One
-    /// barrier over all memory stands for every one of them.
+    /// submission relies on: a transition to the layout a texture rests in,
+    /// or a copied buffer's. It relies as well on a pass's outgoing
+    /// dependency, which V3DV does not lose but never records: it takes no
+    /// notice of a dependency on what is outside the pass. Mesa's fix for
+    /// the lost ones does not change that, so a version that has the fix
+    /// still needs this after a pass.
+    ///
+    /// For every stage but the vertex ones, which are
+    /// [`Self::hold_back_binning`]'s: naming them here makes V3DV hold back
+    /// the binning of any draw that reads a vertex or a uniform, which is all
+    /// of them.
     #[cfg(feature = "gpu")]
     pub(crate) fn repeat_pending_barriers(&self, cmd: vk::CommandBuffer) {
         if !self.loses_pending_barriers {
             return;
         }
-        let everything = vk::MemoryBarrier::default()
+        let memory = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            );
         // SAFETY: `cmd` is this device's, recording, and outside a pass.
         unsafe {
             self.device.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
-                &[everything],
+                &[memory],
                 &[],
                 &[],
+            );
+        }
+    }
+
+    /// Before a pass, on a driver that loses pending barriers: make the first
+    /// draw in it whose vertex stage reads what an earlier submission wrote
+    /// wait for that submission.
+    ///
+    /// V3DV keeps no account of which image a barrier names. It notes that
+    /// one was named for the vertex stage, and holds back the binning of a
+    /// pass with a draw whose vertex stage samples any texture, and of no
+    /// other. So the barrier here is on the placeholder image, and holds
+    /// nothing back in a pass with no such draw. It forgets the note when
+    /// the pass ends, used or not, so each pass has its own. A barrier over
+    /// all memory would be noted for buffers as well, and hold back every
+    /// draw.
+    ///
+    /// That one is recorded only while a copy into a buffer is not known to
+    /// be over, since a later draw may read the buffer for its vertices. An
+    /// application that always has a readback unretired pays it every pass:
+    /// what the pass will draw is not known yet when it begins.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn hold_back_binning(&self, cmd: vk::CommandBuffer) {
+        if !self.loses_pending_barriers {
+            return;
+        }
+        let memory = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                    | vk::AccessFlags::INDEX_READ
+                    | vk::AccessFlags::UNIFORM_READ
+                    | vk::AccessFlags::SHADER_READ,
+            );
+        let image = self.placeholder.as_ref().map(|placeholder| {
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(placeholder.raw_image())
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        });
+        let buffers = !self.gpu.buffers_copied_into.live(&self.gpu).is_empty();
+        // Without the placeholder, the barrier that is right and slow.
+        let (memory, image) = match image {
+            Some(image) if !buffers => (None, Some(image)),
+            _ => (Some(memory), None),
+        };
+        // SAFETY: `cmd` is this device's, recording, and outside a pass; the
+        // placeholder rests in the layout named and lives as long as the
+        // context.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::VERTEX_INPUT | vk::PipelineStageFlags::VERTEX_SHADER,
+                vk::DependencyFlags::empty(),
+                memory.as_slice(),
+                &[],
+                image.as_slice(),
             );
         }
     }

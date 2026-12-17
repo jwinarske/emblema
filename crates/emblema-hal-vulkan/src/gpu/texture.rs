@@ -542,6 +542,7 @@ impl VulkanContext {
     pub fn gpu_create_texture(&mut self, desc: &TextureDescriptor) -> Result<Texture> {
         self.alive()?;
         desc.check_shape()?;
+        self.ready_for_lost_barriers()?;
         let limits = *self.limits();
         let max_side = match desc.ty {
             TextureType::Cube => limits.max_image_dimension_cube,
@@ -719,7 +720,7 @@ impl VulkanContext {
             layer_count: vk::REMAINING_ARRAY_LAYERS,
         };
         let before = texture.layout.get();
-        let submitted = self.begin_after_deferred().and_then(|cmd| {
+        let submitted = self.begin_one_shot().and_then(|cmd| {
             self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // SAFETY: the image was made with `TRANSFER_DST` usage (every
             // texture that is not transient is), it is in the layout named,
@@ -948,7 +949,7 @@ impl VulkanContext {
         let before = texture.layout.get();
         let submitted = self
             .gpu_write_buffer(&mut staging, 0, bytes)
-            .and_then(|()| self.begin_after_deferred())
+            .and_then(|()| self.begin_one_shot())
             .and_then(|cmd| {
                 self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 // SAFETY: the buffer holds `size` bytes, the region is one
