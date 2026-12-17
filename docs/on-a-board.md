@@ -6944,11 +6944,28 @@ pass could bin its geometry from the old texels. Mesa fixed it in a1afc781189,
 model: what the vertex stage reads decides which half of the target a quad
 lands in, and changes every round.
 
-**What the renderer does.** On Broadcom's vendor id, each command buffer of the
-`gpu` module's opens with one barrier over all memory, and so does a 2D frame
-that draws a texture of that module's. The frame was not seen to go wrong
-without it; its own barrier does not name the copy, so it leans on the lost one
-all the same.
+A pass's outgoing dependency is the same trouble by another way. V3DV does not
+lose it; it never acts on a dependency outside the pass, with that fix or
+without. So a driver that has the fix still needs what follows after a pass.
+
+**What the renderer does.** On Broadcom's vendor id, each recording of the `gpu`
+module's opens with a barrier for every stage but the vertex ones, and so does a
+2D frame that draws a texture of that module's. The frame was not seen to go
+wrong without it; its own barrier does not name the copy, so it leans on the
+lost one all the same.
+
+The vertex stages have a barrier of their own before each pass, and it names one
+image. V3DV runs a pass in two parts, the binning of its geometry and then the
+rendering. Told that memory changed for the vertex stages, it holds back the
+binning of any draw that reads a vertex or a uniform, which is every draw. Told
+that an image did, it holds back a pass only if a vertex stage in it samples a
+texture. Which image makes no difference, so it is the context's one-pixel one.
+While a copy into a buffer is not known to be over, the barrier covers all
+memory again, since a draw may read that buffer for its vertices.
+
+The first form of this, one barrier over all memory for every stage, was right
+and cost flutter_scene's fscene example a fifth of its frames on a Pi 5: 33.6 a
+second, against 42.2 with the barrier off.
 
 | 2026-12-16 | without | with |
 |---|---|---|
@@ -6961,6 +6978,20 @@ all the same.
 The last row was measured by fl-engine with the same barrier patched into
 0.9.0, before this change. The Pi 5's logs are in
 `~/.cache/emblema-board-runs/pi5-2026-12-16-474/` on the development host.
+
+The narrower barriers, with and without the vertex stages' own.
+`a_draw_reads_the_vertices_the_submission_before_it_copied` is the same test for
+a buffer:
+
+| 2026-12-17 | without it | with it |
+|---|---|---|
+| Pi 4, a texture read by a vertex stage, 96 rounds | 95 wrong | right |
+| Pi 5, the same | 93 wrong | right |
+| a buffer read as vertices, 16 rounds, either board | 15 wrong | right |
+| `gpu_draw`, `gpu`, `memory` and `device_lost`, both boards | -- | 65, 7, 5 and 11, all passed |
+
+The logs are in `~/.cache/emblema-board-runs/pi4-2026-12-17-476/` and
+`pi5-2026-12-17-476/`.
 
 ## Windows on ARM64, through Dozen
 

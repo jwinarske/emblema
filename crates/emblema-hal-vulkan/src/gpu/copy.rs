@@ -256,6 +256,12 @@ impl VulkanContext {
         buffer.uses.mark(encoder.serial(), offset, offset + size);
         // And the device's to write, until this is over.
         buffer.written.mark(encoder.serial(), offset, offset + size);
+        if self.loses_pending_barriers {
+            // Only there is it read, and only reading it forgets the ones
+            // that are over.
+            let _ = self.gpu.buffers_copied_into.live(&self.gpu);
+            self.gpu.buffers_copied_into.mark(encoder.serial());
+        }
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let copy = vk::BufferImageCopy::default()

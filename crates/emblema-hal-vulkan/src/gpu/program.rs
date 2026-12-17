@@ -653,6 +653,10 @@ pub(crate) struct State {
     /// or a texture read gave up waiting for, and its own texture writes
     /// and zeroed textures' clears. Released when their fences signal.
     pub(crate) adopted: Vec<super::pass::Work>,
+    /// The recordings and submissions that copy into a buffer, whose bytes
+    /// a later draw may read as vertices, on a driver that loses pending
+    /// barriers; see [`VulkanContext::hold_back_binning`].
+    pub(crate) buffers_copied_into: Users,
 }
 
 /// The recordings and submissions using a texture or a program that are

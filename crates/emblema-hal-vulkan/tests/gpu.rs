@@ -23,7 +23,7 @@ fn contexts() -> Vec<Validated> {
                 max_api_version: cap,
                 ..Default::default()
             }) {
-                Ok(ctx) => all.push(ctx),
+                Ok(ctx) => all.push(common::with_a_texture_made(ctx)),
                 Err(e) => common::unmade(device, e),
             }
         }
