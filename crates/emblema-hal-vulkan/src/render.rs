@@ -511,6 +511,12 @@ impl VulkanContext {
         let outcome = (|| -> Result<()> {
             let cmd = self.begin_one_shot()?;
 
+            // A texture of the `gpu` module's may have been written by a
+            // submission nothing waited for.
+            #[cfg(feature = "gpu")]
+            if sampled.iter().any(|texture| texture.is_lent()) {
+                self.repeat_pending_barriers(cmd);
+            }
             // Before the render pass begins, since a layout transition is not
             // legal inside one. Whatever left these in a color-attachment or
             // transfer layout, a shader cannot read them there.
@@ -1031,6 +1037,12 @@ impl VulkanContext {
         // SAFETY: every object below belongs to this device and the command
         // buffer is in the recording state.
         unsafe {
+            // A texture of the `gpu` module's may have been written by a
+            // submission nothing waited for.
+            #[cfg(feature = "gpu")]
+            if textures.iter().any(|texture| texture.is_lent()) {
+                self.repeat_pending_barriers(cmd);
+            }
             // Before the render pass begins, since a layout transition is not
             // legal inside one. A layer target sits in the color-attachment
             // layout its own pass left it in, which a shader cannot read.

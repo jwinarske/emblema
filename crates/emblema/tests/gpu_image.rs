@@ -178,6 +178,66 @@ fn a_texture_written_from_bytes_is_drawn_as_what_it_holds() {
     assert!(drew > 0, "no format was drawn");
 }
 
+/// A frame that draws a texture straight after it was written draws what
+/// was written, with nothing waited for between the two: the barrier that
+/// ends the write covers the frame. The texture is large, so that writing
+/// it takes a while, and changes every time.
+///
+/// V3DV loses that barrier (#474), but this passed on both Raspberry Pis
+/// before the workaround as well. What fails there without it is
+/// `a_vertex_stage_reads_what_the_submission_before_it_wrote`.
+#[test]
+fn an_image_is_drawn_as_the_write_just_before_it_left_it() {
+    const SOURCE: u32 = 1024;
+    let Some(mut ctx) = context() else {
+        return;
+    };
+    let texture = vulkan(&mut ctx)
+        .gpu_create_texture(&TextureDescriptor::sampled(
+            GpuFormat::R8G8B8A8Unorm,
+            SOURCE,
+            SOURCE,
+        ))
+        .expect("a texture");
+    let texels = [QUADRANTS[0], QUADRANTS[1]]
+        .map(|color| texel(GpuFormat::R8G8B8A8Unorm, color).repeat((SOURCE * SOURCE) as usize));
+    let size = Extent2D::new(SOURCE, SOURCE);
+    let whole = Rect::from_size(SOURCE as f32, SOURCE as f32);
+    let mut canvas = Canvas::new(size);
+    canvas
+        .draw_rect(
+            whole,
+            &Paint::image(0, whole)
+                .with_sampling(Sampling::Nearest)
+                .with_anti_alias(false),
+        )
+        .expect("rect");
+    let scene = canvas.finish();
+    let mut surface = ctx
+        .create_surface(size, PixelFormat::Rgba8Unorm)
+        .expect("surface");
+    let mut wrong = Vec::new();
+    for round in 0..16 {
+        let color = round % 2;
+        vulkan(&mut ctx)
+            .gpu_write_texture(&texture, 0, 0, &texels[color])
+            .expect("written");
+        let image = image_of(&mut ctx, &texture);
+        ctx.draw_with_images(&mut surface, &scene, &[&image])
+            .expect("draw the image");
+        let pixels = ctx.read(&mut surface).expect("read");
+        let want = bytes_of(QUADRANTS[color]);
+        let off = pixels.chunks_exact(4).filter(|p| **p != want).count();
+        if off != 0 {
+            wrong.push((round, off));
+        }
+        ctx.destroy_image(image);
+    }
+    assert!(wrong.is_empty(), "(round, pixels wrong): {wrong:?}");
+    ctx.destroy_surface(surface);
+    vulkan(&mut ctx).gpu_destroy_texture(texture);
+}
+
 /// The sRGB formats are sampled through their curve and the others are
 /// not: the same middling bytes are drawn as themselves from one, and
 /// darker from the other.

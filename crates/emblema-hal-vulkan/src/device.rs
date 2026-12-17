@@ -630,6 +630,29 @@ fn loads_the_base_subresource_only(
     driver.driver_id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA
 }
 
+/// Whether this driver loses a barrier still pending when a submission ends,
+/// so that the next submission does not wait for what it covers.
+///
+/// Mesa's V3DV before a1afc781189, "v3dv: store pending barriers for next
+/// submissions" (2026-11-25, marked for 26.3). Measured on a Raspberry Pi 4
+/// with Mesa 26.2.8 and a Pi 5 with 26.2.2: geometry placed by a vertex
+/// stage that samples what the submission before wrote or drew went missing,
+/// and skinned models came out cut up along the tiles (#474). The binning
+/// running before the write is done explains both.
+///
+/// Named by vendor alone, which a 1.0 query reads. Not by version, since
+/// which releases have the fix is not established: where it is not needed,
+/// this costs one barrier a command buffer, and where it is needed and
+/// missing, the picture is wrong.
+#[cfg(feature = "gpu")]
+fn loses_pending_barriers(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_BROADCOM
+}
+
+/// Broadcom's PCI vendor id, which V3DV reports.
+#[cfg(feature = "gpu")]
+const VENDOR_ID_BROADCOM: u32 = 0x14e4;
+
 /// Whether this driver writes every bit of stencil whatever the write mask.
 ///
 /// VeriSilicon's own (measured on an i.MX 8M Plus's GC7000UL, driver
@@ -1017,6 +1040,10 @@ pub struct VulkanContext {
     /// [`shares_the_front_stencil_write_mask`].
     #[cfg(feature = "gpu")]
     pub(crate) stencil_write_mask_per_face: bool,
+    /// A barrier that ends a submission is lost before the next; see
+    /// [`loses_pending_barriers`].
+    #[cfg(feature = "gpu")]
+    loses_pending_barriers: bool,
     /// The built-in shader samples its destination rather than fetching it:
     /// [`ContextConfig::sample_destination`], or a device for which
     /// [`fetches_under_clears`] holds.
@@ -1365,11 +1392,12 @@ impl VulkanContext {
             && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
                 == vk::TRUE;
         #[cfg(feature = "gpu")]
-        let (stencil_write_mask, stencil_write_mask_per_face) = {
+        let (stencil_write_mask, stencil_write_mask_per_face, loses_pending_barriers) = {
             let props = unsafe { instance.get_physical_device_properties(physical_device) };
             (
                 !ignores_stencil_write_masks(&props),
                 !shares_the_front_stencil_write_mask(&props),
+                loses_pending_barriers(&props),
             )
         };
         let samples_destination = sample_destination
@@ -1589,6 +1617,8 @@ impl VulkanContext {
             stencil_write_mask,
             #[cfg(feature = "gpu")]
             stencil_write_mask_per_face,
+            #[cfg(feature = "gpu")]
+            loses_pending_barriers,
             samples_destination,
             api_version: api,
             recipe,
@@ -2374,6 +2404,44 @@ impl VulkanContext {
         unsafe { self.device.begin_command_buffer(cmd, &begin) }
             .map_err(|e| backend_err("begin_command_buffer", e))?;
         Ok(cmd)
+    }
+
+    /// [`Self::begin_one_shot`] for commands that may follow a submission of
+    /// the `gpu` module's nothing waited for.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn begin_after_deferred(&self) -> Result<vk::CommandBuffer> {
+        let cmd = self.begin_one_shot()?;
+        self.repeat_pending_barriers(cmd);
+        Ok(cmd)
+    }
+
+    /// Say again, at the start of `cmd`, what the barriers that ended earlier
+    /// submissions said, on a driver that has lost them; nothing on any other.
+    ///
+    /// The `gpu` module ends what it submits with the barriers the next
+    /// submission relies on, whether a transition to the layout a texture
+    /// rests in, a pass's outgoing dependency or a copied buffer's. One
+    /// barrier over all memory stands for every one of them.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn repeat_pending_barriers(&self, cmd: vk::CommandBuffer) {
+        if !self.loses_pending_barriers {
+            return;
+        }
+        let everything = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+        // SAFETY: `cmd` is this device's, recording, and outside a pass.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[everything],
+                &[],
+                &[],
+            );
+        }
     }
 
     /// End and submit a one-shot command buffer without waiting for it, and

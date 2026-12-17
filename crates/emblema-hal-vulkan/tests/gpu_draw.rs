@@ -96,32 +96,37 @@ fn make(
 }
 
 /// Position and color per vertex: seven floats.
+fn flat_layout() -> VertexLayout {
+    VertexLayout {
+        buffers: vec![VertexBufferLayout {
+            binding: 0,
+            stride: 28,
+            step: VertexStep::Vertex,
+        }],
+        attributes: vec![
+            VertexAttribute {
+                location: 0,
+                binding: 0,
+                format: VertexFormat::Float3,
+                offset: 0,
+            },
+            VertexAttribute {
+                location: 1,
+                binding: 0,
+                format: VertexFormat::Float4,
+                offset: 12,
+            },
+        ],
+    }
+}
+
+/// A program that draws [`flat_layout`]'s vertices as they are.
 fn flat(ctx: &mut Validated) -> Made {
     make(
         ctx,
         include_bytes!("gpu_shaders/flat.vert.spv"),
         include_bytes!("gpu_shaders/flat.frag.spv"),
-        VertexLayout {
-            buffers: vec![VertexBufferLayout {
-                binding: 0,
-                stride: 28,
-                step: VertexStep::Vertex,
-            }],
-            attributes: vec![
-                VertexAttribute {
-                    location: 0,
-                    binding: 0,
-                    format: VertexFormat::Float3,
-                    offset: 0,
-                },
-                VertexAttribute {
-                    location: 1,
-                    binding: 0,
-                    format: VertexFormat::Float4,
-                    offset: 12,
-                },
-            ],
-        },
+        flat_layout(),
         Vec::new(),
     )
 }
@@ -2903,6 +2908,127 @@ fn a_deferred_submission_finishes_on_its_own() {
         ctx.gpu_destroy_buffer(vertices);
         ctx.gpu_destroy_texture(color);
         made.destroy(&mut ctx);
+    }
+}
+
+/// A vertex stage reads what the submission before it wrote, with nothing
+/// waited for between them: the barrier that ends the first covers the
+/// second.
+///
+/// What is read decides which half of the target the geometry lands in, and
+/// changes every time. The target is several tiles wide, so a device that
+/// bins geometry before the write has landed files it under the other half's
+/// tiles, and the half it belongs in comes out without it (#474: Mesa's
+/// V3DV). The texture is large so that writing it takes a while.
+#[test]
+fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
+    const WIDE: u32 = 256;
+    const SOURCE: u32 = 1024;
+    for mut ctx in contexts() {
+        let flat = flat(&mut ctx);
+        let placed = make(
+            &mut ctx,
+            include_bytes!("gpu_shaders/placed.vert.spv"),
+            include_bytes!("gpu_shaders/flat.frag.spv"),
+            flat_layout(),
+            vec![Binding {
+                binding: 0,
+                kind: BindingKind::SampledTexture,
+                vertex: true,
+                fragment: false,
+            }],
+        );
+        let source = target(&mut ctx, SOURCE, SOURCE);
+        let color = target(&mut ctx, WIDE, WIDE);
+        let quad = buffer_of(&mut ctx, &full(0.5, RED));
+        let sides = [BLUE, RED].map(|c| buffer_of(&mut ctx, &full(0.5, c)));
+        let texels = [0u8, 255].map(|v| vec![v; (SOURCE * SOURCE * 4) as usize]);
+        let state = DrawState::default();
+        let mut wrong = Vec::new();
+        for drawn in [false, true] {
+            for round in 0..24 {
+                let right = round % 2;
+                let mut before = None;
+                if drawn {
+                    let mut encoder = ctx.gpu_begin().unwrap();
+                    record_flat(
+                        &mut ctx,
+                        &mut encoder,
+                        &flat.program,
+                        &sides[right],
+                        &source,
+                    );
+                    before = Some(ctx.gpu_submit_deferred(encoder).expect("submitted"));
+                } else {
+                    ctx.gpu_write_texture(&source, 0, 0, &texels[right])
+                        .expect("its texels");
+                }
+                let mut encoder = ctx.gpu_begin().unwrap();
+                ctx.gpu_begin_pass(
+                    &mut encoder,
+                    &PassTarget {
+                        colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                        depth_stencil: None,
+                    },
+                )
+                .unwrap();
+                ctx.gpu_draw(
+                    &mut encoder,
+                    &Draw {
+                        program: &placed.program,
+                        state: &state,
+                        vertex_buffers: &[VertexBufferBinding {
+                            binding: 0,
+                            buffer: &quad,
+                            offset: 0,
+                        }],
+                        indices: None,
+                        uniforms: &[],
+                        textures: &[TextureBinding {
+                            binding: 0,
+                            texture: &source,
+                            sampler: SamplerDescriptor::default(),
+                        }],
+                        viewport: None,
+                        scissor: None,
+                        stencil_reference: 0,
+                        first: 0,
+                        count: 6,
+                        instance_count: 1,
+                    },
+                )
+                .expect("a draw");
+                ctx.gpu_end_pass(&mut encoder).unwrap();
+                let after = ctx.gpu_submit_deferred(encoder).expect("submitted");
+                for submission in before.into_iter().chain([after]) {
+                    ctx.gpu_retire(submission).expect("retired");
+                }
+                let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+                let off = (0..WIDE * WIDE)
+                    .filter(|i| {
+                        let (x, y) = (i % WIDE, i / WIDE);
+                        let covered = (x >= WIDE / 2) == (right == 1);
+                        let want = bytes_of(if covered { RED } else { BLUE });
+                        texel(&pixels, WIDE, x, y) != want
+                    })
+                    .count();
+                if off != 0 {
+                    wrong.push((if drawn { "drawn" } else { "written" }, round, off));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{}: (how the texture was filled, round, pixels wrong): {wrong:?}",
+            ctx.capabilities().device_name
+        );
+        for buffer in sides.into_iter().chain([quad]) {
+            ctx.gpu_destroy_buffer(buffer);
+        }
+        ctx.gpu_destroy_texture(source);
+        ctx.gpu_destroy_texture(color);
+        placed.destroy(&mut ctx);
+        flat.destroy(&mut ctx);
     }
 }
 
