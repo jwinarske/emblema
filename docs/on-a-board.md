@@ -6963,9 +6963,22 @@ texture. Which image makes no difference, so it is the context's one-pixel one.
 While a copy into a buffer is not known to be over, the barrier covers all
 memory again, since a draw may read that buffer for its vertices.
 
-The first form of this, one barrier over all memory for every stage, was right
-and cost flutter_scene's fscene example a fifth of its frames on a Pi 5: 33.6 a
-second, against 42.2 with the barrier off.
+The first form of this was one barrier over all memory for every stage. What the
+narrower ones gain, measured by fl-engine on a Pi 5 at 1280x1440, in display
+frames a second, with 3 runs each of fscene and 2 of Toon, all within 0.2:
+
+| 2026-12-17 | one barrier (c804b11) | the narrower ones (f4f66d6) | none |
+|---|---|---|---|
+| fscene (animated) | 33.6 | 34.1 | 42.1 |
+| Toon | 57.1 | 60.0, the display's limit | 60.0 |
+| new 3D pictures a second, fscene | 11.2 | 11.4 | 14.0 |
+| new 3D pictures a second, Toon | 20.0 | 20.9 | 22.4 |
+| the model | whole | whole | cut up, much of it missing |
+
+So the last column is not what the barriers cost: it leaves out much of the
+drawing. How much of fscene's difference is that, and how much is waiting, is
+not measured. Two pictures of each of five flutter_scene examples were whole
+with the narrower ones, which would not show a rare fault.
 
 | 2026-12-16 | without | with |
 |---|---|---|

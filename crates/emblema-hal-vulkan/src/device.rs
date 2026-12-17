@@ -2458,7 +2458,7 @@ impl VulkanContext {
     /// For every stage but the vertex ones, which are
     /// [`Self::hold_back_binning`]'s: naming them here makes V3DV hold back
     /// the binning of any draw that reads a vertex or a uniform, which is all
-    /// of them, and cost a fifth of the frames of a scene on a Raspberry Pi 5.
+    /// of them.
     #[cfg(feature = "gpu")]
     pub(crate) fn repeat_pending_barriers(&self, cmd: vk::CommandBuffer) {
         if !self.loses_pending_barriers {
