@@ -1842,7 +1842,8 @@ impl Material {
 /// Which arm of the built-in shader a material is drawn by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaterialVariant {
-    /// A solid color, a gradient or a glyph: what every variant carries.
+    /// A solid color, a gradient or a glyph: what every variant carries but
+    /// the image one, which draws images alone.
     Core,
     Image,
     Mesh,

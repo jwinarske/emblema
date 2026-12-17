@@ -267,6 +267,21 @@ mod tests {
     /// not through a copy, a select, a phi or a pointer parameter, because
     /// naga emits none of those for `f(in.member)`. It reads the built SPIR-V
     /// rather than the WGSL, because what matters is what naga emitted.
+    /// The images variant leaves `shade`, and the core with it, out of its
+    /// fragment stage, which is the point of it; every other variant keeps
+    /// it. That the whole shader does too is `sources.rs`'s to hold.
+    #[test]
+    fn only_the_images_variant_leaves_shade_out() {
+        for variant in super::SolidVariant::every() {
+            let images = variant.kinds == super::SolidKinds::Images;
+            assert_eq!(
+                variant.fragment_glsl().contains("shade("),
+                !images,
+                "{variant:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_shader_passes_no_member_of_a_parameter_to_a_call() {
         for (name, words) in super::MODULES {
