@@ -112,8 +112,9 @@ struct Paint {
 //
 // Every one defaults to true, which is the whole shader: the form the tests
 // read and the one nothing has to choose for. The images, meshes, shapes and
-// passes parts are exclusive in practice, since a draw has one material, and
-// no set the renderer asks for turns on more than one of them.
+// passes parts are exclusive, since a draw has one material, and no set the
+// renderer asks for turns on more than one of them. With images alone the
+// core goes too, and the pipeline draws nothing but images (`fs_main`).
 override IMAGES: bool = true;
 override MESHES: bool = true;
 // Rounded rectangles, ellipses, a rounded rectangle's blur, point fields and
@@ -1497,7 +1498,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // What an analytic shape or a glyph measured for this fragment, and one
     // for everything else. A local written through a pointer: see `uncovered`.
     var covers = 1.0;
-    let shaded = shade(in, &covers);
+    // A pipeline built for images alone is given nothing but images: its
+    // variant is chosen by the draw's material, and only an image asks for
+    // it. So it samples the image straight away and leaves `shade` out, with
+    // the solid color, gradient and glyph tests an image passed through on
+    // the way. On a Raspberry Pi 5 that took the 2D work of a frame in
+    // flutter_scene's Car from 7.4 ms of GPU time to 5.9. Every other
+    // variant, and the whole shader, still goes through `shade`.
+    // `every_material_asks_for_the_variant_that_carries_its_arm` holds that
+    // one kind alone asks for images. The position goes through a `var` for
+    // the reason `shade` gives.
+    var shaded: vec4<f32>;
+    if (IMAGES && !MESHES && !SHAPES && !PASSES) {
+        var image_clip = in.clip;
+        shaded = sample_image(image_clip);
+    } else {
+        shaded = shade(in, &covers);
+    }
     // The tint blend's code, and above it the draw's own mode for one that
     // blends with its destination here (`BatchDraw::to_uniform`).
     // Taken apart only where there are two: without a destination the slot

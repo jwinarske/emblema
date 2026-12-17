@@ -4,7 +4,8 @@
 // itself and carries no inner doc comment.
 
 /// Which material arms of the built-in shader a variant carries, beyond the
-/// core every variant has: a solid color, the gradients, and glyphs.
+/// core: a solid color, the gradients, and glyphs. Every variant has the core
+/// but [`SolidKinds::Images`], which draws images and nothing else.
 ///
 /// One at most, because a draw has one material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -2105,9 +2105,9 @@ a driver checks them itself is not one to test with a crash inside it.
 `what_is_not_this_device_s_cache_is_left_alone` holds that.
 
 The shader variant is which parts of `solid.wgsl` a pipeline is built with
-(`ShaderVariant`, from `BatchDraw::shader_variant`): the core every variant
-has — a solid color, the gradients and glyphs — plus at most one of images,
-meshes, shapes or the blur and morphology passes, and whether the draw filters
+(`ShaderVariant`, from `BatchDraw::shader_variant`): the core — a solid color,
+the gradients and glyphs — plus at most one of images, meshes, shapes or the
+blur and morphology passes, and whether the draw filters
 its color and blends its tint by a mode other than `Modulate`. Each part is
 behind an `override` in the source, and the build step emits twenty
 translations with the parts each turns off taken out, branches and the

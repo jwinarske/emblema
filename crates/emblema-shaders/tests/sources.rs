@@ -549,6 +549,10 @@ fn the_shader_tells_every_color_filter_from_its_neighbors() {
 /// between them would notice. This reads the arm's guard from the source and
 /// the kind from the packed material, so it holds for the kinds a scene
 /// happens not to draw.
+///
+/// The images variant leaves `shade` out and draws every fragment as an
+/// image (`fs_main`), so for it one kind is all there may be: one arm behind
+/// `IMAGES`, and one kind among the materials that ask for it.
 #[test]
 fn every_material_asks_for_the_variant_that_carries_its_arm() {
     use emblema_hal::material::layout;
@@ -697,6 +701,39 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         );
         seen.insert(code);
     }
+    let image_kinds: std::collections::HashSet<i32> = materials
+        .iter()
+        .filter(|material| material.variant() == MaterialVariant::Image)
+        .map(|material| material.to_uniform()[layout::PARAMS + 1].round() as i32)
+        .collect();
+    assert_eq!(
+        image_kinds.len(),
+        1,
+        "the images variant draws every fragment as an image, and these kinds ask for it: \
+         {image_kinds:?}"
+    );
+    assert_eq!(
+        dispatch.matches("if (IMAGES)").count(),
+        1,
+        "the images variant draws every fragment as an image, and more than one arm of \
+         `shade` is behind `IMAGES`"
+    );
+    // And only the images variant: in the whole shader, and in any set with
+    // another material part, a draw may be of another kind.
+    let main = body
+        .split_once("fn fs_main(")
+        .expect("solid.wgsl has an `fs_main`")
+        .1;
+    let main = main.split_once("\nfn ").map_or(main, |(m, _)| m);
+    let shortcut = main
+        .lines()
+        .find(|line| line.contains("sample_image(") || line.trim_start().starts_with("if (IMAGES"))
+        .map(str::trim);
+    assert_eq!(
+        shortcut,
+        Some("if (IMAGES && !MESHES && !SHAPES && !PASSES) {"),
+        "`fs_main` takes the images shortcut where a draw may be of another kind"
+    );
     // One material for every kind the renderer has, so a kind added without a
     // material above fails here rather than going unchecked.
     const MATERIAL: &str = include_str!("../../emblema-hal/src/material.rs");
