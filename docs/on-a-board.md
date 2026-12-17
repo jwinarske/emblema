@@ -6929,6 +6929,39 @@ were built with `DisplayTarget::Gbm` for `Surfaceless`; `frame_loop` and the
 wider stripes were not run again. Logs:
 `~/.cache/emblema-board-runs/imx8mp-2026-12-15-460/`.
 
+## A barrier V3DV loses between submissions
+
+On a Raspberry Pi 5, flutter_scene drew skinned models cut into pieces along
+the tiles (#474). Their vertex stage samples joint matrices from a texture that
+`gpu_write_texture` has just written. The write is a submission of its own,
+not waited for, and ends in a barrier that covers the submissions after it.
+Mesa's V3DV drops a barrier still pending when a submission ends, so the next
+pass could bin its geometry from the old texels. Mesa fixed it in a1afc781189,
+"v3dv: store pending barriers for next submissions" (2026-11-25, marked for
+26.3); which releases have it is not established here.
+
+`a_vertex_stage_reads_what_the_submission_before_it_wrote` shows it without a
+model: what the vertex stage reads decides which half of the target a quad
+lands in, and changes every round.
+
+**What the renderer does.** On Broadcom's vendor id, each command buffer of the
+`gpu` module's opens with one barrier over all memory, and so does a 2D frame
+that draws a texture of that module's. The frame was not seen to go wrong
+without it; its own barrier does not name the copy, so it leans on the lost one
+all the same.
+
+| 2026-12-16 | without | with |
+|---|---|---|
+| Pi 4 (Mesa 26.2.8), the test above | wrong nearly every round, written or drawn | right |
+| Pi 5 (Mesa 26.2.2), the test above | wrong in 47 of 48 rounds, written or drawn | right |
+| a 2D frame after a write, both boards | right | right |
+| `gpu_draw` and `gpu`, both boards | -- | 64 of 64, 7 of 7 |
+| flutter_scene's Toon on the Pi 5, 12 s, one run each | cut up, 668 frames | whole, 660 frames |
+
+The last row was measured by fl-engine with the same barrier patched into
+0.9.0, before this change. The Pi 5's logs are in
+`~/.cache/emblema-board-runs/pi5-2026-12-16-474/` on the development host.
+
 ## Windows on ARM64, through Dozen
 
 The boards above cross-build from a workstation; this one builds where it runs.

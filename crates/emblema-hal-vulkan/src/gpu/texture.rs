@@ -719,7 +719,7 @@ impl VulkanContext {
             layer_count: vk::REMAINING_ARRAY_LAYERS,
         };
         let before = texture.layout.get();
-        let submitted = self.begin_one_shot().and_then(|cmd| {
+        let submitted = self.begin_after_deferred().and_then(|cmd| {
             self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // SAFETY: the image was made with `TRANSFER_DST` usage (every
             // texture that is not transient is), it is in the layout named,
@@ -948,7 +948,7 @@ impl VulkanContext {
         let before = texture.layout.get();
         let submitted = self
             .gpu_write_buffer(&mut staging, 0, bytes)
-            .and_then(|()| self.begin_one_shot())
+            .and_then(|()| self.begin_after_deferred())
             .and_then(|cmd| {
                 self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                 // SAFETY: the buffer holds `size` bytes, the region is one
@@ -1018,7 +1018,7 @@ impl VulkanContext {
         }
         let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
         let before = texture.layout.get();
-        let submitted = self.begin_one_shot().and_then(|cmd| {
+        let submitted = self.begin_after_deferred().and_then(|cmd| {
             self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             // SAFETY: as for the write, with the roles reversed.
             unsafe {

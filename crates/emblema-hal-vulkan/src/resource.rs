@@ -119,13 +119,18 @@ impl VulkanTexture {
         self.layout.get()
     }
 
+    /// Whether this is another module's texture, lent to be sampled.
+    pub(crate) fn is_lent(&self) -> bool {
+        matches!(self.memory, TextureMemory::Borrowed) && self.usage.sampled
+    }
+
     /// Refuses a copy to or from an image that is another module's texture,
     /// lent to be sampled.
     ///
     /// Its owner tracks the layout it is in, and a copy here would leave it
     /// in another that only this handle knew of.
     fn check_not_lent(&self) -> Result<()> {
-        if matches!(self.memory, TextureMemory::Borrowed) && self.usage.sampled {
+        if self.is_lent() {
             return Err(Error::Unsupported(
                 "writing or reading back an image lent to be sampled",
             ));

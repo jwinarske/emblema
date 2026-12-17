@@ -439,7 +439,7 @@ impl VulkanContext {
                 "a recording begun while another is open",
             ));
         };
-        let cmd = match self.begin_one_shot() {
+        let cmd = match self.begin_after_deferred() {
             Ok(cmd) => cmd,
             Err(e) => {
                 self.gpu_finish(serial);
