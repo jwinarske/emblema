@@ -56,9 +56,8 @@ pub struct Shader {
     pub(crate) module: Arc<Module>,
     pub(crate) stage: ShaderStage,
     pub(crate) entry: CString,
-    /// The shape each combined sampler of set 0 samples, by binding, as the
-    /// module declares it.
-    pub(crate) samplers: Vec<(u32, SampledShape)>,
+    /// What it samples from set 0, as the module declares it.
+    pub(crate) samplers: Samplers,
     /// The device that made it; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
 }
@@ -71,6 +70,7 @@ impl Shader {
 }
 
 const SPIRV_MAGIC: u32 = 0x0723_0203;
+const OP_LINE: u32 = 8;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
@@ -158,7 +158,18 @@ pub(crate) enum SampledShape {
     Other,
 }
 
-/// The shape of each combined sampler in descriptor set 0 that the entry
+/// What a stage samples; see [`samplers`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Samplers {
+    /// The shape of each combined sampler it reads, by binding.
+    pub(crate) shapes: Vec<(u32, SampledShape)>,
+    /// The bindings it reads an image or a sampler at, of whatever kind:
+    /// those of `shapes`, and those whose shape could not be told.
+    pub(crate) read: Vec<u32>,
+}
+
+/// What the entry point samples: the bindings it reads, and the shape of
+/// each combined sampler in descriptor set 0 that the entry
 /// point `entry` of `stage` reads, by binding, in a module that
 /// [`check_spirv`] has walked. An array of samplers counts as its element.
 ///
@@ -170,12 +181,9 @@ pub(crate) enum SampledShape {
 /// to equal a sampler's id counts it too. Left out as well: a sampler with
 /// no binding, one whose type does not lead to a sampled image within a few
 /// steps, and a binding read as two different shapes, which no texture can
-/// be right for and is left to the driver.
-pub(crate) fn sampled_shapes(
-    words: &[u32],
-    stage: ShaderStage,
-    entry: &str,
-) -> Vec<(u32, SampledShape)> {
+/// be right for and is left to the driver. The last two are in
+/// [`Samplers::read`], which asks only whether a binding is read.
+pub(crate) fn samplers(words: &[u32], stage: ShaderStage, entry: &str) -> Samplers {
     use std::collections::{HashMap, HashSet};
     let mut images: HashMap<u32, SampledShape> = HashMap::new();
     // Sampled images, arrays and pointers, each to the type it wraps.
@@ -198,7 +206,9 @@ pub(crate) fn sampled_shapes(
         if let Some(current) = function {
             if opcode == OP_FUNCTION_END {
                 function = None;
-            } else {
+            } else if opcode != OP_LINE {
+                // A line number is no reference, and is often a small number
+                // that some id is too.
                 referred.entry(current).or_default().extend(&op[1..]);
             }
             at += count;
@@ -280,6 +290,7 @@ pub(crate) fn sampled_shapes(
     }
 
     let mut shapes: Vec<(u32, SampledShape)> = Vec::new();
+    let mut read: Vec<u32> = Vec::new();
     let mut conflicting = HashSet::new();
     for (variable, pointer) in variables {
         if !reached.contains(&variable) || sets.get(&variable).copied().unwrap_or(0) != 0 {
@@ -288,6 +299,9 @@ pub(crate) fn sampled_shapes(
         let Some(&binding) = bindings.get(&variable) else {
             continue;
         };
+        if !read.contains(&binding) {
+            read.push(binding);
+        }
         // Pointer, then any arrays, then the sampled image, then the image:
         // a few steps, bounded so that a module whose types name each other
         // in a loop is not walked forever.
@@ -316,7 +330,7 @@ pub(crate) fn sampled_shapes(
         }
     }
     shapes.retain(|(binding, _)| !conflicting.contains(binding));
-    shapes
+    Samplers { shapes, read }
 }
 
 impl VulkanContext {
@@ -332,7 +346,7 @@ impl VulkanContext {
     ) -> Result<Shader> {
         self.alive()?;
         check_spirv(words, stage, entry)?;
-        let samplers = sampled_shapes(words, stage, entry);
+        let samplers = samplers(words, stage, entry);
         let entry = CString::new(entry)
             .map_err(|_| Error::Unsupported("an entry point name with a NUL in it"))?;
         let info = vk::ShaderModuleCreateInfo::default().code(words);
@@ -378,6 +392,10 @@ impl VulkanContext {
 mod tests {
     use super::*;
 
+    fn sampled_shapes(words: &[u32], stage: ShaderStage, entry: &str) -> Vec<(u32, SampledShape)> {
+        samplers(words, stage, entry).shapes
+    }
+
     /// A module of one `OpEntryPoint` for `model` named `name`.
     fn module(model: u32, name: &str) -> Vec<u32> {
         let mut bytes = name.as_bytes().to_vec();
@@ -413,6 +431,27 @@ mod tests {
         assert!(check_spirv(&[], ShaderStage::Vertex, "main").is_err());
         assert!(check_spirv(&[0; 16], ShaderStage::Vertex, "main").is_err());
         assert!(check_spirv(&vertex[..5], ShaderStage::Vertex, "main").is_err());
+    }
+
+    /// A binding is read where the entry point's code names it, and not where
+    /// the module only declares it or a line number happens to be its id.
+    #[test]
+    fn a_binding_is_read_where_the_code_names_it() {
+        let read = |words: &[u32]| samplers(words, ShaderStage::Vertex, "main").read;
+        let placed = words_of(include_bytes!("../../tests/gpu_shaders/placed.vert.spv"));
+        assert_eq!(read(&placed), [0]);
+        let mut declared = words_of(include_bytes!("../../tests/gpu_shaders/declared.vert.spv"));
+        assert!(read(&declared).is_empty());
+
+        // An `OpLine` of every small number, before the function's end.
+        let mut at = HEADER_WORDS;
+        while declared[at] & 0xffff != OP_FUNCTION_END {
+            at += (declared[at] >> 16) as usize;
+        }
+        let bound = declared[3];
+        let lines = (1..bound).flat_map(|line| [(4 << 16) | OP_LINE, 1, line, 1]);
+        declared.splice(at..at, lines);
+        assert!(read(&declared).is_empty());
     }
 
     /// An instruction whose length is zero, or runs past the module's end,

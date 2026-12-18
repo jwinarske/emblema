@@ -260,6 +260,14 @@ pub struct Limits {
     /// device, known by name; any other is measured as for
     /// [`Limits::stencil_write_mask`], and the answer here means the same.
     pub stencil_write_mask_per_face: bool,
+    /// Whether a vertex stage may read a texture made as a render target, of
+    /// color or of depth. Where it may not, a draw whose vertex stage reads one is
+    /// refused: the driver would end the process. VeriSilicon's driver on
+    /// the GC7000UL, up to 6.4.11, is such a device, known by name. A
+    /// texture not made as a render target is read there like any other, and
+    /// a fragment stage reads either. Asking only for a texture's size
+    /// counts as reading it.
+    pub vertex_reads_render_targets: bool,
 }
 
 /// A vertex and fragment pair and the layout of what they read, as
@@ -280,6 +288,8 @@ pub struct Program {
     /// The shape each stage's combined samplers sample, by binding, from
     /// the shaders' modules.
     pub(crate) samplers: Vec<(u32, super::shader::SampledShape)>,
+    /// The bindings its vertex stage reads an image at.
+    pub(crate) vertex_reads: Vec<u32>,
     /// The device that made it; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
 }
@@ -1008,7 +1018,10 @@ impl VulkanContext {
     /// stage reads besides, both as the shaders declare them; they come from
     /// the shaders' reflection, which this does not read. What it does read
     /// of the modules is the shape of each texture a stage samples, to
-    /// check what a draw binds against ([`super::TextureBinding`]). Refused
+    /// check what a draw binds against ([`super::TextureBinding`]), and
+    /// which textures the vertex stage reads: where that stage cannot read a
+    /// render target ([`Limits::vertex_reads_render_targets`]), one that it
+    /// only declares is bound for the fragment stage alone. Refused
     /// when the layout contradicts itself, a binding is named twice or read
     /// by neither stage, the two stages sample one binding as different
     /// shapes, or there are more of anything than the device takes, or a
@@ -1065,8 +1078,8 @@ impl VulkanContext {
                 return Err(Error::Unsupported("a binding named twice"));
             }
         }
-        let mut samplers = vertex.samplers.clone();
-        for &(binding, shape) in &fragment.samplers {
+        let mut samplers = vertex.samplers.shapes.clone();
+        for &(binding, shape) in &fragment.samplers.shapes {
             match samplers.iter().find(|(b, _)| *b == binding) {
                 Some((_, other)) if *other != shape => {
                     return Err(Error::Unsupported(
@@ -1082,7 +1095,18 @@ impl VulkanContext {
             .iter()
             .map(|b| {
                 let mut stages = vk::ShaderStageFlags::empty();
-                if b.vertex {
+                // Where a vertex stage that can read a render target takes
+                // the process down, so does one that only declares it, if the
+                // binding says the stage sees it and the fragment stage reads
+                // it. What is not read need not be seen, but for a module of
+                // SPIR-V 1.4 or later, whose interface lists every variable:
+                // Vulkan takes those as used. The driver this is for draws
+                // such a module correctly with the stage left out.
+                let declared_only = b.kind == BindingKind::SampledTexture
+                    && !self.vertex_reads_render_targets
+                    && b.fragment
+                    && !vertex.samplers.read.contains(&b.binding);
+                if b.vertex && !declared_only {
                     stages |= vk::ShaderStageFlags::VERTEX;
                 }
                 if b.fragment {
@@ -1129,6 +1153,7 @@ impl VulkanContext {
             parts,
             bindings,
             samplers,
+            vertex_reads: vertex.samplers.read.clone(),
         })
     }
 
@@ -1279,6 +1304,13 @@ impl VulkanContext {
         self.stencil_write_mask_per_face = false;
     }
 
+    /// Takes the device to be one whose vertex stage cannot read a render
+    /// target, for a test of what is refused then on a device that can.
+    #[doc(hidden)]
+    pub fn gpu_withhold_vertex_reads_of_render_targets(&mut self) {
+        self.vertex_reads_render_targets = false;
+    }
+
     /// What the device takes of what a caller of this module decides,
     /// read once when the context was made, but for the two answers about
     /// stencil write masks, which also say what has been measured since.
@@ -1300,6 +1332,7 @@ impl VulkanContext {
                 && self.gpu.stencil_masks.values().all(|m| m.masked),
             stencil_write_mask_per_face: self.stencil_write_mask_per_face
                 && self.gpu.stencil_masks.values().all(|m| m.per_face),
+            vertex_reads_render_targets: self.vertex_reads_render_targets,
         }
     }
 

@@ -2925,6 +2925,15 @@ fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
     const WIDE: u32 = 256;
     const SOURCE: u32 = 1024;
     for mut ctx in contexts() {
+        // Here the source has to be a render target, and a device that
+        // cannot read one says so; see the test of what is refused then.
+        if !ctx.gpu_limits().vertex_reads_render_targets {
+            eprintln!(
+                "skipping {}: its vertex stage cannot read a render target",
+                ctx.capabilities().device_name
+            );
+            continue;
+        }
         let flat = flat(&mut ctx);
         let placed = make(
             &mut ctx,
@@ -3047,6 +3056,149 @@ fn a_vertex_stage_reads_what_the_submission_before_it_wrote() {
         ctx.gpu_destroy_texture(color);
         placed.destroy(&mut ctx);
         flat.destroy(&mut ctx);
+    }
+}
+
+/// Where a vertex stage cannot read a texture made as a render target, a draw
+/// that would is refused before the driver sees it, and nothing else is: the
+/// vertex stage reads any other texture, and the fragment stage reads a
+/// render target, whether or not the vertex stage declares it too.
+#[test]
+fn a_vertex_stage_s_read_of_a_render_target_is_refused_where_it_crashes() {
+    for mut ctx in contexts() {
+        ctx.gpu_withhold_vertex_reads_of_render_targets();
+        assert!(!ctx.gpu_limits().vertex_reads_render_targets);
+        let at_zero = |vertex, fragment| {
+            vec![Binding {
+                binding: 0,
+                kind: BindingKind::SampledTexture,
+                vertex,
+                fragment,
+            }]
+        };
+        let placed = make(
+            &mut ctx,
+            include_bytes!("gpu_shaders/placed.vert.spv"),
+            include_bytes!("gpu_shaders/flat.frag.spv"),
+            flat_layout(),
+            at_zero(true, false),
+        );
+        let tinted = make(
+            &mut ctx,
+            include_bytes!("gpu_shaders/declared.vert.spv"),
+            include_bytes!("gpu_shaders/tinted.frag.spv"),
+            flat_layout(),
+            at_zero(true, true),
+        );
+        let color = target(&mut ctx, SIZE, SIZE);
+        let drawn = target(&mut ctx, SIZE, SIZE);
+        let plain = ctx
+            .gpu_create_texture(&TextureDescriptor::sampled(
+                PixelFormat::R8G8B8A8Unorm,
+                SIZE,
+                SIZE,
+            ))
+            .expect("a texture that is no render target");
+        let white = vec![255; (SIZE * SIZE * 4) as usize];
+        for texture in [&drawn, &plain] {
+            ctx.gpu_write_texture(texture, 0, 0, &white).unwrap();
+        }
+        let quad = buffer_of(&mut ctx, &full(0.5, RED));
+        // Depth is a render target like color. Cleared to 1, it reads as red.
+        // Not on the GC7000UL, which samples none of these formats: a layer
+        // on the board measured says it does, to one query and not another,
+        // and the validation layer asks the other and reports the texture.
+        let samples_depth = !ctx.capabilities().device_name.starts_with("VeriSilicon");
+        let format = [PixelFormat::D24UnormS8Uint, PixelFormat::D32FloatS8Uint]
+            .into_iter()
+            .find(|&format| {
+                let support = ctx.gpu_format_support(format);
+                support.depth_stencil_target && (support.sampled || !samples_depth)
+            })
+            .expect("a depth format that can be sampled");
+        let mut desc = TextureDescriptor::sampled(format, SIZE, SIZE);
+        desc.render_target = true;
+        desc.shader_read = samples_depth;
+        let depth = ctx.gpu_create_texture(&desc).expect("a depth target");
+        let mut encoder = ctx.gpu_begin().unwrap();
+        let mut attached = DepthStencilAttachment::transient(&depth);
+        attached.depth_store = StoreAction::Store;
+        attached.depth_clear = 1.0;
+        ctx.gpu_begin_pass(
+            &mut encoder,
+            &PassTarget {
+                colors: vec![],
+                depth_stencil: Some(attached),
+            },
+        )
+        .unwrap();
+        ctx.gpu_end_pass(&mut encoder).unwrap();
+        ctx.gpu_submit(encoder).expect("submitted");
+
+        // Each program with each texture, whether it is refused, and what is
+        // at the left of the target when it is not; the right is red.
+        for (made, texture, refused, left) in [
+            (&placed, &drawn, true, BLUE),
+            (&placed, &depth, true, BLUE),
+            (&placed, &plain, false, BLUE),
+            (&tinted, &drawn, false, RED),
+            (&tinted, &depth, false, RED),
+            (&tinted, &plain, false, RED),
+        ] {
+            if !samples_depth && std::ptr::eq(texture, &depth) {
+                continue;
+            }
+            let mut encoder = ctx.gpu_begin().unwrap();
+            ctx.gpu_begin_pass(
+                &mut encoder,
+                &PassTarget {
+                    colors: vec![ColorAttachment::cleared(&color, BLUE)],
+                    depth_stencil: None,
+                },
+            )
+            .unwrap();
+            let result = ctx.gpu_draw(
+                &mut encoder,
+                &Draw {
+                    program: &made.program,
+                    state: &DrawState::default(),
+                    vertex_buffers: &[VertexBufferBinding {
+                        binding: 0,
+                        buffer: &quad,
+                        offset: 0,
+                    }],
+                    indices: None,
+                    uniforms: &[],
+                    textures: &[TextureBinding {
+                        binding: 0,
+                        texture,
+                        sampler: SamplerDescriptor::default(),
+                    }],
+                    viewport: None,
+                    scissor: None,
+                    stencil_reference: 0,
+                    first: 0,
+                    count: 6,
+                    instance_count: 1,
+                },
+            );
+            assert_eq!(matches!(result, Err(Error::Unsupported(_))), refused);
+            ctx.gpu_end_pass(&mut encoder).unwrap();
+            ctx.gpu_submit(encoder).expect("submitted");
+            if refused {
+                continue;
+            }
+            result.expect("a draw");
+            let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+            assert_eq!(texel(&pixels, SIZE, 2, 8), bytes_of(left));
+            assert_eq!(texel(&pixels, SIZE, 13, 8), bytes_of(RED));
+        }
+        ctx.gpu_destroy_buffer(quad);
+        for texture in [color, drawn, depth, plain] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        placed.destroy(&mut ctx);
+        tinted.destroy(&mut ctx);
     }
 }
 
