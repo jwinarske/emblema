@@ -7,6 +7,64 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.9.1 — 2026-12-17
+
+Four pull requests past 0.9.0: #473, #475, #476 and #478. #475 fixes drawing
+with the `gpu` module on a Raspberry Pi 4 and 5, where a Pi 5 drew skinned
+models cut up along the tiles, and #476 makes that fix cheaper. #478 makes
+drawing an image faster. Nothing changes for a caller of `emblema`, `Canvas`
+and the backends here, and `cargo semver-checks` against 0.9.0 finds no change
+that needs more than a patch release in any of the fourteen crates. One change
+alters what a renderer backend written outside this workspace may do; none is
+known, so this is 0.9.1 and not 0.10.0, and it is listed first.
+
+**What changes, for a backend outside this workspace.**
+- The images variant of the built-in shader (`SolidKinds::Images`) draws
+  images and nothing else: it no longer carries the core, so a solid color, a
+  gradient or a glyph sent to it is drawn as an image. Choose the variant from
+  the draw's material, as `BatchDraw::shader_variant` does, and only an image
+  asks for it (#477, #478).
+
+**A barrier V3DV loses between submissions.** Mesa's V3DV, on a Raspberry Pi 4
+and 5, dropped a pipeline barrier still pending when a submission ended, so
+the next could bin its geometry from a texture not yet written. In
+flutter_scene on a Pi 5, a skinned model's vertex stage samples its joint
+matrices from such a texture, and the model came out in pieces; on a Pi 4 a
+test shows the same fault (#474). On Broadcom's vendor id, each recording of
+the `gpu` module's, and a 2D frame that draws one of its textures, now opens
+with a barrier that repeats the lost one (#475). #476 split it in two, since
+V3DV holds back the geometry of every draw for a barrier that names the vertex
+stages: the opening one leaves them out, and each `gpu` pass has its own for
+them, on one image, so only a pass whose vertex stage samples a texture waits.
+While a copy into a buffer may be unfinished it covers all memory, as a draw
+may read the buffer for its vertices. Mesa has fixed the lost barrier, in
+a1afc781189, but V3DV still ignores a pass's dependency on what is outside it,
+so the barriers stay on every Mesa version.
+
+What it costs, measured by fl-engine on a Pi 5 at 1280x1440, in frames a
+second: flutter_scene's fscene example runs at 34.1 and its Toon example at
+60.0, the display's limit. With #475 alone they ran at 33.6 and 57.1. fscene
+ran at 42.2 with 0.9.0, timed on an earlier run, drawing much of the model in
+pieces; Toon was not timed with it. The image the pass
+barrier names is the context's one-pixel placeholder, which a 2D frame already
+makes; on V3DV it is now made with the first `gpu` texture instead, by a
+submission that is waited for.
+
+**Images skip the rest of the shader.** A pipeline for images alone samples
+the image directly and leaves out the solid color, gradient and glyph code that
+every image draw passed through. Its translations are about 2,000 SPIR-V words
+smaller. fl-engine measured flutter_scene's Car on a Pi 5: the 2D work of a
+frame took 5.9 ms of GPU time against 7.4, one run each, and a 3D picture 32.9
+ms on average against 35.6, four runs each (#478). Every one of the 60 shader
+variants is a new translation. A Vulkan pipeline cache saved from 0.9.0 still
+loads, but none of its built-in pipelines match, so each compiles once, and the
+old entries stay in what is saved next.
+
+**Board records.** The nearest sampler of #470, run on the i.MX 8M Plus's
+GC7000UL (`docs/on-a-board.md`) and a Fire Max 11's Mali-G57
+(`docs/on-android.md`) (#473), and the V3DV barrier's results and timing
+(`docs/on-a-board.md`).
+
 ## 0.9.0 — 2026-12-10
 
 Twenty-one pull requests past 0.8.1: #439, #441 to #443, #448 to #451, #454 to
