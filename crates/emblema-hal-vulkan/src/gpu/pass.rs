@@ -1,9 +1,12 @@
 //! Passes and draws: an application's attachments, bindings and counts
 //! turned into commands, each checked against what it names first.
 
+use std::sync::Arc;
+
 use ash::vk;
 use emblema_hal::{Error, Result};
 
+use super::job::RenderPass;
 use super::program::{
     descriptor_type, AsKeyView, AttachmentKey, BindingKind, FramebufferKey, KeyView, PassKey,
     PipelineKey, VertexStep,
@@ -388,7 +391,7 @@ pub const RETIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 
 /// Whether a pass's `colors` color attachments all blend the same way with
 /// `blend`, one with no entry being at the default.
-fn blends_alike(blend: &[super::state::ColorBlend], colors: usize) -> bool {
+pub(crate) fn blends_alike(blend: &[super::state::ColorBlend], colors: usize) -> bool {
     let entry = |index: usize| blend.get(index).copied().unwrap_or_default();
     (1..colors).all(|index| entry(index) == entry(0))
 }
@@ -717,7 +720,7 @@ impl VulkanContext {
                 last: rest_layout(d.texture),
             }),
         };
-        let render_pass = self.gpu_render_pass(&key)?;
+        let render_pass = self.gpu_render_pass(&key)?.pass;
         let class = self.gpu.class(&key);
 
         // The whole image is brought to its resting layout before the pass,
@@ -842,9 +845,9 @@ impl VulkanContext {
     }
 
     /// The render pass object for `key`, made the first time it is asked for.
-    fn gpu_render_pass(&mut self, key: &PassKey) -> Result<vk::RenderPass> {
+    pub(crate) fn gpu_render_pass(&mut self, key: &PassKey) -> Result<Arc<RenderPass>> {
         if let Some(pass) = self.gpu.render_passes.get(key) {
-            return Ok(*pass);
+            return Ok(pass.clone());
         }
         let describe = |a: &AttachmentKey| {
             vk::AttachmentDescription::default()
@@ -948,7 +951,11 @@ impl VulkanContext {
             .dependencies(&dependencies);
         let pass = unsafe { self.raw_device().create_render_pass(&info, None) }
             .map_err(|e| backend_err("create_render_pass", e))?;
-        self.gpu.render_passes.insert(key.clone(), pass);
+        let pass = Arc::new(RenderPass {
+            pass,
+            device: Arc::downgrade(&self.owner),
+        });
+        self.gpu.render_passes.insert(key.clone(), pass.clone());
         Ok(pass)
     }
 
@@ -956,12 +963,7 @@ impl VulkanContext {
     fn check_draw(&self, pass: &ActivePass, draw: &Draw<'_>) -> Result<()> {
         let limits = self.limits();
         let program = draw.program;
-        if !self.independent_blend && !blends_alike(&draw.state.blend, pass.colors) {
-            return Err(Error::Unsupported(
-                "color attachments that blend differently, one left without an entry \
-                 being at the default; this device blends every one the same way",
-            ));
-        }
+        self.check_blends(draw.state, pass.colors)?;
         // Asked only by a draw that writes stencil through a mask, which
         // few do: what the device is named for, and what was measured.
         let through_a_mask = draw.state.writes_stencil_through_a_mask();
@@ -990,13 +992,13 @@ impl VulkanContext {
         }
         let end = u64::from(draw.first) + u64::from(draw.count);
 
-        if draw.vertex_buffers.len() != program.layout.buffers.len() {
+        if draw.vertex_buffers.len() != program.parts.layout.buffers.len() {
             return Err(Error::Unsupported(
                 "a draw without exactly one vertex buffer for each the program reads",
             ));
         }
         for (index, bound) in draw.vertex_buffers.iter().enumerate() {
-            let Some(layout) = program.layout.buffer(bound.binding) else {
+            let Some(layout) = program.parts.layout.buffer(bound.binding) else {
                 return Err(Error::Unsupported(
                     "a vertex buffer for a slot the program does not have",
                 ));
@@ -1293,7 +1295,7 @@ impl VulkanContext {
         let end = u64::from(draw.first) + u64::from(draw.count);
         draw.program.users.mark(serial);
         for bound in draw.vertex_buffers {
-            let layout = draw.program.layout.buffer(bound.binding);
+            let layout = draw.program.parts.layout.buffer(bound.binding);
             let stride = u64::from(layout.map_or(0, |b| b.stride));
             let step = layout.map_or(VertexStep::Vertex, |b| b.step);
             let (start, end) = match (step, &draw.indices) {
@@ -1445,7 +1447,7 @@ impl VulkanContext {
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    draw.program.pipeline_layout,
+                    draw.program.parts.pipeline_layout,
                     0,
                     &[set],
                     &[],
@@ -1479,7 +1481,7 @@ impl VulkanContext {
             return Ok(None);
         }
         let device = self.raw_device().clone();
-        let layouts = [program.set_layout];
+        let layouts = [program.parts.set_layout];
         let allocate = |pool: vk::DescriptorPool| {
             let info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(pool)

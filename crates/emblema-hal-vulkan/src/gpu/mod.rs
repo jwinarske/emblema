@@ -32,6 +32,14 @@
 //! shader's. A texture made [`TextureDescriptor::zeroed`] holds zeros from
 //! the start, and every level and slice of it counts as written.
 //!
+//! # A pipeline built on another thread
+//!
+//! A draw builds a pipeline it finds missing, in the call. A caller whose
+//! drawing thread cannot stop for the driver's compiler asks with
+//! [`crate::VulkanContext::gpu_has_pipeline`] and builds the missing one on a
+//! thread of its own; see [`PipelineJob`], which also says what becomes of
+//! one when its program, device or context goes.
+//!
 //! Behind the `gpu` feature. The API is new and is expected to move while
 //! the layer above it is written.
 
@@ -39,6 +47,7 @@ mod buffer;
 mod copy;
 mod format;
 mod image;
+mod job;
 mod pass;
 mod probe;
 mod program;
@@ -49,6 +58,7 @@ mod texture;
 pub use buffer::Buffer;
 pub use copy::TextureRegion;
 pub use format::{FormatSupport, PixelFormat};
+pub use job::{BuiltPipeline, ColorFormat, PassFormats, PipelineJob};
 pub use pass::{
     ColorAttachment, DepthStencilAttachment, Draw, Encoder, IndexBinding, PassTarget, Scissor,
     Submission, TextureBinding, UniformBinding, VertexBufferBinding, Viewport, RETIRE_TIMEOUT,

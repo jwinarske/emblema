@@ -8,6 +8,7 @@
 //! not fail loudly — it silently selects the slower path, or worse, selects
 //! the fast path on a driver that cannot support it.
 
+use crate::owner::{DeviceOwner, InstanceOwner};
 use crate::render::PipelineCache;
 use crate::validation::{self, ValidationLog, ValidationMessage, VALIDATION_LAYER};
 use ash::vk;
@@ -949,9 +950,6 @@ fn loader() -> Result<ash::Entry> {
 
 /// A Vulkan device, its queue, and what it can do.
 pub struct VulkanContext {
-    // The messenger must be destroyed before the log it points at is dropped,
-    // and before the instance that owns it.
-    debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     validation_log: Arc<ValidationLog>,
     /// Whether the layer was asked to check synchronization as well as calls.
     ///
@@ -1063,10 +1061,10 @@ pub struct VulkanContext {
     /// What the device was made with, to make it again; see
     /// [`Self::recover`].
     recipe: Recipe,
-    /// Whether dropping this context destroys the instance and the debug
-    /// messenger. Not for a retired device's context, whose instance is the
-    /// one the context that replaced it goes on using.
-    owns_instance: bool,
+    /// What destroys `device`, and the instance and its messenger after it,
+    /// when the last to share it lets go; see `crate::owner`. `device` and
+    /// `instance` here are the same two, to call through.
+    pub(crate) owner: Arc<DeviceOwner>,
     /// Devices lost and replaced by [`Self::recover`], each kept until no
     /// handle made from it is left; see `crate::generation`.
     retired: Vec<VulkanContext>,
@@ -1229,44 +1227,28 @@ impl VulkanContext {
             .map_err(|e| backend_err("create_instance", e))?;
 
         let validation_log = Arc::new(ValidationLog::default());
-        let debug_messenger = if want_validation {
+        // From here on a failure's way out destroys the instance.
+        let mut owner = InstanceOwner {
+            instance: instance.clone(),
+            messenger: None,
+            _log: validation_log.clone(),
+        };
+        if want_validation {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
             let info = validation::messenger_create_info()
                 .user_data(Arc::as_ptr(&validation_log) as *mut std::ffi::c_void);
-            match unsafe { loader.create_debug_utils_messenger(&info, None) } {
-                Ok(m) => Some((loader, m)),
-                Err(e) => {
-                    unsafe { instance.destroy_instance(None) };
-                    return Err(backend_err("create_debug_utils_messenger", e));
-                }
-            }
-        } else {
-            None
-        };
+            let messenger = unsafe { loader.create_debug_utils_messenger(&info, None) }
+                .map_err(|e| backend_err("create_debug_utils_messenger", e))?;
+            owner.messenger = Some((loader, messenger));
+        }
 
-        let physical_device = match select_physical_device(&instance, preference, instance_version)
-        {
-            Ok(pd) => pd,
-            Err(e) => {
-                // SAFETY: nothing else was made from the instance. The
-                // messenger goes first, as in `Drop`.
-                unsafe {
-                    if let Some((loader, messenger)) = &debug_messenger {
-                        loader.destroy_debug_utils_messenger(*messenger, None);
-                    }
-                    instance.destroy_instance(None);
-                }
-                return Err(e);
-            }
-        };
+        let physical_device = select_physical_device(&instance, preference, instance_version)?;
 
         Self::finish(
             entry,
-            instance,
-            true,
+            Arc::new(owner),
             instance_extensions_enabled,
             physical_device,
-            debug_messenger,
             validation_log,
             sync_validation_available,
             Recipe {
@@ -1282,16 +1264,14 @@ impl VulkanContext {
     #[allow(clippy::too_many_arguments)]
     /// Make the device, on an instance that already exists.
     ///
-    /// `owns_instance` says whether a failure here destroys the instance too:
-    /// a new context's does, and a recovering one's must not, since the
-    /// instance is the one the context goes on using.
+    /// A failure drops the share of the instance it was given. A new
+    /// context's is the only one, and the instance goes; a recovering one
+    /// goes on using the instance, and has its own.
     fn finish(
         entry: ash::Entry,
-        instance: ash::Instance,
-        owns_instance: bool,
+        instance_owner: Arc<InstanceOwner>,
         instance_extensions_enabled: HashSet<String>,
         physical_device: vk::PhysicalDevice,
-        debug_messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
         validation_log: Arc<ValidationLog>,
         sync_validation: bool,
         recipe: Recipe,
@@ -1303,25 +1283,8 @@ impl VulkanContext {
             instance_version,
             blocks,
         } = recipe;
-        let release_instance = || {
-            if owns_instance {
-                // SAFETY: nothing made from it outlives this failure. The
-                // messenger goes first, as in `Drop`.
-                unsafe {
-                    if let Some((loader, messenger)) = &debug_messenger {
-                        loader.destroy_debug_utils_messenger(*messenger, None);
-                    }
-                    instance.destroy_instance(None);
-                }
-            }
-        };
-        let mut available = match device_extensions(&instance, physical_device) {
-            Ok(set) => set,
-            Err(e) => {
-                release_instance();
-                return Err(e);
-            }
-        };
+        let instance = instance_owner.instance.clone();
+        let mut available = device_extensions(&instance, physical_device)?;
 
         // Request every extension the device offers that anything here can use.
         // Enabling one that goes unused costs nothing; discovering later that it
@@ -1408,13 +1371,7 @@ impl VulkanContext {
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
 
-        let queue_family_index = match select_queue_family(&instance, physical_device) {
-            Ok(i) => i,
-            Err(e) => {
-                release_instance();
-                return Err(e);
-            }
-        };
+        let queue_family_index = select_queue_family(&instance, physical_device)?;
 
         let enabled_cstrings: Vec<CString> = enabled
             .iter()
@@ -1486,13 +1443,14 @@ impl VulkanContext {
             device_info = device_info.push_next(&mut robustness);
         }
 
-        let device = match unsafe { instance.create_device(physical_device, &device_info, None) } {
-            Ok(d) => d,
-            Err(e) => {
-                release_instance();
-                return Err(backend_err("create_device", e));
-            }
-        };
+        let device = unsafe { instance.create_device(physical_device, &device_info, None) }
+            .map_err(|e| backend_err("create_device", e))?;
+        // From here on a failure's way out destroys the device, which a
+        // recovering context needs: it tries again on the same instance.
+        let owner = Arc::new(DeviceOwner {
+            device: device.clone(),
+            instance: instance_owner,
+        });
 
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
         let mut capabilities =
@@ -1544,32 +1502,15 @@ impl VulkanContext {
                 backend: "vulkan",
                 detail: format!("allocator: {e}"),
             });
-        // Failing from here on used to drop the device unmade and the instance
-        // with it. A recovering context retries on the same instance, so what
-        // a failed attempt made has to go.
-        let allocator = match allocator {
-            Ok(allocator) => allocator,
-            Err(e) => {
-                // SAFETY: nothing was made from it.
-                unsafe { device.destroy_device(None) };
-                release_instance();
-                return Err(e);
-            }
-        };
+        let allocator = allocator?;
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let command_pool = match unsafe { device.create_command_pool(&pool_info, None) } {
-            Ok(pool) => pool,
-            Err(e) => {
-                drop(allocator);
-                // SAFETY: the allocator, all that was made from it, is gone.
-                unsafe { device.destroy_device(None) };
-                release_instance();
-                return Err(backend_err("create_command_pool", e));
-            }
-        };
+        // Failing drops the allocator and then the device: the reverse of the
+        // order they were made in.
+        let command_pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(|e| backend_err("create_command_pool", e))?;
 
         let limits = unsafe { instance.get_physical_device_properties(physical_device) }.limits;
         if reports_update_after_bind_below_ordinary(&instance, physical_device, api, &limits) {
@@ -1581,7 +1522,6 @@ impl VulkanContext {
         }
 
         Ok(Self {
-            debug_messenger,
             validation_log,
             sync_validation,
             allocator: Some(allocator),
@@ -1622,7 +1562,7 @@ impl VulkanContext {
             samples_destination,
             api_version: api,
             recipe,
-            owns_instance,
+            owner,
             retired: Vec::new(),
             lost: std::sync::atomic::AtomicBool::new(false),
             generation: crate::generation::first(),
@@ -1723,11 +1663,9 @@ impl VulkanContext {
         let cache = self.pipeline_cache_data().ok();
         let mut next = Self::finish(
             self._entry.clone(),
-            self.instance.clone(),
-            false,
+            self.owner.instance.clone(),
             self.instance_extensions.clone(),
             self.physical_device,
-            None,
             self.validation_log.clone(),
             self.sync_validation,
             self.recipe,
@@ -1740,11 +1678,8 @@ impl VulkanContext {
         }
         next.runtime_programs = self.runtime_programs.clone();
 
+        // Both hold the instance and its messenger, which go with the last.
         let mut old = std::mem::replace(self, next);
-        // The instance and its messenger stay with the context the caller
-        // holds; the retired device's context gives them up.
-        std::mem::swap(&mut self.owns_instance, &mut old.owns_instance);
-        self.debug_messenger = old.debug_messenger.take();
         self.retired = std::mem::take(&mut old.retired);
         old.release_held();
         self.retired.push(old);
@@ -2137,7 +2072,7 @@ impl VulkanContext {
     }
 
     pub fn validation_active(&self) -> bool {
-        self.debug_messenger.is_some()
+        self.owner.instance.messenger.is_some()
     }
 
     /// The device memory held in blocks, in bytes: what has been taken from
@@ -2698,7 +2633,7 @@ impl VulkanContext {
 impl Drop for VulkanContext {
     fn drop(&mut self) {
         // Retired devices first: they were made on this context's instance,
-        // which goes at the end of this. Whatever handles of theirs a caller
+        // which goes with the last device on it. Whatever handles of theirs a caller
         // never destroyed go with them, as a live device's do with it.
         drop(std::mem::take(&mut self.retired));
         // The allocator must free its memory while the device is still alive,
@@ -2750,22 +2685,10 @@ impl Drop for VulkanContext {
         drop(self.allocator.take());
         // SAFETY: every submission this context made was waited on before the
         // call that made it returned, so nothing is in flight. Objects are
-        // destroyed inside-out: pool, then device, then the instance that
-        // created it.
-        unsafe {
-            self.device.destroy_command_pool(self.command_pool, None);
-            self.device.destroy_device(None);
-            // A retired device's context made neither of these; the context
-            // that replaced it has them.
-            if self.owns_instance {
-                // Before the instance, and before the log the callback points
-                // at.
-                if let Some((loader, messenger)) = self.debug_messenger.take() {
-                    loader.destroy_debug_utils_messenger(messenger, None);
-                }
-                self.instance.destroy_instance(None);
-            }
-        }
+        // destroyed inside-out: the pool here, then the device and the
+        // instance by `owner`, dropped with the context's fields -- unless a
+        // pipeline is being built on another thread, whose build then does it.
+        unsafe { self.device.destroy_command_pool(self.command_pool, None) };
     }
 }
 

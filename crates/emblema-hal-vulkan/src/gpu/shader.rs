@@ -1,10 +1,12 @@
 //! Shader modules from an application's SPIR-V.
 
 use std::ffi::CString;
+use std::sync::{Arc, Weak};
 
 use ash::vk;
 use emblema_hal::{Error, Result};
 
+use crate::owner::DeviceOwner;
 use crate::resource::backend_err;
 use crate::VulkanContext;
 
@@ -25,13 +27,33 @@ impl ShaderStage {
     }
 }
 
+/// A shader module, destroyed when the last to share it lets go: the
+/// [`Shader`], a program made from it, or a job building one of that
+/// program's pipelines.
+#[derive(Debug)]
+pub(crate) struct Module {
+    pub(crate) module: vk::ShaderModule,
+    device: Weak<DeviceOwner>,
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        // With no device left there is nothing to destroy it through.
+        if let Some(owner) = self.device.upgrade() {
+            // SAFETY: no build is using it, since one holds it, and a
+            // pipeline keeps nothing of a module once it is built.
+            unsafe { owner.device.destroy_shader_module(self.module, None) };
+        }
+    }
+}
+
 /// One stage's module and the entry point in it.
 ///
-/// Released with [`VulkanContext::gpu_destroy_shader`], once no program
-/// made from it is still in use.
+/// Released with [`VulkanContext::gpu_destroy_shader`], at any time: a
+/// program made from it keeps what it needs.
 #[derive(Debug)]
 pub struct Shader {
-    pub(crate) module: vk::ShaderModule,
+    pub(crate) module: Arc<Module>,
     pub(crate) stage: ShaderStage,
     pub(crate) entry: CString,
     /// The shape each combined sampler of set 0 samples, by binding, as the
@@ -319,7 +341,10 @@ impl VulkanContext {
             .map_err(|e| backend_err("create_shader_module", e))?;
         Ok(Shader {
             generation: self.generation.clone(),
-            module,
+            module: Arc::new(Module {
+                module,
+                device: Arc::downgrade(&self.owner),
+            }),
             stage,
             entry,
             samplers,
@@ -328,8 +353,8 @@ impl VulkanContext {
 
     /// Release a shader.
     ///
-    /// A pipeline already built from it does not need it again; a program
-    /// that may still build one does, so its programs go first.
+    /// At any time: a program made from it keeps the module for the pipelines
+    /// it has yet to build.
     pub fn gpu_destroy_shader(&mut self, shader: Shader) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.
@@ -340,13 +365,12 @@ impl VulkanContext {
                 self.prune_retired();
                 return;
             }
-            // Another context's, which this one did not allocate and must not
-            // free; dropped as it is.
+            // Another context's. Dropping it is enough: the module knows its
+            // own device, and goes with the last thing holding it.
             crate::device::Maker::Other => return,
         }
-        // SAFETY: the caller has given it up, and pipelines keep nothing of
-        // a module once they are built.
-        unsafe { self.raw_device().destroy_shader_module(shader.module, None) };
+        // The module goes now, or with the last program made from it.
+        drop(shader);
     }
 }
 
