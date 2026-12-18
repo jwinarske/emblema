@@ -136,8 +136,8 @@ impl ValidationLog {
 ///
 /// Invoked by the loader with a valid callback-data pointer, and with
 /// `user_data` set to the [`ValidationLog`] pointer supplied at messenger
-/// creation. The log outlives the messenger because the context destroys the
-/// messenger before releasing the log.
+/// creation. The log outlives the messenger because what owns the messenger
+/// holds the log, and destroys the messenger before letting go of it.
 pub(crate) unsafe extern "system" fn debug_callback(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _types: vk::DebugUtilsMessageTypeFlagsEXT,

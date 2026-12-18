@@ -6,14 +6,18 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, Weak};
 
 use ash::vk;
 use emblema_hal::{Error, Result};
 
-use super::state::{ColorBlend, DrawState, PolygonMode, SamplerDescriptor, StencilFace};
+use super::job::RenderPass;
+use super::shader::Module;
+use super::state::{ColorBlend, DrawState, SamplerDescriptor, StencilFace};
 use super::Shader;
 use super::ShaderStage;
+use crate::owner::DeviceOwner;
 use crate::resource::backend_err;
 use crate::VulkanContext;
 
@@ -45,7 +49,7 @@ impl VertexFormat {
         }
     }
 
-    const fn vk(self) -> vk::Format {
+    pub(crate) const fn vk(self) -> vk::Format {
         match self {
             Self::Float1 => vk::Format::R32_SFLOAT,
             Self::Float2 => vk::Format::R32G32_SFLOAT,
@@ -87,7 +91,7 @@ pub enum VertexStep {
 }
 
 impl VertexStep {
-    const fn vk(self) -> vk::VertexInputRate {
+    pub(crate) const fn vk(self) -> vk::VertexInputRate {
         match self {
             Self::Vertex => vk::VertexInputRate::VERTEX,
             Self::Instance => vk::VertexInputRate::INSTANCE,
@@ -227,7 +231,8 @@ pub struct Limits {
     /// The most pipelines kept for one program: one for each state and
     /// kind of pass it is drawn with. The stencil masks and reference are
     /// no part of the state, and passes are of one kind that have
-    /// attachments of the same formats and sample counts.
+    /// attachments of the same formats and sample counts. Those being built
+    /// by a [`super::PipelineJob`] count among them.
     pub max_pipelines_per_program: u32,
     /// Whether a pass's color attachments may blend differently: the
     /// `independentBlend` feature, enabled where the device has it. Without
@@ -262,22 +267,19 @@ pub struct Limits {
 ///
 /// It is not yet a Vulkan pipeline: one is built, and kept, for each
 /// [`DrawState`] and pass it is drawn with. Released with
-/// [`VulkanContext::gpu_destroy_program`], which takes those with it. Its
-/// two shaders must outlive it.
+/// [`VulkanContext::gpu_destroy_program`], which takes those with it. It
+/// keeps what it needs of its two shaders, which may be destroyed first.
 #[derive(Debug)]
 pub struct Program {
     pub(crate) id: u64,
     /// The recordings that drew with it and are not over.
     pub(crate) users: Users,
-    vertex: (vk::ShaderModule, CString),
-    fragment: (vk::ShaderModule, CString),
-    pub(crate) layout: VertexLayout,
+    /// What its pipelines are built from.
+    pub(crate) parts: Arc<Parts>,
     pub(crate) bindings: Vec<Binding>,
     /// The shape each stage's combined samplers sample, by binding, from
     /// the shaders' modules.
     pub(crate) samplers: Vec<(u32, super::shader::SampledShape)>,
-    pub(crate) set_layout: vk::DescriptorSetLayout,
-    pub(crate) pipeline_layout: vk::PipelineLayout,
     /// The device that made it; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
 }
@@ -285,12 +287,47 @@ pub struct Program {
 impl Program {
     /// What its vertex stage reads.
     pub fn vertex_layout(&self) -> &VertexLayout {
-        &self.layout
+        &self.parts.layout
     }
 
     /// What it reads besides its vertices.
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
+    }
+}
+
+/// What a program's pipelines are built from, shared with the jobs building
+/// them, and destroyed when the last to share it lets go: the context, or a
+/// job the program was destroyed under.
+#[derive(Debug)]
+pub(crate) struct Parts {
+    pub(crate) vertex: (Arc<Module>, CString),
+    pub(crate) fragment: (Arc<Module>, CString),
+    pub(crate) layout: VertexLayout,
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    /// How many jobs are building pipelines of it, or have and not been
+    /// given back.
+    pub(crate) building: AtomicUsize,
+    device: Weak<DeviceOwner>,
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        // With no device left there is nothing to destroy them through.
+        if let Some(owner) = self.device.upgrade() {
+            // SAFETY: the context lets go when nothing unfinished draws with
+            // them, and a build once it is over. The pipelines made with
+            // them keep nothing of them.
+            unsafe {
+                owner
+                    .device
+                    .destroy_pipeline_layout(self.pipeline_layout, None);
+                owner
+                    .device
+                    .destroy_descriptor_set_layout(self.set_layout, None);
+            }
+        }
     }
 }
 
@@ -602,7 +639,12 @@ pub(crate) struct FramebufferKey {
 #[derive(Default)]
 pub(crate) struct State {
     next_program: u64,
-    pub(crate) render_passes: HashMap<PassKey, vk::RenderPass>,
+    /// What each program not yet destroyed is built from, by its id. Held
+    /// here as well as by the [`Program`], so that one dropped and never
+    /// destroyed leaves them to the context and not to whatever is drawing
+    /// with it.
+    programs: HashMap<u64, Arc<Parts>>,
+    pub(crate) render_passes: HashMap<PassKey, Arc<RenderPass>>,
     /// The framebuffer of each set of views a pass has attached together,
     /// kept until one of their textures is destroyed.
     framebuffers: HashMap<FramebufferKey, vk::Framebuffer>,
@@ -752,8 +794,7 @@ pub(crate) enum Dead {
     },
     Program {
         pipelines: Vec<vk::Pipeline>,
-        pipeline_layout: vk::PipelineLayout,
-        set_layout: vk::DescriptorSetLayout,
+        parts: Arc<Parts>,
     },
 }
 
@@ -764,8 +805,33 @@ impl State {
         *self.classes.entry(key.class()).or_insert(next)
     }
 
-    fn most_pipelines(&self) -> usize {
+    /// The number of `key`'s class, if it has been met.
+    pub(crate) fn known_class(&self, key: &PassKey) -> Option<u32> {
+        self.classes.get(&key.class()).copied()
+    }
+
+    pub(crate) fn most_pipelines(&self) -> usize {
         self.most_pipelines.unwrap_or(MAX_PIPELINES_PER_PROGRAM)
+    }
+
+    /// How many pipelines `program` has.
+    pub(crate) fn kept_pipelines(&self, program: u64) -> usize {
+        self.kept_pipelines.get(&program).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn has_pipeline(&self, view: &KeyView<'_>) -> bool {
+        self.pipelines.contains_key(view as &dyn AsKeyView)
+    }
+
+    /// Keep `pipeline`, the first built for `key`.
+    pub(crate) fn keep_pipeline(&mut self, key: PipelineKey, pipeline: vk::Pipeline) {
+        *self.kept_pipelines.entry(key.program).or_insert(0) += 1;
+        self.pipelines.insert(key, pipeline);
+    }
+
+    /// Whether `program` was made here and not destroyed since.
+    pub(crate) fn has_program(&self, program: u64) -> bool {
+        self.programs.contains_key(&program)
     }
 
     /// The framebuffer kept for `key`, if a pass has made one.
@@ -925,13 +991,13 @@ impl State {
             for (_, framebuffer) in self.framebuffers.drain() {
                 device.destroy_framebuffer(framebuffer, None);
             }
-            for (_, pass) in self.render_passes.drain() {
-                device.destroy_render_pass(pass, None);
-            }
             for (_, sampler) in self.samplers.drain() {
                 device.destroy_sampler(sampler, None);
             }
         }
+        // Destroyed here, but for what a job on another thread still uses.
+        self.render_passes.clear();
+        self.programs.clear();
     }
 }
 
@@ -1046,17 +1112,23 @@ impl VulkanContext {
 
         let id = self.gpu.next_program;
         self.gpu.next_program += 1;
+        let parts = Arc::new(Parts {
+            vertex: (vertex.module.clone(), vertex.entry.clone()),
+            fragment: (fragment.module.clone(), fragment.entry.clone()),
+            layout,
+            set_layout,
+            pipeline_layout,
+            building: AtomicUsize::new(0),
+            device: Arc::downgrade(&self.owner),
+        });
+        self.gpu.programs.insert(id, parts.clone());
         Ok(Program {
             generation: self.generation.clone(),
             id,
             users: Users::default(),
-            vertex: (vertex.module, vertex.entry.clone()),
-            fragment: (fragment.module, fragment.entry.clone()),
-            layout,
+            parts,
             bindings,
             samplers,
-            set_layout,
-            pipeline_layout,
         })
     }
 
@@ -1064,7 +1136,8 @@ impl VulkanContext {
     ///
     /// At once where nothing unfinished drew with it, and when the last
     /// recording or submission that did is over otherwise. Either way no
-    /// later draw can use it.
+    /// later draw can use it. A [`super::PipelineJob`] of its that is running
+    /// goes on, with what it needs, and what it builds is turned away.
     pub fn gpu_destroy_program(&mut self, program: Program) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.
@@ -1090,12 +1163,13 @@ impl VulkanContext {
             }
         });
         self.gpu.kept_pipelines.remove(&program.id);
+        self.gpu.programs.remove(&program.id);
+        let users = program.users.live(&self.gpu);
         let dead = Dead::Program {
             pipelines,
-            pipeline_layout: program.pipeline_layout,
-            set_layout: program.set_layout,
+            parts: program.parts,
         };
-        self.gpu_bury_or_release(program.users.live(&self.gpu), dead);
+        self.gpu_bury_or_release(users, dead);
     }
 
     /// Release `dead` now if nothing in `users` is left, and when the last
@@ -1149,20 +1223,14 @@ impl VulkanContext {
                     },
                 }
             }
-            Dead::Program {
-                pipelines,
-                pipeline_layout,
-                set_layout,
-            } => {
-                // SAFETY: nothing unfinished draws with them, and the
-                // layouts go after the pipelines made with them.
-                unsafe {
-                    for pipeline in pipelines {
-                        device.destroy_pipeline(pipeline, None);
-                    }
-                    device.destroy_pipeline_layout(pipeline_layout, None);
-                    device.destroy_descriptor_set_layout(set_layout, None);
+            Dead::Program { pipelines, parts } => {
+                for pipeline in pipelines {
+                    // SAFETY: nothing unfinished draws with it.
+                    unsafe { device.destroy_pipeline(pipeline, None) };
                 }
+                // The layouts go after the pipelines made with them, and
+                // after any job still building one.
+                drop(parts);
             }
         }
     }
@@ -1236,7 +1304,8 @@ impl VulkanContext {
     }
 
     /// How many pipelines have been built for programs still alive: one per
-    /// program, state and pass that a draw has asked for. The stencil
+    /// program, state and kind of pass that a draw has asked for or a job was
+    /// given back for. The stencil
     /// masks and reference are a draw's own and make none.
     pub fn gpu_pipeline_count(&self) -> usize {
         self.gpu.pipelines.len()
@@ -1308,156 +1377,9 @@ impl VulkanContext {
         passed: (vk::RenderPass, u32, bool),
     ) -> Result<vk::Pipeline> {
         let (render_pass, samples, has_depth_stencil) = passed;
-        let state = &key.state;
-        if state.polygon_mode == PolygonMode::Line && !self.capabilities().gpu.fill_mode_non_solid {
-            return Err(Error::Unsupported(
-                "the line polygon mode; this device only fills",
-            ));
-        }
-        // Held to a number for each program: what a caller varies per draw
-        // that is not a draw's own to set makes a pipeline each time,
-        // compiled here and kept until the program goes.
-        let most = self.gpu.most_pipelines();
-        let kept = self
-            .gpu
-            .kept_pipelines
-            .get(&key.program)
-            .copied()
-            .unwrap_or(0);
-        if kept >= most {
-            return Err(Error::LimitExceeded {
-                what: "the pipelines kept for one program, one for each state and kind of \
-                       pass it is drawn with",
-                requested: kept as u64 + 1,
-                limit: most as u64,
-            });
-        }
-
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(program.vertex.0)
-                .name(&program.vertex.1),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(program.fragment.0)
-                .name(&program.fragment.1),
-        ];
-        let vertex_bindings: Vec<vk::VertexInputBindingDescription> = program
-            .layout
-            .buffers
-            .iter()
-            .map(|b| {
-                vk::VertexInputBindingDescription::default()
-                    .binding(b.binding)
-                    .stride(b.stride)
-                    .input_rate(b.step.vk())
-            })
-            .collect();
-        let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = program
-            .layout
-            .attributes
-            .iter()
-            .map(|a| {
-                vk::VertexInputAttributeDescription::default()
-                    .location(a.location)
-                    .binding(a.binding)
-                    .format(a.format.vk())
-                    .offset(a.offset)
-            })
-            .collect();
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&vertex_bindings)
-            .vertex_attribute_descriptions(&vertex_attributes);
-        let input_assembly =
-            vk::PipelineInputAssemblyStateCreateInfo::default().topology(state.primitive.vk());
-        // Counts only: both are set while recording.
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(state.polygon_mode.vk())
-            .cull_mode(state.cull_mode.vk())
-            .front_face(state.winding.vk())
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::from_raw(samples));
-        // `Always` with no write is what "no depth test" is spelled as; the
-        // test is then left off, which is the same picture and lets a driver
-        // skip the depth buffer.
-        let depth_test =
-            state.depth_write || state.depth_compare != super::state::CompareFunction::Always;
-        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(depth_test)
-            .depth_write_enable(state.depth_write)
-            .depth_compare_op(state.depth_compare.vk())
-            .stencil_test_enable(state.uses_stencil())
-            .front(state.stencil_front.vk())
-            .back(state.stencil_back.vk());
-        let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = state
-            .blend
-            .iter()
-            .map(|b| {
-                vk::PipelineColorBlendAttachmentState::default()
-                    .blend_enable(b.enabled)
-                    .src_color_blend_factor(b.source_color.vk())
-                    .dst_color_blend_factor(b.destination_color.vk())
-                    .color_blend_op(b.color_operation.vk())
-                    .src_alpha_blend_factor(b.source_alpha.vk())
-                    .dst_alpha_blend_factor(b.destination_alpha.vk())
-                    .alpha_blend_op(b.alpha_operation.vk())
-                    .color_write_mask(vk::ColorComponentFlags::RGBA)
-            })
-            .collect();
-        let color_blend =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-        let dynamic_states = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-        ];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-        // An application's shaders read these buffers, and an index's value
-        // is data nothing here can check. Robust access for this pipeline
-        // alone, where the device has it: the 2D renderer's pipelines pay
-        // nothing, which on V3D is a third of a frame.
-        let mut robustness = vk::PipelineRobustnessCreateInfoEXT::default()
-            .uniform_buffers(vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS)
-            .vertex_inputs(vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS)
-            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::DEVICE_DEFAULT)
-            .images(vk::PipelineRobustnessImageBehaviorEXT::DEVICE_DEFAULT);
-
-        let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport)
-            .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic)
-            .layout(program.pipeline_layout)
-            .render_pass(render_pass)
-            .subpass(0);
-        if has_depth_stencil {
-            info = info.depth_stencil_state(&depth_stencil);
-        }
-        if self.capabilities().gpu.pipeline_robustness {
-            info = info.push_next(&mut robustness);
-        }
-
-        // SAFETY: every struct above outlives the call, and the modules,
-        // layout and render pass are alive.
-        let pipeline = unsafe {
-            self.raw_device()
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-        }
-        .map_err(|(_, e)| backend_err("create_graphics_pipelines", e))?[0];
-        *self.gpu.kept_pipelines.entry(key.program).or_insert(0) += 1;
-        self.gpu.pipelines.insert(key, pipeline);
+        let recipe = self.gpu_recipe(program, key, samples, has_depth_stencil)?;
+        let pipeline = recipe.build(self.raw_device(), render_pass)?;
+        self.gpu.keep_pipeline(recipe.key, pipeline);
         Ok(pipeline)
     }
 }
@@ -1471,6 +1393,7 @@ pub(crate) const fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::PolygonMode;
     use super::*;
 
     /// A stride or an offset is refused past the device's limit and taken

@@ -23,6 +23,7 @@ pub mod gpu;
 pub mod hal;
 pub(crate) mod kept;
 pub(crate) mod materials;
+mod owner;
 pub mod render;
 pub mod resource;
 pub mod sampling;
