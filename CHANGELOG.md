@@ -7,6 +7,56 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## 0.9.2 — 2026-12-18
+
+Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`
+module of `emblema-hal-vulkan`. #482 lets a caller build a pipeline on a thread
+of its own, and #485 refuses a draw that crashed on the i.MX 8M Plus. Nothing
+changes for a caller of `emblema`, `Canvas` and the backends here. `cargo
+semver-checks` against 0.9.1 finds no change that needs more than a patch
+release in any of the fourteen crates.
+
+**Building a pipeline without stopping.** A `gpu` draw whose pipeline is
+missing builds it in the call. fl-engine measured one flutter_scene fragment
+shader at about 148 s on a Raspberry Pi 5, in which the thread that draws can
+do nothing else (#481). Now (#482):
+- `gpu_has_pipeline` asks whether a program has a pipeline for a `DrawState`
+  and a kind of pass (`PassFormats`), without building one.
+- `gpu_pipeline_job` gives a `PipelineJob`, which is `Send`. The caller runs it
+  on a thread of its own; emblema starts none. Several may run at once.
+- `gpu_keep_pipeline` takes the `BuiltPipeline` back, and draws find it. If
+  the build failed, it returns that error.
+
+Jobs under way count against the pipelines a program may have. A context
+dropped meanwhile waits for none of them: the device is destroyed by the last
+to share it, and `PipelineJob`'s documentation says how to end a process that
+has one running. A shader may now be destroyed before a program made from it.
+A caller that makes no jobs sees `gpu_draw` as it was.
+
+fl-engine ran flutter_scene's Dice Shadows on a Pi 5 at 1280x1440 from an empty
+Mesa cache, with two jobs at a time. Frames went on while the two largest
+pipelines built, at a median of 33 ms for the first 20 s and then 50 ms, with
+the board throttling at 85 C; the longest gap was 417 ms, in the first second.
+Building all 35 pipelines took 304 s, against 483 s one at a time. When the 3D
+first drew there was one gap of 1.58 s, and how much of it is the first use of
+the new pipelines was not measured.
+
+**A vertex stage that reads a render target.** NXP's Vulkan driver for the
+i.MX 8M Plus (Vivante GC7000UL, 6.4.11.p4) ends the process in `vkCmdDraw` when
+a vertex shader reads a texture made as a render target, of color or of depth,
+drawn to or not (#483). Such a draw is now an error there, and
+`gpu::Limits::vertex_reads_render_targets` says so ahead of time (#485). Earlier
+versions of the driver are taken to have the same fault. Any other texture is
+still read in the vertex stage, and a render target in the fragment stage.
+Where the vertex shader only declares the texture, the draw goes ahead. A
+vertex shader that asks only for a render target's size is refused, though the
+driver would draw it. No other device refuses anything new.
+
+**Line numbers in a shader.** On every device, a line number in a SPIR-V
+module's debug information could be mistaken for a sampler the shader reads,
+and a draw or a program refused for the shape of a texture it never samples.
+Line numbers are now skipped (#485).
+
 ## 0.9.1 — 2026-12-17
 
 Four pull requests past 0.9.0: #473, #475, #476 and #478. #475 fixes drawing
