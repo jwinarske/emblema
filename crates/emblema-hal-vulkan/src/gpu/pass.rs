@@ -1124,6 +1124,15 @@ impl VulkanContext {
                     "sampling a texture the pass is drawing into",
                 ));
             }
+            if !self.vertex_reads_render_targets
+                && desc.render_target
+                && program.vertex_reads.contains(&bound.binding)
+            {
+                return Err(Error::Unsupported(
+                    "a vertex stage that reads a texture made as a render target, which \
+                     crashes this device's driver: use a texture that is not a render target",
+                ));
+            }
             // Sampled through a view of its own shape, which has to be the
             // one the shader's sampler declares, or the draw is undefined.
             // A sampler the module did not show the shape of is not checked.
@@ -1229,7 +1238,9 @@ impl VulkanContext {
     /// texture's sampler asks for more anisotropy than the device has
     /// ([`emblema_hal::GpuSupport::max_sampler_anisotropy`]), or when a
     /// texture is not the shape the shader samples at its binding
-    /// ([`TextureBinding`]). A draw of nothing is accepted and records
+    /// ([`TextureBinding`]), or when its vertex stage reads a texture made as
+    /// a render target on a device that cannot
+    /// ([`Limits::vertex_reads_render_targets`](super::Limits)). A draw of nothing is accepted and records
     /// nothing.
     ///
     /// The first draw to write stencil through a write mask that holds

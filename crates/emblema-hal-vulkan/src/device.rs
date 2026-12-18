@@ -680,6 +680,33 @@ fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
         && device.driver_version <= GC7000UL_IGNORES_WRITE_MASKS_UP_TO
 }
 
+/// Whether this driver crashes recording a draw whose vertex stage reads an
+/// image created with `COLOR_ATTACHMENT` or `DEPTH_STENCIL_ATTACHMENT` usage.
+///
+/// VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
+/// 6.4.11.p4.1190909 (#483): `vkCmdDraw` reads through a pointer that looks
+/// never set. The same image without the usage is read, and so is the same
+/// image in the fragment stage. A vertex stage that only declares the image
+/// is enough where the fragment stage reads it and the binding is visible to
+/// both; `gpu_create_program` then leaves the vertex stage out. A view
+/// limited to `SAMPLED` makes no difference, nor does the validation layer.
+///
+/// Named by vendor, device and driver version, and taken to be in earlier
+/// drivers, for the reasons [`ignores_stencil_write_masks`] gives. A later
+/// driver is taken not to have it, and one that does ends the process in
+/// `a_vertex_stage_reads_what_the_submission_before_it_wrote`.
+#[cfg(feature = "gpu")]
+fn crashes_on_vertex_reads_of_render_targets(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_VSI
+        && device.device_id == DEVICE_ID_GC7000UL
+        && device.driver_version <= GC7000UL_CRASHES_ON_VERTEX_READS_UP_TO
+}
+
+/// The latest of VeriSilicon's GC7000UL drivers measured to crash on one:
+/// 6.4.11 (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
+#[cfg(feature = "gpu")]
+const GC7000UL_CRASHES_ON_VERTEX_READS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
+
 /// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
 const VENDOR_ID_VSI: u32 = 0x10002;
 
@@ -1042,6 +1069,10 @@ pub struct VulkanContext {
     /// [`loses_pending_barriers`].
     #[cfg(feature = "gpu")]
     pub(crate) loses_pending_barriers: bool,
+    /// A vertex stage can read a texture made as a render target; see
+    /// [`crashes_on_vertex_reads_of_render_targets`].
+    #[cfg(feature = "gpu")]
+    pub(crate) vertex_reads_render_targets: bool,
     /// The built-in shader samples its destination rather than fetching it:
     /// [`ContextConfig::sample_destination`], or a device for which
     /// [`fetches_under_clears`] holds.
@@ -1355,12 +1386,18 @@ impl VulkanContext {
             && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
                 == vk::TRUE;
         #[cfg(feature = "gpu")]
-        let (stencil_write_mask, stencil_write_mask_per_face, loses_pending_barriers) = {
+        let (
+            stencil_write_mask,
+            stencil_write_mask_per_face,
+            loses_pending_barriers,
+            vertex_reads_render_targets,
+        ) = {
             let props = unsafe { instance.get_physical_device_properties(physical_device) };
             (
                 !ignores_stencil_write_masks(&props),
                 !shares_the_front_stencil_write_mask(&props),
                 loses_pending_barriers(&props),
+                !crashes_on_vertex_reads_of_render_targets(&props),
             )
         };
         let samples_destination = sample_destination
@@ -1559,6 +1596,8 @@ impl VulkanContext {
             stencil_write_mask_per_face,
             #[cfg(feature = "gpu")]
             loses_pending_barriers,
+            #[cfg(feature = "gpu")]
+            vertex_reads_render_targets,
             samples_destination,
             api_version: api,
             recipe,
