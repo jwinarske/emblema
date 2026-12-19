@@ -18,8 +18,15 @@ own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from
 7.5 ms with two stops, and 10.1 with four, to 3.8. Every other gradient is
 drawn as it was: the other tile modes, more than four stops, sweep, conical,
 and one read at a mesh's coordinates. `prepare_pipelines` builds the new shader
-too, so a first frame with gradients still compiles nothing, and an application
-that lists variants for `prepare_variant` need not name it.
+too, so a first frame with plain gradients still compiles nothing.
+
+An application that names variants for `prepare_variant` should check its list.
+Wherever it names `Core` and draws one of these gradients the same way, with a
+filter, a tint blend or an advanced blend mode done in the shader
+(`reads_destination`, on a canvas made `with_advanced_blends_in_shader`), it now
+needs `Gradient` with the same fields as well. So does one that prepares plain
+`Core` itself and never calls `prepare_pipelines`. A variant left out changes no
+picture: it compiles in the frame that first needs it.
 
 ## 0.9.2 — 2026-12-18
 
