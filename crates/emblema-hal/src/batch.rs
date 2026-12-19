@@ -560,6 +560,14 @@ impl BatchDraw {
                 reads_destination: false,
             };
         }
+        // The gradient shader reads a gradient at the fragment's position
+        // only; one read at a mesh's coordinates is the core's.
+        let material =
+            if material == crate::MaterialVariant::Gradient && self.paint_at_texture_coords {
+                crate::MaterialVariant::Core
+            } else {
+                material
+            };
         crate::ShaderVariant {
             material,
             filters: !matches!(self.filter, ColorFilter::None),
@@ -1351,6 +1359,19 @@ mod tests {
         let at = crate::material::layout::RUNTIME_TO_LOCAL;
         assert_eq!(&packed[..at], &uniforms[..], "the caller's floats");
         assert_eq!(&packed[at..], &to_local[..], "the mapping");
+    }
+
+    /// A gradient read at a mesh's coordinates is the core's: the gradient
+    /// shader reads the fragment's position and nothing else.
+    #[test]
+    fn a_gradient_at_texture_coordinates_is_the_cores() {
+        let mut draw = draw_of(wash());
+        assert_eq!(
+            draw.shader_variant().material,
+            crate::MaterialVariant::Gradient
+        );
+        draw.paint_at_texture_coords = true;
+        assert_eq!(draw.shader_variant(), crate::ShaderVariant::CORE);
     }
 
     fn effect(uniforms: Vec<f32>) -> BatchDraw {

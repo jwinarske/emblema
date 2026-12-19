@@ -2098,7 +2098,7 @@ nothing, and on a PowerVR BXE-4-32 a pipeline's first build is most of a
 second, in whichever frame first draws with it: a button's first highlight
 arrived after the pointer had left. With the bytes of one earlier run loaded
 the longest frame of the same input went from 792 ms to 11, and the eight
-pipelines `prepare_pipelines` builds from 1,577 ms to 335. Bytes are refused,
+pipelines `prepare_pipelines` built then from 1,577 ms to 335. Bytes are refused,
 and `false` returned, unless they begin with the header of this device and
 this driver build: they come from a file, and the specification's promise that
 a driver checks them itself is not one to test with a crash inside it.
@@ -2106,11 +2106,13 @@ a driver checks them itself is not one to test with a crash inside it.
 
 The shader variant is which parts of `solid.wgsl` a pipeline is built with
 (`ShaderVariant`, from `BatchDraw::shader_variant`): the core — a solid color,
-the gradients and glyphs — plus at most one of images, meshes, shapes or the
-blur and morphology passes, and whether the draw filters
-its color and blends its tint by a mode other than `Modulate`. Each part is
-behind an `override` in the source, and the build step emits twenty
-translations with the parts each turns off taken out, branches and the
+the gradients and glyphs — alone or with one of meshes, shapes or the
+blur and morphology passes; or images alone; or the commonest gradients alone
+(linear and radial, two to four stops, clamped). And whether the draw filters
+its color, blends its tint by a mode other than `Modulate`, and reads what is
+under it. Each part is behind an `override` in the source, and the build step
+emits a translation for each set (`SolidVariant::COUNT`) with the parts it
+turns off taken out, branches and the
 functions only they reached, so a driver compiles what a pipeline can run and
 nothing else. The GLES backend links a program per variant the same way, on
 first use, and a second form of one for an advanced blend.
@@ -2119,18 +2121,18 @@ That first use is a frame, and on some drivers it is where the shader is
 compiled. Until 2026-11-13 every pipeline compiled the whole shader, and a
 Raspberry Pi 5's V3D, with Mesa's cache empty, took 1.8 seconds a sample count
 for it; an RK3566's Mali-G52 about five, under Vulkan or GLES. What
-`prepare_pipelines` builds now takes 60 ms at one sample on the Pi and 113 ms
+`prepare_pipelines` built then took 60 ms at one sample on the Pi and 113 ms
 at one and four, and on the RK3566 0.27 s and 0.5 to 0.58 s through Vulkan and
 0.33 s through GLES; a variant a frame
 never draws with is never compiled. `prepare_pipelines(format, samples)` builds
-the source-over pipeline with the core variant at one sample and at `samples`,
-with no stencil and with one, and the two a clip's mask is drawn with, before
+the source-over pipeline with the core variant and with the gradient one, each
+at one sample and at `samples`, with no stencil and with one, and the two a clip's mask is drawn with, before
 any frame. A mask's are built with `Src`, the blend a canvas draws one with:
 until 2026-11-19 they were built source-over, which no canvas asked for, and
 its first clip built its own two. Building every key instead would cost
 lavapipe, which compiles each pipeline afresh at about 26 ms, seconds a context
-for keys most frames never use. The GLES backend links the core variant's
-program.
+for keys most frames never use. The GLES backend links the programs
+of those two variants.
 
 What else a first screen draws with is its application's to know, and
 `prepare_variant(format, samples, variant)` builds one more variant's

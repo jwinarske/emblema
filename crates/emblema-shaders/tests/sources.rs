@@ -552,10 +552,12 @@ fn the_shader_tells_every_color_filter_from_its_neighbors() {
 ///
 /// The images variant leaves `shade` out and draws every fragment as an
 /// image (`fs_main`), so for it one kind is all there may be: one arm behind
-/// `IMAGES`, and one kind among the materials that ask for it.
+/// `IMAGES`, and one kind among the materials that ask for it. The gradients
+/// variant leaves it out too and tells its two kinds, linear and radial,
+/// apart by itself, so they are all that may ask for it.
 #[test]
 fn every_material_asks_for_the_variant_that_carries_its_arm() {
-    use emblema_hal::material::layout;
+    use emblema_hal::material::{self, layout};
     use emblema_hal::{Material, MaterialVariant, Sampling, Stop, TileMode};
 
     let to_local = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -685,7 +687,9 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
     for material in &materials {
         let code = material.to_uniform()[layout::PARAMS + 1].round() as i32;
         let want = match material.variant() {
-            MaterialVariant::Core => None,
+            // `shade` draws these in its core too, for the tile modes and
+            // ramps the gradients variant leaves to it.
+            MaterialVariant::Core | MaterialVariant::Gradient => None,
             MaterialVariant::Image => Some("IMAGES"),
             MaterialVariant::Mesh => Some("MESHES"),
             MaterialVariant::Shape => Some("SHAPES"),
@@ -731,8 +735,35 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         .map(str::trim);
     assert_eq!(
         shortcut,
-        Some("if (IMAGES && !MESHES && !SHAPES && !PASSES) {"),
+        Some("if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {"),
         "`fs_main` takes the images shortcut where a draw may be of another kind"
+    );
+    // The same of the gradients variant: linear and radial ask for it and
+    // nothing else, and both of `fs_main`'s shortcuts name every other part.
+    let gradient_kinds: std::collections::HashSet<i32> = materials
+        .iter()
+        .filter(|material| material.variant() == MaterialVariant::Gradient)
+        .map(|material| material.to_uniform()[layout::PARAMS + 1].round() as i32)
+        .collect();
+    assert_eq!(
+        gradient_kinds,
+        [material::kind::LINEAR, material::kind::RADIAL]
+            .map(|kind| kind.round() as i32)
+            .into(),
+        "`simple_gradient` draws a linear or a radial gradient and nothing else"
+    );
+    let guards: Vec<&str> = main
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("if (GRADIENTS"))
+        .collect();
+    assert_eq!(
+        guards,
+        [
+            "} else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {",
+            "if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {",
+        ],
+        "`fs_main` takes a gradients shortcut where a draw may be of another kind"
     );
     // One material for every kind the renderer has, so a kind added without a
     // material above fails here rather than going unchecked.

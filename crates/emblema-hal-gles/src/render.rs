@@ -913,10 +913,12 @@ impl GlesContext {
         }
     }
 
-    /// Link the program most draws use, before any draw asks for it: the
+    /// Link the programs most draws use, before any draw asks for them: the
     /// core variant ([`ShaderVariant::CORE`]: solid colors, gradients and
-    /// glyphs) in its plain form. Every other variant and the form an advanced
-    /// blend needs are linked by the first draw that uses them.
+    /// glyphs) and the one that draws the commonest gradients
+    /// ([`MaterialVariant::Gradient`]), in their plain form. Every other
+    /// variant and the form an advanced blend needs are linked by the first
+    /// draw that uses them.
     ///
     /// The format and sample count make no difference here: this backend sets
     /// blending and multisampling as state, so a program serves every format
@@ -924,14 +926,19 @@ impl GlesContext {
     /// backend.
     pub fn prepare_pipelines(&mut self, _format: PixelFormat, _samples: u32) -> Result<()> {
         self.ensure_program()?;
-        self.ensure_variant(solid_variant(ShaderVariant::CORE), false)
+        self.ensure_variant(solid_variant(ShaderVariant::CORE), false)?;
+        let gradient = ShaderVariant {
+            material: MaterialVariant::Gradient,
+            ..ShaderVariant::CORE
+        };
+        self.ensure_variant(solid_variant(gradient), false)
     }
 
     /// Link one more variant of the built-in program, in its plain form,
     /// ahead of the first draw that needs it: [`MaterialVariant::Shape`] for
     /// rounded rectangles and shadows, [`MaterialVariant::Image`] for images
     /// and composited layers. [`GlesContext::prepare_pipelines`] links the
-    /// core variant alone.
+    /// core and gradient variants alone.
     ///
     /// The format and sample count make no difference, as there.
     /// [`MaterialVariant::Runtime`] is refused: its fragment stage is a
@@ -992,6 +999,7 @@ fn solid_variant(variant: ShaderVariant) -> SolidVariant {
         MaterialVariant::Mesh => SolidKinds::Meshes,
         MaterialVariant::Shape => SolidKinds::Shapes,
         MaterialVariant::Pass => SolidKinds::Passes,
+        MaterialVariant::Gradient => SolidKinds::Gradients,
     };
     SolidVariant {
         kinds,

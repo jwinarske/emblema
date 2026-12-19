@@ -12,7 +12,7 @@ mod common;
 
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Extent2D, Material, MaterialVariant, PassDescriptor,
-    PixelFormat, ShaderVariant, TextureDescriptor,
+    PixelFormat, ShaderVariant, Stop, TextureDescriptor, TileMode,
 };
 use emblema_hal_vulkan::validation::EXCUSED;
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, ValidationSeverity, VulkanContext};
@@ -74,6 +74,17 @@ fn clipped() -> Batch {
     clipped_with(Material::solid(HALF_RED))
 }
 
+/// A material of the gradient variant: linear, two stops, clamped.
+fn gradient() -> Material {
+    Material::LinearGradient {
+        axis: [1.0, 0.0],
+        to_local: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        stops: vec![Stop::new(HALF_RED, 0.0), Stop::new([0.0; 4], 1.0)],
+        ramp: None,
+        tile: TileMode::Clamp,
+    }
+}
+
 /// A material of the shape variant: an ellipse, filled.
 fn ellipse() -> Material {
     Material::Ellipse {
@@ -111,6 +122,12 @@ fn frames(ctx: &mut VulkanContext) -> Vec<Vec<u8>> {
     for samples in [1, 4] {
         out.push(render(ctx, &plain(), samples));
         out.push(render(ctx, &clipped(), samples));
+        out.push(render(ctx, &clipped_with(gradient()), samples));
+        let mut plain = Batch::new();
+        plain
+            .push(&INNER, &QUAD, gradient(), BlendMode::SrcOver)
+            .expect("push");
+        out.push(render(ctx, &plain, samples));
     }
     out
 }
@@ -125,12 +142,13 @@ fn a_prepared_context_builds_nothing_for_a_first_frame() {
     assert_eq!(ctx.pipeline_count(), 0);
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 4)
         .expect("prepare");
-    // Source-over at one and four samples: one with no stencil, three with.
-    assert_eq!(ctx.pipeline_count(), 8);
+    // Source-over at one and four samples: one with no stencil, three with,
+    // and the gradient shader's, with no stencil and with one.
+    assert_eq!(ctx.pipeline_count(), 12);
     frames(&mut ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        8,
+        12,
         "a first frame built a pipeline prepare_pipelines should have"
     );
 }
@@ -152,10 +170,10 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
         .expect("prepare the variant");
     // The variant's source-over at one and four samples, with a stencil and
     // without: four more. A mask is the core variant's, built above.
-    assert_eq!(ctx.pipeline_count(), 12);
+    assert_eq!(ctx.pipeline_count(), 16);
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
         .expect("prepare it again");
-    assert_eq!(ctx.pipeline_count(), 12);
+    assert_eq!(ctx.pipeline_count(), 16);
     for samples in [1, 4] {
         let mut plain = Batch::new();
         plain
@@ -166,7 +184,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     }
     assert_eq!(
         ctx.pipeline_count(),
-        12,
+        16,
         "a shape's first draw built a pipeline prepare_variant should have"
     );
 
@@ -178,7 +196,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     assert!(ctx
         .prepare_variant(PixelFormat::Rgba8Unorm, 4, runtime)
         .is_err());
-    assert_eq!(ctx.pipeline_count(), 12);
+    assert_eq!(ctx.pipeline_count(), 16);
 }
 
 /// A clip narrowed, filled through by `blend` reading what is under it from
@@ -242,7 +260,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
         .expect("prepare the variant");
     // The variant's `Src` at one and four samples, with a stencil and
     // without: four more.
-    assert_eq!(ctx.pipeline_count(), 12);
+    assert_eq!(ctx.pipeline_count(), 16);
     let mut under = ctx
         .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
         .expect("texture");
@@ -279,7 +297,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     assert_clean_of_errors(&ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        12,
+        16,
         "a destination read's first draw built a pipeline prepare_variant should have"
     );
 }
@@ -313,10 +331,10 @@ fn preparing_again_builds_nothing_more() {
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare");
     // One sample only: one with no stencil, three with.
-    assert_eq!(ctx.pipeline_count(), 4);
+    assert_eq!(ctx.pipeline_count(), 6);
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare again");
-    assert_eq!(ctx.pipeline_count(), 4);
+    assert_eq!(ctx.pipeline_count(), 6);
 }
 
 #[test]
