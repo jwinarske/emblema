@@ -1647,6 +1647,47 @@ reduced.
 The variants add about 0.9 MB of SPIR-V and GLSL to a binary built with both
 backends; fl-dart, Vulkan only, grew by 0.85 MB.
 
+### A gradient on its own, measured 2026-12-19
+
+fl-engine timed AGL's home screen on a Raspberry Pi 5 and found two radial
+gradients costing 6.5 of its 18.9 ms of GPU time a frame, more than the
+background photo. They were drawn by the core variant, which holds every
+gradient with the solid color and glyphs. One quad over 1280x1440 pixels,
+V3D through Vulkan, one sample, with one part at a time taken out:
+
+| the core variant, a radial gradient of two stops | ms |
+|---|---|
+| as it was: 745 instructions, 2 threads, 4 loops | 7.48 |
+| no dither | 6.43 |
+| one mix for the stops, no loop | 6.42 |
+| no tile modes | 6.80 |
+| no perspective divide | 7.34 |
+| radial alone, the rest as it was | 5.81 |
+| all of these at once | 2.58 |
+
+No one part was the cause. V3D runs both sides of nearly every branch, so each
+pixel paid for tile modes, a ramp texture and a division per stop that its
+gradient did not use. So the commonest gradients have a variant of their own:
+linear and radial, two to four stops, clamped, not read at a mesh's
+coordinates. Everything else stays with the core.
+
+| one quad | core | gradient variant |
+|---|---|---|
+| radial, 2 stops | 7.48 | 3.85 |
+| radial, 3 stops | 8.82 | 3.85 |
+| radial, 4 stops | 10.12 | 3.85 |
+| linear, 2 stops | 7.15 | 3.85 |
+| linear, 4 stops | 9.19 | 3.85 |
+| a solid color, for scale | 1.83 | |
+
+The new one is 122 instructions at 4 threads. Every pixel of those quads is
+the same from both. What did not work is worth keeping: the same changes made
+in the core variant saved 3 per cent with two stops and 22 with four, and the
+shorter dither made its solid color a fifth slower.
+
+`xtask bench` did not move in any row, up or down: its washes are rectangles
+along an axis, which the rasterizer interpolates without either shader.
+
 ### Mesa's GLES arrived on this board and is still not wanted in the baseline
 
 The `render` group turned GLES on, and the rows it produces are a trap the

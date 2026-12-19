@@ -7,6 +7,20 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+The next release is 0.10.0: `MaterialVariant` and `SolidKinds` each have a new
+value, which a `match` naming every one has to handle.
+
+**Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
+gradient of two to four stops, clamped past its ends, now has a shader of its
+own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from
+7.5 ms with two stops, and 10.1 with four, to 3.8. Every other gradient is
+drawn as it was: the other tile modes, more than four stops, sweep, conical,
+and one read at a mesh's coordinates. `prepare_pipelines` builds the new shader
+too, so a first frame with gradients still compiles nothing, and an application
+that lists variants for `prepare_variant` need not name it.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`

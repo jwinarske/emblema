@@ -89,6 +89,7 @@ pub(crate) fn solid_variant(
         MaterialVariant::Mesh => SolidKinds::Meshes,
         MaterialVariant::Shape => SolidKinds::Shapes,
         MaterialVariant::Pass => SolidKinds::Passes,
+        MaterialVariant::Gradient => SolidKinds::Gradients,
     };
     emblema_shaders::SolidVariant {
         kinds,
@@ -165,7 +166,9 @@ impl VulkanContext {
     /// its context is created.
     ///
     /// What is built is the source-over pipeline with the core shader variant
-    /// ([`ShaderVariant::CORE`]: solid colors, gradients and glyphs) at one
+    /// ([`ShaderVariant::CORE`]: solid colors, gradients and glyphs) and with
+    /// the one that draws the commonest gradients
+    /// ([`MaterialVariant::Gradient`]), each at one
     /// sample and at `samples`, with no stencil and with one, and the two
     /// pipelines a clip's mask is drawn with, as a canvas draws it
     /// ([`BlendMode::Src`]): the ones a frame draws first, and the ones that
@@ -183,7 +186,12 @@ impl VulkanContext {
     /// would be.
     pub fn prepare_pipelines(&mut self, format: PixelFormat, samples: u32) -> Result<()> {
         self.alive()?;
-        self.prepare(format, samples, ShaderVariant::CORE, true)
+        self.prepare(format, samples, ShaderVariant::CORE, true)?;
+        let gradient = ShaderVariant {
+            material: MaterialVariant::Gradient,
+            ..ShaderVariant::CORE
+        };
+        self.prepare(format, samples, gradient, false)
     }
 
     /// Build the source-over pipelines of one more variant of the built-in
@@ -192,9 +200,9 @@ impl VulkanContext {
     /// destination, which blends in the shader, they are the `Src` ones its
     /// draws use, whatever their advanced mode.
     ///
-    /// [`VulkanContext::prepare_pipelines`] builds the core variant alone,
-    /// which is what every frame needs. What else an application draws is its
-    /// own to know: one whose first screen has rounded rectangles and shadows
+    /// [`VulkanContext::prepare_pipelines`] builds the core and gradient
+    /// variants alone, which are what nearly every frame needs. What else an
+    /// application draws is its own to know: one whose first screen has rounded rectangles and shadows
     /// names [`MaterialVariant::Shape`], one that draws images or composites
     /// layers [`MaterialVariant::Image`]. Each is a compile of its own, most
     /// of a second on some drivers, so this belongs with a step that prepares

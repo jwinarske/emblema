@@ -114,7 +114,8 @@ struct Paint {
 // read and the one nothing has to choose for. The images, meshes, shapes and
 // passes parts are exclusive, since a draw has one material, and no set the
 // renderer asks for turns on more than one of them. With images alone the
-// core goes too, and the pipeline draws nothing but images (`fs_main`).
+// core goes too, and the pipeline draws nothing but images (`fs_main`); with
+// gradients alone it draws nothing but the gradients `simple_gradient` does.
 override IMAGES: bool = true;
 override MESHES: bool = true;
 // Rounded rectangles, ellipses, a rounded rectangle's blur, point fields and
@@ -122,6 +123,9 @@ override MESHES: bool = true;
 override SHAPES: bool = true;
 // A blur or a morphology pass.
 override PASSES: bool = true;
+// The commonest gradients, on their own (`simple_gradient`). It guards no arm
+// of `shade`, whose core draws every gradient.
+override GRADIENTS: bool = true;
 // A color filter, any but none.
 override FILTERS: bool = true;
 // A tint blend other than `Modulate`.
@@ -1476,6 +1480,28 @@ fn dithered(color: vec4<f32>, frag: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(color.rgb + vec3<f32>(offset), alpha);
 }
 
+/// `dithered`, for the pipeline that draws gradients alone: the same offsets,
+/// bit for bit, in fewer instructions.
+///
+/// `ordered_dither` interleaves three bits of `x` with three of `y ^ x`, and
+/// this moves both sets at once, held eight bits apart in one word. On a
+/// Raspberry Pi 5 that saves half a millisecond over 1280x1440 pixels. It is
+/// not in the core pipeline, which every solid fill runs: V3D compiled the
+/// core with it so that a solid fill cost a fifth more.
+///
+/// Without the test for a zero amplitude: adding nothing is cheaper than the
+/// branch, and only a float target asks this pipeline for nothing.
+fn dithered_gradient(color: vec4<f32>, frag: vec2<f32>) -> vec4<f32> {
+    let x = u32(frag.x);
+    let both = (x & 7u) | (((u32(frag.y) ^ x) & 7u) << 8u);
+    let spread = ((both & 0x101u) << 4u) | ((both & 0x202u) << 1u) | ((both >> 2u) & 0x101u);
+    let m = (spread & 0xffu) | (spread >> 7u);
+    let offset = (f32(m) * (2.0 / 128.0) - (63.0 / 128.0)) * paint.filter_params.z;
+    // See the note in `gradient_space`: a load, not an extract of a parameter.
+    var alpha = color.a;
+    return vec4<f32>(color.rgb + vec3<f32>(offset), alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The vertex color multiplies the material, and the filter applies to what
@@ -1504,14 +1530,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // the solid color, gradient and glyph tests an image passed through on
     // the way. On a Raspberry Pi 5 that took the 2D work of a frame in
     // flutter_scene's Car from 7.4 ms of GPU time to 5.9. Every other
-    // variant, and the whole shader, still goes through `shade`.
+    // variant but the one below, and the whole shader, goes through `shade`.
     // `every_material_asks_for_the_variant_that_carries_its_arm` holds that
     // one kind alone asks for images. The position goes through a `var` for
     // the reason `shade` gives.
+    //
+    // A pipeline built for gradients alone leaves `shade` out the same way;
+    // see `simple_gradient`.
     var shaded: vec4<f32>;
-    if (IMAGES && !MESHES && !SHAPES && !PASSES) {
+    if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {
         var image_clip = in.clip;
         shaded = sample_image(image_clip);
+    } else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
+        var gradient_clip = in.clip;
+        shaded = simple_gradient(gradient_clip);
     } else {
         shaded = shade(in, &covers);
     }
@@ -1591,7 +1623,63 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Through a `var` too, though nothing measured failed this way, so that
     // no argument here is a member of `in`.
     var position = in.position;
-    return dithered(tinted, position.xy);
+    if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
+        tinted = dithered_gradient(tinted, position.xy);
+    } else {
+        tinted = dithered(tinted, position.xy);
+    }
+    return tinted;
+}
+
+/// A linear or a radial gradient of two to four stops, clamped past its ends:
+/// all a pipeline built for gradients alone draws, and what nearly every
+/// gradient is (`Material::variant`, `BatchDraw::shader_variant`). Any other
+/// tile mode, a tabulated ramp, a gradient read at a mesh's coordinates, a
+/// sweep and a conical are drawn by `shade`.
+///
+/// The same arithmetic as `shade`'s, so the two agree to a rounding step, and
+/// written so that a driver needs neither a branch nor a loop. V3D runs both sides of nearly every
+/// branch `shade` takes for a gradient, so each tile mode, the ramp's texture
+/// and each stop's division were paid for whether a gradient used them or
+/// not, and the shader around them held it to two threads where this one has
+/// four. On a Raspberry Pi 5 a gradient over 1280x1440 pixels went from 7.5 ms
+/// with two stops, and 10.1 with four, to 3.9 whatever the count; a solid fill
+/// there is 1.8.
+fn simple_gradient(clip: vec3<f32>) -> vec4<f32> {
+    let at = to_gradient_space(clip);
+    let axis = paint.geometry.zw;
+    let along = dot(at, axis) / max(dot(axis, axis), 1e-6);
+    let t = clamp(select(length(at), along, paint.params.y < 1.5), 0.0, 1.0);
+
+    // The segment `t` lies in, chosen first so that one division serves them
+    // all. Before the first stop and past the last, the clamp below holds the
+    // end colors, as `sample_stops` does.
+    //
+    // Chosen by an `if` that only assigns, every color read ahead of it, which
+    // V3D compiles without a branch. Not by a `select` between vectors: on a
+    // condition that varies by fragment, Vivante's Vulkan compiler (GC7000UL)
+    // gave the wrong one in `blend_tint`. `docs/on-a-board.md` has the probe.
+    let first_stop = paint.stops[0];
+    let second_stop = paint.stops[1];
+    let third_stop = paint.stops[2];
+    let fourth_stop = paint.stops[3];
+    let offsets = paint.offsets;
+    var lower = first_stop;
+    var upper = second_stop;
+    var ends = offsets.xy;
+    if (paint.params.x > 2.5 && t >= offsets.y) {
+        lower = second_stop;
+        upper = third_stop;
+        ends = offsets.yz;
+    }
+    if (paint.params.x > 3.5 && t >= offsets.z) {
+        lower = third_stop;
+        upper = fourth_stop;
+        ends = offsets.zw;
+    }
+    let local = clamp((t - ends.x) / max(ends.y - ends.x, 1e-6), 0.0, 1.0);
+    let color = mix(lower, upper, local);
+    return vec4<f32>(color.rgb * color.a, color.a);
 }
 
 /// The color this paint produces, premultiplied, before any filter.

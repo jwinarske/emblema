@@ -267,16 +267,19 @@ mod tests {
     /// not through a copy, a select, a phi or a pointer parameter, because
     /// naga emits none of those for `f(in.member)`. It reads the built SPIR-V
     /// rather than the WGSL, because what matters is what naga emitted.
-    /// The images variant leaves `shade`, and the core with it, out of its
-    /// fragment stage, which is the point of it; every other variant keeps
-    /// it. That the whole shader does too is `sources.rs`'s to hold.
+    /// The images and gradients variants leave `shade`, and the core with it,
+    /// out of their fragment stage, which is the point of them; every other
+    /// variant keeps it. That the whole shader does too is `sources.rs`'s to hold.
     #[test]
-    fn only_the_images_variant_leaves_shade_out() {
+    fn only_the_images_and_gradients_variants_leave_shade_out() {
         for variant in super::SolidVariant::every() {
-            let images = variant.kinds == super::SolidKinds::Images;
+            let alone = matches!(
+                variant.kinds,
+                super::SolidKinds::Images | super::SolidKinds::Gradients
+            );
             assert_eq!(
                 variant.fragment_glsl().contains("shade("),
-                !images,
+                !alone,
                 "{variant:?}"
             );
         }
@@ -392,7 +395,7 @@ mod tests {
     fn each_variant_carries_only_the_parts_it_names() {
         use super::{SolidKinds, SolidVariant};
         type Wanted = fn(SolidVariant) -> bool;
-        let parts: [(&str, Wanted); 6] = [
+        let parts: [(&str, Wanted); 8] = [
             ("vec4 sample_image(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Images
             }),
@@ -404,6 +407,12 @@ mod tests {
             }),
             ("vec4 blur_along_axis(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Passes
+            }),
+            ("vec4 simple_gradient(", |v: SolidVariant| {
+                v.kinds == SolidKinds::Gradients
+            }),
+            ("vec4 dithered_gradient(", |v: SolidVariant| {
+                v.kinds == SolidKinds::Gradients
             }),
             ("vec4 filtered(", |v: SolidVariant| v.filters),
             // The blend filter calls the tint's blend function, and so does a

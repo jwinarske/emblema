@@ -5,7 +5,8 @@
 
 /// Which material arms of the built-in shader a variant carries, beyond the
 /// core: a solid color, the gradients, and glyphs. Every variant has the core
-/// but [`SolidKinds::Images`], which draws images and nothing else.
+/// but [`SolidKinds::Images`], which draws images and nothing else, and
+/// [`SolidKinds::Gradients`], which draws the commonest gradients.
 ///
 /// One at most, because a draw has one material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,16 +22,20 @@ pub enum SolidKinds {
     Shapes,
     /// A blur or a morphology pass.
     Passes,
+    /// Linear and radial gradients of two to four stops, clamped past their
+    /// ends. The core draws every other gradient, and these too.
+    Gradients,
 }
 
 impl SolidKinds {
     /// Every value, in the order the variants are laid out.
-    pub const ALL: [SolidKinds; 5] = [
+    pub const ALL: [SolidKinds; 6] = [
         SolidKinds::Core,
         SolidKinds::Images,
         SolidKinds::Meshes,
         SolidKinds::Shapes,
         SolidKinds::Passes,
+        SolidKinds::Gradients,
     ];
 }
 
@@ -109,6 +114,7 @@ impl SolidVariant {
             SolidKinds::Meshes => 2,
             SolidKinds::Shapes => 3,
             SolidKinds::Passes => 4,
+            SolidKinds::Gradients => 5,
         };
         let destination = match self.destination {
             Destination::None => 0,
@@ -138,12 +144,13 @@ impl SolidVariant {
     }
 
     /// The value of each of `solid.wgsl`'s overrides for this variant.
-    pub fn overrides(self) -> [(&'static str, bool); 8] {
+    pub fn overrides(self) -> [(&'static str, bool); 9] {
         [
             ("IMAGES", self.kinds == SolidKinds::Images),
             ("MESHES", self.kinds == SolidKinds::Meshes),
             ("SHAPES", self.kinds == SolidKinds::Shapes),
             ("PASSES", self.kinds == SolidKinds::Passes),
+            ("GRADIENTS", self.kinds == SolidKinds::Gradients),
             ("FILTERS", self.filters),
             ("TINT_BLENDS", self.tint_blends),
             ("DST_READ", self.destination.reads()),

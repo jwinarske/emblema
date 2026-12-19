@@ -1819,6 +1819,20 @@ impl Material {
     /// where it is drawn, and the shader has to guard its arm by the same part.
     pub fn variant(&self) -> MaterialVariant {
         match self {
+            // What `simple_gradient` in solid.wgsl draws. Fewer than two
+            // stops packs as a solid color, which that does not.
+            Self::LinearGradient {
+                stops,
+                ramp: None,
+                tile: TileMode::Clamp,
+                ..
+            }
+            | Self::RadialGradient {
+                stops,
+                ramp: None,
+                tile: TileMode::Clamp,
+                ..
+            } if stops.len() >= 2 => MaterialVariant::Gradient,
             Self::Solid(_)
             | Self::VertexGradient
             | Self::LinearGradient { .. }
@@ -1843,7 +1857,7 @@ impl Material {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaterialVariant {
     /// A solid color, a gradient or a glyph: what every variant carries but
-    /// the image one, which draws images alone.
+    /// the image and gradient ones, which draw those alone.
     Core,
     Image,
     Mesh,
@@ -1852,6 +1866,11 @@ pub enum MaterialVariant {
     Shape,
     /// A blur or a morphology pass.
     Pass,
+    /// A linear or a radial gradient of two to four stops, clamped past its
+    /// ends: the commonest, in a shader of its own that costs about half as
+    /// much a pixel on a Raspberry Pi 5. Every other gradient is
+    /// [`MaterialVariant::Core`]'s.
+    Gradient,
     /// A caller's program, which replaces the built-in fragment stage.
     Runtime,
 }
@@ -1877,9 +1896,10 @@ pub struct ShaderVariant {
 }
 
 impl ShaderVariant {
-    /// A solid color, a gradient or a glyph, unfiltered and tinted by
-    /// `Modulate`: what most of a frame draws with, and what a backend
-    /// prepares ahead of the first frame.
+    /// A solid color, a glyph, or a gradient that
+    /// [`MaterialVariant::Gradient`] does not draw, unfiltered and tinted by
+    /// `Modulate`: what most of a frame draws with, and, with the gradient
+    /// variant, what a backend prepares ahead of the first frame.
     pub const CORE: ShaderVariant = ShaderVariant {
         material: MaterialVariant::Core,
         filters: false,
@@ -2235,26 +2255,52 @@ mod tests {
     }
 
     #[test]
-    fn a_solid_color_and_every_gradient_report_the_core_variant() {
-        // They share the core of the shader, selected by a uniform, so keying
-        // a pipeline on the kind would create identical pipelines.
-        assert_eq!(Material::solid([0.0; 4]).variant(), MaterialVariant::Core);
-        for material in [
-            Material::LinearGradient {
-                axis: [1.0, 0.0],
-                to_local: linear_to_local([1.0, 0.0, 0.0, 1.0]),
-                stops: two_stops(),
-                tile: TileMode::Clamp,
-                ramp: None,
-            },
-            Material::RadialGradient {
-                to_local: linear_to_local([1.0, 0.0, 0.0, 1.0]),
-                stops: two_stops(),
-                tile: TileMode::Clamp,
-                ramp: None,
-            },
-        ] {
-            assert_eq!(material.variant(), MaterialVariant::Core);
+    fn only_the_gradients_the_gradient_shader_draws_ask_for_it() {
+        // `simple_gradient` in solid.wgsl reads no ramp, folds no tile mode
+        // and mixes two stops or more, so anything else is the core's.
+        let to_local = linear_to_local([1.0, 0.0, 0.0, 1.0]);
+        let linear = |stops, tile, ramp| Material::LinearGradient {
+            axis: [1.0, 0.0],
+            to_local,
+            stops,
+            tile,
+            ramp,
+        };
+        let radial = |stops, tile, ramp| Material::RadialGradient {
+            to_local,
+            stops,
+            tile,
+            ramp,
+        };
+        type Make<'a> = &'a dyn Fn(Vec<Stop>, TileMode, Option<u32>) -> Material;
+        for make in [&linear as Make, &radial] {
+            let simple = make(two_stops(), TileMode::Clamp, None);
+            assert_eq!(simple.variant(), MaterialVariant::Gradient);
+            for tile in [TileMode::Repeat, TileMode::Mirror, TileMode::Decal] {
+                let tiled = make(two_stops(), tile, None);
+                assert_eq!(tiled.variant(), MaterialVariant::Core, "{tile:?}");
+            }
+            let tabulated = make(two_stops(), TileMode::Clamp, Some(0));
+            assert_eq!(tabulated.variant(), MaterialVariant::Core);
+            // Past four with no ramp, packing keeps the first four, for the
+            // gradient shader as for the core.
+            let many = make(vec![two_stops()[0]; 5], TileMode::Clamp, None);
+            assert_eq!(many.to_uniform()[layout::PARAMS], 4.0);
+            assert_eq!(many.variant(), MaterialVariant::Gradient);
+            // Packed as a solid color, which the gradient shader cannot draw.
+            let one = make(two_stops()[..1].to_vec(), TileMode::Clamp, None);
+            assert_eq!(one.to_uniform()[layout::PARAMS + 1], kind::SOLID);
+            assert_eq!(one.variant(), MaterialVariant::Core);
         }
+        let sweep = Material::SweepGradient {
+            to_local,
+            start_angle: 0.0,
+            end_angle: 1.0,
+            stops: two_stops(),
+            tile: TileMode::Clamp,
+            ramp: None,
+        };
+        assert_eq!(sweep.variant(), MaterialVariant::Core);
+        assert_eq!(Material::solid([0.0; 4]).variant(), MaterialVariant::Core);
     }
 }

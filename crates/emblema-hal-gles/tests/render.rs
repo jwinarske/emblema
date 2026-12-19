@@ -6,8 +6,8 @@
 //! rather than as two suites that merely happen to pass.
 
 use emblema_hal::{
-    Batch, BlendMode, Extent2D, Material, MaterialVariant, PassDescriptor, PixelFormat,
-    ShaderVariant, TextureDescriptor,
+    Batch, BlendMode, ClipState, ColorFilter, Extent2D, Material, MaterialVariant, PassDescriptor,
+    PixelFormat, ShaderVariant, Stop, TextureDescriptor, TileMode, Vertex,
 };
 use emblema_hal_gles::Validated as GlesValidated;
 use emblema_hal_gles::{DisplayTarget, GlesTexture};
@@ -473,7 +473,7 @@ fn a_multisampled_pass_that_preserves_is_refused_with_both_remedies_named() {
 
 #[test]
 fn a_prepared_context_draws_what_an_unprepared_one_does() {
-    // One program serves every draw here, so preparing links it and nothing
+    // Two programs serve every draw here, so preparing links them and nothing
     // else; what it must not do is leave state a first draw then trips over.
     let Some(mut cold) = context() else { return };
     let Some(mut warm) = context() else { return };
@@ -506,5 +506,113 @@ fn a_prepared_context_draws_what_an_unprepared_one_does() {
             BlendMode::SrcOver,
         )
         .expect("push");
+    for gradient in clamped_gradients() {
+        batch
+            .push(&band(-0.9, 0.2), &QUAD, gradient, BlendMode::SrcOver)
+            .expect("push");
+    }
     assert_eq!(render(&mut warm, &batch), render(&mut cold, &batch));
+}
+
+/// Gradients of two to four stops, linear and radial, whose parameter runs
+/// past both ends of the target.
+fn clamped_gradients() -> Vec<Material> {
+    let colors = [
+        [0.9, 0.3, 0.1, 0.8],
+        [0.1, 0.6, 0.9, 0.4],
+        [0.2, 0.9, 0.3, 1.0],
+        [0.7, 0.1, 0.8, 0.0],
+    ];
+    // Uneven, and not at zero and one, so a segment read with its neighbor's
+    // offsets or colors shows, and so does a color not held past an end.
+    // Then two stops in one place, and stops out of order.
+    let offsets: [&[f32]; 5] = [
+        &[0.2, 0.8],
+        &[0.1, 0.3, 0.9],
+        &[0.1, 0.25, 0.7, 0.9],
+        &[0.1, 0.5013, 0.5013, 0.9],
+        &[0.6, 0.3, 0.8, 0.5],
+    ];
+    // Turned and off center, and wide enough to pass one on every side.
+    let to_local = [1.4, 0.3, 0.0, 0.0, -0.2, 1.2, 0.0, 0.0, 0.1, -0.2, 1.0, 0.0];
+    let mut out = Vec::new();
+    for offsets in offsets {
+        let stops: Vec<Stop> = colors
+            .iter()
+            .zip(offsets)
+            .map(|(&color, &offset)| Stop::new(color, offset))
+            .collect();
+        out.push(Material::LinearGradient {
+            axis: [0.9, 0.5],
+            to_local,
+            stops: stops.clone(),
+            ramp: None,
+            tile: TileMode::Clamp,
+        });
+        out.push(Material::RadialGradient {
+            to_local,
+            stops,
+            ramp: None,
+            tile: TileMode::Clamp,
+        });
+    }
+    out
+}
+
+/// The gradient shader and the core draw one gradient alike.
+///
+/// The commonest gradients have a shader of their own (`simple_gradient` in
+/// solid.wgsl), which states the core's arithmetic again without its branches,
+/// and the dither with it. A gradient read at texture coordinates is still the
+/// core's, so one read at coordinates that are the fragment's own position is
+/// the same picture by the other route. Within one level, because two drivers'
+/// compilers may round the two differently: the dither alone moves a color by
+/// up to two.
+#[test]
+fn the_gradient_shader_draws_what_the_core_does() {
+    let Some(mut ctx) = context() else { return };
+    for material in clamped_gradients() {
+        let draw = |at_coordinates: bool| {
+            let vertices = FULL.map(|p| Vertex {
+                uv: p,
+                ..Vertex::at(p)
+            });
+            let mut batch = Batch::new();
+            batch
+                .push_mesh_tinted(
+                    &vertices,
+                    &QUAD,
+                    material.clone(),
+                    ColorFilter::None,
+                    BlendMode::SrcOver,
+                    None,
+                    ClipState::default(),
+                    BlendMode::Modulate,
+                    1.0,
+                    at_coordinates,
+                )
+                .expect("push");
+            let wanted = if at_coordinates {
+                MaterialVariant::Core
+            } else {
+                MaterialVariant::Gradient
+            };
+            assert_eq!(batch.draws()[0].shader_variant().material, wanted);
+            batch
+        };
+        let own = render(&mut ctx, &draw(false));
+        let core = render(&mut ctx, &draw(true));
+        let apart = own.iter().zip(&core).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(apart <= Some(1), "{apart:?} levels apart for {material:?}");
+        // Rounding reaches a value here and there; a wrong bit in the dither
+        // moves many by that same one level.
+        let differ = own.iter().zip(&core).filter(|(a, b)| a != b).count();
+        assert!(
+            differ * 50 <= own.len(),
+            "{differ} of {} values differ for {material:?}",
+            own.len()
+        );
+        // Something was drawn, and it is not one color.
+        assert!(own.chunks(4).any(|p| p != &own[..4]), "{material:?}");
+    }
 }
