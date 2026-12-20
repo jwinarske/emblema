@@ -47,6 +47,7 @@ pub mod occlusion;
 pub mod resource;
 pub mod scissor;
 pub mod sync;
+pub mod workarounds;
 
 // Capability features gate Linux-kernel ABIs. Enabling one on a target that has
 // no such mechanism is a configuration mistake, caught here as a clear message

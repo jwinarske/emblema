@@ -212,9 +212,18 @@ pub(crate) fn messenger_create_info<'a>() -> vk::DebugUtilsMessengerCreateInfoEX
 /// Derefs to the context, so code that takes a [`crate::VulkanContext`] is unchanged.
 pub struct Validated(std::mem::ManuallyDrop<crate::VulkanContext>);
 
+/// See [`Validated::new`].
+fn environment_reads() {
+    emblema_hal::workarounds::Workarounds::from_environment().expect("EMBLEMA_WORKAROUNDS");
+}
+
 impl Validated {
     /// A context with the layer requested, or whatever went wrong instead.
+    ///
+    /// Panics where `EMBLEMA_WORKAROUNDS` can't be read. A test takes an error
+    /// here for a missing device and skips, and a misspelled name would pass.
     pub fn new(device: crate::DevicePreference) -> emblema_hal::Result<Self> {
+        environment_reads();
         crate::VulkanContext::with_config(crate::ContextConfig {
             device,
             validation: true,
@@ -229,6 +238,7 @@ impl Validated {
     /// For a test of something only the config can ask for, such as
     /// `robust_buffer_access`, that still wants the log checked on drop.
     pub fn with_config(config: crate::ContextConfig) -> emblema_hal::Result<Self> {
+        environment_reads();
         crate::VulkanContext::with_config(crate::ContextConfig {
             validation: true,
             ..config
@@ -254,6 +264,7 @@ impl Validated {
         device: crate::DevicePreference,
         withheld: impl Into<emblema_hal::Withheld>,
     ) -> emblema_hal::Result<Self> {
+        environment_reads();
         crate::VulkanContext::with_config(crate::ContextConfig {
             device,
             validation: true,

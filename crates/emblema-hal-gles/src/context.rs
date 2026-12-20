@@ -5,6 +5,7 @@
 //! surface for direct scanout, and the surfaceless context tests run on, so
 //! there is no test-only path that could drift from the one that ships.
 
+use emblema_hal::workarounds::{is_active, Decision, Workaround, Workarounds};
 use emblema_hal::{Capabilities, DmaBufSupport, Error, Result, SampleCounts, SyncSupport};
 use glow::HasContext;
 use std::collections::HashSet;
@@ -53,39 +54,6 @@ mod ext {
     pub const FLOAT_BLEND: &str = "GL_EXT_float_blend";
     /// A linear filter on a 32-bit float texture.
     pub const TEXTURE_FLOAT_LINEAR: &str = "GL_OES_texture_float_linear";
-}
-
-/// The extensions this backend declines on the driver behind `renderer`,
-/// whatever the driver offers.
-///
-/// `GL_KHR_blend_equation_advanced` and its coherent form on Mesa's V3D. On a
-/// Raspberry Pi 4 (V3D 4.2) and 5 (V3D 7.1), a scene compositing a layer by an
-/// advanced mode through the extension rendered wrong and differently from one
-/// render to the next: a channel the scene has nowhere at 255, alpha 165 over
-/// an opaque background. Measured 2026-12-07 on Mesa 26.2.2, 26.2.8 and main
-/// (42ebaf851fe). A `glFinish` after every pass, clearing every new texture,
-/// unbinding every texture and a barrier before every advanced draw each
-/// changed nothing. Without the extension the canvas blends those modes in the
-/// shader against a copy of the target, and every variant of the scene read 0
-/// levels between renders. Issue #426 has the measurements.
-///
-/// What is established is that this backend's use of the extension renders
-/// wrong on V3D, not that the driver is at fault: a C reproducer with nothing
-/// of emblema's in it has not shown it yet, and #426 keeps that open. Mesa's
-/// source offers the extension on any driver with coherent framebuffer fetch,
-/// which V3D has, and lowers each equation into the fragment shader. That is
-/// read from the source, not measured.
-///
-/// By `GL_RENDERER`, which Mesa's V3D reports as `V3D <version>`. That is any
-/// V3D, where only 4.2 and 7.1 were measured. `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`
-/// set to anything keeps the extension, for measuring whether a Mesa has
-/// changed this; see [`GlesContext::with_config`].
-fn declined_extensions(renderer: &str) -> &'static [&'static str] {
-    if renderer.starts_with("V3D ") {
-        &[ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT]
-    } else {
-        &[]
-    }
 }
 
 /// Which extensions a withheld capability is backed by on this backend.
@@ -198,10 +166,13 @@ pub struct GlesContext {
     /// The source each was linked from, so registering it again is recognized.
     runtime_sources: Vec<String>,
     /// Whether a caller's program has its uniform-block arrays kept live
-    /// before it is compiled: on a Vivante driver, which otherwise writes past
-    /// a heap block when a program reads only part of one
-    /// ([`crate::live_arrays`]).
+    /// before it is compiled; see [`Workaround::KeepUniformArrays`] and
+    /// [`crate::live_arrays`].
     keep_block_arrays_live: bool,
+    /// See [`Self::driver_version`].
+    driver_version: Option<[u32; 3]>,
+    /// See [`Self::workarounds`].
+    workarounds: Vec<Decision>,
     /// A one-pixel opaque white texture, bound where a draw samples nothing.
     ///
     /// Created on first use rather than eagerly, so a context that only ever
@@ -239,6 +210,11 @@ pub struct GlesConfig {
     /// there -- which is the position this backend is already in on a driver
     /// that lacks it.
     pub withheld: emblema_hal::Withheld,
+    /// Driver workarounds to turn on or off, whatever this driver is known to
+    /// need. All [`Setting::Auto`](emblema_hal::workarounds::Setting::Auto) by
+    /// default, which is what this backend's registry says;
+    /// [`GlesContext::workarounds`] says what came of it.
+    pub workarounds: Workarounds,
 }
 
 impl GlesContext {
@@ -255,12 +231,11 @@ impl GlesContext {
     /// Named `settings` rather than `config` because an EGL config is a
     /// different thing that this function also has to hold.
     ///
-    /// On Mesa's V3D the context is made without `GL_KHR_blend_equation_advanced`
-    /// whatever the driver offers, so `advanced_blend` is false there (#426).
-    /// `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`, set to anything, keeps it. That
-    /// is for measuring the extension again, on a Mesa that may have changed,
-    /// not for rendering.
+    /// A driver that is known to be wrong somewhere is worked around, which can
+    /// leave a capability it offers false: `advanced_blend` on Mesa's V3D, for
+    /// one (#426). [`GlesConfig::workarounds`] overrides that.
     pub fn with_config(settings: GlesConfig) -> Result<Self> {
+        let environment = Workarounds::from_environment()?;
         let target = settings.target;
         // SAFETY: loads libEGL by soname and keeps it alive for the lifetime of
         // the returned instance, which this struct owns.
@@ -440,14 +415,28 @@ impl GlesContext {
             }
         }
         // The same subtraction for what this backend declines on a driver,
-        // whatever the caller asked: see `declined_extensions`. The canvas then
+        // whatever the caller asked: see `crate::workarounds`. The canvas then
         // blends the advanced modes in the shader.
         //
         // SAFETY: a context is current on this thread.
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
-        if std::env::var_os("EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND").is_none() {
-            for name in declined_extensions(&renderer) {
-                gl_extensions.remove(*name);
+        // SAFETY: as above.
+        let (vendor, version) = unsafe {
+            (
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::VERSION),
+            )
+        };
+        let (driver_version, workarounds) = crate::workarounds::decide(
+            &vendor,
+            &renderer,
+            &version,
+            settings.workarounds,
+            environment,
+        );
+        if is_active(&workarounds, Workaround::AvoidAdvancedBlend) {
+            for name in [ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT] {
+                gl_extensions.remove(name);
             }
         }
         let gl_extensions = gl_extensions;
@@ -478,10 +467,6 @@ impl GlesContext {
         }
         let blend_barrier = blend_barrier.flatten();
 
-        // SAFETY: a context is current on this thread.
-        let keep_block_arrays_live =
-            unsafe { gl.get_parameter_string(glow::VENDOR) }.contains("Vivante");
-
         // Asked for and available are separate questions, and a driver without
         // debug output still renders. `debug_active` reports which happened, so
         // a caller asserting on the log can tell "clean" from "not looking".
@@ -509,7 +494,9 @@ impl GlesContext {
             program: None,
             runtime_programs: Vec::new(),
             runtime_sources: Vec::new(),
-            keep_block_arrays_live,
+            keep_block_arrays_live: is_active(&workarounds, Workaround::KeepUniformArrays),
+            driver_version,
+            workarounds,
             placeholder: None,
             nearest_sampler: None,
             debug,
@@ -528,6 +515,18 @@ impl GlesContext {
 
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// What was decided about each driver workaround this backend has, and why:
+    /// by its registry, by [`GlesConfig::workarounds`], or by
+    /// [`ENVIRONMENT`](emblema_hal::workarounds::ENVIRONMENT).
+    pub fn workarounds(&self) -> &[Decision] {
+        &self.workarounds
+    }
+
+    /// Mesa's version, where the driver is Mesa's: what the registry compares.
+    pub fn driver_version(&self) -> Option<[u32; 3]> {
+        self.driver_version
     }
 
     /// Whether the driver is reporting diagnostics into this context's log.
@@ -659,7 +658,7 @@ impl GlesContext {
         {
             return Ok(existing as u32);
         }
-        // What is compiled, which on a Vivante driver is the caller's source
+        // What is compiled, which under `Workaround::KeepUniformArrays` is the caller's source
         // with its uniform-block arrays kept whole; the caller's own source is
         // still what is kept to recognize it by.
         let kept;
@@ -674,9 +673,10 @@ impl GlesContext {
                     return Err(emblema_hal::Error::Backend {
                         backend: "gles",
                         detail: format!(
-                            "a runtime program cannot be used on this driver: on a \
-                             Vivante GPU every uniform-block array is kept whole \
-                             before compiling, and {reason}"
+                            "a runtime program cannot be used here: under the workaround \
+                             {} every uniform-block array is kept whole before \
+                             compiling, and {reason}",
+                            Workaround::KeepUniformArrays
                         ),
                     })
                 }
@@ -697,14 +697,6 @@ impl GlesContext {
         self.runtime_programs.push(linked);
         self.runtime_sources.push(program.glsl_es.clone());
         Ok((self.runtime_programs.len() - 1) as u32)
-    }
-
-    /// Keeps a caller's uniform-block arrays live as on a Vivante driver, for a
-    /// test of that path on a device that does not need it. Applies to
-    /// programs registered afterwards.
-    #[doc(hidden)]
-    pub fn keep_block_arrays_live_as_on_vivante(&mut self) {
-        self.keep_block_arrays_live = true;
     }
 
     pub(crate) fn program(&self) -> Option<&crate::render::SolidProgram> {
@@ -1330,30 +1322,35 @@ impl GlesContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{declined_extensions, ext};
+    use super::*;
+    use emblema_hal::workarounds::{Setting, ENVIRONMENT};
 
+    /// Each workaround changes what it is for, on and off: what is decided is
+    /// what the context does.
     #[test]
-    fn only_v3d_declines_the_advanced_equations() {
-        for v3d in ["V3D 4.2.14.0", "V3D 7.1.7.0", "V3D 4.2"] {
-            assert_eq!(
-                declined_extensions(v3d),
-                [ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT],
-                "{v3d}"
-            );
+    fn a_workaround_decided_is_one_done() {
+        if std::env::var_os(ENVIRONMENT).is_some() {
+            eprintln!("skipping: {ENVIRONMENT} is set");
+            return;
         }
-        for other in [
-            "llvmpipe (LLVM 21.1.8, 256 bits)",
-            "AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 21.1.8, DRM 3.64)",
-            "Vivante GC7000UL",
-            "Mali-G52 (Panfrost)",
-            "PowerVR B-Series BXE-4-32",
-            // The Pi 0 to 3's driver, which names V3D but is not it.
-            "VC4 V3D 2.1",
-            // Zink over V3D's Vulkan driver, which was not measured.
-            "zink Vulkan 1.3(V3D 7.1.7.0 (MESA_V3DV))",
-            "",
-        ] {
-            assert!(declined_extensions(other).is_empty(), "{other}");
+        for (setting, active) in [(Setting::On, true), (Setting::Off, false)] {
+            let config = GlesConfig {
+                target: DisplayTarget::Surfaceless,
+                workarounds: Workarounds::default()
+                    .set(Workaround::AvoidAdvancedBlend, setting)
+                    .set(Workaround::KeepUniformArrays, setting),
+                ..Default::default()
+            };
+            let Ok(ctx) = GlesContext::with_config(config) else {
+                eprintln!("skipping: no GLES context");
+                return;
+            };
+            assert_eq!(ctx.keep_block_arrays_live, active);
+            // A driver may have no such extension to keep.
+            if active {
+                assert!(!ctx.capabilities.advanced_blend);
+                assert!(!ctx.gl_extensions.contains(ext::BLEND_ADVANCED));
+            }
         }
     }
 }

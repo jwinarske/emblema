@@ -9,6 +9,7 @@
 //! modes differ in *how* the two mix per channel, so they need channels that
 //! are all distinct and none of them zero.
 
+use emblema_hal::workarounds::{Setting, Workaround, Workarounds};
 use emblema_hal::{
     blend::blend_advanced, Batch, BlendFactor, BlendMode, Capability, Error, Extent2D, Hal,
     HalContext, Material, PassDescriptor, PixelFormat, TextureDescriptor,
@@ -902,7 +903,7 @@ fn a_canvas_blends_advanced_modes_in_the_shader_when_asked() {
 /// all of them, since the driver answered one by one, and every test above
 /// still passed. Sizes that are not powers of two, in both directions, and on
 /// Vulkan both reads: the fetch every device makes, and the sampled read
-/// `ContextConfig::sample_destination` asks for where the driver would not.
+/// `Workaround::SampleDestination` asks for where the driver would not.
 #[gtest]
 fn a_destination_read_in_the_shader_lands_on_each_pixel() {
     fn stripes(width: u32, height: u32, columns: bool, over: Option<BlendMode>) -> Scene {
@@ -975,7 +976,7 @@ fn a_destination_read_in_the_shader_lands_on_each_pixel() {
     if let Ok(mut ctx) = Validated::with_config(ContextConfig {
         device: DevicePreference::Auto,
         withheld: Capability::AdvancedBlend.into(),
-        sample_destination: true,
+        workarounds: Workarounds::default().set(Workaround::SampleDestination, Setting::On),
         ..ContextConfig::default()
     }) {
         check::<VulkanHal>(&mut ctx, "vulkan, sampled");
@@ -1115,4 +1116,129 @@ fn shapes_and_gradients_blend_in_the_unit_as_in_the_shader() {
         compared += check_shapes_against_the_shader::<GlesHal>(&mut ctx, "gles");
     }
     eprintln!("compared {compared} modes' shapes between the blend unit and the shader");
+}
+
+/// How far apart the pixels inside one flat shape are, for each shape, where it
+/// is drawn as two triangles at `samples`.
+///
+/// Every pixel looked at is covered whole and blends one source over one
+/// destination, so all of them are the same color, and a sample blended twice
+/// where the triangles meet is not.
+///
+/// Through a canvas. The same rectangles pushed into a batch, as
+/// `[0, 1, 2, 0, 2, 3]` over a translucent clear, had no seam on the Mali-T860
+/// this is for, and neither did circles; from a canvas they have (2026-12-20).
+fn seams<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> Vec<(String, u8)>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    use emblema_core::{Canvas, Color, Paint, Rect};
+    use glam::Vec2;
+
+    // In pixels, with no edge through one: the diagonal through pixel corners,
+    // and two slopes across them.
+    let rects = [
+        [0.0, 0.0, 32.0, 32.0],
+        [2.0, 8.0, 18.0, 24.0],
+        [3.0, 4.0, 15.0, 28.0],
+        [2.0, 9.0, 30.0, 20.0],
+    ];
+    let fill = Paint::fill(Color::srgb(0.2, 0.4, 0.9, 0.8)).with_blend(mode);
+    let mut render = |draw: &dyn Fn(&mut Canvas)| {
+        let mut canvas = Canvas::new(Extent2D::new(32, 32)).with_samples(samples);
+        canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+        draw(&mut canvas);
+        let recording = canvas.finish();
+        emblema_core::render_offscreen_into::<H>(ctx, &recording, &[], PixelFormat::Rgba8Unorm)
+            .expect("drawn")
+    };
+    let spread = |pixels: &[u8], inside: &dyn Fn(Vec2) -> bool| {
+        let mut inside = pixels
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| inside(Vec2::new((i % 32) as f32 + 0.5, (i / 32) as f32 + 0.5)));
+        let (_, first) = inside.next().expect("a pixel inside");
+        inside
+            .flat_map(|(_, pixel)| pixel.iter().zip(first))
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut found = Vec::new();
+    for [left, top, right, bottom] in rects {
+        let pixels = render(&|canvas| {
+            canvas
+                .draw_rect(Rect::new(left, top, right, bottom), &fill)
+                .expect("rectangle");
+        });
+        // Inside by a pixel.
+        let worst = spread(&pixels, &|at| {
+            at.x > left + 1.0 && at.x < right - 1.0 && at.y > top + 1.0 && at.y < bottom - 1.0
+        });
+        found.push((
+            format!("the rectangle {left},{top} to {right},{bottom}"),
+            worst,
+        ));
+    }
+    // A canvas draws a circle alone at one sample, and at `samples` where a
+    // rectangle is in the pass, which is here in a corner the circle leaves.
+    let (center, radius) = (Vec2::new(10.0, 16.0), 8.0);
+    let pixels = render(&|canvas| {
+        let plain = Paint::fill(Color::srgb(0.2, 0.4, 0.9, 1.0));
+        canvas
+            .draw_rect(Rect::new(20.0, 4.0, 30.0, 28.0), &plain)
+            .expect("rectangle");
+        canvas.draw_circle(center, radius, &fill).expect("circle");
+    });
+    let worst = spread(&pixels, &|at| at.distance(center) < radius - 2.0);
+    found.push(("the circle".into(), worst));
+    found
+}
+
+fn check_seams<H: Hal>(ctx: &mut H::Context, backend: &str) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    if !ctx.capabilities().advanced_blend {
+        eprintln!("skipping {backend}: no advanced blending in the blend unit");
+        return 0;
+    }
+    let mut checked = 0;
+    for samples in [1, 4] {
+        if !ctx.capabilities().sample_counts.supports(samples) {
+            continue;
+        }
+        for mode in BlendMode::ADVANCED {
+            for (shape, worst) in seams::<H>(ctx, *mode, samples) {
+                expect_true!(
+                    worst <= 1,
+                    "{backend} {mode} at {samples} samples: {shape} is {worst} apart from itself"
+                );
+                checked += 1;
+            }
+        }
+    }
+    checked
+}
+
+/// A flat fill blended by an advanced mode is one color, the line where its two
+/// triangles meet included. On a Mali-T860 it was not; see
+/// `avoid-advanced-blend` in `emblema-hal-gles`'s registry. A driver that does
+/// without the modes is not looked at unless that is turned off.
+#[gtest]
+fn an_advanced_fill_has_no_seam_between_its_triangles() {
+    let mut checked = 0;
+    for (preference, label) in [
+        (DevicePreference::Auto, "vulkan/auto"),
+        (DevicePreference::Software, "vulkan/software"),
+    ] {
+        if let Ok(mut ctx) = Validated::new(preference) {
+            checked += check_seams::<VulkanHal>(&mut ctx, label);
+        }
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        checked += check_seams::<GlesHal>(&mut ctx, "gles");
+    }
+    eprintln!("looked for a seam in {checked} advanced fills");
 }

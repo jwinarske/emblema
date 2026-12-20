@@ -267,11 +267,23 @@ pub struct Validated(std::mem::ManuallyDrop<crate::GlesContext>);
 
 impl Validated {
     /// A context with debug output requested, or whatever went wrong instead.
+    ///
+    /// Panics where `EMBLEMA_WORKAROUNDS` can't be read. A test takes an error
+    /// here for a missing device and skips, and a misspelled name would pass.
     pub fn new(target: crate::DisplayTarget) -> emblema_hal::Result<Self> {
-        crate::GlesContext::with_config(crate::GlesConfig {
+        Self::with_config(crate::GlesConfig {
             target,
-            debug: true,
             ..Default::default()
+        })
+    }
+
+    /// A context made from `config`, with the driver's messages captured
+    /// whatever `config` says about it.
+    pub fn with_config(config: crate::GlesConfig) -> emblema_hal::Result<Self> {
+        emblema_hal::workarounds::Workarounds::from_environment().expect("EMBLEMA_WORKAROUNDS");
+        crate::GlesContext::with_config(crate::GlesConfig {
+            debug: true,
+            ..config
         })
         .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
     }
@@ -285,12 +297,11 @@ impl Validated {
         target: crate::DisplayTarget,
         withheld: impl Into<emblema_hal::Withheld>,
     ) -> emblema_hal::Result<Self> {
-        crate::GlesContext::with_config(crate::GlesConfig {
+        Self::with_config(crate::GlesConfig {
             target,
-            debug: true,
             withheld: withheld.into(),
+            ..Default::default()
         })
-        .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
     }
 }
 

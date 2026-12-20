@@ -12,6 +12,7 @@
 //! ways that decide which paths run — an extension can sit on one and not the
 //! other — and a report that showed one would answer the wrong question.
 
+use emblema_hal::workarounds::{Decision, Reason};
 use emblema_hal::{Capabilities, HalContext};
 use emblema_hal_gles::{DisplayTarget, GlesContext};
 use emblema_hal_vulkan::{DevicePreference, VulkanContext};
@@ -22,6 +23,9 @@ pub struct Device {
     pub selector: String,
     pub backend: &'static str,
     pub capabilities: Capabilities,
+    /// The driver's own version, where the backend can read it.
+    pub driver_version: Option<[u32; 3]>,
+    pub workarounds: Vec<Decision>,
 }
 
 /// Every device this build can reach.
@@ -54,6 +58,8 @@ pub fn gather() -> Vec<Device> {
             selector: format!("vulkan:{index}"),
             backend: "vulkan",
             capabilities: HalContext::capabilities(&ctx).clone(),
+            driver_version: Some(ctx.driver_version()),
+            workarounds: ctx.workarounds().to_vec(),
         });
     }
 
@@ -62,6 +68,8 @@ pub fn gather() -> Vec<Device> {
             selector: "gles".into(),
             backend: "gles",
             capabilities: HalContext::capabilities(&ctx).clone(),
+            driver_version: ctx.driver_version(),
+            workarounds: ctx.workarounds().to_vec(),
         });
     }
 
@@ -80,6 +88,9 @@ pub fn text(devices: &[Device]) -> String {
         out.push_str(&format!("{} ({})\n", device.selector, device.backend));
         out.push_str(&format!("  device            {}\n", c.device_name));
         out.push_str(&format!("  driver            {}\n", c.driver_name));
+        if let Some([major, minor, patch]) = device.driver_version {
+            out.push_str(&format!("  driver version    {major}.{minor}.{patch}\n"));
+        }
         out.push_str(&format!("  max texture       {}\n", c.max_texture_size));
 
         // Printed as the counts themselves rather than as a mask, because a
@@ -116,6 +127,13 @@ pub fn text(devices: &[Device]) -> String {
             if c.float_render_targets { "yes" } else { "no" }
         ));
         out.push_str(&format!("  render formats    {}\n", c.render_formats.len()));
+        // Each that is on, or that anything had a say in. The rest are the ones
+        // no rule names this driver for.
+        for decision in &device.workarounds {
+            if decision.reason != Reason::NotNeeded {
+                out.push_str(&format!("  workaround        {decision}\n"));
+            }
+        }
         out.push('\n');
     }
     out
@@ -143,6 +161,28 @@ pub fn json(devices: &[Device]) -> String {
         out.push_str(&format!("      \"backend\": {},\n", quote(device.backend)));
         out.push_str(&format!("      \"device\": {},\n", quote(&c.device_name)));
         out.push_str(&format!("      \"driver\": {},\n", quote(&c.driver_name)));
+        out.push_str(&format!(
+            "      \"driverVersion\": {},\n",
+            device
+                .driver_version
+                .map_or("null".into(), |[a, b, c]| quote(&format!("{a}.{b}.{c}")))
+        ));
+        let workarounds: Vec<String> = device
+            .workarounds
+            .iter()
+            .map(|d| {
+                format!(
+                    "{{ \"name\": {}, \"active\": {}, \"reason\": {} }}",
+                    quote(d.workaround.name()),
+                    d.active,
+                    quote(&d.reason.to_string())
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "      \"workarounds\": [{}],\n",
+            workarounds.join(", ")
+        ));
         out.push_str(&format!(
             "      \"maxTextureSize\": {},\n",
             c.max_texture_size

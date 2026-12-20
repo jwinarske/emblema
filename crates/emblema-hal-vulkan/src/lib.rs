@@ -31,6 +31,7 @@ pub mod sampling;
 pub(crate) mod sets;
 pub mod stencil;
 pub mod validation;
+mod workarounds;
 
 pub use compiled::PIPELINE_CACHE_LIMIT;
 pub use device::{

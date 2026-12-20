@@ -1,8 +1,9 @@
 //! What this device does with a stencil write mask, found by drawing.
 //!
 //! Two drivers are known to write stencil wrong through a write mask, and
-//! are named where the context is made (`ignores_stencil_write_masks`,
-//! `shares_the_front_stencil_write_mask`). A list knows the devices that
+//! are named in the registry (`crate::workarounds`), under
+//! `refuse-stencil-write-masks` and `refuse-separate-stencil-write-masks`.
+//! A list knows the devices that
 //! were measured and no other, so a device nobody measured that has either
 //! fault would draw a wrong stencil and say nothing (#363). This asks the
 //! device: a few draws into a small target, and what they left read back.
@@ -13,7 +14,8 @@
 //! that is not the front's. A context that never makes such a draw never
 //! pays, and one that does pays one small submission, waited for, the first
 //! time. The list stays, as the record of what was measured and so that a
-//! device on it is refused without being asked.
+//! device on it is refused without being asked. Turning one of the two off takes a
+//! device off the list, and it is then asked as any other is.
 //!
 //! The draw that needs the answer is inside a recording, and the probe is a
 //! recording of its own. The open one is set aside for it

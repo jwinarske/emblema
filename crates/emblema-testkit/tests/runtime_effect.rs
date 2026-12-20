@@ -8,10 +8,12 @@
 //! reach the same picture from the same effect, which is what says the
 //! interface is the interface rather than one backend's habit.
 
+use emblema_hal::workarounds::{Setting, Workaround, Workarounds};
 use emblema_hal::{
     Batch, BlendMode, Extent2D, Hal, HalContext, Material, PassDescriptor, PixelFormat,
     RuntimeProgram, TextureDescriptor,
 };
+use emblema_hal_gles::GlesConfig;
 use emblema_hal_gles::Validated as GlesValidated;
 use emblema_hal_gles::{DisplayTarget, GlesHal};
 use emblema_hal_vulkan::Validated;
@@ -365,13 +367,10 @@ fn keeping_block_arrays_live_changes_no_pixel() {
     for (name, effect, draw) in cases {
         let mut pictures = Vec::new();
         for keep in [false, true] {
-            let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+            let Ok(mut ctx) = keeping_arrays(if keep { Setting::On } else { Setting::Off }) else {
                 eprintln!("skipping: no GLES context");
                 return;
             };
-            if keep {
-                ctx.keep_block_arrays_live_as_on_vivante();
-            }
             let id = ctx.register_program(&effect).expect("register");
             pictures.push(draw(&mut ctx, id));
         }
@@ -382,16 +381,23 @@ fn keeping_block_arrays_live_changes_no_pixel() {
     }
 }
 
+fn keeping_arrays(setting: Setting) -> emblema_hal::Result<GlesValidated> {
+    GlesValidated::with_config(GlesConfig {
+        target: DisplayTarget::Surfaceless,
+        workarounds: Workarounds::default().set(Workaround::KeepUniformArrays, setting),
+        ..Default::default()
+    })
+}
+
 /// Every effect the corpus registers links once its arrays are kept live:
 /// the added `main` and reads are GLSL ES the driver accepts, for each shape of
 /// block those effects declare.
 #[test]
 fn every_fixture_effect_links_with_its_arrays_kept_live() {
-    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+    let Ok(mut ctx) = keeping_arrays(Setting::On) else {
         eprintln!("skipping: no GLES context");
         return;
     };
-    ctx.keep_block_arrays_live_as_on_vivante();
     for (name, glsl_es) in [
         ("effect", emblema_shaders::EFFECT_FS_GLSL),
         ("effect_image", emblema_shaders::EFFECT_IMAGE_FS_GLSL),

@@ -12,6 +12,7 @@ use crate::owner::{DeviceOwner, InstanceOwner};
 use crate::render::PipelineCache;
 use crate::validation::{self, ValidationLog, ValidationMessage, VALIDATION_LAYER};
 use ash::vk;
+use emblema_hal::workarounds::{Decision, Workaround, Workarounds};
 use emblema_hal::{Capabilities, DmaBufSupport, Error, Result, SampleCounts, SyncSupport};
 use std::collections::HashSet;
 use std::ffi::{c_char, CStr, CString};
@@ -149,15 +150,13 @@ pub struct ContextConfig {
     /// that version does. [`VulkanContext::api_version`] says what the
     /// context runs at.
     pub max_api_version: Option<ApiVersion>,
-    /// Have the built-in shader sample the destination an advanced mode
-    /// blends against, rather than fetch it, on any device.
+    /// Driver workarounds to turn on or off, whatever this driver is known to
+    /// need.
     ///
-    /// Off by default, and the context turns it on by itself for a driver
-    /// whose fetch is wrong: VeriSilicon's on a GC7000UL fetched, from pixels a
-    /// pass's clear wrote, the memory under the clear (#452). This is for
-    /// testing that path on a device that does not need it; a fetch is exact
-    /// and a sampled read may be a rounding step off a pixel's center.
-    pub sample_destination: bool,
+    /// All [`Setting::Auto`](emblema_hal::workarounds::Setting::Auto) by default,
+    /// which is what this backend's registry says for the driver and its version.
+    /// [`VulkanContext::workarounds`] says what came of it.
+    pub workarounds: Workarounds,
 }
 
 /// Names one device of a context's, as [`VulkanContext::recover`] replaces it.
@@ -203,7 +202,10 @@ pub(crate) enum Maker {
 struct Recipe {
     withheld: emblema_hal::Withheld,
     robust_buffer_access: bool,
-    sample_destination: bool,
+    /// The application's, and the environment's as it was when the context was
+    /// made, which override them.
+    workarounds: Workarounds,
+    environment: Workarounds,
     instance_version: ApiVersion,
     blocks: emblema_hal::MemoryBlocks,
 }
@@ -447,18 +449,14 @@ fn required_dependencies(name: &str, api: ApiVersion) -> &'static [&'static str]
 /// has to cover what a pass actually binds. Anything short of all three reports
 /// false, and the modes are then refused rather than approximated.
 ///
-/// lavapipe reports all three and is still left out
-/// ([`advanced_blend_flattens_varyings`]).
+/// lavapipe reports all three and is still left out, by its caller
+/// (`crate::workarounds`).
 fn probe_advanced_blend(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     enabled: &HashSet<String>,
 ) -> bool {
     if !enabled.contains(ext::BLEND_OPERATION_ADVANCED) {
-        return false;
-    }
-    let device = unsafe { instance.get_physical_device_properties(physical_device) };
-    if advanced_blend_flattens_varyings(&device) {
         return false;
     }
 
@@ -489,6 +487,7 @@ fn probe_gpu_features(
     enabled: &HashSet<String>,
     withheld: emblema_hal::Withheld,
     robust_buffer_access: bool,
+    refuse_subresource_loads: bool,
     api: ApiVersion,
 ) -> emblema_hal::GpuSupport {
     use emblema_hal::Capability;
@@ -558,8 +557,8 @@ fn probe_gpu_features(
     gpu.extended_dynamic_state = extended_dynamic_state;
     gpu.extended_dynamic_state2 = extended_dynamic_state2;
     gpu.dynamic_rendering = dynamic_rendering;
-    gpu.subresource_load = !withheld.contains(Capability::SubresourceLoad)
-        && !loads_the_base_subresource_only(instance, physical_device, api);
+    gpu.subresource_load =
+        !withheld.contains(Capability::SubresourceLoad) && !refuse_subresource_loads;
     gpu.push_descriptor = enabled.contains(ext::PUSH_DESCRIPTOR);
     // A view of an image's layers as one array is core Vulkan 1.0.
     gpu.texture_arrays = true;
@@ -604,116 +603,6 @@ fn largest_device_local_heap(memory: &vk::PhysicalDeviceMemoryProperties) -> u64
         .max()
         .unwrap_or(0)
 }
-
-/// Whether this driver loads the wrong contents into an attachment that is
-/// not its texture's base level and first slice.
-///
-/// Mesa's `pvr` (measured on a BeaglePlay's AXE-1-16M, Mesa 26.0.8): a pass
-/// whose attachment is level 1, or cube face 3, or array layer 2, with a load
-/// operation of `LOAD`, begins with the contents of level 0's first slice.
-/// `CLEAR` on the same attachment is right, a draw into it lands in it, and
-/// no other level or slice is disturbed; lavapipe on the same board, through
-/// the same binary, loads the right contents. The driver says of itself that
-/// it is "not a conformant Vulkan implementation, testing use only".
-///
-/// Named by its driver id, which is the one thing that tells it from
-/// Imagination's own driver on the same hardware family. That id is read
-/// with a 1.2 query; below 1.2 it cannot be, and a PowerVR device is then
-/// taken to be this driver, since refusing a load that would have worked
-/// costs a clear error and accepting one that does not costs a wrong picture.
-fn loads_the_base_subresource_only(
-    instance: &ash::Instance,
-    physical_device: vk::PhysicalDevice,
-    api: ApiVersion,
-) -> bool {
-    if api < ApiVersion::V1_2 {
-        let props = unsafe { instance.get_physical_device_properties(physical_device) };
-        return device_name(&props).contains("PowerVR");
-    }
-    let mut driver = vk::PhysicalDeviceDriverProperties::default();
-    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-    unsafe { instance.get_physical_device_properties2(physical_device, &mut properties2) };
-    driver.driver_id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA
-}
-
-/// Whether this driver loses a barrier still pending when a submission ends,
-/// so that the next submission does not wait for what it covers.
-///
-/// Mesa's V3DV before a1afc781189, "v3dv: store pending barriers for next
-/// submissions" (2026-11-25, marked for 26.3). Measured on a Raspberry Pi 4
-/// with Mesa 26.2.8 and a Pi 5 with 26.2.2: geometry placed by a vertex
-/// stage that samples what the submission before wrote or drew went missing,
-/// and skinned models came out cut up along the tiles (#474). The binning
-/// running before the write is done explains both.
-///
-/// Named by vendor alone, which a 1.0 query reads. Not by version, since
-/// which releases have the fix is not established: where it is not needed,
-/// this costs one barrier a command buffer, and where it is needed and
-/// missing, the picture is wrong.
-#[cfg(feature = "gpu")]
-fn loses_pending_barriers(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_BROADCOM
-}
-
-/// Broadcom's PCI vendor id, which V3DV reports.
-#[cfg(feature = "gpu")]
-const VENDOR_ID_BROADCOM: u32 = 0x14e4;
-
-/// Whether this driver writes every bit of stencil whatever the write mask.
-///
-/// VeriSilicon's own (measured on an i.MX 8M Plus's GC7000UL, driver
-/// 6.4.11.p2.745085, Vulkan 1.3.0): a write mask of 4, of 1 and of 0 each
-/// wrote the whole reference of 5, whether the mask was set while recording
-/// or built into the pipeline. The compare mask and the reference are
-/// honored. The validation layer says nothing.
-///
-/// Named by vendor, device and driver version together, all of which a 1.0
-/// query reads, so that no other Vivante GPU, and no later driver for this
-/// one, is taken to have it without having been measured. Earlier drivers
-/// for the same GPU are taken to share it: a refusal where the draw would
-/// have worked costs a clear error, and a draw accepted where it does not
-/// costs a wrong picture. A later driver that still has it fails
-/// `a_stencil_mask_is_the_draw_s_and_makes_no_pipeline`, which says so.
-///
-/// Not by the driver id: this driver reports `DRIVER_ID_MESA_RADV`, Mesa's
-/// AMD driver, under the driver name `VERISILICON`. Nor by the device
-/// name, which is "VeriSilicon " and nothing more.
-#[cfg(feature = "gpu")]
-fn ignores_stencil_write_masks(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_VSI
-        && device.device_id == DEVICE_ID_GC7000UL
-        && device.driver_version <= GC7000UL_IGNORES_WRITE_MASKS_UP_TO
-}
-
-/// Whether this driver crashes recording a draw whose vertex stage reads an
-/// image created with `COLOR_ATTACHMENT` or `DEPTH_STENCIL_ATTACHMENT` usage.
-///
-/// VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
-/// 6.4.11.p4.1190909 (#483): `vkCmdDraw` reads through a pointer that looks
-/// never set. The same image without the usage is read, and so is the same
-/// image in the fragment stage. A vertex stage that only declares the image
-/// is enough where the fragment stage reads it and the binding is visible to
-/// both; `gpu_create_program` then leaves the vertex stage out. A view
-/// limited to `SAMPLED` makes no difference, nor does the validation layer.
-///
-/// Named by vendor, device and driver version, and taken to be in earlier
-/// drivers, for the reasons [`ignores_stencil_write_masks`] gives. A later
-/// driver is taken not to have it, and one that does ends the process in
-/// `a_vertex_stage_reads_what_the_submission_before_it_wrote`.
-#[cfg(feature = "gpu")]
-fn crashes_on_vertex_reads_of_render_targets(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_VSI
-        && device.device_id == DEVICE_ID_GC7000UL
-        && device.driver_version <= GC7000UL_CRASHES_ON_VERTEX_READS_UP_TO
-}
-
-/// The latest of VeriSilicon's GC7000UL drivers measured to crash on one:
-/// 6.4.11 (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
-#[cfg(feature = "gpu")]
-const GC7000UL_CRASHES_ON_VERTEX_READS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
-
-/// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
-const VENDOR_ID_VSI: u32 = 0x10002;
 
 /// Whether the device reports an UpdateAfterBind descriptor limit below the
 /// ordinary limit it stands beside.
@@ -803,130 +692,6 @@ fn reports_update_after_bind_below_ordinary(
     .iter()
     .any(|(after_bind, ordinary)| after_bind < ordinary)
 }
-/// The i.MX 8M Plus's GC7000UL, as VeriSilicon's driver reports it: the
-/// chip and its revision, 0x6204.
-const DEVICE_ID_GC7000UL: u32 = 0x7000_6204;
-
-/// The latest of VeriSilicon's GC7000UL drivers measured to ignore stencil
-/// write masks: 6.4.11 (6.4.11.p2.745085), which it encodes as
-/// `VK_MAKE_VERSION(6, 4, 11)`.
-#[cfg(feature = "gpu")]
-const GC7000UL_IGNORES_WRITE_MASKS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
-
-/// Whether this driver's texel fetch reads, from pixels a pass's clear wrote,
-/// the memory under the clear.
-///
-/// VeriSilicon's own (measured on an i.MX 8M Plus's GC7000UL, driver
-/// 6.4.11.p4.1190909, Vulkan 1.3.0): a texture a pass cleared and stored,
-/// then fetched by the next pass's fragment stage, read what an earlier render
-/// had left in that memory where the clear had written, and right where a draw
-/// had. Sampling the same texture read the clear. Clearing with
-/// `vkCmdClearAttachments` instead of the load operation made no difference,
-/// and the validation layer says nothing (#452).
-///
-/// The one fetch this renderer makes is of the destination an advanced mode
-/// blends against in the shader, which is such a texture, so where this holds
-/// the backend asks for the variants that sample it
-/// (`emblema_shaders::Destination::Sampled`). Named by vendor, device and
-/// driver version together, as `ignores_stencil_write_masks` is, for the
-/// same reasons. A later driver that still has it fails
-/// `every_advanced_mode_blends_in_the_shader_where_the_device_cannot`.
-fn fetches_under_clears(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_VSI
-        && device.device_id == DEVICE_ID_GC7000UL
-        && device.driver_version <= GC7000UL_FETCHES_UNDER_CLEARS_UP_TO
-}
-
-/// The latest of VeriSilicon's GC7000UL drivers measured to fetch under a
-/// clear: 6.4.11 (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
-const GC7000UL_FETCHES_UNDER_CLEARS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
-
-/// Whether what this driver draws into an imported dma-buf never reaches the
-/// buffer's memory.
-///
-/// VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
-/// 6.4.11.p4.1190909: a pattern drawn into a dumb buffer of the display's and
-/// into one from the `linux,cma` heap left both all zero, at 1280x720,
-/// 1920x1080 and 3840x2160, at one sample and four, with the LINEAR modifier
-/// and with LINEAR tiling. The import, the draw and the submission all
-/// succeed. Reading the image back through Vulkan returns the pattern, every
-/// pixel of it, so a readback cannot show this: only the memory itself does,
-/// or the display, which shows whatever the buffer held before.
-///
-/// Named by vendor, device and driver version together, as
-/// `ignores_stencil_write_masks` is, for the same reasons. A later driver that
-/// still has it fails
-/// `what_is_drawn_into_an_imported_buffer_is_in_its_memory`, where that test can
-/// open a dma-buf heap; it skips where it can't.
-#[cfg(all(unix, feature = "dma-buf"))]
-fn loses_draws_into_imports(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_VSI
-        && device.device_id == DEVICE_ID_GC7000UL
-        && device.driver_version <= GC7000UL_LOSES_DRAWS_INTO_IMPORTS_UP_TO
-}
-
-/// The latest of VeriSilicon's GC7000UL drivers measured to lose them: 6.4.11
-/// (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
-#[cfg(all(unix, feature = "dma-buf"))]
-const GC7000UL_LOSES_DRAWS_INTO_IMPORTS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
-
-/// Whether this driver writes both faces' stencil through the front face's
-/// write mask.
-///
-/// Qualcomm's own on an Adreno 640 (measured on an SA8155P, driver
-/// 512.649.0 of 2025-02-13, Vulkan 1.1.128): a quad wound each way, with a
-/// front mask of 4 and a back mask of 1, left 4 in both, and swapping the
-/// masks left 1 in both. It is the same whether the masks are set while
-/// recording, in either order, or built into the pipeline. Each face's
-/// operations and the facing itself are honored, and so is a back face that
-/// keeps the value; the validation layer says nothing.
-///
-/// Named by vendor, device and driver version together, all of which a 1.0
-/// query reads, so that no other Adreno, and no later driver for this one,
-/// is taken to have it without having been measured. Earlier drivers for
-/// the same GPU are taken to share it: a refusal where the draw would have
-/// worked costs a clear error, and a draw accepted where it does not costs
-/// a wrong picture. A later driver that still has it fails
-/// `a_stencil_mask_is_the_draw_s_and_makes_no_pipeline`, which says so.
-#[cfg(feature = "gpu")]
-fn shares_the_front_stencil_write_mask(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_QUALCOMM
-        && device.device_id == DEVICE_ID_ADRENO_640
-        && device.driver_version <= ADRENO_640_SHARED_WRITE_MASK_UP_TO
-}
-
-/// Qualcomm's PCI vendor id.
-#[cfg(feature = "gpu")]
-const VENDOR_ID_QUALCOMM: u32 = 0x5143;
-
-/// The Adreno 640's device id, as Qualcomm's driver reports it.
-#[cfg(feature = "gpu")]
-const DEVICE_ID_ADRENO_640: u32 = 0x0604_0001;
-
-/// The latest of Qualcomm's Adreno 640 drivers measured to share the front
-/// face's stencil write mask: 512.649.0, which Qualcomm encodes as
-/// `VK_MAKE_VERSION(512, 649, 0)`.
-#[cfg(feature = "gpu")]
-const ADRENO_640_SHARED_WRITE_MASK_UP_TO: u32 = (512 << 22) | (649 << 12);
-
-/// Mesa's vendor id, which its drivers report where there is no PCI vendor.
-const VENDOR_ID_MESA: u32 = 0x10005;
-
-/// Whether this device's advanced blend ops make every fragment input flat.
-///
-/// lavapipe, Mesa's CPU driver (measured on Mesa 26.2.7): a pipeline whose
-/// blend op is an advanced mode gives each fragment the provoking vertex's
-/// varyings rather than interpolating them. A solid color reads none and is
-/// right, so the equation checks pass; a gradient, an image or a shape reads
-/// its position from one, and a circle under `multiply` covered nothing. The
-/// same shader under source-over, and under the same mode on llvmpipe's GLES,
-/// interpolates. Mesa's only CPU Vulkan driver is lavapipe, so the vendor and
-/// the device type name it. Without the modes there, a canvas blends them in
-/// the shader, as it does on every board.
-fn advanced_blend_flattens_varyings(device: &vk::PhysicalDeviceProperties) -> bool {
-    device.vendor_id == VENDOR_ID_MESA && device.device_type == vk::PhysicalDeviceType::CPU
-}
-
 /// Expand the wanted set to include dependencies, dropping anything whose
 /// dependencies this device does not offer.
 fn resolve_extensions(
@@ -1094,24 +859,23 @@ pub struct VulkanContext {
     /// The device was made with `independentBlend`.
     #[cfg(feature = "gpu")]
     pub(crate) independent_blend: bool,
-    /// A stencil write mask is honored; see [`ignores_stencil_write_masks`].
+    /// A stencil write mask is honored; see [`Workaround::RefuseStencilWriteMasks`].
     #[cfg(feature = "gpu")]
     pub(crate) stencil_write_mask: bool,
     /// Each face's stencil write mask is its own; see
-    /// [`shares_the_front_stencil_write_mask`].
+    /// [`Workaround::RefuseSeparateStencilWriteMasks`].
     #[cfg(feature = "gpu")]
     pub(crate) stencil_write_mask_per_face: bool,
     /// A barrier that ends a submission is lost before the next; see
-    /// [`loses_pending_barriers`].
+    /// [`Workaround::RepeatPendingBarriers`].
     #[cfg(feature = "gpu")]
     pub(crate) loses_pending_barriers: bool,
     /// A vertex stage can read a texture made as a render target; see
-    /// [`crashes_on_vertex_reads_of_render_targets`].
+    /// [`Workaround::RefuseVertexReadsOfTargets`].
     #[cfg(feature = "gpu")]
     pub(crate) vertex_reads_render_targets: bool,
-    /// The built-in shader samples its destination rather than fetching it:
-    /// [`ContextConfig::sample_destination`], or a device for which
-    /// [`fetches_under_clears`] holds.
+    /// The built-in shader samples its destination rather than fetching it; see
+    /// [`Workaround::SampleDestination`].
     pub(crate) samples_destination: bool,
     /// Recorded and not submitted: the next submission takes them. See
     /// `crate::recorded`. In a cell because some submissions have the context
@@ -1123,7 +887,7 @@ pub struct VulkanContext {
     /// Submitted and waited for, and not released yet.
     pub(crate) finished: std::cell::RefCell<Vec<crate::recorded::Recorded>>,
     /// What is drawn into an imported dma-buf is in its memory; see
-    /// [`loses_draws_into_imports`].
+    /// [`Workaround::RefuseDrawsIntoImports`].
     #[cfg(all(unix, feature = "dma-buf"))]
     pub(crate) draws_reach_imports: bool,
     /// What this context runs at; see [`ApiVersion`].
@@ -1141,6 +905,10 @@ pub struct VulkanContext {
     /// What the device was made with, to make it again; see
     /// [`Self::recover`].
     recipe: Recipe,
+    /// See [`Self::driver_version`].
+    driver_version: [u32; 3],
+    /// See [`Self::workarounds`].
+    workarounds: Vec<Decision>,
     /// What destroys `device`, and the instance and its messenger after it,
     /// when the last to share it lets go; see `crate::owner`. `device` and
     /// `instance` here are the same two, to call through.
@@ -1172,6 +940,7 @@ impl VulkanContext {
     /// Beside [`ContextConfig`] and not in it: a field added there would
     /// break whoever writes one out in full.
     pub fn with_memory(config: ContextConfig, blocks: emblema_hal::MemoryBlocks) -> Result<Self> {
+        let environment = Workarounds::from_environment()?;
         let preference = config.device;
         let entry = loader()?;
 
@@ -1334,7 +1103,8 @@ impl VulkanContext {
             Recipe {
                 withheld: config.withheld,
                 robust_buffer_access: config.robust_buffer_access,
-                sample_destination: config.sample_destination,
+                workarounds: config.workarounds,
+                environment,
                 instance_version,
                 blocks,
             },
@@ -1359,7 +1129,8 @@ impl VulkanContext {
         let Recipe {
             withheld,
             robust_buffer_access,
-            sample_destination,
+            workarounds,
+            environment,
             instance_version,
             blocks,
         } = recipe;
@@ -1421,42 +1192,24 @@ impl VulkanContext {
         if available.contains(ext::PORTABILITY_SUBSET) {
             enabled.insert(ext::PORTABILITY_SUBSET.to_string());
         }
-        let advanced_blend = probe_advanced_blend(&instance, physical_device, &enabled);
+        let (driver_version, workarounds) =
+            crate::workarounds::decide(&instance, physical_device, api, workarounds, environment);
+        let on = |workaround| emblema_hal::workarounds::is_active(&workarounds, workaround);
+        let advanced_blend = !on(Workaround::AvoidAdvancedBlend)
+            && probe_advanced_blend(&instance, physical_device, &enabled);
         let gpu = probe_gpu_features(
             &instance,
             physical_device,
             &enabled,
             withheld,
             robust_buffer_access,
+            on(Workaround::RefuseSubresourceLoads),
             api,
         );
         // Only the `gpu` module's passes have more than one color attachment.
         let independent_blend = cfg!(feature = "gpu")
             && unsafe { instance.get_physical_device_features(physical_device) }.independent_blend
                 == vk::TRUE;
-        #[cfg(feature = "gpu")]
-        let (
-            stencil_write_mask,
-            stencil_write_mask_per_face,
-            loses_pending_barriers,
-            vertex_reads_render_targets,
-        ) = {
-            let props = unsafe { instance.get_physical_device_properties(physical_device) };
-            (
-                !ignores_stencil_write_masks(&props),
-                !shares_the_front_stencil_write_mask(&props),
-                loses_pending_barriers(&props),
-                !crashes_on_vertex_reads_of_render_targets(&props),
-            )
-        };
-        let samples_destination = sample_destination
-            || fetches_under_clears(&unsafe {
-                instance.get_physical_device_properties(physical_device)
-            });
-        #[cfg(all(unix, feature = "dma-buf"))]
-        let draws_reach_imports = !loses_draws_into_imports(&unsafe {
-            instance.get_physical_device_properties(physical_device)
-        });
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -1645,21 +1398,23 @@ impl VulkanContext {
             #[cfg(feature = "gpu")]
             independent_blend,
             #[cfg(feature = "gpu")]
-            stencil_write_mask,
+            stencil_write_mask: !on(Workaround::RefuseStencilWriteMasks),
             #[cfg(feature = "gpu")]
-            stencil_write_mask_per_face,
+            stencil_write_mask_per_face: !on(Workaround::RefuseSeparateStencilWriteMasks),
             #[cfg(feature = "gpu")]
-            loses_pending_barriers,
+            loses_pending_barriers: on(Workaround::RepeatPendingBarriers),
             #[cfg(feature = "gpu")]
-            vertex_reads_render_targets,
-            samples_destination,
+            vertex_reads_render_targets: !on(Workaround::RefuseVertexReadsOfTargets),
+            samples_destination: on(Workaround::SampleDestination),
             pending: Default::default(),
             submitted: Default::default(),
             finished: Default::default(),
             #[cfg(all(unix, feature = "dma-buf"))]
-            draws_reach_imports,
+            draws_reach_imports: !on(Workaround::RefuseDrawsIntoImports),
             api_version: api,
             recipe,
+            driver_version,
+            workarounds,
             owner,
             retired: Vec::new(),
             lost: std::sync::atomic::AtomicBool::new(false),
@@ -1936,6 +1691,20 @@ impl VulkanContext {
 
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// What was decided about each driver workaround this backend has, and why:
+    /// by its registry, by [`ContextConfig::workarounds`], or by
+    /// [`ENVIRONMENT`](emblema_hal::workarounds::ENVIRONMENT).
+    pub fn workarounds(&self) -> &[Decision] {
+        &self.workarounds
+    }
+
+    /// The driver's version as the registry compares it: `driverVersion` taken
+    /// apart as `VK_MAKE_VERSION` puts one together, which a few drivers, NVIDIA's
+    /// and Intel's for Windows among them, do not use.
+    pub fn driver_version(&self) -> [u32; 3] {
+        self.driver_version
     }
 
     /// This device's UUID, the stable sixteen bytes that name the GPU.
@@ -3385,7 +3154,7 @@ fn textures_reach_device_only_memory(
     (0..count).any(|i| reachable & (1 << i) != 0 && device_only(i))
 }
 
-fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
+pub(crate) fn device_name(props: &vk::PhysicalDeviceProperties) -> String {
     // SAFETY: the driver guarantees a NUL-terminated name.
     unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
         .to_string_lossy()
@@ -3404,6 +3173,75 @@ fn api_version_string(v: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each workaround changes what it is for, on and off and one at a time:
+    /// what is decided is what the context does, after a recovery too.
+    #[test]
+    fn a_workaround_decided_is_one_done() {
+        use emblema_hal::workarounds::{Setting, ENVIRONMENT};
+        type Done = fn(&VulkanContext) -> bool;
+        let each: &[(Workaround, Done)] = &[
+            (Workaround::SampleDestination, |c| c.samples_destination),
+            #[cfg(feature = "gpu")]
+            (Workaround::RepeatPendingBarriers, |c| {
+                c.loses_pending_barriers
+            }),
+            #[cfg(feature = "gpu")]
+            (Workaround::RefuseStencilWriteMasks, |c| {
+                !c.gpu_limits().stencil_write_mask
+            }),
+            #[cfg(feature = "gpu")]
+            (Workaround::RefuseSeparateStencilWriteMasks, |c| {
+                !c.gpu_limits().stencil_write_mask_per_face
+            }),
+            #[cfg(feature = "gpu")]
+            (Workaround::RefuseVertexReadsOfTargets, |c| {
+                !c.gpu_limits().vertex_reads_render_targets
+            }),
+            #[cfg(all(unix, feature = "dma-buf"))]
+            (Workaround::RefuseDrawsIntoImports, |c| {
+                !c.draws_reach_imports
+            }),
+            (Workaround::RefuseSubresourceLoads, |c| {
+                !c.capabilities.gpu.subresource_load
+            }),
+        ];
+        if std::env::var_os(ENVIRONMENT).is_some() {
+            eprintln!("skipping: {ENVIRONMENT} is set");
+            return;
+        }
+        for &(on, _) in each {
+            let mut workarounds = Workarounds::default();
+            for &(workaround, _) in each {
+                let setting = if workaround == on {
+                    Setting::On
+                } else {
+                    Setting::Off
+                };
+                workarounds = workarounds.set(workaround, setting);
+            }
+            let config = ContextConfig {
+                workarounds,
+                ..Default::default()
+            };
+            let Ok(mut ctx) = VulkanContext::with_config(config) else {
+                eprintln!("skipping: no Vulkan device");
+                return;
+            };
+            for recovered in [false, true] {
+                if recovered {
+                    ctx.recover().expect("recover");
+                }
+                for (workaround, done) in each {
+                    assert_eq!(
+                        done(&ctx),
+                        *workaround == on,
+                        "{workaround} with {on} alone on, recovered {recovered}"
+                    );
+                }
+            }
+        }
+    }
 
     fn memory(
         heaps: &[(u64, vk::MemoryHeapFlags)],
