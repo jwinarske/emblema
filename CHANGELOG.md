@@ -65,6 +65,15 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**A BGRA window's layers are BGRA too.** They were RGBA, and a Vulkan pipeline is
+built for its target's format, so what a frame drew both in a layer and on the
+window took two. `PixelFormat::intermediate` gives `Bgra8Unorm` for `Bgra8Unorm`
+now, so preparing the window's format prepares its layers' pipelines as well.
+That is less to build, and no quicker on a driver that compiles a shader once
+for both formats, as Mesa's for AMD does. Pictures are the same. **On Vulkan, a
+caller that passes `execute_layers` that format and reads back the textures it
+returns finds blue first.**
+
 **A window can show a frame that draws nothing.** `SwapchainTarget` refused a
 recording with an empty root, so an application with a blank screen had no first
 frame. It now shows its background color, as `DrmScanoutTarget` does, and a

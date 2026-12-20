@@ -105,6 +105,11 @@ impl PixelFormat {
     /// opacity -- a value that gets composited -- rather than a scanout channel
     /// nothing reads back.
     ///
+    /// In the root's byte order where that is BGRA, as a window's usually is. A
+    /// Vulkan pipeline is built for its target's format, so what a frame draws
+    /// both in a layer and on the window takes one rather than two. An sRGB
+    /// root shares none with its layers either way, and has RGBA ones.
+    ///
     /// Never an sRGB format, whatever the root is. The pipeline carries encoded
     /// components, so a target that encodes on write would encode them a second
     /// time and a layer would come back paler than the same content drawn
@@ -123,6 +128,7 @@ impl PixelFormat {
             // one's are four channels wide, because a layer is composited and
             // compositing needs alpha.
             Self::Rgba32Float | Self::R32Float => Self::Rgba32Float,
+            Self::Bgra8Unorm => Self::Bgra8Unorm,
             // Never the sRGB sibling of an eight-bit format, even when the
             // frame it composites into is one. The pipeline holds encoded
             // components, so a target that encodes on write would encode them a

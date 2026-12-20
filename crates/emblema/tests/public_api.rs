@@ -1908,6 +1908,13 @@ fn an_intermediate_is_never_given_an_srgb_format() {
         PixelFormat::Rgba16Float.intermediate(),
         PixelFormat::Rgba16Float
     );
+
+    // And a window in BGRA keeps its order, so that its layers are drawn with
+    // the pipelines it is.
+    assert_eq!(
+        PixelFormat::Bgra8Unorm.intermediate(),
+        PixelFormat::Bgra8Unorm
+    );
 }
 
 /// Both backends refuse an sRGB surface, and refuse it the same way.
