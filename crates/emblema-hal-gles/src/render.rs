@@ -958,6 +958,18 @@ impl GlesContext {
         self.ensure_variant(solid_variant(shader), false)
     }
 
+    /// [`GlesContext::prepare_variant`], which is one program here already: the
+    /// sample count and the clip make no difference either.
+    pub fn prepare_variant_at(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        _clipped: bool,
+        shader: ShaderVariant,
+    ) -> Result<()> {
+        self.prepare_variant(format, samples, shader)
+    }
+
     /// The buffers and vertex state every built-in program draws with.
     fn ensure_program(&mut self) -> Result<()> {
         if self.program().is_some() {

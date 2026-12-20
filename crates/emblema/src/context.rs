@@ -300,6 +300,28 @@ impl Context {
         }
     }
 
+    /// The part of [`Context::prepare_variant`] that one kind of pass needs:
+    /// one at exactly `samples`, with a clip or without.
+    ///
+    /// Under Vulkan `prepare_variant` builds four pipelines, or two at one
+    /// sample, and this one of them. For preparing between frames, where the
+    /// next frame waits for whatever is being built. What draws a clip's own
+    /// mask is built by [`Context::prepare_pipelines`] alone.
+    pub fn prepare_variant_at(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        clipped: bool,
+        shader: crate::ShaderVariant,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.prepare_variant_at(format, samples, clipped, shader),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => ctx.prepare_variant_at(format, samples, clipped, shader),
+        }
+    }
+
     /// Register a fragment program a caller's own build produced.
     ///
     /// Returns the index to name it by, which is what goes into the `program`

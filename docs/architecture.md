@@ -2144,7 +2144,9 @@ source-over pipelines the same way: the shape variant for rounded rectangles
 and shadows, the image variant for images and composited layers. A Flutter
 counter's first frame, hover and click draw with both. Each is a compile of
 its own, so it goes with a step that prepares once and keeps what the driver
-compiled, not with every start.
+compiled, not with every start. `prepare_variant_at` builds one of those
+pipelines, for one sample count with a clip or without, for an application that
+prepares between frames.
 
 Building ahead moves the compile; it does not shorten it. A process that
 reaches its first frame sooner than the compile ends still waits for it, so

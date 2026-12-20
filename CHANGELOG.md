@@ -54,6 +54,14 @@ For a caller of the HAL:
   waiting one does.
 - `VulkanContext::submissions` counts them.
 
+**One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
+the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
+pass: at one sample count, with a clip or without. `prepare_pipelines` is still
+what builds the two that draw a clip's mask.
+`prepare_variant` builds four pipelines under Vulkan, which took 116 to 142 ms
+on a Snapdragon X's first start. An application that prepares between frames
+holds one up for less.
+
 **A window says which frames the GPU has finished.** `SwapchainTarget` numbers
 each frame submitted with a `FrameSerial`, as `DrmScanoutTarget` does:
 `last_serial()` names the latest, `completed_serial()` gives the newest the GPU

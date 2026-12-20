@@ -490,6 +490,8 @@ fn a_prepared_context_draws_what_an_unprepared_one_does() {
         .expect("prepare a variant");
     warm.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
         .expect("prepare it again");
+    warm.prepare_variant_at(PixelFormat::Rgba8Unorm, 4, true, shape)
+        .expect("prepare a part of it");
     let runtime = ShaderVariant {
         material: MaterialVariant::Runtime,
         ..ShaderVariant::CORE
