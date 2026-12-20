@@ -21,6 +21,11 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DevicePreference {
     /// Prefer discrete, then integrated, then anything else.
+    ///
+    /// Among devices of one kind, a conformant driver is taken over a
+    /// portability one, so KosmicKrisp over MoltenVK on a Mac, and any other
+    /// over Dozen, Mesa's Vulkan on Direct3D 12, which may be installed beside
+    /// a GPU's own. Either is used where there is nothing else of its kind.
     #[default]
     Auto,
     /// Prefer a software rasterizer.
@@ -2908,6 +2913,63 @@ fn device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result
         .collect())
 }
 
+/// How much [`DevicePreference::Auto`] wants a device: the fields in order, the
+/// greatest taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// The kind of device before anything about its driver: a discrete GPU
+    /// through Dozen over an integrated one through its own.
+    kind: u8,
+    /// Not a portability driver. Both of an Apple-silicon Mac's devices are the
+    /// same GPU, one through KosmicKrisp and one through MoltenVK.
+    conformant: bool,
+    /// Not Vulkan on Direct3D 12. Dozen reports the kind of the GPU under it
+    /// and no portability subset, so only what it says it is tells it from the
+    /// GPU's own driver. On a Snapdragon X, where both are installed, it was listed last
+    /// and so was taken, and took twice as long to send a frame of 14 passes.
+    native: bool,
+}
+
+impl Rank {
+    fn of(kind: vk::PhysicalDeviceType, conformant: bool, on_direct3d: bool) -> Self {
+        Self {
+            kind: match kind {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                _ => 0,
+            },
+            conformant,
+            native: !on_direct3d,
+        }
+    }
+}
+
+/// Whether a device is Mesa's Dozen, Vulkan made of Direct3D 12.
+///
+/// By its driver id, which takes a 1.2 query, and below that by the name it
+/// gives every device.
+fn runs_on_direct3d(
+    instance: &ash::Instance,
+    pd: vk::PhysicalDevice,
+    instance_version: ApiVersion,
+) -> bool {
+    if effective_version(instance, pd, instance_version) < ApiVersion::V1_2 {
+        let props = unsafe { instance.get_physical_device_properties(pd) };
+        return is_dozen_name(&device_name(&props));
+    }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    unsafe { instance.get_physical_device_properties2(pd, &mut properties2) };
+    driver.driver_id == vk::DriverId::MESA_DOZEN
+}
+
+/// Whether a device's name is one Dozen gives: "Microsoft Direct3D12 (...)",
+/// the GPU's own in the brackets.
+fn is_dozen_name(name: &str) -> bool {
+    name.starts_with("Microsoft Direct3D12")
+}
+
 fn select_physical_device(
     instance: &ash::Instance,
     preference: DevicePreference,
@@ -2927,25 +2989,16 @@ fn select_physical_device(
             backend: "vulkan",
             detail: format!("device index {i} out of range ({} present)", devices.len()),
         }),
-        // By kind of device, and among devices of one kind, a conformant
-        // driver over a portability one. Both of an Apple-silicon Mac's are
-        // the same integrated GPU, one through KosmicKrisp and one through
-        // MoltenVK, and the enumeration order between them is the loader's.
-        // `max_by_key` keeps the last of equals, so the order would otherwise
-        // decide.
+        // `max_by_key` keeps the last of equals, so what `Rank` does not tell
+        // apart the loader's order decides.
         DevicePreference::Auto => Ok(*devices
             .iter()
             .max_by_key(|pd| {
                 let props = unsafe { instance.get_physical_device_properties(**pd) };
-                let kind = match props.device_type {
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                    vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                    _ => 0,
-                };
                 let conformant = device_extensions(instance, **pd)
                     .is_ok_and(|exts| !exts.contains(ext::PORTABILITY_SUBSET));
-                (kind, conformant)
+                let on_d3d12 = runs_on_direct3d(instance, **pd, instance_version);
+                Rank::of(props.device_type, conformant, on_d3d12)
             })
             .expect("non-empty")),
         DevicePreference::Software => devices
@@ -3364,6 +3417,32 @@ mod tests {
             *slot = vk::MemoryHeap { size, flags };
         }
         memory
+    }
+
+    /// The kind of device first, then a driver that is the GPU's own.
+    #[test]
+    fn auto_takes_a_gpu_s_own_driver_and_its_kind_before_that() {
+        let (discrete, integrated, cpu) = (
+            vk::PhysicalDeviceType::DISCRETE_GPU,
+            vk::PhysicalDeviceType::INTEGRATED_GPU,
+            vk::PhysicalDeviceType::CPU,
+        );
+        let own = |kind| Rank::of(kind, true, false);
+        let dozen = |kind| Rank::of(kind, true, true);
+        let portability = |kind| Rank::of(kind, false, false);
+        // A Snapdragon X, and an Apple-silicon Mac.
+        assert!(own(integrated) > dozen(integrated));
+        assert!(own(integrated) > portability(integrated));
+        // Two GPUs, of which only the faster lacks a driver of its own.
+        assert!(dozen(discrete) > own(integrated));
+        // And nothing else but a software one.
+        assert!(dozen(integrated) > own(cpu));
+
+        // Both as a Snapdragon X gives them.
+        assert!(is_dozen_name(
+            "Microsoft Direct3D12 (Qualcomm(R) Adreno(TM) X1-85 GPU)"
+        ));
+        assert!(!is_dozen_name("Qualcomm(R) Adreno(TM) X1-85 GPU"));
     }
 
     /// The largest of the device-local heaps, a host heap larger than all of

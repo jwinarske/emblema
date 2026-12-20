@@ -106,6 +106,14 @@ written again. `release_pass_buffers` gives them back too. Qualcomm's driver on 
 Snapdragon X takes 125 microseconds to make one: 1.9 ms of the 2.2 it took to
 send a frame of 14 passes. `VulkanContext::descriptor_pools_made` counts them.
 
+**On Windows a GPU's own driver is taken over Dozen.** Dozen is Mesa's Vulkan on
+Direct3D 12, which can be installed beside the GPU's own driver. Both looked
+alike to `DevicePreference::Auto`, so the order they were listed in decided. On a
+Snapdragon X it chose Dozen, which took about twice as long to send a frame of 14
+passes: 4.3 ms, where Qualcomm's driver takes 2.2. Dozen is still used where
+there is no other driver for that kind of GPU, and `DevicePreference::Index` or
+`Uuid` still names a device outright.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`
