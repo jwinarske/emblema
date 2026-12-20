@@ -25,6 +25,7 @@
 
 use crate::device::VulkanContext;
 use crate::resource::{backend_err, VulkanTexture};
+use crate::sets::Sets;
 use ash::vk;
 use emblema_hal::{Batch, Error, Result};
 
@@ -153,13 +154,13 @@ fn create_sampler_to(
 
 /// Descriptor sets and image views for one submission.
 ///
-/// Built per submission and torn down with it: the alternative is a cache
-/// keyed by texture identity, whose invalidation rule has to answer what
-/// happens when a caller destroys a texture a set still points at.
+/// Written per submission, into sets kept from earlier ones: the alternative is
+/// a cache keyed by texture identity, whose invalidation rule has to answer
+/// what happens when a caller destroys a texture a set still points at.
 pub struct Bindings {
     /// `None` where the batch samples nothing and only the context's
     /// placeholder set is needed, which costs no allocation at all.
-    pool: Option<vk::DescriptorPool>,
+    kept: Option<Sets>,
     views: Vec<vk::ImageView>,
     /// One set per distinct tuple of slots a draw asks for, and the tuple it
     /// answers to.
@@ -183,7 +184,7 @@ impl Bindings {
     /// Bindings for a batch that samples nothing.
     pub fn placeholder_only(placeholder: vk::DescriptorSet) -> Self {
         Self {
-            pool: None,
+            kept: None,
             views: Vec::new(),
             sets: Vec::new(),
             placeholder,
@@ -211,17 +212,15 @@ impl Bindings {
             .unwrap_or(self.placeholder)
     }
 
-    pub fn destroy(self, ctx: &VulkanContext) {
-        let device = ctx.raw_device();
-        // SAFETY: the submission that used these was waited on, and destroying
-        // the pool frees every set allocated from it.
-        unsafe {
-            for view in self.views {
-                device.destroy_image_view(view, None);
-            }
-            if let Some(pool) = self.pool {
-                device.destroy_descriptor_pool(pool, None);
-            }
+    /// The submission that used these is over, or never was.
+    pub fn release(self, ctx: &mut VulkanContext) {
+        for view in self.views {
+            // SAFETY: as above. The sets still name it, and are written before
+            // they are read again.
+            unsafe { ctx.raw_device().destroy_image_view(view, None) };
+        }
+        if let Some(kept) = self.kept {
+            ctx.keep_image_sets(kept);
         }
     }
 }
@@ -369,7 +368,6 @@ pub fn build(
 
     // Built before the borrow below, since each of these creates its object on
     // first use and so needs the context mutably.
-    let layout = ctx.descriptor_layout()?;
     let sampler = ctx.sampler()?;
     let destination_sampler = ctx.base_nearest_sampler()?;
     // Only made where a texture needs it: a set holding an image the device
@@ -410,38 +408,11 @@ pub fn build(
         return Ok(Bindings::placeholder_only(placeholder));
     }
 
-    let count = tuples.len() as u32;
-    let sizes = [
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::SAMPLED_IMAGE)
-            .descriptor_count(count * emblema_hal::MAX_EFFECT_TEXTURES as u32),
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::SAMPLER)
-            .descriptor_count(count * 2),
-    ];
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(count)
-        .pool_sizes(&sizes);
-    let pool = unsafe { device.create_descriptor_pool(&pool_info, None) }
-        .map_err(|e| backend_err("create_descriptor_pool", e))?;
-
     let mut bindings = Bindings {
-        pool: Some(pool),
+        kept: Some(ctx.take_image_sets(tuples.len())?),
         views: Vec::new(),
         sets: Vec::new(),
         placeholder,
-    };
-
-    let layouts = vec![layout; count as usize];
-    let alloc = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&layouts);
-    let raw_sets = match unsafe { device.allocate_descriptor_sets(&alloc) } {
-        Ok(sets) => sets,
-        Err(e) => {
-            bindings.destroy(ctx);
-            return Err(backend_err("allocate_descriptor_sets", e));
-        }
     };
 
     // One view per supplied texture, reused by every set that names it. Views
@@ -472,7 +443,7 @@ pub fn build(
             Ok(view) => views.push(view),
             Err(e) => {
                 bindings.views = views;
-                bindings.destroy(ctx);
+                bindings.release(ctx);
                 return Err(backend_err("create_image_view", e));
             }
         }
@@ -483,7 +454,14 @@ pub fn build(
     // pipeline must have every binding it declares bound however unreachable
     // the branch reading it. The context's placeholder view is what goes there
     // -- the same one-pixel white texture a solid fill binds.
-    let blank = ctx.placeholder_view()?;
+    let blank = match ctx.placeholder_view() {
+        Ok(view) => view,
+        Err(e) => {
+            bindings.release(ctx);
+            return Err(e);
+        }
+    };
+    let raw_sets = bindings.kept.as_ref().expect("taken above").sets.clone();
     for (index, key) in tuples.iter().enumerate() {
         let set = raw_sets[index];
         let tuple = &key.slots;
@@ -535,7 +513,7 @@ pub fn build(
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&destination_info),
         );
-        // SAFETY: the sets come from the pool above, the views outlive the
+        // SAFETY: the sets are this pass's, the views outlive the
         // submission that reads them, and every binding written is one the
         // layout declares.
         unsafe { device.update_descriptor_sets(&writes, &[]) };

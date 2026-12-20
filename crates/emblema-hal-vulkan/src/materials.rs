@@ -35,6 +35,7 @@
 use crate::device::VulkanContext;
 use crate::render::{cast_bytes, StagedBuffer};
 use crate::resource::backend_err;
+use crate::sets::Sets;
 use ash::vk;
 use emblema_hal::{Batch, Result, MATERIAL_FLOATS};
 
@@ -67,8 +68,7 @@ pub fn create_layout(device: &ash::Device) -> Result<vk::DescriptorSetLayout> {
 /// One submission's materials: the buffer, the set that points at it, and the
 /// stride between one draw's paint and the next.
 pub struct Materials {
-    pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    sets: Sets,
     stride: u64,
     /// Where the effect block starts in the buffer, after every material.
     effects_at: u64,
@@ -78,7 +78,7 @@ pub struct Materials {
 
 impl Materials {
     pub fn set(&self) -> vk::DescriptorSet {
-        self.set
+        self.sets.sets[0]
     }
 
     /// The dynamic offsets for the `index`th draw of the batch this was built
@@ -91,10 +91,9 @@ impl Materials {
         ]
     }
 
-    pub fn destroy(self, device: &ash::Device) {
-        // SAFETY: the submission that used this set was waited on, and
-        // destroying the pool frees every set allocated from it.
-        unsafe { device.destroy_descriptor_pool(self.pool, None) };
+    /// The submission that used the set is over, or never was.
+    pub fn release(self, ctx: &mut VulkanContext) {
+        ctx.keep_material_set(self.sets);
     }
 }
 
@@ -102,7 +101,7 @@ impl Materials {
 ///
 /// Returns the buffer separately from the set because the two have different
 /// release rules: the buffer is host-visible memory the submission reads, and
-/// travels with the geometry buffers, while the set's pool cannot be destroyed
+/// travels with the geometry buffers, while the set cannot be written again
 /// until the command buffer reading it retires.
 pub fn build(
     ctx: &mut VulkanContext,
@@ -134,34 +133,14 @@ pub fn build(
 
     let buffer = ctx.upload(&bytes, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
 
-    let device = ctx.raw_device().clone();
-    let layout = ctx.material_layout()?;
-    let sizes = [vk::DescriptorPoolSize::default()
-        .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-        .descriptor_count(2)];
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(1)
-        .pool_sizes(&sizes);
-    let pool = match unsafe { device.create_descriptor_pool(&pool_info, None) } {
-        Ok(pool) => pool,
+    let sets = match ctx.take_material_set() {
+        Ok(sets) => sets,
         Err(e) => {
             ctx.release(buffer);
-            return Err(backend_err("create_descriptor_pool", e));
+            return Err(e);
         }
     };
-
-    let layouts = [layout];
-    let alloc = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(pool)
-        .set_layouts(&layouts);
-    let set = match unsafe { device.allocate_descriptor_sets(&alloc) } {
-        Ok(sets) => sets[0],
-        Err(e) => {
-            unsafe { device.destroy_descriptor_pool(pool, None) };
-            ctx.release(buffer);
-            return Err(backend_err("allocate_descriptor_sets", e));
-        }
-    };
+    let set = sets.sets[0];
 
     // The range is one material, not the whole buffer: a dynamic offset is
     // added to the offset here, and the range is what a draw may read from
@@ -189,14 +168,13 @@ pub fn build(
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
             .buffer_info(&effect_info),
     ];
-    // SAFETY: the set comes from the pool above and nothing reads it yet.
-    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    // SAFETY: the set is this pass's, and no submission reads it yet.
+    unsafe { ctx.raw_device().update_descriptor_sets(&writes, &[]) };
 
     Ok((
         buffer,
         Materials {
-            pool,
-            set,
+            sets,
             stride,
             effects_at,
             effect_offsets: effects.offsets,

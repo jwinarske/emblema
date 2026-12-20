@@ -586,3 +586,126 @@ fn a_texture_held_when_the_device_is_lost_goes_with_it() {
     ctx.destroy_texture(target);
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
+
+/// A frame loop that has settled makes no more descriptor pools, however many
+/// frames are in flight, and a set used again draws what it is given now.
+#[test]
+fn a_frame_loop_makes_its_descriptor_pools_once() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let mut targets: Vec<_> = (0..3).map(|_| surface(&mut ctx)).collect();
+    let mut made = 0;
+    for round in 0..4u8 {
+        // Each frame three passes, each sampling what the one before drew, and
+        // all three frames in flight before the first is waited for.
+        let mut flying = Vec::new();
+        for (i, target) in targets.iter_mut().enumerate() {
+            let value = 40 * (round + 1) + 10 * i as u8;
+            let mut source = filled(&mut ctx, value);
+            for _ in 0..2 {
+                let mut next = surface(&mut ctx);
+                ctx.record_batch_textured(&mut next, &pass.batch, pass.descriptor, &[&source])
+                    .expect("layer");
+                ctx.destroy_texture(source);
+                source = next;
+            }
+            let (fence, transient) =
+                execute_deferred::<VulkanHal>(&mut ctx, target, &recording, &[&source])
+                    .expect("frame");
+            flying.push((value, fence, transient, source));
+        }
+        for (target, (value, fence, transient, source)) in targets.iter_mut().zip(flying) {
+            assert!(fence.wait(FRAME_WAIT_TIMEOUT).expect("wait"));
+            ctx.retire_fence(fence);
+            transient.destroy(&mut ctx);
+            ctx.destroy_texture(source);
+            let pixels = ctx.read_texture(target).expect("read");
+            assert!(
+                pixels.chunks(4).all(|p| p[0] == value),
+                "round {round}: {:?} for {value}",
+                &pixels[..4]
+            );
+        }
+        if round == 0 {
+            made = ctx.descriptor_pools_made();
+            assert!(made > 0);
+        } else {
+            assert_eq!(ctx.descriptor_pools_made(), made, "more in round {round}");
+        }
+    }
+    for target in targets {
+        ctx.destroy_texture(target);
+    }
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// However many passes a frame has, and again after they were given back.
+#[test]
+fn a_frame_of_many_passes_settles_too() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let image = filled(&mut ctx, 70);
+    let mut targets: Vec<_> = (0..100).map(|_| surface(&mut ctx)).collect();
+    let mut made = Vec::new();
+    for round in 0..5 {
+        for target in &mut targets {
+            ctx.record_batch_textured(target, &pass.batch, pass.descriptor, &[&image])
+                .expect("pass");
+        }
+        ctx.finish_recorded().expect("finish");
+        assert_eq!(ctx.read_texture(&mut targets[99]).expect("read")[0], 70);
+        made.push(ctx.descriptor_pools_made());
+        if round == 2 {
+            ctx.release_pass_buffers();
+        }
+    }
+    assert_eq!(made[0], made[2], "{made:?}");
+    assert!(made[3] > made[2], "nothing was given back: {made:?}");
+    assert_eq!(made[3], made[4], "{made:?}");
+    for texture in targets.into_iter().chain([image]) {
+        ctx.destroy_texture(texture);
+    }
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A pass that samples many images gets sets enough, and the passes after it
+/// find them.
+#[test]
+fn a_pass_of_many_images_is_given_sets_enough() {
+    let Some(mut ctx) = context() else { return };
+    let mut made = 0;
+    for round in 0..3 {
+        for count in [1usize, 9, 3, 20] {
+            let images: Vec<_> = (0..count)
+                .map(|i| filled(&mut ctx, 10 * i as u8 + 5))
+                .collect();
+            let mut canvas = Canvas::new(EXTENT).with_samples(1);
+            canvas.clear(rgb(0.0, 0.0, 0.0));
+            for i in 0..count {
+                let at = Rect::new(6.0 * i as f32, 0.0, 6.0 * (i + 1) as f32, 128.0);
+                canvas
+                    .draw_rect(at, &Paint::image(i as u32, at))
+                    .expect("image");
+            }
+            let recording = canvas.finish();
+            let mut target = surface(&mut ctx);
+            let refs: Vec<_> = images.iter().collect();
+            execute::<VulkanHal>(&mut ctx, &mut target, &recording, &refs).expect("draw");
+            let pixels = ctx.read_texture(&mut target).expect("read");
+            for i in 0..count {
+                let at = (64 * EXTENT.width as usize + 6 * i + 3) * 4;
+                assert_eq!(pixels[at], 10 * i as u8 + 5, "image {i} of {count}");
+            }
+            for texture in images.into_iter().chain([target]) {
+                ctx.destroy_texture(texture);
+            }
+        }
+        if round == 0 {
+            made = ctx.descriptor_pools_made();
+        }
+        assert_eq!(ctx.descriptor_pools_made(), made, "more in round {round}");
+    }
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
