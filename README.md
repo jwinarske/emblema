@@ -221,7 +221,9 @@ memory. `DrmScanoutTarget::with_gbm`, behind the `gbm` feature, turns the arrang
 in a layout the display accepts, and Vulkan imports it and draws. On a Pi 5 both
 paths present to the panel. The GBM path is also how a Pi 4 drives its DSI panel,
 which is where 0.4.0's fix to it was found. It is a choice the caller makes, not a
-fallback taken automatically, and it is untried on the i.MX8M Plus.
+fallback taken automatically. On the i.MX8M Plus neither path works: what its
+Vulkan driver draws into the display's memory never arrives there, so `with_gbm`
+refuses with an error.
 [`docs/on-a-board.md`](https://github.com/jwinarske/emblema/blob/main/docs/on-a-board.md) has the board results.
 
 `cargo xtask drm` says whether a given machine could run that lane.

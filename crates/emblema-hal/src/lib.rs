@@ -301,6 +301,8 @@ pub trait HalContext {
     ///
     /// Returns [`Error::Unsupported`] where [`DmaBufSupport::import`] is false,
     /// which is capability gating in the same sense as the two methods above.
+    /// Also where a driver is known to lose what is drawn into an import, though
+    /// the capability is true there because sampling one is a separate question.
     #[cfg(feature = "dma-buf")]
     fn import_texture(
         &mut self,

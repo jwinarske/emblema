@@ -317,8 +317,12 @@ in a layout the display accepts, and Vulkan imports it and draws. On a Pi 5 it p
 alongside the direct path, and it is how a Pi 4 drives its DSI panel, which is where
 0.4.0's fix to it was found. Two things this section asked for it is not. It is a choice
 the caller makes, not a tier the target falls back to: `new` still refuses a device
-that cannot allocate, naming `with_gbm`, and nothing retries through it. And it is
-untried on the i.MX8M Plus, so the scatter-gather case is argued rather than measured.
+that cannot allocate, naming `with_gbm`, and nothing retries through it. And it does not
+rescue the i.MX8M Plus, where the argument above is wrong for Vulkan. Measured 2026-12-19
+on driver 6.4.11.p4: the controller takes a contiguous buffer, and what Vulkan draws into
+its import of one never reaches the memory, which stays all zero while Vulkan's own
+readback is right. An import to draw into does not alias the buffer. So `import_texture` refuses on
+that driver, and Vulkan content needs a copy per frame there, which this tree does not do.
 
 What this project has that the comparison does not: `pacing.rs` counts missed flips from
 the kernel's vblank sequence, and `cpu_waits` records every commit that went without a
@@ -3940,8 +3944,8 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-seventy-one tests in all: twelve taking DRM master, twenty-five against the
-stand-in, five over the `IN_FORMATS` parser and twenty-nine unit. That is what
+seventy-four tests in all: twelve taking DRM master, twenty-five against the
+stand-in, five over the `IN_FORMATS` parser and thirty-two unit. That is what
 it has, which is a different claim from what a board ran -- the figures for
 that are dated, in `docs/on-a-board.md`. They skip
 where there is no card, which is what CI is -- its runners load no such module,

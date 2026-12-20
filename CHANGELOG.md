@@ -28,6 +28,23 @@ needs `Gradient` with the same fields as well. So does one that prepares plain
 `Core` itself and never calls `prepare_pipelines`. A variant left out changes no
 picture: it compiles in the frame that first needs it.
 
+**Displays that take no format modifiers.** `imx-drm`, on the i.MX 8M Plus, is
+one. `KmsOutput` found no formats on such a display, so no target could be made
+for it, and it described every framebuffer with a flag the kernel refuses there.
+It now offers the plane's formats in the linear layout and leaves the flag out.
+A buffer in any other layout, or with none stated, is refused with an error;
+before, one with none stated ended the process.
+
+**Drawing into an imported dma-buf on the i.MX 8M Plus is an error.** NXP's
+Vulkan driver (Vivante GC7000UL, 6.4.11.p4) accepts the import and the draw, but
+nothing drawn reaches the buffer, and a display shows what it held before.
+Reading the image back through Vulkan returns the right picture, so a readback
+does not show the fault. `import_texture` now refuses there, and so does
+`DrmScanoutTarget::with_gbm`, which draws into such imports. Earlier versions of
+the driver are taken to have the same fault. Vulkan still has no way to a
+display on that board without a compositor: the display refuses the memory
+Vulkan allocates itself. No other device refuses anything new.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`
