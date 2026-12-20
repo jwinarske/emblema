@@ -9,6 +9,7 @@
 //! modes differ in *how* the two mix per channel, so they need channels that
 //! are all distinct and none of them zero.
 
+use emblema_hal::workarounds::{Setting, Workaround, Workarounds};
 use emblema_hal::{
     blend::blend_advanced, Batch, BlendFactor, BlendMode, Capability, Error, Extent2D, Hal,
     HalContext, Material, PassDescriptor, PixelFormat, TextureDescriptor,
@@ -887,7 +888,7 @@ fn a_canvas_blends_advanced_modes_in_the_shader_when_asked() {
 /// all of them, since the driver answered one by one, and every test above
 /// still passed. Sizes that are not powers of two, in both directions, and on
 /// Vulkan both reads: the fetch every device makes, and the sampled read
-/// `ContextConfig::sample_destination` asks for where the driver would not.
+/// `Workaround::SampleDestination` asks for where the driver would not.
 #[gtest]
 fn a_destination_read_in_the_shader_lands_on_each_pixel() {
     fn stripes(width: u32, height: u32, columns: bool, over: Option<BlendMode>) -> Scene {
@@ -960,7 +961,7 @@ fn a_destination_read_in_the_shader_lands_on_each_pixel() {
     if let Ok(mut ctx) = Validated::with_config(ContextConfig {
         device: DevicePreference::Auto,
         withheld: Capability::AdvancedBlend.into(),
-        sample_destination: true,
+        workarounds: Workarounds::default().set(Workaround::SampleDestination, Setting::On),
         ..ContextConfig::default()
     }) {
         check::<VulkanHal>(&mut ctx, "vulkan, sampled");
@@ -1100,4 +1101,104 @@ fn shapes_and_gradients_blend_in_the_unit_as_in_the_shader() {
         compared += check_shapes_against_the_shader::<GlesHal>(&mut ctx, "gles");
     }
     eprintln!("compared {compared} modes' shapes between the blend unit and the shader");
+}
+
+/// How far the pixels of one flat draw are from each other, where the draw is
+/// two triangles, at `samples`.
+///
+/// Every pixel looked at is covered whole and blends one source over one
+/// destination, so all of them are the same color, and a sample blended twice
+/// where the triangles meet is not.
+fn seam<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> u8
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let extent = Extent2D::new(32, 32);
+    let (source, _, destination) = colors(mode);
+    let mut worst = 0;
+    // In pixels: the diagonal through pixel corners, and two slopes across them.
+    for [left, top, right, bottom] in [[0, 0, 32, 32], [3, 4, 15, 28], [2, 9, 30, 20]] {
+        let x = |at: i32| at as f32 / 16.0 - 1.0;
+        let corners = [
+            [x(left), x(top)],
+            [x(right), x(top)],
+            [x(right), x(bottom)],
+            [x(left), x(bottom)],
+        ];
+        let mut batch = Batch::new();
+        batch
+            .push(&corners, &QUAD, Material::solid(source), mode)
+            .expect("push");
+        let mut target = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                extent,
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("target");
+        let pass = PassDescriptor {
+            samples,
+            ..PassDescriptor::clear(destination)
+        };
+        ctx.submit_batch(&mut target, &batch, pass).expect("draw");
+        let pixels = ctx.read_texture(&mut target).expect("read");
+        ctx.destroy_texture(target);
+        let at = |x: i32, y: i32| &pixels[((y * 32 + x) * 4) as usize..][..4];
+        // Inside by a pixel, whichever way up a backend's rows are.
+        let (top, bottom) = (top.max(32 - bottom), bottom.min(32 - top));
+        let first = at(left + 1, top + 1);
+        for y in top + 1..bottom - 1 {
+            for x in left + 1..right - 1 {
+                for (a, b) in at(x, y).iter().zip(first) {
+                    worst = worst.max(a.abs_diff(*b));
+                }
+            }
+        }
+    }
+    worst
+}
+
+fn check_seams<H: Hal>(ctx: &mut H::Context, backend: &str) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    if !ctx.capabilities().advanced_blend {
+        eprintln!("skipping {backend}: no advanced blending in the blend unit");
+        return 0;
+    }
+    let mut checked = 0;
+    for samples in [1, 4] {
+        if !ctx.capabilities().sample_counts.supports(samples) {
+            continue;
+        }
+        for mode in BlendMode::ADVANCED {
+            let worst = seam::<H>(ctx, *mode, samples);
+            expect_true!(
+                worst <= 1,
+                "{backend} {mode} at {samples} samples: a flat fill is {worst} apart from itself"
+            );
+            checked += 1;
+        }
+    }
+    checked
+}
+
+/// A flat fill blended by an advanced mode is one color, the line where its two
+/// triangles meet included. On a Mali-T860 it was not; see
+/// `avoid-advanced-blend` in `emblema-hal-gles`'s registry. A driver that does
+/// without the modes is not looked at unless that is turned off.
+#[gtest]
+fn an_advanced_fill_has_no_seam_between_its_triangles() {
+    let mut checked = 0;
+    for (preference, label) in [
+        (DevicePreference::Auto, "vulkan/auto"),
+        (DevicePreference::Software, "vulkan/software"),
+    ] {
+        if let Ok(mut ctx) = Validated::new(preference) {
+            checked += check_seams::<VulkanHal>(&mut ctx, label);
+        }
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        checked += check_seams::<GlesHal>(&mut ctx, "gles");
+    }
+    eprintln!("looked for a seam in {checked} advanced fills");
 }

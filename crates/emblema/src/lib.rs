@@ -66,7 +66,7 @@ pub mod backend;
 pub mod context;
 
 pub use backend::{Backend, BackendPreference};
-pub use context::{Context, Image, Surface};
+pub use context::{Context, ContextConfig, Image, Surface};
 
 // The drawing API, so an application depends on this crate alone.
 pub use emblema_core::{
@@ -76,6 +76,13 @@ pub use emblema_core::{
     PointMode, PositionedGlyph, Recording, Rect, RoundingRadii, Sampling, Shader, SourceRect,
     Sprite, StrokeStyle, Style, TileMode, Transform2D, Vec2, VertexMode, Vertices, MAX_STOPS,
 };
+/// Driver workarounds: what there is, how to turn one on or off in
+/// [`ContextConfig::workarounds`], and how to read what was decided.
+pub mod workarounds {
+    pub use emblema_hal::workarounds::{
+        Decision, Reason, Setting, Workaround, Workarounds, ENVIRONMENT,
+    };
+}
 pub use emblema_hal::{
     mip_levels_for, BlendFactor, Capabilities, Error, Float32Support, Hal, MaterialVariant,
     MemoryBlocks, MemoryUse, Result, RuntimeProgram, ShaderVariant, TextureDescriptor,

@@ -119,6 +119,12 @@ fn main() {
 
     match command.as_deref() {
         Some("report") => {
+            // A backend that can't start is left out of the report, and with a
+            // misspelled name in the environment none can.
+            if let Err(e) = emblema_hal::workarounds::Workarounds::from_environment() {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
             let devices = report::gather();
             if rest.iter().any(|a| a == "--json") {
                 print!("{}", report::json(&devices));

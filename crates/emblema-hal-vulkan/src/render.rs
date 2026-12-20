@@ -77,7 +77,7 @@ pub(crate) struct PipelineKey {
 ///
 /// A caller's program keeps only the vertex stage, which every variant shares,
 /// so it takes the smallest. `samples_destination` is the device's; see
-/// `fetches_under_clears`.
+/// `Workaround::SampleDestination`.
 pub(crate) fn solid_variant(
     variant: ShaderVariant,
     samples_destination: bool,

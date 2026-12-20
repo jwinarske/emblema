@@ -6578,7 +6578,7 @@ on the Pi 4, and 2219 instructions with **33 spills and 20 fills** on the
 Pi 5. That the spilling is what interacts with the lowered equation is a
 reading, not a tested one.
 
-With the extension kept (`EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND=1`), the
+With the extension kept (`EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off`), the
 existing suites see it on both boards:
 `every_catalog_scene_renders_the_same_twice_in_one_context` fails, with
 all fifteen `blend/blend-mode-src-alpha-*` plates 194 to 255 levels apart
@@ -6588,12 +6588,12 @@ fails too. As the backend ships, `public_api` (301), `catalog` (37),
 `blend_modes` (13), `cross_backend` (8 and 2), `conformance` (11), `golden`
 and the GLES backend's own tests (31) all pass on both boards.
 
-**What the backend does.** `declined_extensions` in
-`crates/emblema-hal-gles/src/context.rs` takes both extensions out of the
+**What the backend does.** `avoid-advanced-blend`, in the registry in
+`crates/emblema-hal-gles/src/workarounds.rs`, takes both extensions out of the
 set a context reads its capabilities from, when `GL_RENDERER` begins
 `V3D `. That is the subtraction a withheld `Capability::AdvancedBlend`
 makes. `advanced_blend` is then false, and the canvas blends those modes in
-the shader against a copy of the target. `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND`
+the shader against a copy of the target. `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off`
 keeps the extension, for measuring a later Mesa. With that, on both boards:
 
 - `frame_loop`: 3 pass and 3 skip, in three runs each. The three that skip
@@ -6929,7 +6929,7 @@ each operand, on every device; it gives what the `select`s gave, and a
 defined zero where alpha is NaN. The destination read is a choice of variant,
 `emblema_shaders::Destination`: `Fetched` is the exact read every device
 keeps, and `Sampled` reads with `textureSampleLevel`. The Vulkan backend asks
-for `Sampled` only on this driver (`fetches_under_clears`, by vendor, device
+for `Sampled` only on this driver (`sample-destination`, by vendor, device
 and driver version, as the stencil write mask's workaround is), and
 `only_the_fetched_destination_variants_fetch` holds each variant to its read.
 
@@ -6947,8 +6947,8 @@ first, so it is never narrowed to a viewport, and that is the pixel's place
 in the destination too. `a_destination_read_in_the_shader_lands_on_each_pixel` draws
 the stripes at 1366 wide and 1080 tall, on both backends with the blend unit's
 modes withheld, and on Vulkan a second time with
-`ContextConfig::sample_destination`, which asks for the sampled read on any
-device, so that path is tested off this board too. Off it, the sampled read
+the `sample-destination` workaround turned on, which asks for the sampled read on
+any device, so that path is tested off this board too. Off it, the sampled read
 was not always exact: on a Mali-G57 and on SwiftShader the linear filter it
 went through mixed in about 1/255 of the neighboring pixel, so it now reads
 through a nearest sampler of its own (`on-android.md`, #460).
@@ -7124,3 +7124,31 @@ drawing wrong -- the device has no advanced-blend extension, and the renderer
 branches on that rather than on which backend it is.
 
 Last checked 2026-12-05, on `main` at the merge of #398.
+
+## A seam in Panfrost's advanced blend on a Mali-T860, measured 2026-12-20
+
+On a PinePhone Pro, the first Midgard GPU this ran on: `Mali-T860 (Panfrost)`,
+OpenGL ES 3.1, Mesa 24.0.2. It has no Vulkan driver, so this is the GLES backend
+alone. The 54 tests of `emblema-hal-gles` pass.
+
+`shapes_and_gradients_blend_in_the_unit_as_in_the_shader` failed: color-burn and
+multiply each 36 levels from the shader, where 32 is allowed. The pixels lie along
+the diagonal a quad's two triangles share, filled ones among them. With overlay at
+one of them the equation and the shader both give 180, 137, 167 and the blend unit
+162, 128, 195, which is the mean of one blend and of two: half the samples there
+were blended twice.
+
+| | filled pixels, worst of all modes |
+|---|---|
+| Panfrost, 4 samples | 36 |
+| Panfrost, 1 sample | 0 in a circle, 7 in a gradient |
+| llvmpipe of the same Mesa, 4 samples | 0 in a circle, 7 in a gradient |
+
+So `avoid-advanced-blend` is on there, as it is on V3D. Whether
+a later Mesa still does it, or a Mali-G52 does, is not known.
+`an_advanced_fill_has_no_seam_between_its_triangles` looks for it on any device
+that uses the modes; `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off` has it look on
+this one. That has not been run on the phone yet.
+
+`the_two_shapes_still_agree_under_perspective` fails there too, 1.11% apart in
+area, and passes with llvmpipe on the same phone. Why is not known.

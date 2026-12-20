@@ -77,6 +77,30 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**Driver workarounds can be turned on and off.** What emblema does differently on
+a driver that draws wrong was fixed in the code, and drivers change. Each such
+workaround now has a name, and a registry says which driver needs which, up to
+which version. An application overrides it with `Workarounds`, in
+`emblema::ContextConfig` or in either backend's, or from text with
+`Workarounds::parse`; `EMBLEMA_WORKAROUNDS` overrides both for a run.
+`Context::workarounds()` says what is on and why, `driver_version()` what the
+versions were compared with, and `cargo xtask report` prints both.
+`docs/driver-workarounds.md` lists them. No driver had anything changed but the one
+below. Breaking:
+- The Vulkan backend's `ContextConfig` and `GlesConfig` have a new field,
+  `workarounds`, so a struct literal without `..` stops compiling.
+- `ContextConfig::sample_destination` is gone: set `Workaround::SampleDestination`
+  to `Setting::On`.
+- `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND` is gone: use
+  `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off`.
+
+**Advanced blend modes have no seam on a Mali-T860.** Panfrost's
+`GL_KHR_blend_equation_advanced` there (Mesa 24.0.2) blends some samples twice
+where a shape's two triangles meet, at four samples: a faint diagonal line, up to
+36 levels off. `avoid-advanced-blend` is on for that GPU, so `advanced_blend` is
+false, and a canvas made `with_advanced_blends_in_shader` draws those modes right.
+One made without it is refused them there now.
+
 **A window can show a frame that draws nothing.** `SwapchainTarget` refused a
 recording with an empty root, so an application with a blank screen had no first
 frame. It now shows its background color, as `DrmScanoutTarget` does, and a

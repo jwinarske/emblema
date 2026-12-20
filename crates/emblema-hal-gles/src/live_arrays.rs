@@ -25,7 +25,8 @@
 //! write outside a heap block for any of the shapes that triggered it, and the
 //! same pixels.
 //!
-//! The rewrite is applied only on a Vivante driver; elsewhere the caller's
+//! The rewrite is applied under `Workaround::KeepUniformArrays`, which is on for
+//! a Vivante driver; elsewhere the caller's
 //! source is compiled as given.
 
 /// The name the caller's `main` is given, so the added one can call it.
@@ -107,7 +108,7 @@ pub(crate) fn keep_block_arrays_live(source: &str) -> Result<Option<String>, Str
     }
 
     renamed.push_str(
-        "\n// Added on a Vivante driver: each uniform-block array read whole, on a\n\
+        "\n// Added by keep-uniform-arrays: each uniform-block array read whole, on a\n\
          // branch no fragment takes, so the compiler keeps every element. See\n\
          // VIV-8 in github.com/jwinarske/vivante-spirv-crash.\n\
          void main() {\n",

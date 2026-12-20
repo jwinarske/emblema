@@ -2,6 +2,7 @@
 
 use crate::backend::{no_backend, Backend, BackendPreference};
 use emblema_core::Recording;
+use emblema_hal::workarounds::{Decision, Workarounds};
 use emblema_hal::{
     Capabilities, Error, Extent2D, HalContext, MemoryBlocks, MemoryUse, PixelFormat, Result,
     RuntimeProgram,
@@ -26,15 +27,53 @@ pub enum Context {
     Gles(emblema_hal_gles::GlesContext),
 }
 
+/// How to create a [`Context`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContextConfig {
+    /// Which backend to use.
+    pub backend: BackendPreference,
+    /// The blocks the backend takes device memory in, where it is the one that
+    /// places it (Vulkan).
+    pub memory: MemoryBlocks,
+    /// Driver workarounds to turn on or off. By default each is as this
+    /// library's registry says for the driver; see [`crate::workarounds`].
+    ///
+    /// ```
+    /// use emblema::workarounds::{Setting, Workaround, Workarounds};
+    ///
+    /// let config = emblema::ContextConfig {
+    ///     workarounds: Workarounds::default()
+    ///         .set(Workaround::AvoidAdvancedBlend, Setting::Off)
+    ///         .set(Workaround::RepeatPendingBarriers, Setting::On),
+    ///     ..Default::default()
+    /// };
+    /// # let _ = config;
+    /// ```
+    pub workarounds: Workarounds,
+}
+
 impl Context {
     /// Create a context, choosing a backend.
     pub fn new(preference: BackendPreference) -> Result<Self> {
-        Self::with_memory(preference, MemoryBlocks::default())
+        Self::with_config(ContextConfig {
+            backend: preference,
+            ..Default::default()
+        })
     }
 
     /// Create a context whose backend takes device memory in blocks of
     /// these sizes, where the backend is the one that places it (Vulkan).
     pub fn with_memory(preference: BackendPreference, blocks: MemoryBlocks) -> Result<Self> {
+        Self::with_config(ContextConfig {
+            backend: preference,
+            memory: blocks,
+            ..Default::default()
+        })
+    }
+
+    /// Create a context with explicit configuration.
+    pub fn with_config(config: ContextConfig) -> Result<Self> {
+        let preference = config.backend;
         let mut attempts = Vec::new();
 
         #[cfg(feature = "vulkan")]
@@ -43,8 +82,11 @@ impl Context {
             BackendPreference::Auto | BackendPreference::Vulkan
         ) {
             match emblema_hal_vulkan::VulkanContext::with_memory(
-                emblema_hal_vulkan::ContextConfig::default(),
-                blocks,
+                emblema_hal_vulkan::ContextConfig {
+                    workarounds: config.workarounds,
+                    ..Default::default()
+                },
+                config.memory,
             ) {
                 Ok(ctx) => return Ok(Self::Vulkan(ctx)),
                 Err(e) => attempts.push((Backend::Vulkan, e)),
@@ -56,13 +98,17 @@ impl Context {
             preference,
             BackendPreference::Auto | BackendPreference::Gles
         ) {
-            match emblema_hal_gles::GlesContext::new(emblema_hal_gles::DisplayTarget::Surfaceless) {
+            match emblema_hal_gles::GlesContext::with_config(emblema_hal_gles::GlesConfig {
+                target: emblema_hal_gles::DisplayTarget::Surfaceless,
+                workarounds: config.workarounds,
+                ..Default::default()
+            }) {
                 Ok(ctx) => return Ok(Self::Gles(ctx)),
                 Err(e) => attempts.push((Backend::Gles, e)),
             }
         }
 
-        let _ = (preference, blocks);
+        let _ = preference;
         Err(no_backend(attempts))
     }
 
@@ -85,6 +131,28 @@ impl Context {
             Self::Vulkan(_) => Backend::Vulkan,
             #[cfg(feature = "gles")]
             Self::Gles(_) => Backend::Gles,
+        }
+    }
+
+    /// What was decided about each driver workaround the backend has, and why.
+    /// Each prints as one line, for a log.
+    pub fn workarounds(&self) -> &[Decision] {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.workarounds(),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => ctx.workarounds(),
+        }
+    }
+
+    /// The driver's version as the workarounds' versions are compared with it.
+    /// `None` on a GLES driver that is not Mesa's.
+    pub fn driver_version(&self) -> Option<[u32; 3]> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => Some(ctx.driver_version()),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => ctx.driver_version(),
         }
     }
 

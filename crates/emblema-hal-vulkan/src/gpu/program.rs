@@ -242,7 +242,9 @@ pub struct Limits {
     /// does not, a draw that would write stencil through a mask without
     /// every one of its eight bits is refused: the device would write them
     /// all. VeriSilicon's driver on the GC7000UL, up to 6.4.11, is such a
-    /// device, known by name.
+    /// device, known by name
+    /// ([`Workaround::RefuseStencilWriteMasks`](emblema_hal::workarounds::Workaround)),
+    /// unless the application turned that off.
     ///
     /// Any other is known by being asked: the first draw that would write
     /// stencil through such a mask, into a format not yet measured, first
@@ -263,7 +265,8 @@ pub struct Limits {
     /// Whether a vertex stage may read a texture made as a render target, of
     /// color or of depth. Where it may not, a draw whose vertex stage reads one is
     /// refused: the driver would end the process. VeriSilicon's driver on
-    /// the GC7000UL, up to 6.4.11, is such a device, known by name. A
+    /// the GC7000UL, up to 6.4.11, is such a device, known by name, unless the
+    /// application turned `refuse-vertex-reads-of-targets` off. A
     /// texture not made as a render target is read there like any other, and
     /// a fragment stage reads either. Asking only for a texture's size
     /// counts as reading it.

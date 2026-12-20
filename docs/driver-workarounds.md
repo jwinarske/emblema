@@ -1,0 +1,89 @@
+# Driver workarounds
+
+Some drivers draw wrong, or crash, when asked for something they say they can do.
+Where that was measured, emblema does it another way on that driver, or refuses it
+with an error. Each such workaround has a name, and an application can turn any of
+them on or off.
+
+## Seeing what is on
+
+`cargo xtask report` prints the driver's version and each workaround that a rule, the
+application or the environment had a say in. A program can print the same:
+
+```rust
+for decision in ctx.workarounds() {
+    println!("{decision}");
+}
+// avoid-advanced-blend on: needed on Mesa's V3D
+```
+
+## Changing it
+
+In the application, for a driver that has been fixed or one emblema has not met:
+
+```rust
+use emblema::workarounds::{Setting, Workaround, Workarounds};
+
+let ctx = emblema::Context::with_config(emblema::ContextConfig {
+    workarounds: Workarounds::default()
+        .set(Workaround::AvoidAdvancedBlend, Setting::Off)
+        .set(Workaround::RepeatPendingBarriers, Setting::On),
+    ..Default::default()
+})?;
+```
+
+From text, which an application can keep in a configuration file of its own.
+emblema reads no file itself:
+
+```rust
+let workarounds = Workarounds::parse("avoid-advanced-blend=off,repeat-pending-barriers=on")?;
+```
+
+For one run, without building again:
+
+```sh
+EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off ./app
+```
+
+`on` and `off` hold whatever the driver. `auto`, the default, is what the registry
+says. One for the `gpu` module or for dma-bufs is reported in a build without them
+too, where it has nothing to change. The application overrides the registry, and the environment overrides the
+application. A name that does not exist is an error, not ignored.
+
+## What there is
+
+| name | what it does | backend | on by default for |
+|---|---|---|---|
+| `avoid-advanced-blend` | does without the driver's advanced blend modes; a canvas made `with_advanced_blends_in_shader` blends them in the shader, and any other is refused them | both | lavapipe; GLES on Mesa's V3D; GLES on Mesa's Panfrost on a Mali-T860 |
+| `refuse-subresource-loads` | reports that a pass can't keep what is in a level or slice other than the first | Vulkan | Mesa's driver for PowerVR |
+| `repeat-pending-barriers` | records a submission's last barrier again in the next | Vulkan, `gpu` module | Mesa's V3DV |
+| `refuse-stencil-write-masks` | refuses a stencil write mask that holds bits back | Vulkan, `gpu` module | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
+| `refuse-separate-stencil-write-masks` | refuses two faces with different stencil write masks | Vulkan, `gpu` module | Qualcomm's driver on an Adreno 640, up to 512.649.0 |
+| `refuse-vertex-reads-of-targets` | refuses a vertex stage that reads a texture made to be drawn into | Vulkan, `gpu` module | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
+| `sample-destination` | samples what is under an advanced blend done in the shader, rather than fetching it | Vulkan | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
+| `refuse-draws-into-imports` | refuses to draw into an imported dma-buf | Vulkan | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
+| `keep-uniform-arrays` | keeps every array in a runtime program's uniform block in use; refuses a program whose source it can't rewrite, such as one using names that begin `emblema_` | GLES | Vivante's drivers |
+
+Two of them keep a driver from going wrong in memory. **With
+`refuse-vertex-reads-of-targets` or `keep-uniform-arrays` off on a driver that
+needs it, the process can crash.** emblema does as it is told.
+
+With either of the two about stencil write masks off, emblema does not take the
+fault for granted, and still measures the device the first time a draw needs the
+answer, as it does on one it has no rule for. If the device draws the mask wrong,
+the draw is refused.
+
+## Adding a rule
+
+The rules are in `src/workarounds.rs` of each backend, each beside what was
+measured. One says how to tell the driver, which workaround it needs, and for which
+versions:
+
+- `UpTo` the latest version measured to be wrong, where a test says if a later
+  driver has the fault still. A later driver gets the benefit of the doubt.
+- `All`, where a later version is as likely to be wrong and the workaround costs
+  little next to a wrong picture. Give it a version once one is measured to be
+  right.
+
+A new workaround also needs a name in `emblema_hal::workarounds`. Names don't
+change once released, since a configuration may hold them.

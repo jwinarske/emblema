@@ -20,6 +20,7 @@ pub mod fence;
 pub mod hal;
 mod live_arrays;
 pub mod render;
+mod workarounds;
 
 pub use context::{DisplayTarget, Egl, GlesConfig, GlesContext};
 pub use debug::{DebugMessage, DebugSeverity, Validated};
