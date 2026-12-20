@@ -1157,6 +1157,81 @@ where
     worst
 }
 
+/// The same inside a circle, whose fragments each work out from a varying how
+/// far they are covered. A solid fill reads no varying, and on the Mali-T860
+/// this was written for has no seam (2026-12-20).
+fn seam_in_a_circle<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> u8
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let extent = Extent2D::new(32, 32);
+    let (source, _, destination) = colors(mode);
+    let mut worst = 0;
+    // Centered down the target, so the same whichever way up its rows are.
+    for (across, radius) in [(10.0f32, 8.0f32), (16.0, 14.0), (20.0, 11.0)] {
+        let x = |at: f32| at / 16.0 - 1.0;
+        let (left, right) = (x(across - radius), x(across + radius));
+        let (top, bottom) = (x(16.0 - radius), x(16.0 + radius));
+        let circle = Material::Ellipse {
+            color: source,
+            half_size: [radius; 2],
+            // From the clip space back to pixels from the center, by columns.
+            to_local: [
+                16.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                16.0,
+                0.0,
+                0.0,
+                16.0 - across,
+                0.0,
+                1.0,
+                0.0,
+            ],
+            stroke: 0.0,
+        };
+        let mut batch = Batch::new();
+        batch
+            .push(
+                &[[left, top], [right, top], [right, bottom], [left, bottom]],
+                &QUAD,
+                circle,
+                mode,
+            )
+            .expect("push");
+        let mut target = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                extent,
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("target");
+        // Asked of the pass: a canvas draws at one sample where nothing it was
+        // given needs more, which a circle does not.
+        let pass = PassDescriptor {
+            samples,
+            ..PassDescriptor::clear(destination)
+        };
+        ctx.submit_batch(&mut target, &batch, pass).expect("draw");
+        let pixels = ctx.read_texture(&mut target).expect("read");
+        ctx.destroy_texture(target);
+        // Two pixels in from the edge, where each is covered whole.
+        let mut inside = pixels.chunks_exact(4).enumerate().filter(|(i, _)| {
+            let (x, y) = ((i % 32) as f32 + 0.5, (i / 32) as f32 + 0.5);
+            (x - across).hypot(y - 16.0) < radius - 2.0
+        });
+        let (_, first) = inside.next().expect("a pixel inside");
+        assert_ne!(first, &pixels[..4], "{mode}: the circle drew nothing");
+        for (_, pixel) in inside {
+            for (a, b) in pixel.iter().zip(first) {
+                worst = worst.max(a.abs_diff(*b));
+            }
+        }
+    }
+    worst
+}
+
 fn check_seams<H: Hal>(ctx: &mut H::Context, backend: &str) -> usize
 where
     H::Context: HalContext<Hal = H>,
@@ -1171,12 +1246,16 @@ where
             continue;
         }
         for mode in BlendMode::ADVANCED {
-            let worst = seam::<H>(ctx, *mode, samples);
-            expect_true!(
-                worst <= 1,
-                "{backend} {mode} at {samples} samples: a flat fill is {worst} apart from itself"
-            );
-            checked += 1;
+            for (shape, worst) in [
+                ("a solid fill", seam::<H>(ctx, *mode, samples)),
+                ("a circle", seam_in_a_circle::<H>(ctx, *mode, samples)),
+            ] {
+                expect_true!(
+                    worst <= 1,
+                    "{backend} {mode} at {samples} samples: {shape} is {worst} apart from itself"
+                );
+                checked += 1;
+            }
         }
     }
     checked

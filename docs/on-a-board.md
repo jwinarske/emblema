@@ -7148,7 +7148,10 @@ So `avoid-advanced-blend` is on there, as it is on V3D. Whether
 a later Mesa still does it, or a Mali-G52 does, is not known.
 `an_advanced_fill_has_no_seam_between_its_triangles` looks for it on any device
 that uses the modes; `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off` has it look on
-this one. That has not been run on the phone yet.
+this one. A solid fill
+has no seam there: the test drew only those at first, and passed on the phone with
+the workaround off. It draws circles as well now, which read a varying as the
+shapes that showed the seam do.
 
 `the_two_shapes_still_agree_under_perspective` fails there too, 1.11% apart in
 area, and passes with llvmpipe on the same phone. Why is not known.
