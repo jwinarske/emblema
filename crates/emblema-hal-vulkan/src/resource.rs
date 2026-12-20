@@ -752,7 +752,30 @@ pub(crate) fn transition(
     from: vk::ImageLayout,
     to: vk::ImageLayout,
 ) {
+    transition_after(
+        device,
+        cmd,
+        image,
+        from,
+        to,
+        vk::PipelineStageFlags::empty(),
+    );
+}
+
+/// [`transition`], waiting for `after` as well as what `from` says.
+///
+/// For an image a semaphore hands over: the semaphore is waited on at a stage,
+/// and only a barrier that names that stage comes after it.
+pub(crate) fn transition_after(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    after: vk::PipelineStageFlags,
+) {
     let (src_stage, src_access) = source_scope(from);
+    let src_stage = src_stage | after;
     let (dst_stage, dst_access) = destination_scope(to);
 
     let barrier = vk::ImageMemoryBarrier::default()

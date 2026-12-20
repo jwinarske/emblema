@@ -1157,3 +1157,85 @@ fn asking_about_a_frame_still_drawing_does_not_wait_for_it() {
         }
     });
 }
+
+/// A blank screen is a frame: its background is shown, and it has a serial.
+#[test]
+fn a_frame_that_draws_nothing_shows_its_background() {
+    use emblema_core::{Canvas, Color, Layer, Paint, Rect};
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let extent = target.extent();
+        // Alone, after layers that nothing composites, and multisampled.
+        for (frame, layer, samples) in [(1, false, 1), (2, true, 1), (3, false, 4)] {
+            if !ctx.capabilities().sample_counts.supports(samples) {
+                continue;
+            }
+            let mut canvas = Canvas::new(extent);
+            canvas.clear(Color::linear(1.0, 0.0, 1.0, 1.0));
+            let mut recording = canvas.finish();
+            if layer {
+                let mut with_layer = Canvas::new(extent);
+                with_layer.clear(Color::linear(1.0, 0.0, 1.0, 1.0));
+                with_layer.save_layer(Layer::opacity(0.5));
+                with_layer
+                    .draw_rect(
+                        Rect::new(0.0, 0.0, 8.0, 8.0),
+                        &Paint::fill(Color::linear(0.0, 1.0, 0.0, 1.0)),
+                    )
+                    .expect("rect");
+                with_layer.restore();
+                recording = with_layer.finish();
+                let root = recording.passes.last_mut().expect("a root");
+                root.batch.clear();
+            }
+            // Set here: a canvas asks for no samples where nothing needs them.
+            let root = recording.passes.last_mut().expect("a root");
+            root.descriptor.samples = samples;
+            assert!(recording.root().batch.is_empty(), "something is drawn");
+            assert_eq!(recording.passes.len() > 1, layer);
+
+            target.acquire(ctx).expect("acquire");
+            target
+                .submit_recording(ctx, &recording, &[])
+                .expect("a frame that draws nothing");
+            assert_eq!(target.last_serial().get(), frame);
+            let image = target.acquired_image().expect("acquired");
+            let pixels = ctx.read_texture(image).expect("readback");
+            // Magenta, so the order of red and blue does not matter.
+            assert!(
+                pixels.chunks_exact(4).all(|p| p == [255, 0, 255, 255]),
+                "the background is not there: {:?}",
+                &pixels[..4]
+            );
+            target.present(ctx).expect("present");
+        }
+    });
+}
+
+/// A canvas nobody cleared keeps what the image held, so its layout is changed
+/// by a barrier of its own, which has to wait for the acquisition. Validation,
+/// in `with_target`, is what sees one that does not.
+#[test]
+fn a_frame_without_a_background_waits_for_its_image() {
+    use emblema_core::{Canvas, Color, Paint, Rect};
+    with_target(PresentMode::Fifo, |ctx, target| {
+        for draws in [false, true, false, true, false, true] {
+            let mut canvas = Canvas::new(target.extent());
+            if draws {
+                canvas
+                    .draw_rect(
+                        Rect::new(0.0, 0.0, 8.0, 8.0),
+                        // One sample: a multisampled pass has to clear.
+                        &Paint::fill(Color::linear(0.0, 1.0, 0.0, 1.0)).with_anti_alias(false),
+                    )
+                    .expect("rect");
+            }
+            let recording = canvas.finish();
+            assert!(recording.root().descriptor.clear.is_none());
+            target.acquire(ctx).expect("acquire");
+            target
+                .submit_recording(ctx, &recording, &[])
+                .expect("submit");
+            target.present(ctx).expect("present");
+        }
+    });
+}

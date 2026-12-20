@@ -1126,10 +1126,9 @@ where
         };
         self.usable(ctx)?;
         if recording.root().batch.is_empty() {
-            // A frame that draws nothing is a clear, and a clear has no
-            // deferred form: it is waited for, and the commit carries no
-            // fence, as a frame the caller rendered and waited for carries
-            // none.
+            // A frame that draws nothing is a clear, short enough to wait for:
+            // the commit carries no fence, as a frame the caller rendered and
+            // waited for carries none.
             emblema_core::execute::<H>(ctx, &mut self.slots[index].texture, recording, images)?;
             self.next_serial();
             return Ok(());
@@ -1181,8 +1180,8 @@ where
     /// When a target goes, so do its serials, and what was tagged against them
     /// is safe to free only once their work has finished. Destroying the target
     /// ([`PresentTarget::destroy`]) waits for each submission for as long as the
-    /// standard frame-loop wait, or longer where retiring it waits too, and says nothing about
-    /// whether the wait ran out. Dropping it without destroying it waits for
+    /// standard frame-loop wait, or longer where retiring it waits too, and
+    /// says nothing about whether the wait ran out. Dropping it without destroying it waits for
     /// nothing, and its buffers and fences are never released: only the output
     /// lets go of what it holds, as [`crate::KmsOutput`] does when it drops. So
     /// before replacing a target, call [`Self::wait_for_serial`] with this, and

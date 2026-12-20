@@ -475,8 +475,8 @@ impl SwapchainTarget {
             })
             .image_array_layers(1)
             // Transfer destination as well as attachment, because reading a
-            // presented frame back is how a test knows what was shown, and a
-            // clear of an empty batch goes through a transfer.
+            // presented frame back is how a test knows what was shown, and the
+            // context's own clear, which a caller may use, is a transfer.
             .image_usage(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
@@ -689,6 +689,11 @@ impl SwapchainTarget {
     /// being read until [`Self::completed_serial`] reaches the serial this
     /// frame was given, which [`Self::last_serial`] reads right after. A call
     /// that fails gives none, and `images` are then free as before it.
+    ///
+    /// A recording that draws nothing shows its background: the image is
+    /// cleared to the root's color, and presented like any other. Clear the
+    /// canvas of every frame: the image of one with no background starts as
+    /// whatever the engine handed over, an older frame or nothing defined.
     pub fn submit_recording(
         &mut self,
         ctx: &mut VulkanContext,
@@ -864,6 +869,14 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
                     self.rebuild(ctx, None)?;
                     self.engine_rebuilds += 1;
+                }
+                // The engine's doing rather than a fault: a compositor may hold
+                // every image of a window it is not showing. Mesa's headless
+                // surface waits the time out and then says `NOT_READY`.
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                    return Err(Error::Timeout {
+                        what: "the display to give back an image to draw into",
+                    })
                 }
                 Err(e) => return Err(driver_err(ctx, "acquire_next_image", e)),
             }
@@ -1336,5 +1349,100 @@ mod tests {
             )),
             vk::SurfaceTransformFlagsKHR::ROTATE_180
         );
+    }
+
+    /// An engine holding every image is a timeout, told apart from a fault, and
+    /// the target goes on once it gives one back.
+    #[test]
+    fn an_engine_that_holds_every_image_is_a_timeout() {
+        use emblema_hal::{Batch, PassDescriptor};
+        let config = emblema_hal_vulkan::ContextConfig {
+            validation: true,
+            ..Default::default()
+        };
+        let Ok(mut ctx) = VulkanContext::with_config(config) else {
+            return;
+        };
+        let Ok(surface) = crate::create_headless_surface(&ctx) else {
+            return;
+        };
+        let size = Extent2D::new(16, 16);
+        let Ok(mut target) = SwapchainTarget::new(&mut ctx, surface, size, PresentMode::Fifo)
+        else {
+            // A device that cannot present to it.
+            // SAFETY: nothing was built on it.
+            unsafe { crate::destroy_surface(&ctx, surface) };
+            return;
+        };
+
+        target.acquire(&mut ctx).expect("acquire");
+        target
+            .submit(&mut ctx, &Batch::new(), PassDescriptor::clear([0.0; 4]))
+            .expect("submit");
+        target.present(&mut ctx).expect("present");
+        target
+            .wait_for_serial(&ctx, target.last_serial())
+            .expect("wait");
+
+        // Take the images behind the target's back, and keep them.
+        let mut taken = Vec::new();
+        loop {
+            let fence = unsafe {
+                ctx.raw_device()
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }
+            .expect("fence");
+            let got = unsafe {
+                target
+                    .loader
+                    .acquire_next_image(target.swapchain, 0, vk::Semaphore::null(), fence)
+            };
+            if got.is_err() {
+                unsafe { ctx.raw_device().destroy_fence(fence, None) };
+                break;
+            }
+            unsafe { ctx.raw_device().wait_for_fences(&[fence], true, u64::MAX) }.expect("wait");
+            taken.push((got.expect("an image").0, fence));
+            assert!(taken.len() <= target.image_count(), "one image twice");
+        }
+
+        let error = target.acquire(&mut ctx).err();
+        assert!(matches!(error, Some(Error::Timeout { .. })), "{error:?}");
+        // The GPU has nothing left to do, which is how a caller knows whose
+        // doing it is.
+        assert_eq!(
+            target.completed_serial(&ctx).expect("completed"),
+            target.last_serial()
+        );
+        assert_eq!(target.last_serial().get(), 1);
+
+        // One given back, and the next frame goes through.
+        let (index, fence) = taken.pop().expect("an image");
+        unsafe { ctx.raw_device().destroy_fence(fence, None) };
+        ctx.transition_for_present(&target.images[index as usize])
+            .expect("transition");
+        let (swapchains, indices) = ([target.swapchain], [index]);
+        let info = vk::PresentInfoKHR::default()
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        unsafe { target.loader.queue_present(ctx.raw_queue(), &info) }.expect("give it back");
+        target.acquire(&mut ctx).expect("acquire");
+        target
+            .submit(&mut ctx, &Batch::new(), PassDescriptor::clear([0.0; 4]))
+            .expect("submit");
+        target.present(&mut ctx).expect("present");
+
+        for (_, fence) in taken {
+            unsafe { ctx.raw_device().destroy_fence(fence, None) };
+        }
+        target.destroy(&mut ctx);
+        // SAFETY: the swapchain built on it has just been destroyed.
+        unsafe { crate::destroy_surface(&ctx, surface) };
+        let errors: Vec<_> = ctx
+            .validation_messages()
+            .into_iter()
+            .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "validation errors: {errors:?}");
     }
 }

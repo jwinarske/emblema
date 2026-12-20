@@ -65,6 +65,19 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**A window can show a frame that draws nothing.** `SwapchainTarget` refused a
+recording with an empty root, so an application with a blank screen had no first
+frame. It now shows its background color, as `DrmScanoutTarget` does, and a
+deferred submission of an empty batch on Vulkan clears and returns a fence.
+
+A frame whose canvas was never cleared changed its window image's layout before
+the display had handed the image over. The change now waits for that.
+
+`SwapchainTarget::acquire` returns `Error::Timeout` where the display gives back
+no image in time, as a compositor may for a window it is not showing. It was
+`Error::Backend`, with only the text to tell it by. When `completed_serial()`
+equals `last_serial()` the GPU has finished, and the display is what holds them.
+
 **Displays that take no format modifiers.** `imx-drm`, on the i.MX 8M Plus, is
 one. `KmsOutput` found no formats on such a display, so no target could be made
 for it, and it described every framebuffer with a flag the kernel refuses there.
