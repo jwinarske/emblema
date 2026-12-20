@@ -231,8 +231,9 @@ pub trait HalContext {
     /// It reaches the GPU no later than the next submission, in order, and
     /// nothing waits for it, so a frame of many layers costs one submission
     /// rather than one each. Whatever it draws into or samples must live until
-    /// that submission has finished; destroying such a texture sooner is safe
-    /// and waits. An error in running it is the later submission's.
+    /// that submission has finished. Destroying such a texture before it is
+    /// made is safe: the backend keeps it, or waits. An error in running it is
+    /// the later submission's.
     ///
     /// The default submits at once, which keeps every promise but the speed.
     fn record_batch_textured(

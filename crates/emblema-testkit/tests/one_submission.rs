@@ -217,8 +217,8 @@ fn layers_no_root_followed_can_still_be_read_or_thrown_away() {
     let recording = frame(1, 0.0);
     let format = PixelFormat::Rgba8Unorm.intermediate();
 
-    // Thrown away, as a caller does whose root failed: destroying one runs
-    // what is recorded first, since that still reads it.
+    // Thrown away, as a caller does whose root failed: what is recorded reads
+    // them still, and keeps them until it has run.
     execute_layers::<VulkanHal>(&mut ctx, &recording, &[], format)
         .expect("layers")
         .destroy(&mut ctx);
@@ -329,6 +329,260 @@ fn a_pass_recorded_after_an_upload_is_ordered_after_it() {
     // waits for them, which would order the copy whatever the pass said.
     let want = draw(&mut ctx, false);
     assert_eq!(draw(&mut ctx, true), want);
+    ctx.destroy_texture(target);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// One pass that draws an image over everything, and what it leaves.
+fn image_pass() -> Recording {
+    let all = Rect::new(0.0, 0.0, 128.0, 128.0);
+    let mut canvas = Canvas::new(EXTENT).with_samples(1);
+    canvas.clear(rgb(0.0, 0.0, 0.0));
+    canvas.draw_rect(all, &Paint::image(0, all)).expect("image");
+    canvas.finish()
+}
+
+fn filled(ctx: &mut Validated, value: u8) -> VulkanTexture {
+    let mut texture = ctx
+        .create_texture(&TextureDescriptor::sampled(EXTENT, PixelFormat::Rgba8Unorm))
+        .expect("image");
+    let bytes = vec![value; (EXTENT.width * EXTENT.height * 4) as usize];
+    ctx.record_write_texture(&mut texture, &bytes)
+        .expect("write");
+    texture
+}
+
+/// What a frame loop does that uploads before it lets an earlier frame's
+/// layers go: nothing recorded uses those, so there is nothing to wait for.
+#[test]
+fn destroying_what_nothing_recorded_uses_submits_nothing() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let mut target = surface(&mut ctx);
+    let warm = filled(&mut ctx, 255);
+    ctx.submit_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&warm])
+        .expect("warm");
+    ctx.destroy_texture(warm);
+
+    let old = surface(&mut ctx);
+    let before = ctx.submissions();
+    let image = filled(&mut ctx, 200);
+    ctx.destroy_texture(old);
+    assert_eq!(ctx.submissions(), before, "an unrelated texture waited");
+    ctx.submit_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&image])
+        .expect("draw");
+    assert_eq!(ctx.submissions() - before, 1, "the upload went by itself");
+    let pixels = ctx.read_texture(&mut target).expect("read");
+    assert_eq!(pixels[0], 200);
+    ctx.destroy_texture(image);
+    ctx.destroy_texture(target);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// Destroyed while recorded work reads it, writes it and draws into it, a
+/// texture lasts until that has run, by a wait and by a fence alike.
+#[test]
+fn a_texture_destroyed_while_recorded_lasts_until_that_has_run() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let mut target = surface(&mut ctx);
+    let warm = filled(&mut ctx, 255);
+    ctx.submit_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&warm])
+        .expect("warm");
+    ctx.destroy_texture(warm);
+
+    for by_fence in [false, true] {
+        let value = if by_fence { 90 } else { 180 };
+        let before = ctx.submissions();
+        let image = filled(&mut ctx, value);
+        let mut between = surface(&mut ctx);
+        ctx.record_batch_textured(&mut between, &pass.batch, pass.descriptor, &[&image])
+            .expect("first");
+        ctx.destroy_texture(image);
+        ctx.record_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&between])
+            .expect("second");
+        ctx.destroy_texture(between);
+        // Uploaded and never drawn.
+        let unused = filled(&mut ctx, 1);
+        ctx.destroy_texture(unused);
+        assert_eq!(ctx.submissions(), before, "destroying one submitted");
+        if by_fence {
+            let mut other = surface(&mut ctx);
+            let fence = ctx
+                .submit_batch_deferred(&mut other, &emblema_hal::Batch::new(), pass.descriptor)
+                .expect("deferred");
+            assert!(fence.wait(FRAME_WAIT_TIMEOUT).expect("wait"));
+            ctx.retire_fence(fence);
+            ctx.destroy_texture(other);
+        } else {
+            ctx.finish_recorded().expect("finish");
+        }
+        assert_eq!(ctx.submissions() - before, 1);
+        let pixels = ctx.read_texture(&mut target).expect("read");
+        assert!(
+            pixels.chunks(4).all(|p| p[0] == value),
+            "{:?}",
+            &pixels[..4]
+        );
+    }
+    ctx.destroy_texture(target);
+
+    // And where nothing ever submits them, they go with the context.
+    let left = filled(&mut ctx, 1);
+    ctx.destroy_texture(left);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A caller that uploads, destroys and never submits does not gather them
+/// without end.
+#[test]
+fn only_so_much_is_held_for_what_is_recorded() {
+    let Some(mut ctx) = context() else { return };
+    let size = Extent2D::new(1024, 1024);
+    let bytes = vec![9; 4 << 20];
+    // What one takes, which is the driver's to say: it may pad an image, or keep
+    // something beside it.
+    let desc = TextureDescriptor::sampled(size, PixelFormat::Rgba8Unorm);
+    let empty = ctx.memory_used().device;
+    let one = ctx.create_texture(&desc).expect("image");
+    let each = ctx.memory_used().device - empty;
+    ctx.destroy_texture(one);
+    let fit = (64 << 20) / each;
+    assert!((1..=16).contains(&fit), "{each} bytes each");
+    let before = ctx.submissions();
+    for i in 0..=fit {
+        assert_eq!(ctx.submissions(), before, "waited at {i}");
+        let mut texture = ctx.create_texture(&desc).expect("image");
+        ctx.record_write_texture(&mut texture, &bytes)
+            .expect("write");
+        ctx.destroy_texture(texture);
+    }
+    assert_eq!(ctx.submissions() - before, 1, "more than 64 MiB was held");
+
+    // Small ones by their number.
+    ctx.finish_recorded().expect("finish");
+    let before = ctx.submissions();
+    for i in 0..65 {
+        assert_eq!(ctx.submissions(), before, "waited at {i}");
+        let small = filled(&mut ctx, 1);
+        ctx.destroy_texture(small);
+    }
+    assert_eq!(ctx.submissions() - before, 1, "more than 64 were held");
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// An image somebody else owns may be destroyed by them as soon as its
+/// wrapper is, so what is recorded has to run first; but only if it uses it.
+#[test]
+fn a_wrapped_image_is_let_go_only_once_unused() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let image = filled(&mut ctx, 50);
+    ctx.finish_recorded().expect("upload");
+    let mut owned = surface(&mut ctx);
+    ctx.submit_batch_textured(&mut owned, &pass.batch, pass.descriptor, &[&image])
+        .expect("warm");
+    let wrap = |ctx: &mut Validated, owned: &VulkanTexture| {
+        ctx.wrap_image(
+            owned.raw_image(),
+            EXTENT,
+            PixelFormat::Rgba8Unorm,
+            ash::vk::ImageLayout::UNDEFINED,
+        )
+    };
+    for used in [false, true] {
+        let before = ctx.submissions();
+        let mut wrapped = wrap(&mut ctx, &owned);
+        let other = filled(&mut ctx, 2);
+        if used {
+            ctx.record_batch_textured(&mut wrapped, &pass.batch, pass.descriptor, &[&image])
+                .expect("pass");
+        }
+        ctx.destroy_texture(wrapped);
+        assert_eq!(ctx.submissions() - before, u64::from(used));
+        ctx.destroy_texture(other);
+    }
+    // At once, as its owner may.
+    ctx.destroy_texture(owned);
+    ctx.destroy_texture(image);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A clear with nothing drawn uses its target as a pass does.
+#[test]
+fn a_target_destroyed_after_a_recorded_clear_lasts_until_it_has_run() {
+    let Some(mut ctx) = context() else { return };
+    let mut target = surface(&mut ctx);
+    let clear = emblema_hal::PassDescriptor::clear([1.0; 4]);
+    let before = ctx.submissions();
+    ctx.record_batch_textured(&mut target, &emblema_hal::Batch::new(), clear, &[])
+        .expect("clear");
+    ctx.destroy_texture(target);
+    assert_eq!(ctx.submissions(), before);
+    ctx.finish_recorded().expect("finish");
+    assert_eq!(ctx.submissions() - before, 1);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A readback runs what was recorded. Nothing of that is left once the
+/// texture it was about is destroyed, whichever comes first.
+#[test]
+fn nothing_is_left_of_what_a_readback_ran() {
+    let Some(mut ctx) = context() else { return };
+    let recording = image_pass();
+    let pass = recording.root();
+    let mut target = surface(&mut ctx);
+    let mut draw = |ctx: &mut Validated, destroy_first: bool| {
+        let image = filled(ctx, 70);
+        ctx.record_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&image])
+            .expect("pass");
+        let mut image = Some(image);
+        if destroy_first {
+            if let Some(image) = image.take() {
+                ctx.destroy_texture(image);
+            }
+        }
+        let pixels = ctx.read_texture(&mut target).expect("read");
+        assert_eq!(pixels[0], 70);
+        if let Some(image) = image.take() {
+            ctx.destroy_texture(image);
+        }
+        // Something that is not used, as the next frame would.
+        let other = surface(ctx);
+        ctx.destroy_texture(other);
+        ctx.memory_used()
+    };
+    let warm = draw(&mut ctx, false);
+    ctx.finish_recorded().expect("nothing");
+    assert_eq!(ctx.memory_used(), warm, "something was left");
+    for destroy_first in [false, true] {
+        assert_eq!(draw(&mut ctx, destroy_first), warm, "{destroy_first}");
+    }
+    ctx.destroy_texture(target);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// Held textures go with the device that made them.
+#[test]
+fn a_texture_held_when_the_device_is_lost_goes_with_it() {
+    let Some(mut ctx) = context() else { return };
+    let held = filled(&mut ctx, 3);
+    ctx.destroy_texture(held);
+    let after = filled(&mut ctx, 4);
+    ctx.mark_lost();
+    ctx.destroy_texture(after);
+    ctx.recover().expect("recover");
+    let mut target = surface(&mut ctx);
+    let recording = image_pass();
+    let pass = recording.root();
+    let image = filled(&mut ctx, 60);
+    ctx.record_batch_textured(&mut target, &pass.batch, pass.descriptor, &[&image])
+        .expect("pass");
+    ctx.destroy_texture(image);
+    assert_eq!(ctx.read_texture(&mut target).expect("read")[0], 60);
     ctx.destroy_texture(target);
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }

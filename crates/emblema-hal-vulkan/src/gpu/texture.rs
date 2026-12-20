@@ -1116,8 +1116,11 @@ impl VulkanContext {
             // free; dropped as it is.
             crate::device::Maker::Other => return,
         }
+        self.release_finished();
         // A pass that samples it may be recorded and not have run.
-        let _ = self.finish_recorded();
+        if self.recorded_uses(texture.image) {
+            let _ = self.finish_recorded();
+        }
         self.gpu_reap();
         let Some(memory) = texture.memory.take() else {
             return;

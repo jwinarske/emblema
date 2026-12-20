@@ -47,8 +47,12 @@ For a caller of the HAL:
 - `HalContext` has `record_batch_textured`, `record_write_texture` and
   `finish_recorded`, each with a default, so a backend outside this workspace
   still builds.
-- Destroying a texture while something is recorded submits that and waits. A
-  caller using `raw_queue` while something is recorded calls `finish_recorded`
+- Destroying a texture while something is recorded doesn't wait. One that nothing
+  recorded uses is freed at once, and one that is used goes when that has run.
+  Where something recorded uses it, it waits still for a texture of the `gpu`
+  module's, one wrapped with `wrap_image`, one whose memory was imported or can
+  be exported, and where 64 textures or 64 MiB of them are being kept.
+- A caller using `raw_queue` while something is recorded calls `finish_recorded`
   first.
 - A deferred submission now refuses a blend mode the device can't do, as the
   waiting one does.
