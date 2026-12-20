@@ -2074,6 +2074,11 @@ BXE-4-32, where at 1280x720 and four samples it was 3.5 ms of a frame's 12:
 stores neither, so nothing carries over in a buffer that is used again, and
 `a_pass_s_buffers_are_kept_and_carry_nothing_over` holds that.
 
+A pass's descriptor pools are kept as well, with their sets, as many as were
+lately in use at once: making one takes Qualcomm's driver on a Snapdragon X 125
+microseconds, and a frame of 14 passes made 15. Every binding of a set is
+written before it is used again, and only once its submission has finished.
+
 A deferred submission uses them until its fence retires, since the GPU may be
 writing them until then. That is what lets a multisampled pass be deferred at
 all: it was refused before, so a display loop whose frames antialias by

@@ -229,10 +229,10 @@ impl VulkanContext {
             self.release(buffer);
         }
         if let Some(bindings) = recorded.bindings {
-            bindings.destroy(self);
+            bindings.release(self);
         }
         if let Some(materials) = recorded.materials {
-            materials.destroy(&device);
+            materials.release(self);
         }
         self.release_pass_buffers_of(&mut recorded.pass_buffers);
         // After the views of them above.

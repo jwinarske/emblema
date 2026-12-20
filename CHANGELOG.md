@@ -99,6 +99,13 @@ the driver are taken to have the same fault. Vulkan still has no way to a
 display on that board without a compositor: the display refuses the memory
 Vulkan allocates itself. No other device refuses anything new.
 
+**A frame loop makes no descriptor pools once it has settled.** Every pass made
+one for its materials and another for the images it samples, and destroyed both
+after. They are kept now, as many as were lately in use at once, and their sets
+written again. `release_pass_buffers` gives them back too. Qualcomm's driver on a
+Snapdragon X takes 125 microseconds to make one: 1.9 ms of the 2.2 it took to
+send a frame of 14 passes. `VulkanContext::descriptor_pools_made` counts them.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`

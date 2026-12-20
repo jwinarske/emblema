@@ -28,6 +28,7 @@ pub(crate) mod recorded;
 pub mod render;
 pub mod resource;
 pub mod sampling;
+pub(crate) mod sets;
 pub mod stencil;
 pub mod validation;
 

@@ -1074,6 +1074,8 @@ pub struct VulkanContext {
         crate::kept::Kept<crate::kept::ColorKey, (crate::resource::VulkanTexture, vk::ImageView)>,
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
+    /// Descriptor sets between the submissions that use them. See `sets.rs`.
+    pub(crate) kept_sets: crate::sets::KeptSets,
     enabled_extensions: HashSet<String>,
     /// The instance extensions the instance was made with.
     instance_extensions: HashSet<String>,
@@ -1628,6 +1630,7 @@ impl VulkanContext {
             placeholder_binding: None,
             kept_color: crate::kept::Kept::default(),
             kept_stencil: crate::kept::Kept::default(),
+            kept_sets: crate::sets::KeptSets::default(),
             enabled_extensions: enabled,
             instance_extensions: instance_extensions_enabled,
             #[cfg(feature = "gpu")]
@@ -2742,7 +2745,8 @@ impl VulkanContext {
         self.kept_color.len() + self.kept_stencil.len()
     }
 
-    /// Free the multisample and stencil buffers kept between submissions.
+    /// Free the multisample and stencil buffers kept between submissions, and
+    /// the descriptor pools.
     ///
     /// A context keeps the last few a pass used, since a frame loop asks for
     /// the same ones every frame. They are the largest allocations a context
@@ -2761,6 +2765,7 @@ impl VulkanContext {
         for buffer in self.kept_stencil.drain() {
             buffer.destroy(self);
         }
+        self.release_kept_sets();
     }
 }
 
@@ -2786,8 +2791,7 @@ impl Drop for VulkanContext {
         // And the attachments kept between submissions, for the same reason.
         self.release_pass_buffers();
         // SAFETY: nothing is in flight, and no descriptor set still refers to
-        // either of these -- every other pool is destroyed with the submission
-        // that made it.
+        // either of these -- every other pool was destroyed just above.
         unsafe {
             if let Some((pool, view, _)) = self.placeholder_binding.take() {
                 self.device.destroy_descriptor_pool(pool, None);
