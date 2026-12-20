@@ -534,3 +534,69 @@ fn a_texture_the_renderer_cannot_sample_is_refused() {
         true,
     );
 }
+
+/// Letting go of the image waits for nothing, recorded or not; destroying the
+/// texture itself waits where what is recorded draws it.
+#[test]
+fn an_image_is_let_go_without_waiting_and_its_texture_is_not() {
+    use emblema::vulkan::{ContextConfig, ValidationSeverity};
+    let config = ContextConfig {
+        validation: true,
+        ..Default::default()
+    };
+    let Ok(mut ctx) = VulkanContext::with_config(config) else {
+        eprintln!("skipping: no Vulkan context");
+        return;
+    };
+    let format = GpuFormat::R8G8B8A8Unorm;
+    let size = Extent2D::new(SIDE, SIDE);
+    let whole = Rect::from_size(SIDE as f32, SIDE as f32);
+    let mut canvas = Canvas::new(size);
+    canvas.clear(Color::linear(0.0, 0.0, 0.0, 0.0));
+    let paint = Paint::image(0, whole)
+        .with_sampling(Sampling::Nearest)
+        .with_anti_alias(false);
+    canvas.draw_rect(whole, &paint).expect("rect");
+    let recording = canvas.finish();
+    let pass = recording.root();
+    let offscreen = emblema_hal::TextureDescriptor::offscreen(size, PixelFormat::Rgba8Unorm);
+    let mut target = ctx.create_texture(&offscreen).expect("target");
+
+    for used in [false, true, true] {
+        let texture = ctx.gpu_create_texture(&sampled(format)).expect("a texture");
+        ctx.gpu_write_texture(&texture, 0, 0, &quadrants(format))
+            .expect("written");
+        let image = ctx.gpu_texture_image(&texture).expect("an image");
+        let other = ctx.create_texture(&offscreen).expect("other");
+        let (mut one, mut two) = (target, other);
+        // The first pass of a context makes things of its own, and waits.
+        ctx.submit_batch_textured(&mut one, &pass.batch, pass.descriptor, &[&image])
+            .expect("warm");
+        if used {
+            ctx.record_batch_textured(&mut two, &pass.batch, pass.descriptor, &[&image])
+                .expect("pass");
+        } else {
+            ctx.record_write_texture(&mut two, &quadrants(format))
+                .expect("upload");
+        }
+        let before = ctx.submissions();
+        ctx.destroy_texture(image);
+        assert_eq!(ctx.submissions(), before, "letting the image go waited");
+        ctx.gpu_destroy_texture(texture);
+        assert_eq!(ctx.submissions() - before, u64::from(used));
+        assert_eq!(
+            ctx.read_texture(&mut two).expect("read"),
+            quadrants(format),
+            "used: {used}"
+        );
+        ctx.destroy_texture(two);
+        target = one;
+    }
+    ctx.destroy_texture(target);
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == ValidationSeverity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}

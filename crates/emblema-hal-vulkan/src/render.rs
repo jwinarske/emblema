@@ -361,8 +361,8 @@ impl VulkanContext {
     /// For a pass whose result only a later one needs, a layer above all:
     /// nothing waits for it, and a frame of any number of layers is one
     /// submission. Whatever the batch samples has to live until that
-    /// submission has finished, and destroying a texture meanwhile submits
-    /// and waits first.
+    /// submission has finished. Destroying a texture before it is made is
+    /// allowed: see [`Self::destroy_texture`].
     pub fn record_batch_textured(
         &mut self,
         target: &mut VulkanTexture,
@@ -669,7 +669,13 @@ impl VulkanContext {
         textures: &[&VulkanTexture],
         presents: bool,
     ) -> Result<Recorded> {
-        let mut recorded = Recorded::default();
+        let mut recorded = Recorded {
+            images: std::iter::once(&*target)
+                .chain(textures.iter().copied())
+                .map(VulkanTexture::raw_image)
+                .collect(),
+            ..Default::default()
+        };
         match self.record_pass_into(&mut recorded, target, batch, pass, textures, presents) {
             Ok(()) => Ok(recorded),
             Err(e) => {

@@ -1239,3 +1239,46 @@ fn a_frame_without_a_background_waits_for_its_image() {
         }
     });
 }
+
+/// Images uploaded before a frame is acquired go with that frame, though
+/// acquiring it lets an earlier frame's layers go.
+#[test]
+fn an_upload_before_a_frame_with_layers_goes_with_it() {
+    use emblema_core::{Canvas, Color, Layer, Paint, Rect};
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let extent = target.extent();
+        let all = Rect::new(0.0, 0.0, extent.width as f32, extent.height as f32);
+        let mut canvas = Canvas::new(extent);
+        canvas.clear(Color::linear(0.0, 0.0, 0.0, 1.0));
+        canvas.save_layer(Layer::opacity(0.5));
+        canvas.draw_rect(all, &Paint::image(0, all)).expect("image");
+        canvas.restore();
+        let recording = canvas.finish();
+        assert!(recording.passes.len() > 1, "no layer, so no proof");
+
+        let mut image = ctx
+            .create_texture(&emblema_hal::TextureDescriptor::sampled(
+                Extent2D::new(8, 8),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("image");
+        for frame in 0..6 {
+            let before = ctx.submissions();
+            ctx.record_write_texture(&mut image, &[40 * frame; 8 * 8 * 4])
+                .expect("write");
+            target.acquire(ctx).expect("acquire");
+            target
+                .submit_recording(ctx, &recording, &[&image])
+                .expect("submit");
+            target.present(ctx).expect("present");
+            // The first makes things of the context's own, and waits.
+            if frame > 0 {
+                assert_eq!(ctx.submissions() - before, 1, "frame {frame}");
+            }
+        }
+        target
+            .wait_for_serial(ctx, target.last_serial())
+            .expect("wait");
+        ctx.destroy_texture(image);
+    });
+}

@@ -119,6 +119,14 @@ impl VulkanTexture {
         self.layout.get()
     }
 
+    /// What it takes from the context's blocks of memory, if it does.
+    pub(crate) fn pooled_size(&self) -> Option<u64> {
+        match &self.memory {
+            TextureMemory::Pooled(allocation) => Some(allocation.size()),
+            _ => None,
+        }
+    }
+
     /// Whether this is another module's texture, lent to be sampled.
     pub(crate) fn is_lent(&self) -> bool {
         matches!(self.memory, TextureMemory::Borrowed) && self.usage.sampled
@@ -277,6 +285,14 @@ impl VulkanContext {
     }
 
     /// Release a texture and its memory.
+    ///
+    /// Any submission that uses it has finished, which is the caller's to
+    /// know. What is only recorded may use it still: the texture is then kept
+    /// until that has run, without waiting. Some cases submit what is recorded
+    /// and wait, and only where that uses the texture: one wrapped with
+    /// [`Self::wrap_image`] or whose memory was imported or can be exported,
+    /// since somebody else may use either next, and where much is being kept
+    /// already.
     pub fn destroy_texture(&mut self, texture: VulkanTexture) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.
@@ -291,10 +307,21 @@ impl VulkanContext {
             // free; dropped as it is.
             crate::device::Maker::Other => return,
         }
-        // What is recorded may read it, and has not run. A caller that keeps to
-        // the order `record_batch_textured` asks for never waits here.
-        let _ = self.finish_recorded();
-        self.free_texture(texture);
+        // What a readback ran is over, and may hold views of this.
+        self.release_finished();
+        if !self.recorded_uses(texture.image) {
+            self.free_texture(texture);
+            return;
+        }
+        // The owner of one lent looks at what is recorded for itself, when it
+        // destroys the image: see `gpu_destroy_texture`.
+        if texture.is_lent() {
+            return;
+        }
+        if let Some(texture) = self.hold_for_recorded(texture) {
+            let _ = self.finish_recorded();
+            self.free_texture(texture);
+        }
     }
 
     /// Release a texture of this device's that no recording or submission is
@@ -385,6 +412,7 @@ impl VulkanContext {
 
         let recorded = crate::recorded::Recorded {
             cmd,
+            images: vec![texture.image],
             ..Default::default()
         };
         if let Err(e) = unsafe { device.end_command_buffer(cmd) } {
@@ -428,7 +456,10 @@ impl VulkanContext {
             });
         }
         let device = self.raw_device().clone();
-        let mut recorded = crate::recorded::Recorded::default();
+        let mut recorded = crate::recorded::Recorded {
+            images: vec![texture.image],
+            ..Default::default()
+        };
         let staged = self.upload(pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let buffer = staged.buffer;
         recorded.buffers.push(staged);

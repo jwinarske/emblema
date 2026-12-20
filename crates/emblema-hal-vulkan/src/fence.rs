@@ -50,9 +50,8 @@ pub struct VulkanFence {
     /// newer frame's buffers out from under the GPU. Released to the context
     /// when the fence retires.
     ///
-    /// The textures it samples stay with the caller rather than joining them
-    /// here: a fence is handed to a page flip and so has to stay `Send`, and a
-    /// texture tracks its own image layout in a cell.
+    /// The textures it samples stay with the caller, but for those the caller
+    /// destroyed between the recording and the submission.
     ///
     /// Behind a mutex for what a fence has to be, not for anything that is
     /// done with it: a fence is shared with the thread a page flip is waited

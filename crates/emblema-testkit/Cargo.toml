@@ -38,6 +38,8 @@ emblema-shaders = { workspace = true }
 emblema-renderer = { workspace = true }
 
 [dev-dependencies]
+# An image layout, for the images the tests wrap.
+ash = { workspace = true }
 png = { workspace = true }
 proptest = { workspace = true }
 googletest = { workspace = true }

@@ -13,7 +13,7 @@
 
 use crate::device::VulkanContext;
 use crate::render::{PassBuffers, StagedBuffer};
-use crate::resource::backend_err;
+use crate::resource::{backend_err, VulkanTexture};
 use ash::vk;
 use emblema_hal::{Error, Result};
 
@@ -23,6 +23,18 @@ use emblema_hal::{Error, Result};
 /// Layers of one size share a buffer, so this counts sizes and not layers.
 /// Four sizes of layer and the root are one submission.
 pub(crate) const SIZES_RECORDED: usize = 5;
+
+/// How much memory of textures destroyed while something recorded uses them is
+/// held for it, before destroying one more submits and waits instead.
+///
+/// A frame loop holds next to nothing: what it destroys is an earlier frame's,
+/// which nothing recorded uses. The bounds are for a caller that records,
+/// destroys, and never submits.
+const HELD_BYTES: u64 = 64 << 20;
+
+/// And how many of them, since small ones cost more than their bytes: each has
+/// a recording, a command buffer and a place in the scan for the next.
+const HELD_TEXTURES: usize = 64;
 
 /// A command buffer that has been ended, and everything it reads.
 #[derive(Default)]
@@ -37,6 +49,12 @@ pub(crate) struct Recorded {
     pub(crate) buffers: Vec<StagedBuffer>,
     pub(crate) bindings: Option<crate::sampling::Bindings>,
     pub(crate) materials: Option<crate::materials::Materials>,
+    /// Every image the commands name that a caller can destroy: what a pass
+    /// draws into and samples, and what an upload or a clear writes.
+    pub(crate) images: Vec<vk::Image>,
+    /// Textures the caller destroyed while this or a recording before it used
+    /// them, freed with it.
+    pub(crate) textures: Vec<VulkanTexture>,
 }
 
 impl VulkanContext {
@@ -54,7 +72,7 @@ impl VulkanContext {
     ///
     /// Every submission this context makes takes what was recorded before it,
     /// so this is only for a caller about to reach the queue some other way,
-    /// or to destroy what a recording reads.
+    /// or with nothing more to submit.
     pub fn finish_recorded(&mut self) -> Result<()> {
         let result = self.flush_recorded();
         self.release_finished();
@@ -116,6 +134,40 @@ impl VulkanContext {
         // reads them in any case.
         self.finished.borrow_mut().extend(taken);
         result
+    }
+
+    /// Whether something recorded and not submitted uses `image`.
+    pub(crate) fn recorded_uses(&self, image: vk::Image) -> bool {
+        self.pending
+            .borrow()
+            .iter()
+            .any(|recorded| recorded.images.contains(&image))
+    }
+
+    /// Keep a destroyed texture for the recordings that use it, or give it
+    /// back where it has to be waited for: where they hold [`HELD_BYTES`] or
+    /// [`HELD_TEXTURES`] already, and where its memory is not from the pool.
+    /// Such memory is shared with somebody, who may take the destruction to
+    /// mean that it has been read.
+    ///
+    /// With the newest of them: all go in one submission and are released in
+    /// the order they were recorded, so every view of it goes first.
+    pub(crate) fn hold_for_recorded(&mut self, texture: VulkanTexture) -> Option<VulkanTexture> {
+        let Some(size) = texture.pooled_size() else {
+            return Some(texture);
+        };
+        let pending = self.pending.get_mut();
+        let held = pending.iter().flat_map(|recorded| &recorded.textures);
+        let (count, bytes) = held.fold((0, 0), |(count, bytes), texture| {
+            (count + 1, bytes + texture.pooled_size().unwrap_or(0))
+        });
+        match pending.last_mut() {
+            Some(newest) if count < HELD_TEXTURES && bytes + size <= HELD_BYTES => {
+                newest.textures.push(texture);
+                None
+            }
+            _ => Some(texture),
+        }
     }
 
     /// Before a pass makes a multisample or stencil buffer of a size no other
@@ -183,5 +235,9 @@ impl VulkanContext {
             materials.destroy(&device);
         }
         self.release_pass_buffers_of(&mut recorded.pass_buffers);
+        // After the views of them above.
+        for texture in recorded.textures {
+            self.free_texture(texture);
+        }
     }
 }
