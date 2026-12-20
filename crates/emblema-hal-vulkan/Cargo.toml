@@ -51,4 +51,4 @@ emblema-shaders = { workspace = true }
 # pre-translated blobs, so what each one contains is readable in the file.
 naga = { workspace = true, features = ["wgsl-in", "spv-out"] }
 emblema-present = { path = "../emblema-present" }
-rustix = { version = "1.1.4", default-features = false, features = ["event", "std"] }
+rustix = { version = "1.1.4", default-features = false, features = ["event", "fs", "mm", "std"] }
