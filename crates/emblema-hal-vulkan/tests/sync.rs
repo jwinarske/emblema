@@ -527,3 +527,27 @@ fn an_exported_sync_file_actually_signals() {
     ctx.destroy_texture(tex);
     assert_clean(&ctx);
 }
+
+/// With nothing to draw a pass still clears, or keeps, and still has a fence.
+#[test]
+fn a_deferred_pass_that_draws_nothing_clears_or_keeps_the_target() {
+    // First on a new context, where no pipeline has been built yet.
+    let Some(mut ctx) = context() else { return };
+    let mut tex = target(&mut ctx);
+    let red = [1.0, 0.0, 0.0, 1.0];
+    for pass in [PassDescriptor::clear(red), PassDescriptor::preserve()] {
+        let fence = ctx
+            .submit_batch_deferred(&mut tex, &Batch::new(), pass)
+            .expect("nothing to draw");
+        assert!(fence.wait(std::time::Duration::from_secs(5)).expect("wait"));
+        ctx.retire_fence(fence);
+        let pixels = ctx.read_texture(&mut tex).expect("read");
+        assert!(
+            pixels.chunks_exact(4).all(|p| p == [255, 0, 0, 255]),
+            "{pass:?}: {:?}",
+            &pixels[..4]
+        );
+    }
+    ctx.destroy_texture(tex);
+    assert_clean(&ctx);
+}

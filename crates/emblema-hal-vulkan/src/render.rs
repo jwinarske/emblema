@@ -7,7 +7,7 @@
 
 use crate::device::VulkanContext;
 use crate::recorded::Recorded;
-use crate::resource::{backend_err, transition, vk_format, VulkanTexture};
+use crate::resource::{backend_err, transition_after, vk_format, VulkanTexture};
 use ash::vk;
 use emblema_hal::{
     Batch, BlendMode, ClipRole, Error, Extent2D, MaterialVariant, PassDescriptor, PixelFormat,
@@ -571,6 +571,9 @@ impl VulkanContext {
     /// framebuffer objects — travels with the fence, because none of it can be
     /// released until the work completes.
     ///
+    /// An empty batch is a pass that clears, or keeps, the target and draws
+    /// nothing, and has a fence like any other.
+    ///
     /// The returned fence must be handed back to [`Self::retire_fence`].
     pub fn submit_batch_deferred(
         &mut self,
@@ -605,9 +608,12 @@ impl VulkanContext {
     ) -> Result<crate::fence::VulkanFence> {
         self.usable_in_a_pass(target, textures)?;
         self.check_pass(batch, pass)?;
-        if batch.is_empty() {
-            return Err(Error::Unsupported("deferred submission of an empty batch"));
-        }
+        let pass = if batch.is_empty() {
+            // Nothing has an edge to smooth, so no multisample buffer either.
+            pass.with_samples(1)
+        } else {
+            pass
+        };
         let before = target.layout();
         let recorded = self.record_pass(target, batch, pass, textures, sync.presents)?;
         match self.submit_exportable(recorded, sync) {
@@ -653,7 +659,8 @@ impl VulkanContext {
     /// Record one render pass: everything it needs made, its command buffer
     /// ended, and `target` left in the layout the pass leaves it in.
     ///
-    /// The batch is not empty, and the caller has checked the rest.
+    /// The caller has checked the batch and the pass. An empty batch records
+    /// what the pass does to the target by itself, which is to clear or keep it.
     fn record_pass(
         &mut self,
         target: &mut VulkanTexture,
@@ -709,24 +716,30 @@ impl VulkanContext {
 
         let device = self.raw_device().clone();
         let device = &device;
-        recorded.bindings = Some(crate::sampling::build(self, batch, textures)?);
-        let vertices = self.upload(
-            cast_bytes(batch.vertices()),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        )?;
-        let vertex_buffer = vertices.buffer;
-        recorded.buffers.push(vertices);
-        let indices = self.upload(
-            cast_bytes(batch.indices()),
-            vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-        let index_buffer = indices.buffer;
-        recorded.buffers.push(indices);
-        let (material_buffer, materials) =
-            crate::materials::build(self, batch, target.format(), textures)?;
-        recorded.buffers.push(material_buffer);
-        recorded.materials = Some(materials);
-        let layout = self.pipeline_cache().layout().expect("ensured above");
+        // The vertices, the indices and the pipeline layout; none of them, nor
+        // any descriptor, for a batch that draws nothing.
+        let mut geometry = None;
+        if !batch.is_empty() {
+            recorded.bindings = Some(crate::sampling::build(self, batch, textures)?);
+            let vertices = self.upload(
+                cast_bytes(batch.vertices()),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let vertex_buffer = vertices.buffer;
+            recorded.buffers.push(vertices);
+            let indices = self.upload(
+                cast_bytes(batch.indices()),
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            let index_buffer = indices.buffer;
+            recorded.buffers.push(indices);
+            let (material_buffer, materials) =
+                crate::materials::build(self, batch, target.format(), textures)?;
+            recorded.buffers.push(material_buffer);
+            recorded.materials = Some(materials);
+            let layout = self.pipeline_cache().layout().expect("ensured above");
+            geometry = Some((vertex_buffer, index_buffer, layout));
+        }
         let extent = target.extent();
 
         let view_info = vk::ImageViewCreateInfo::default()
@@ -789,12 +802,20 @@ impl VulkanContext {
             // earlier passes, and not after a copy.
             let copied_to = previous_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL;
             if pass.clear.is_none() || copied_to {
-                transition(
+                // A presentable image is the engine's until the acquire
+                // semaphore, which the submission waits on at this stage.
+                let acquired = if presents {
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                } else {
+                    vk::PipelineStageFlags::empty()
+                };
+                transition_after(
                     device,
                     cmd,
                     target.raw_image(),
                     previous_layout,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    acquired,
                 );
             }
 
@@ -823,22 +844,24 @@ impl VulkanContext {
             device.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
             device.cmd_set_viewport(cmd, 0, &[viewport]);
             device.cmd_set_scissor(cmd, 0, &[area]);
-            device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
-            device.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32);
+            if let Some((vertex_buffer, index_buffer, layout)) = geometry {
+                device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
+                device.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32);
 
-            let bindings = recorded.bindings.as_ref().expect("made above");
-            let materials = recorded.materials.as_ref().expect("made above");
-            let recording = PassRecording {
-                device,
-                cmd,
-                layout,
-                area,
-                bindings,
-                materials,
-            };
-            let mut state = RecordedState::at_pass_start(area);
-            for (index, (draw, pipeline)) in batch.draws().iter().zip(&pipelines).enumerate() {
-                record_draw(&recording, draw, index, *pipeline, &mut state);
+                let bindings = recorded.bindings.as_ref().expect("made above");
+                let materials = recorded.materials.as_ref().expect("made above");
+                let recording = PassRecording {
+                    device,
+                    cmd,
+                    layout,
+                    area,
+                    bindings,
+                    materials,
+                };
+                let mut state = RecordedState::at_pass_start(area);
+                for (index, (draw, pipeline)) in batch.draws().iter().zip(&pipelines).enumerate() {
+                    record_draw(&recording, draw, index, *pipeline, &mut state);
+                }
             }
             device.cmd_end_render_pass(cmd);
         }
