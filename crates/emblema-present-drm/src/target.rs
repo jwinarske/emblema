@@ -352,7 +352,8 @@ where
     ///
     /// [`Error::Unsupported`] where the output has no DRM device to allocate on
     /// — a stand-in rather than a card — or where the renderer cannot import a
-    /// dma-buf, since then neither path is available. Otherwise whatever the
+    /// dma-buf, or refuses to draw into one, since then neither path is
+    /// available. Otherwise whatever the
     /// allocation, the import or the format negotiation reports.
     #[cfg(feature = "gbm")]
     pub fn with_gbm(ctx: &mut H::Context, output: O, depth: usize) -> Result<Self> {

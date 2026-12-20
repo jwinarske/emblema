@@ -62,6 +62,9 @@ pub struct KmsOutput {
     /// it, because a commit needs that one and the trait speaks the other.
     available: Vec<(Mode, control::Mode)>,
     formats: Vec<FormatModifierSet>,
+    /// Whether the card can be told a framebuffer's modifier, asked once; see
+    /// [`stated_layout`].
+    takes_modifiers: bool,
     /// Framebuffers this output created, by the handle it handed out.
     ///
     /// Kept so that releasing one can find the GEM handles to close alongside
@@ -129,6 +132,13 @@ impl KmsOutput {
 
         let plane = primary_plane_for(&device, &resources, crtc)?;
         let formats = plane_formats(&device, plane)?;
+        // An error is a kernel too old to know the question, which is a no.
+        let takes_modifiers = {
+            use drm::Device as _;
+            device
+                .get_driver_capability(drm::DriverCapability::AddFB2Modifiers)
+                .is_ok_and(|value| value != 0)
+        };
         let properties = Properties::read(&device, connector, crtc, plane)?;
 
         let mode_blob = device
@@ -147,6 +157,7 @@ impl KmsOutput {
             mode_blob,
             available,
             formats,
+            takes_modifiers,
             framebuffers: HashMap::new(),
             in_flight: None,
             pacing: crate::pacing::Pacing::new(),
@@ -239,7 +250,7 @@ fn plane_formats(
             }
         }
     }
-    Ok(Vec::new())
+    device.formats_without_modifiers(plane)
 }
 
 impl Properties {
@@ -374,6 +385,9 @@ impl ScanoutOutput for KmsOutput {
     }
 
     fn import_dmabuf(&mut self, buffer: DmaBufPlanes) -> Result<FbHandle> {
+        // Before anything is imported, so a refusal leaves nothing to close.
+        let (flags, modifier) = stated_layout(buffer.modifier, self.takes_modifiers)?;
+
         // Each plane's fd becomes a GEM handle. Ownership of the fd transfers
         // here, and the import does not consume it — the fd is closed when the
         // caller's `DmaBufPlane` drops, which is after this returns.
@@ -414,15 +428,12 @@ impl ScanoutOutput for KmsOutput {
         let planar = ImportedBuffer {
             extent: buffer.extent,
             fourcc: buffer.fourcc,
-            modifier: buffer.modifier,
+            modifier,
             pitches,
             offsets,
             handles,
         };
-        let fb = match self
-            .device
-            .add_planar_framebuffer(&planar, control::FbCmd2Flags::MODIFIERS)
-        {
+        let fb = match self.device.add_planar_framebuffer(&planar, flags) {
             Ok(fb) => fb,
             Err(e) => {
                 for imported in buffers {
@@ -713,11 +724,45 @@ impl Drop for KmsOutput {
     }
 }
 
+/// How a buffer's layout is put to `AddFB2`: the flags, and the modifier they
+/// announce.
+///
+/// A card that takes modifiers is told the one the buffer has. One that does
+/// not refuses the flag itself, whatever the modifier, so it is given neither:
+/// `imx-drm` on an i.MX 8M Plus answers `EINVAL` and logs "driver does not
+/// support fb modifiers". It then reads the buffer as linear, so any other
+/// layout is refused here rather than shown scrambled. A buffer whose layout
+/// nobody stated is refused on both, for the reason the renderer's import
+/// refuses it, and because drm-rs asserts that the flag comes with a modifier.
+fn stated_layout(
+    modifier: emblema_hal::Modifier,
+    takes_modifiers: bool,
+) -> Result<(control::FbCmd2Flags, Option<drm::buffer::DrmModifier>)> {
+    if !modifier.is_valid() {
+        return Err(Error::Unsupported(
+            "showing a buffer whose layout was not stated",
+        ));
+    }
+    if takes_modifiers {
+        return Ok((
+            control::FbCmd2Flags::MODIFIERS,
+            Some(drm::buffer::DrmModifier::from(modifier.0)),
+        ));
+    }
+    if !modifier.is_linear() {
+        return Err(Error::Unsupported(
+            "this display takes no format modifiers, so it can only show a linear buffer",
+        ));
+    }
+    Ok((control::FbCmd2Flags::empty(), None))
+}
+
 /// A buffer already imported, described the way `AddFB2` wants it.
 struct ImportedBuffer {
     extent: Extent2D,
     fourcc: emblema_hal::Fourcc,
-    modifier: emblema_hal::Modifier,
+    /// Stated only beside `FbCmd2Flags::MODIFIERS`; see [`stated_layout`].
+    modifier: Option<drm::buffer::DrmModifier>,
     pitches: [u32; 4],
     offsets: [u32; 4],
     handles: [Option<drm::buffer::Handle>; 4],
@@ -736,7 +781,7 @@ impl drm::buffer::PlanarBuffer for ImportedBuffer {
     }
 
     fn modifier(&self) -> Option<drm::buffer::DrmModifier> {
-        Some(drm::buffer::DrmModifier::from(self.modifier.0))
+        self.modifier
     }
 
     fn pitches(&self) -> [u32; 4] {
@@ -773,5 +818,40 @@ fn err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Backend {
         backend: "drm",
         detail: format!("{what}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emblema_hal::Modifier;
+
+    #[test]
+    fn a_layout_is_stated_only_to_a_card_that_takes_one() {
+        let tiled = Modifier(0x0200_0000_0000_0001);
+        for modifier in [Modifier::LINEAR, tiled] {
+            let (flags, stated) = stated_layout(modifier, true).expect("a card with modifiers");
+            assert_eq!(flags, control::FbCmd2Flags::MODIFIERS);
+            assert_eq!(stated.map(u64::from), Some(modifier.0));
+        }
+
+        let (flags, stated) = stated_layout(Modifier::LINEAR, false).expect("a linear buffer");
+        assert!(flags.is_empty());
+        assert!(stated.is_none());
+        assert!(matches!(
+            stated_layout(tiled, false),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    /// drm-rs asserts on this one, so reaching it would end the process.
+    #[test]
+    fn a_buffer_with_no_stated_layout_is_refused() {
+        for takes_modifiers in [true, false] {
+            assert!(matches!(
+                stated_layout(Modifier::INVALID, takes_modifiers),
+                Err(Error::Unsupported(_))
+            ));
+        }
     }
 }

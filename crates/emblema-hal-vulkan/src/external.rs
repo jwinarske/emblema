@@ -411,6 +411,13 @@ impl VulkanContext {
     /// permits intersected with what the image requires, not from a property
     /// search. And the allocation is dedicated for the same reason the export
     /// side is: a dma-buf is a whole allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] on a driver known to lose what is drawn into an
+    /// import, where the buffer would otherwise keep what it held with nothing
+    /// to say so: VeriSilicon's on a GC7000UL, up to 6.4.11. Importing to
+    /// sample is not refused there.
     #[cfg(unix)]
     pub fn import_texture(
         &mut self,
@@ -419,6 +426,11 @@ impl VulkanContext {
         format: PixelFormat,
     ) -> Result<VulkanTexture> {
         self.alive()?;
+        if !self.draws_reach_imports {
+            return Err(Error::Unsupported(
+                "this driver does not write what is drawn into an imported dma-buf to its memory",
+            ));
+        }
         self.import_dma_buf(image, extent, format, Imported::RenderTarget)
     }
 

@@ -147,7 +147,7 @@ impl DrmDevice {
                 continue;
             };
             let mut primary = false;
-            let mut formats = Vec::new();
+            let mut formats = None;
             for (id, value) in properties.iter() {
                 let Ok(info) = self.get_property(*id) else {
                     continue;
@@ -158,7 +158,7 @@ impl DrmDevice {
                     Ok("type") => primary = *value == 1,
                     Ok("IN_FORMATS") => {
                         if let Ok(blob) = self.get_property_blob(*value) {
-                            formats = parse_in_formats(&blob);
+                            formats = Some(parse_in_formats(&blob));
                         }
                     }
                     _ => {}
@@ -167,10 +167,31 @@ impl DrmDevice {
             out.push(Plane {
                 id: u32::from(handle),
                 primary,
-                formats,
+                formats: match formats {
+                    Some(formats) => formats,
+                    None => self.formats_without_modifiers(handle)?,
+                },
             });
         }
         Ok(out)
+    }
+
+    /// What a plane with no `IN_FORMATS` accepts: its formats, each linear.
+    ///
+    /// A driver that takes no modifiers has no such property -- `imx-drm` on an
+    /// i.MX 8M Plus is one -- and its planes still list their formats. Linear
+    /// is the only layout to offer for them: any other would have to be named
+    /// to the display, which is what this driver has no way to be told.
+    pub(crate) fn formats_without_modifiers(
+        &self,
+        plane: drm::control::plane::Handle,
+    ) -> Result<Vec<emblema_hal::FormatModifierSet>> {
+        use drm::control::Device as _;
+
+        let info = self
+            .get_plane(plane)
+            .map_err(|e| backend_err("get_plane", e))?;
+        Ok(linear_formats(info.formats()))
     }
 
     /// The formats and modifiers a full-screen frame could use.
@@ -194,6 +215,21 @@ fn backend_err(what: &str, e: impl std::fmt::Display) -> Error {
         backend: "drm",
         detail: format!("{what}: {e}"),
     }
+}
+
+/// Each format at the linear layout, once, in the order given.
+fn linear_formats(fourccs: &[u32]) -> Vec<emblema_hal::FormatModifierSet> {
+    let mut out: Vec<emblema_hal::FormatModifierSet> = Vec::with_capacity(fourccs.len());
+    for &code in fourccs {
+        let fourcc = emblema_hal::Fourcc(code);
+        if !out.iter().any(|set| set.fourcc == fourcc) {
+            out.push(emblema_hal::FormatModifierSet::new(
+                fourcc,
+                vec![emblema_hal::Modifier::LINEAR],
+            ));
+        }
+    }
+    out
 }
 
 /// Parse an `IN_FORMATS` property blob.
@@ -306,6 +342,14 @@ mod tests {
             out.extend_from_slice(&modifier.to_ne_bytes());
         }
         out
+    }
+
+    #[test]
+    fn a_plane_without_in_formats_offers_each_format_linear_once() {
+        let sets = linear_formats(&[Fourcc::XRGB8888.0, Fourcc::ARGB8888.0, Fourcc::XRGB8888.0]);
+        let codes: Vec<Fourcc> = sets.iter().map(|set| set.fourcc).collect();
+        assert_eq!(codes, [Fourcc::XRGB8888, Fourcc::ARGB8888]);
+        assert!(sets.iter().all(|set| set.modifiers == [Modifier::LINEAR]));
     }
 
     #[test]

@@ -836,6 +836,35 @@ fn fetches_under_clears(device: &vk::PhysicalDeviceProperties) -> bool {
 /// clear: 6.4.11 (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
 const GC7000UL_FETCHES_UNDER_CLEARS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
 
+/// Whether what this driver draws into an imported dma-buf never reaches the
+/// buffer's memory.
+///
+/// VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
+/// 6.4.11.p4.1190909: a pattern drawn into a dumb buffer of the display's and
+/// into one from the `linux,cma` heap left both all zero, at 1280x720,
+/// 1920x1080 and 3840x2160, at one sample and four, with the LINEAR modifier
+/// and with LINEAR tiling. The import, the draw and the submission all
+/// succeed. Reading the image back through Vulkan returns the pattern, every
+/// pixel of it, so a readback cannot show this: only the memory itself does,
+/// or the display, which shows whatever the buffer held before.
+///
+/// Named by vendor, device and driver version together, as
+/// `ignores_stencil_write_masks` is, for the same reasons. A later driver that
+/// still has it fails
+/// `what_is_drawn_into_an_imported_buffer_is_in_its_memory`, where that test can
+/// open a dma-buf heap; it skips where it can't.
+#[cfg(all(unix, feature = "dma-buf"))]
+fn loses_draws_into_imports(device: &vk::PhysicalDeviceProperties) -> bool {
+    device.vendor_id == VENDOR_ID_VSI
+        && device.device_id == DEVICE_ID_GC7000UL
+        && device.driver_version <= GC7000UL_LOSES_DRAWS_INTO_IMPORTS_UP_TO
+}
+
+/// The latest of VeriSilicon's GC7000UL drivers measured to lose them: 6.4.11
+/// (6.4.11.p4.1190909), encoded as `VK_MAKE_VERSION(6, 4, 11)`.
+#[cfg(all(unix, feature = "dma-buf"))]
+const GC7000UL_LOSES_DRAWS_INTO_IMPORTS_UP_TO: u32 = (6 << 22) | (4 << 12) | 11;
+
 /// Whether this driver writes both faces' stencil through the front face's
 /// write mask.
 ///
@@ -1086,6 +1115,10 @@ pub struct VulkanContext {
     pub(crate) submitted: std::cell::Cell<u64>,
     /// Submitted and waited for, and not released yet.
     pub(crate) finished: std::cell::RefCell<Vec<crate::recorded::Recorded>>,
+    /// What is drawn into an imported dma-buf is in its memory; see
+    /// [`loses_draws_into_imports`].
+    #[cfg(all(unix, feature = "dma-buf"))]
+    pub(crate) draws_reach_imports: bool,
     /// What this context runs at; see [`ApiVersion`].
     api_version: ApiVersion,
     /// Whether the device has been lost; see [`Self::is_lost`].
@@ -1413,6 +1446,10 @@ impl VulkanContext {
             || fetches_under_clears(&unsafe {
                 instance.get_physical_device_properties(physical_device)
             });
+        #[cfg(all(unix, feature = "dma-buf"))]
+        let draws_reach_imports = !loses_draws_into_imports(&unsafe {
+            instance.get_physical_device_properties(physical_device)
+        });
         // What 1.3 made core comes from core there, and from its extension
         // below, so each feature struct is chained from one place only.
         let core_1_3 = api >= ApiVersion::V1_3;
@@ -1611,6 +1648,8 @@ impl VulkanContext {
             pending: Default::default(),
             submitted: Default::default(),
             finished: Default::default(),
+            #[cfg(all(unix, feature = "dma-buf"))]
+            draws_reach_imports,
             api_version: api,
             recipe,
             owner,
