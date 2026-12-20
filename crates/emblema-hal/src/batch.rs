@@ -711,6 +711,40 @@ pub struct Batch {
     destination: Option<u32>,
     /// Whether a draw has been given [`Self::destination`] yet.
     destination_taken: bool,
+    /// Where the last draw that reads the target through the device's blend
+    /// lies, left, top, right and bottom, where that is known; see
+    /// [`Self::push_mesh_tinted`].
+    blended: Option<[f32; 4]>,
+}
+
+/// The box `vertices` lie in, before the viewport. `None` where one is not
+/// placed by an affine transform, or not at a number.
+fn bounds(vertices: &[Vertex]) -> Option<[f32; 4]> {
+    let mut all = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for vertex in vertices {
+        let [x, y, w] = vertex.position;
+        if w != 1.0 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        all = around(all, [x, y, x, y]);
+    }
+    Some(all)
+}
+
+/// The box around two.
+fn around(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Whether two boxes share no more than an edge. No sample on an edge two
+/// triangles share is drawn by both.
+fn apart(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
 }
 
 /// A batch's effect block, from [`Batch::effect_block`].
@@ -918,7 +952,24 @@ impl Batch {
         if destination.is_some() {
             self.destination_taken = true;
         }
-        if let Some(last) = self.draws.last_mut() {
+        // Where the device's advanced blend reads what is under the draw, only
+        // two that can't overlap. A driver without the coherent extension has
+        // the second read the first only after a barrier, which a backend can
+        // place between two draws and not inside one.
+        let mut joins = true;
+        if blend.is_advanced() && destination.is_none() {
+            let own = bounds(vertices);
+            let both = self
+                .blended
+                .zip(own)
+                .filter(|(last, own)| apart(*last, *own));
+            joins = both.is_some();
+            // Of the draw this one joins or starts. Should it not be joined for
+            // another reason, the box is larger than it has to be, which costs
+            // a draw at most.
+            self.blended = both.map(|(last, own)| around(last, own)).or(own);
+        }
+        if let Some(last) = self.draws.last_mut().filter(|_| joins) {
             if last.first_index + last.index_count == first_index
                 && last.material == material
                 && last.filter == filter
@@ -958,6 +1009,7 @@ impl Batch {
         self.vertices.clear();
         self.indices.clear();
         self.draws.clear();
+        self.blended = None;
         self.forget_destination();
     }
 
@@ -1484,6 +1536,54 @@ mod tests {
             (block.bytes.len(), block.range, block.offsets),
             (16, 16, vec![0])
         );
+    }
+
+    /// Two draws alike in everything are one, unless the device's blend reads
+    /// the target for them and they may overlap: then each needs a barrier of
+    /// its own before it.
+    #[test]
+    fn draws_alike_are_one_unless_one_has_to_read_the_other() {
+        let draws = |blend, boxes: &[[f32; 4]], w: f32| {
+            let mut batch = Batch::new();
+            for &[x0, y0, x1, y1] in boxes {
+                let quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                    .map(|[x, y]| Vertex::projected([x * w, y * w, w], [0.0; 2]));
+                batch
+                    .push_mesh(
+                        &quad,
+                        &[0, 1, 2, 0, 2, 3],
+                        Material::solid([0.5; 4]),
+                        ColorFilter::None,
+                        blend,
+                        None,
+                        ClipState::UNCLIPPED,
+                    )
+                    .expect("push");
+            }
+            batch.draws().len()
+        };
+        let left = [-1.0, -1.0, 0.0, 1.0];
+        let right = [0.0, -1.0, 1.0, 1.0];
+        let middle = [-0.5, -0.5, 0.5, 0.5];
+        let corner = [-0.1, -0.1, 0.1, 0.1];
+        let multiply = BlendMode::Multiply;
+
+        assert_eq!(draws(BlendMode::SrcOver, &[middle, middle], 1.0), 1);
+        assert_eq!(draws(multiply, &[middle, middle], 1.0), 2);
+        assert_eq!(draws(multiply, &[left, middle], 1.0), 2);
+        // Side by side, sharing an edge.
+        assert_eq!(draws(multiply, &[left, right], 1.0), 1);
+        assert_eq!(draws(multiply, &[right, left], 1.0), 1);
+        // The third against both of the first two, and not the second alone.
+        assert_eq!(draws(multiply, &[left, right, left], 1.0), 2);
+        // And once it has split, against what it split from no longer.
+        assert_eq!(
+            draws(multiply, &[left, corner, [0.5, 0.5, 1.0, 1.0]], 1.0),
+            2
+        );
+        // Placed with perspective or nowhere, not known to be apart.
+        assert_eq!(draws(multiply, &[left, right], 2.0), 2);
+        assert_eq!(draws(multiply, &[left, [f32::NAN; 4], right], 1.0), 3);
     }
 
     /// Every draw packs its opacity, one unless it asked: the shader scales

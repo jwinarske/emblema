@@ -424,7 +424,15 @@ fn check_distinctness(mut ctx: Validated) {
 /// feature into something checked rather than believed — a driver blending the
 /// second shape against the original backdrop instead of against the first
 /// shape's result would differ exactly in the overlap.
-fn overlapping_draws_two_ways<H: Hal>(ctx: &mut H::Context, mode: BlendMode) -> (Vec<u8>, Vec<u8>)
+///
+/// `colors` are the two draws'. Two of one color are a case of their own: the
+/// draws then differ in nothing a backend sets, which is when a batch may make
+/// one of two.
+fn overlapping_draws_two_ways<H: Hal>(
+    ctx: &mut H::Context,
+    mode: BlendMode,
+    [first, second]: [[f32; 4]; 2],
+) -> (Vec<u8>, Vec<u8>)
 where
     H::Context: HalContext<Hal = H>,
 {
@@ -432,8 +440,6 @@ where
     // backdrop and part over the other.
     const LEFT: [[f32; 2]; 4] = [[-0.9, -0.6], [0.3, -0.6], [0.3, 0.6], [-0.9, 0.6]];
     const RIGHT: [[f32; 2]; 4] = [[-0.3, -0.6], [0.9, -0.6], [0.9, 0.6], [-0.3, 0.6]];
-    let first = [0.85, 0.45, 0.2, 0.75];
-    let second = [0.3, 0.65, 0.9, 0.75];
 
     let render_with = |ctx: &mut H::Context, batched: bool| {
         let mut target = ctx
@@ -472,6 +478,9 @@ where
     (batched, separate)
 }
 
+/// Two colors for two overlapping draws.
+const TWO_COLORS: [[f32; 4]; 2] = [[0.85, 0.45, 0.2, 0.75], [0.3, 0.65, 0.9, 0.75]];
+
 /// Every advanced mode, batched once and submitted twice, must agree.
 ///
 /// The two renderings differ only if the second draw blended against a
@@ -483,17 +492,22 @@ where
 {
     let mut checked = 0;
     for mode in BlendMode::ADVANCED {
-        let (batched, separate) = overlapping_draws_two_ways::<H>(ctx, *mode);
-        let differing = batched
-            .chunks_exact(4)
-            .zip(separate.chunks_exact(4))
-            .filter(|(a, b)| a != b)
-            .count();
-        assert_eq!(
-            differing, 0,
-            "{backend} {mode}: {differing} pixel(s) differ between one batch and \
+        for (colors, which) in [
+            (TWO_COLORS, "two colors"),
+            ([TWO_COLORS[0]; 2], "one color"),
+        ] {
+            let (batched, separate) = overlapping_draws_two_ways::<H>(ctx, *mode, colors);
+            let differing = batched
+                .chunks_exact(4)
+                .zip(separate.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                differing, 0,
+                "{backend} {mode}, {which}: {differing} pixel(s) differ between one batch and \
              two submissions, so blending is not coherent within a batch"
-        );
+            );
+        }
         checked += 1;
     }
     checked
@@ -566,7 +580,8 @@ fn overlapping_advanced_draws_actually_blend_with_each_other() {
         return;
     };
 
-    let (batched, _) = overlapping_draws_two_ways::<VulkanHal>(&mut ctx, BlendMode::Multiply);
+    let (batched, _) =
+        overlapping_draws_two_ways::<VulkanHal>(&mut ctx, BlendMode::Multiply, TWO_COLORS);
     let row = (SIZE.height / 2) as usize * SIZE.width as usize * 4;
     // A column inside the shared band, and one inside the left shape only.
     let overlap = &batched[row + 8 * 4..row + 8 * 4 + 4];
