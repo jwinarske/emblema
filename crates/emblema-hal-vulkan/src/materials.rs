@@ -116,8 +116,9 @@ pub fn build(
     // spread, so the padding between materials is written once as zeros and
     // nothing reads a gap that was never initialized.
     let mut bytes = vec![0u8; (draws as u64 * stride) as usize];
+    let blends = !ctx.capabilities().writes_without_blending(target_format);
     for (index, draw) in batch.draws().iter().enumerate() {
-        let packed = draw.to_uniform_sampling(target_format, |slot| {
+        let packed = draw.to_uniform_sampling(target_format, blends, |slot| {
             textures.get(slot as usize).map(|texture| texture.extent())
         });
         let at = index * stride as usize;

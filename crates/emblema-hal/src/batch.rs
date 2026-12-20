@@ -264,13 +264,22 @@ pub struct BatchDraw {
     /// combination of blend factors expresses `multiply` through `luminosity`,
     /// and such a draw was refused. Given what is beneath it, the shader
     /// computes the mode itself -- `blend_tint`, which has every one -- and the
-    /// draw replaces what it covers with the result. The canvas makes the
+    /// draw replaces what it covers with the result, or for one of `pieces` the
+    /// blend unit adds what shows through it. The canvas makes the
     /// texture by cutting its pass, as a backdrop does, and names its slot
     /// here; the texture covers the same pixels as the target, so the shader
     /// reads the texel under the fragment and needs no mapping.
     ///
     /// `None` for every other draw, which blends as it always did.
     pub destination: Option<u32>,
+    /// With [`Self::destination`]: whether the draw's pieces can give one pixel
+    /// different colors, its vertices carrying texture coordinates or colors,
+    /// as a glyph run's do. Such a draw is composited by the blend unit
+    /// (`unit_blend`), so that where a later piece is transparent an earlier
+    /// one stays (#504). Without either a color is its place's alone, and the
+    /// shader writes the whole result, once however often the draw covers a
+    /// pixel: a translucent stroke that crosses itself is no darker there.
+    pub pieces: bool,
 }
 
 impl BatchDraw {
@@ -580,9 +589,9 @@ impl BatchDraw {
     /// and its destination in the second place where it reads one.
     ///
     /// The second place because a built-in material uses the first alone, and
-    /// a layout already carries the others for a caller's program. A program
-    /// with a destination is not made: its fragment stage is the caller's, and
-    /// the canvas does not read a destination for one.
+    /// a layout already carries the others for a caller's program. Such a program
+    /// gets no destination bound: its fragment stage is the caller's, and
+    /// nothing in it would read one.
     pub fn texture_slots(&self) -> [Option<u32>; crate::MAX_EFFECT_TEXTURES] {
         let mut slots = self.material.texture_slots();
         if self.destination.is_some() && self.material.variant() != crate::MaterialVariant::Runtime
@@ -592,11 +601,15 @@ impl BatchDraw {
         slots
     }
 
-    /// The mode a backend's blend unit applies to this draw: its own, or
-    /// replacing what it covers for one that reads its destination and so
-    /// blends in the shader.
+    /// The mode a backend's blend unit applies to this draw: its own, or for
+    /// one that reads its destination and so blends in the shader, replacing
+    /// what it covers, or source-over where its pieces can overlap
+    /// ([`Self::pieces`]). A target the device cannot blend is written whatever
+    /// this says.
     pub fn unit_blend(&self) -> BlendMode {
-        if self.destination.is_some() {
+        if self.destination.is_some() && self.pieces {
+            BlendMode::SrcOver
+        } else if self.destination.is_some() {
             BlendMode::Src
         } else {
             self.blend
@@ -616,7 +629,9 @@ impl BatchDraw {
     ///
     /// It leaves [`TEXTURE_SIZE`](crate::material::layout::TEXTURE_SIZE) at
     /// zero, which an image or a mesh cannot be drawn with: a backend packs
-    /// those through [`to_uniform_sampling`](Self::to_uniform_sampling).
+    /// those through [`to_uniform_sampling`](Self::to_uniform_sampling). The
+    /// same goes for a draw that reads its [`destination`](Self::destination):
+    /// only there is its shader told whether to write the whole result.
     pub fn to_uniform(&self, target: crate::PixelFormat) -> [f32; crate::MATERIAL_FLOATS] {
         let mut out = self.material.to_uniform();
         // A caller's program owns the block up to its mapping, and the mapping
@@ -677,9 +692,16 @@ impl BatchDraw {
     ///
     /// See [`TEXTURE_SIZE`](crate::material::layout::TEXTURE_SIZE) for why the
     /// shader does not ask the texture itself.
+    ///
+    /// `blends` is whether the device blends into `target`
+    /// ([`Capabilities::writes_without_blending`](crate::Capabilities::writes_without_blending)
+    /// is its opposite). Where it doesn't, or the draw is not one of pieces, a
+    /// draw that blends in the shader is told to give the whole result, as no
+    /// blend unit adds the rest.
     pub fn to_uniform_sampling(
         &self,
         target: crate::PixelFormat,
+        blends: bool,
         extent_of: impl Fn(u32) -> Option<Extent2D>,
     ) -> [f32; crate::MATERIAL_FLOATS] {
         let mut out = self.to_uniform(target);
@@ -689,6 +711,14 @@ impl BatchDraw {
                 out[at] = extent.width as f32;
                 out[at + 1] = extent.height as f32;
             }
+        }
+        // Above the two modes `to_uniform` packs there, each below 32. Not in a
+        // caller's program, whose block this is not to write in.
+        if !(blends && self.pieces)
+            && self.destination.is_some()
+            && self.material.variant() != crate::MaterialVariant::Runtime
+        {
+            out[crate::material::layout::FILTER_PARAMS + 1] += 1024.0;
         }
         out
     }
@@ -949,6 +979,12 @@ impl Batch {
         } else {
             None
         };
+        // A path's vertices are all white, with no texture coordinates; an
+        // analytic circle's or rounded rectangle's have some.
+        let pieces = destination.is_some()
+            && vertices
+                .iter()
+                .any(|v| v.uv != [0.0; 2] || v.color != [1.0; 4]);
         if destination.is_some() {
             self.destination_taken = true;
         }
@@ -984,6 +1020,7 @@ impl Batch {
                 && last.destination == destination
             {
                 last.index_count += indices.len() as u32;
+                last.pieces |= pieces;
                 return Ok(());
             }
         }
@@ -1000,6 +1037,7 @@ impl Batch {
             opacity,
             paint_at_texture_coords,
             destination,
+            pieces,
         });
         Ok(())
     }
@@ -1313,6 +1351,71 @@ mod tests {
 
     const TRI: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
 
+    /// A fill blended in the shader replaces what it covers, and a mesh, whose
+    /// pieces can differ where they overlap, leaves the rest to the blend unit
+    /// where there is one.
+    #[test]
+    fn only_a_mesh_is_composited_after_blending_in_the_shader() {
+        let eight_bit = crate::PixelFormat::Rgba8Unorm;
+        let at = crate::material::layout::FILTER_PARAMS + 1;
+        let drawn = |mesh: bool| {
+            let mut batch = Batch::new();
+            batch.read_destination_from(0);
+            let gray = Material::Solid([0.5; 4]);
+            let blend = BlendMode::Multiply;
+            if mesh {
+                let vertices = TRI.map(|at| Vertex {
+                    uv: at,
+                    ..Vertex::at(at)
+                });
+                let unclipped = ClipState::UNCLIPPED;
+                batch
+                    .push_mesh(
+                        &vertices,
+                        &[0, 1, 2],
+                        gray,
+                        ColorFilter::None,
+                        blend,
+                        None,
+                        unclipped,
+                    )
+                    .expect("push");
+            } else {
+                batch.push(&TRI, &[0, 1, 2], gray, blend).expect("push");
+            }
+            let draw = &batch.draws()[0];
+            let whole =
+                |blends| draw.to_uniform_sampling(eight_bit, blends, |_| None)[at] >= 1024.0;
+            (draw.unit_blend(), whole(true), whole(false))
+        };
+        assert_eq!(drawn(false), (BlendMode::Src, true, true));
+        assert_eq!(drawn(true), (BlendMode::SrcOver, false, true));
+    }
+
+    /// Two draws sent as one are pieces if either is.
+    #[test]
+    fn a_fill_joined_by_a_mesh_is_one_of_pieces() {
+        let mut batch = Batch::new();
+        batch.read_destination_from(0);
+        let gray = Material::Solid([0.5; 4]);
+        let indices = [0, 1, 2];
+        batch
+            .push(&TRI, &indices, gray.clone(), BlendMode::Multiply)
+            .expect("push");
+        assert!(!batch.draws()[0].pieces);
+        let vertices = TRI.map(|at| Vertex {
+            uv: at,
+            ..Vertex::at(at)
+        });
+        let (filter, blend) = (ColorFilter::None, BlendMode::Multiply);
+        let stencil = ClipState::UNCLIPPED;
+        batch
+            .push_mesh(&vertices, &indices, gray, filter, blend, None, stencil)
+            .expect("push");
+        assert_eq!(batch.draws().len(), 1);
+        assert!(batch.draws()[0].pieces);
+    }
+
     /// A draw carrying just the material, since the dither depends on nothing
     /// else about it.
     fn draw_of(material: Material) -> BatchDraw {
@@ -1328,6 +1431,7 @@ mod tests {
             opacity: 1.0,
             paint_at_texture_coords: false,
             destination: None,
+            pieces: false,
         }
     }
 
@@ -1497,7 +1601,7 @@ mod tests {
         ];
         let extent_of = |slot: u32| sizes.get(slot as usize).copied();
         let size_of = |material: Material| {
-            let packed = draw_of(material).to_uniform_sampling(eight_bit, extent_of);
+            let packed = draw_of(material).to_uniform_sampling(eight_bit, true, extent_of);
             [packed[TEXTURE_SIZE], packed[TEXTURE_SIZE + 1]]
         };
         let image = |slot| Material::Image {
@@ -1521,7 +1625,7 @@ mod tests {
         assert_eq!(size_of(image(5)), [0.0, 0.0]);
         let gradient = draw_of(wash());
         assert_eq!(
-            gradient.to_uniform_sampling(eight_bit, extent_of),
+            gradient.to_uniform_sampling(eight_bit, true, extent_of),
             gradient.to_uniform(eight_bit)
         );
     }

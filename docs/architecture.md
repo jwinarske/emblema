@@ -455,7 +455,13 @@ reads the cut back as its destination: a second texture slot on the draw
 (`BatchDraw::destination`), a variant of the built-in shader that loads the
 texel under the fragment and runs `blend_tint` -- which already had every mode,
 for a mesh's tint -- and a blend unit set to `Src`, so the draw replaces what it
-covers with the result. Coverage is folded into the source before the blend and
+covers with the result. A draw whose vertices carry texture coordinates or colors is
+different (`BatchDraw::pieces`): its pieces, a run's glyphs for one, can overlap
+and differ there, and where a later one was transparent it wrote
+what had been under them all back over an earlier one (#504). So there the
+shader gives the mode's result less what shows of the destination through the
+draw, and a blend unit set to source-over adds that from the target, except on a
+32-bit float target the device cannot blend. Coverage is folded into the source before the blend and
 the composite is linear in the source's alpha, so an edge lands between the
 destination and the full blend by exactly its coverage. The cost is the cut, one
 full-target redraw per such draw, which is why a canvas does it only when asked:
@@ -2147,7 +2153,8 @@ What else a first screen draws with is its application's to know, and
 `prepare_variant(format, samples, variant)` builds one more variant's
 source-over pipelines the same way: the shape variant for rounded rectangles
 and shadows, the image variant for images and composited layers. A Flutter
-counter's first frame, hover and click draw with both. Each is a compile of
+counter's first frame, hover and click draw with both. A variant that reads its
+destination gets `Src` pipelines as well. Each is a compile of
 its own, so it goes with a step that prepares once and keeps what the driver
 compiled, not with every start. `prepare_variant_at` builds one of those
 pipelines, for one sample count with a clip or without, for an application that

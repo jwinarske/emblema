@@ -82,7 +82,9 @@ pub mod layout {
     pub const FILTER_OFFSET: usize = 56;
     /// Which color filter, if any, and in which form its matrix is stated.
     ///
-    /// The second float holds the tint blend, the third the dither, and the
+    /// The second float holds the tint blend, and for a draw that reads its
+    /// destination the draw's own mode above it and whether the shader writes
+    /// the whole result (`BatchDraw::to_uniform_sampling`), the third the dither, and the
     /// last the draw's opacity; see [`DITHER`] and [`OPACITY`]. Four unrelated
     /// things share a slot because the slot is a four-component vector whether
     /// or not anything fills it, and a fifth vector would cost every draw

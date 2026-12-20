@@ -197,9 +197,10 @@ impl VulkanContext {
 
     /// Build the source-over pipelines of one more variant of the built-in
     /// shader, ahead of the first draw that needs it: at one sample and at
-    /// `samples`, with no stencil and with one. For a variant that reads its
-    /// destination, which blends in the shader, they are the `Src` ones its
-    /// draws use, whatever their advanced mode.
+    /// `samples`, with no stencil and with one. A variant that reads its
+    /// destination blends in the shader and gets `Src` ones as well: paths
+    /// use those, and glyphs, sprites, circles and the like the source-over
+    /// ones (`BatchDraw::pieces`), whatever their advanced mode.
     ///
     /// [`VulkanContext::prepare_pipelines`] builds the core and gradient
     /// variants alone, which are what nearly every frame needs. What else an
@@ -227,8 +228,8 @@ impl VulkanContext {
         self.prepare(format, samples, shader, false)
     }
 
-    /// Build one pipeline of [`VulkanContext::prepare_variant`]'s: the one for
-    /// a pass at exactly `samples`, with a stencil where the pass is `clipped`
+    /// Build one pipeline of [`VulkanContext::prepare_variant`]'s, or the two
+    /// of a variant that reads its destination: what is for a pass at exactly `samples`, with a stencil where the pass is `clipped`
     /// and without where it is not.
     ///
     /// For a caller that prepares between frames, which a compile holds up for
@@ -254,8 +255,8 @@ impl VulkanContext {
         self.prepare_at(format, samples, clipped, shader, false)
     }
 
-    /// `shader`'s source-over pipelines (`Src` for one that reads its
-    /// destination) at one sample and at `samples`, with and without a
+    /// `shader`'s source-over pipelines (and `Src` ones for one that reads
+    /// its destination) at one sample and at `samples`, with and without a
     /// stencil; with `masks`, the two a clip's mask is drawn with as well.
     fn prepare(
         &mut self,
@@ -313,14 +314,12 @@ impl VulkanContext {
         // A mask writes the stencil alone, and a canvas draws it with
         // `Src`: the blend is part of a pipeline's key, so it is the
         // one built here. A draw that reads its destination blends in
-        // the shader and asks the blend unit for `Src`
-        // (`BatchDraw::unit_blend`), so that is its pipeline's key.
-        let content = if shader.reads_destination {
-            BlendMode::Src
-        } else {
-            BlendMode::SrcOver
-        };
-        let mut wanted = vec![(ClipRole::Content, content)];
+        // the shader and asks the blend unit for `Src`, or for
+        // source-over where it is one of pieces (`BatchDraw::unit_blend`).
+        let mut wanted = vec![(ClipRole::Content, BlendMode::SrcOver)];
+        if shader.reads_destination {
+            wanted.push((ClipRole::Content, BlendMode::Src));
+        }
         if masks && stencil.is_some() {
             wanted.push((ClipRole::Narrow, BlendMode::Src));
             wanted.push((ClipRole::Widen, BlendMode::Src));

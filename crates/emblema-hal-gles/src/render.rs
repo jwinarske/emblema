@@ -441,7 +441,7 @@ impl GlesContext {
             let writes_only = self.capabilities().writes_without_blending(target_format);
             let mut paints = vec![0u8; batch.draw_count().max(1) * program.paint_stride];
             for (index, draw) in batch.draws().iter().enumerate() {
-                let packed = draw.to_uniform_sampling(target_format, |slot| {
+                let packed = draw.to_uniform_sampling(target_format, !writes_only, |slot| {
                     textures.get(slot as usize).map(|texture| texture.extent())
                 });
                 let at = index * program.paint_stride;
@@ -502,8 +502,8 @@ impl GlesContext {
             // rather than inheriting whatever a previous pass left bound.
             let mut bound_sampler: Option<bool> = None;
             for (index, draw) in batch.draws().iter().enumerate() {
-                // The mode the blend unit applies: a draw that reads its
-                // destination has blended in the shader and replaces.
+                // The mode the blend unit applies. Where it can't blend, a draw
+                // that reads its destination gives the whole result itself.
                 let unit_blend = if writes_only {
                     BlendMode::Src
                 } else {
@@ -991,7 +991,14 @@ impl GlesContext {
         {
             return Ok(());
         }
-        let linked = build_solid_program(self.raw_gl(), variant, advanced)?;
+        // Where the driver orders overlapping pieces itself there is nothing to
+        // leave out, and a `discard` costs some GPUs their early tests.
+        let form = match (advanced, self.blend_barrier().is_some()) {
+            (false, _) => Form::Plain,
+            (true, false) => Form::Advanced,
+            (true, true) => Form::AdvancedLeavingOut,
+        };
+        let linked = build_solid_program(self.raw_gl(), variant, form)?;
         self.program_mut()
             .expect("ensured before any variant")
             .programs
@@ -1393,20 +1400,71 @@ pub(crate) fn build_runtime_program(
     Ok(program)
 }
 
-/// One variant of the built-in program, plain or qualified for an advanced
-/// blend.
+/// Which form of the built-in program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Plain,
+    /// Qualified for an advanced blend.
+    Advanced,
+    /// The same, writing nothing where the draw covers nothing; see
+    /// [`leaving_out_nothing`].
+    AdvancedLeavingOut,
+}
+
+/// How every built-in fragment stage ends, after the value it assigns.
+const FRAGMENT_END: &str = ";\n    return;\n}";
+
+/// What comes before that value: the one assignment to the stage's output, as
+/// the translator names it.
+const FRAGMENT_OUTPUT: &str = "    _fs2p_location0 = ";
+
+/// The same fragment source, writing no pixel it gives no alpha.
+///
+/// One draw can hold pieces that overlap, a run's glyphs for one. Without the
+/// coherent extension each is blended against what was under all of them, a
+/// barrier inside a draw not being possible. An advanced equation leaves the
+/// destination as it was where the source is transparent, and here that is the
+/// old destination: a later piece wrote it back over an earlier one (#504).
+/// Pieces that both cover a pixel still blend once, and a partly covered edge
+/// still takes some of an earlier piece away.
+///
+/// The test is of a local, not of the output read back: the GC7000UL's driver
+/// left nothing out where it was.
+fn leaving_out_nothing(source: &str) -> Result<String> {
+    let (body, value) = source
+        .trim_end()
+        .strip_suffix(FRAGMENT_END)
+        .and_then(|source| source.rsplit_once(FRAGMENT_OUTPUT))
+        .filter(|(_, value)| !value.contains(';'))
+        .ok_or_else(|| Error::Backend {
+            backend: "gles",
+            detail: "the built-in fragment source does not end as expected, so there \
+                     is nowhere to leave transparent pixels out"
+                .to_owned(),
+        })?;
+    Ok(format!(
+        "{body}    vec4 drawn = {value};\n    if (drawn.w <= 0.0) {{ discard; }}\n\
+         {FRAGMENT_OUTPUT}drawn{FRAGMENT_END}\n"
+    ))
+}
+
+/// One variant of the built-in program, in one of its forms.
 fn build_solid_program(
     gl: &glow::Context,
     variant: SolidVariant,
-    advanced_blend: bool,
+    form: Form,
 ) -> Result<glow::Program> {
+    let source = match form {
+        Form::AdvancedLeavingOut => leaving_out_nothing(variant.fragment_glsl())?.into(),
+        Form::Plain | Form::Advanced => std::borrow::Cow::Borrowed(variant.fragment_glsl()),
+    };
     // A failure here means the translated source is wrong, which is a
     // build-time problem surfacing at runtime; the log is the only way to tell
     // which line.
     let program = link(
         gl,
-        variant.fragment_glsl(),
-        advanced_blend,
+        &source,
+        form != Form::Plain,
         "the built-in shader",
         false,
     )?;
@@ -1762,6 +1820,20 @@ fn cast_bytes<T>(slice: &[T]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every fragment stage the translator writes can have its transparent
+    /// pixels left out, so a change to how it ends one fails here and not where
+    /// a driver first needs it.
+    #[test]
+    fn every_built_in_stage_can_leave_out_what_covers_nothing() {
+        for variant in SolidVariant::every() {
+            let source = variant.fragment_glsl();
+            let edited = leaving_out_nothing(source).expect("the ending");
+            assert_eq!(edited.matches("discard;").count(), 1);
+            assert!(edited.len() > source.trim_end().len());
+        }
+        assert!(leaving_out_nothing("void main() {}").is_err());
+    }
 
     #[test]
     fn casting_to_bytes_preserves_length() {
