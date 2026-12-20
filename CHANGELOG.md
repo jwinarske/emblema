@@ -57,10 +57,10 @@ For a caller of the HAL:
 **One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
 the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
 pass: at one sample count, with a clip or without. `prepare_pipelines` is still
-what builds the two that draw a clip's mask.
-`prepare_variant` builds four pipelines under Vulkan, which took 116 to 142 ms
-on a Snapdragon X's first start. An application that prepares between frames
-holds one up for less.
+what builds the two that draw a clip's mask. It is for a driver that compiles
+every pipeline afresh. One that compiles a shader once spends nearly all of
+`prepare_variant` on the first of its four: Qualcomm's on a Snapdragon X takes 5
+to 44 ms for that one and under half a millisecond for each other.
 
 **A window says which frames the GPU has finished.** `SwapchainTarget` numbers
 each frame submitted with a `FrameSerial`, as `DrmScanoutTarget` does:
