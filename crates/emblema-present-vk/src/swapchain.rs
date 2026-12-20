@@ -36,7 +36,7 @@
 use ash::vk;
 use emblema_hal::{Error, Extent2D, HalFence, PixelFormat, Result, FRAME_WAIT_TIMEOUT};
 use emblema_hal_vulkan::{DeviceToken, VulkanContext, VulkanFence, VulkanHal, VulkanTexture};
-use emblema_present::PresentTarget;
+use emblema_present::{completed_through, FrameSerial, PresentTarget};
 
 /// How the presentation engine should pace frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,13 +84,14 @@ const FRAMES_IN_FLIGHT: usize = 2;
 struct FrameSlot {
     /// Signaled by acquisition, waited on by the render.
     acquired: vk::Semaphore,
-    /// The render submitted with this slot, if it has not been retired.
+    /// The render submitted with this slot and its serial, if it has not been
+    /// retired.
     ///
     /// Held rather than waited on immediately: retiring releases the geometry
     /// buffers and framebuffer that submission used, and doing that here rather
     /// than in the target is what keeps the resources alive exactly as long as
     /// the GPU is reading them.
-    in_flight: Option<VulkanFence>,
+    in_flight: Option<(u64, VulkanFence)>,
     /// Layer targets the in-flight submission samples.
     ///
     /// Here rather than on the fence because a fence is handed to a page flip
@@ -139,6 +140,8 @@ pub struct SwapchainTarget {
     color_space: vk::ColorSpaceKHR,
     mode: PresentMode,
     presented: u64,
+    /// The serial of the latest submission; see [`FrameSerial`].
+    last_serial: u64,
     cpu_waits: u64,
     /// Rebuilds the engine asked for; see [`SwapchainTarget::stale_rebuilds`].
     engine_rebuilds: u64,
@@ -240,6 +243,7 @@ impl SwapchainTarget {
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
             mode,
             presented: 0,
+            last_serial: 0,
             cpu_waits: 0,
             engine_rebuilds: 0,
             stale: false,
@@ -259,6 +263,99 @@ impl SwapchainTarget {
     /// Frames handed to the presentation engine so far.
     pub fn presented_frames(&self) -> u64 {
         self.presented
+    }
+
+    /// The serial of the latest frame submitted, or [`FrameSerial::NONE`] if
+    /// there has been none.
+    ///
+    /// Read right after [`Self::submit_recording`] or [`Self::submit`], it
+    /// names that frame. To free something a frame reads, such as an image
+    /// nothing refers to any more, tag it with this once the last frame that
+    /// reads it is submitted, and free it when [`Self::completed_serial`]
+    /// reaches the tag.
+    ///
+    /// Serials go on rising through [`PresentTarget::reconfigure`] and the
+    /// rebuilds the target makes itself. A new target starts again, so before
+    /// replacing one, destroy it: that waits for its frames, shown or not, and
+    /// everything tagged against it is then free to go. The wait has no limit
+    /// on a GPU that hangs; [`Self::wait_for_serial`] has one.
+    pub fn last_serial(&self) -> FrameSerial {
+        FrameSerial::new(self.last_serial)
+    }
+
+    /// The newest serial whose frame, and every one before it, the GPU has
+    /// finished drawing, without waiting.
+    ///
+    /// Finished means the GPU no longer reads what the caller gave the frame,
+    /// or its layers. Whether the frame has been shown does not enter into it:
+    /// one that was never presented, or was lost to a swapchain out of date,
+    /// finishes like any other. It covers the frames submitted on this target
+    /// and no other work on the context.
+    ///
+    /// The cost is at most one fence query for each frame in flight, of which
+    /// there are never more than two.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DeviceLost`] while the context is lost, or once it has
+    /// recovered and this target is still the lost device's, and if a query
+    /// finds the device lost, which is recorded on `ctx`: the one call
+    /// that may wait, for the lost device to go idle. The lost device's work
+    /// is gone with it, so destroying the target is then what frees
+    /// everything tagged against it. Otherwise whatever a query reports.
+    pub fn completed_serial(&self, ctx: &VulkanContext) -> Result<FrameSerial> {
+        self.answerable(ctx)?;
+        completed_through(self.last_serial, self.in_flight(), |fence| {
+            noticed(ctx, fence.is_signaled())
+        })
+        .map(FrameSerial::new)
+    }
+
+    /// Wait until [`Self::completed_serial`] has reached `serial`.
+    ///
+    /// For bounding what a caller holds for frames still in flight, or before
+    /// writing to something the last frames read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a serial above [`Self::last_serial`], which
+    /// this target has not issued. [`Error::Timeout`] if a frame is still
+    /// drawing after the standard frame-loop wait, which bounds the wait for
+    /// each frame rather than the whole call. [`Error::DeviceLost`] as
+    /// [`Self::completed_serial`] reports it, and otherwise whatever waiting
+    /// on a fence reports.
+    pub fn wait_for_serial(&self, ctx: &VulkanContext, serial: FrameSerial) -> Result<()> {
+        self.answerable(ctx)?;
+        if serial.get() > self.last_serial {
+            return Err(Error::Unsupported(
+                "a frame serial this target has not issued",
+            ));
+        }
+        for (submitted, fence) in self.in_flight() {
+            if submitted <= serial.get() && !noticed(ctx, fence.wait(FRAME_WAIT_TIMEOUT))? {
+                return Err(Error::Timeout {
+                    what: "a submitted frame to finish drawing",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The frames not retired yet, in no particular order.
+    fn in_flight(&self) -> impl Iterator<Item = (u64, &VulkanFence)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.in_flight.as_ref())
+            .map(|(serial, fence)| (*serial, fence))
+    }
+
+    /// Whether this target's fences say anything about `ctx`'s device: not
+    /// once it is lost, nor after a recovery gave the context another.
+    fn answerable(&self, ctx: &VulkanContext) -> Result<()> {
+        if ctx.is_lost() || !ctx.has_device(&self.device) {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
     }
 
     /// How many times a frame blocked waiting for an older frame to finish.
@@ -323,20 +420,20 @@ impl SwapchainTarget {
             self.surface_loader
                 .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
         }
-        .map_err(|e| backend_err("get_physical_device_surface_capabilities", e))?;
+        .map_err(|e| driver_err(ctx, "get_physical_device_surface_capabilities", e))?;
 
         let formats = unsafe {
             self.surface_loader
                 .get_physical_device_surface_formats(ctx.raw_physical_device(), self.surface)
         }
-        .map_err(|e| backend_err("get_physical_device_surface_formats", e))?;
+        .map_err(|e| driver_err(ctx, "get_physical_device_surface_formats", e))?;
         let (vk_format, color_space, format) = choose_format(&formats)?;
 
         let modes = unsafe {
             self.surface_loader
                 .get_physical_device_surface_present_modes(ctx.raw_physical_device(), self.surface)
         }
-        .map_err(|e| backend_err("get_physical_device_surface_present_modes", e))?;
+        .map_err(|e| driver_err(ctx, "get_physical_device_surface_present_modes", e))?;
         // FIFO is required of every implementation, so falling back to it
         // always succeeds; asking for mailbox where it is absent degrades
         // rather than failing, since it is a latency preference and not a
@@ -397,7 +494,7 @@ impl SwapchainTarget {
             .old_swapchain(self.swapchain);
 
         let swapchain = unsafe { self.loader.create_swapchain(&info, None) }
-            .map_err(|e| backend_err("create_swapchain", e))?;
+            .map_err(|e| driver_err(ctx, "create_swapchain", e))?;
 
         // The old swapchain is retired by creating the new one but still has to
         // be destroyed, and only after nothing is using its images. That is the
@@ -411,7 +508,7 @@ impl SwapchainTarget {
         self.swapchain = swapchain;
 
         let images = unsafe { self.loader.get_swapchain_images(swapchain) }
-            .map_err(|e| backend_err("get_swapchain_images", e))?;
+            .map_err(|e| driver_err(ctx, "get_swapchain_images", e))?;
         self.images = images
             .into_iter()
             // Undefined is right: an image the engine has just handed over
@@ -426,7 +523,7 @@ impl SwapchainTarget {
         for _ in 0..self.images.len() {
             let info = vk::SemaphoreCreateInfo::default();
             let semaphore = unsafe { ctx.raw_device().create_semaphore(&info, None) }
-                .map_err(|e| backend_err("create_semaphore", e))?;
+                .map_err(|e| driver_err(ctx, "create_semaphore", e))?;
             self.rendered.push(semaphore);
         }
 
@@ -468,11 +565,27 @@ impl SwapchainTarget {
     /// was made on: after a recovery, the swapchain belongs to a device the
     /// context no longer has, and the target is destroyed and made again.
     fn usable(&mut self, ctx: &VulkanContext) -> Result<()> {
-        if ctx.is_lost() || !ctx.has_device(&self.device) {
+        let answer = self.answerable(ctx);
+        if answer.is_err() {
             self.acquired = None;
-            return Err(Error::DeviceLost);
         }
-        Ok(())
+        answer
+    }
+
+    /// The image and slot of the acquired frame, if it can still be drawn.
+    fn drawable(&mut self, ctx: &VulkanContext) -> Result<(usize, usize)> {
+        self.usable(ctx)?;
+        let Some(acquired) = self.acquired.as_ref() else {
+            return Err(Error::Unsupported("submit without a matching acquire"));
+        };
+        // The first drawing took the semaphore acquisition signaled, so a
+        // second would wait for a signal that is never coming.
+        if acquired.submitted {
+            return Err(Error::Unsupported(
+                "this frame is already drawn; present it before drawing another",
+            ));
+        }
+        Ok((acquired.index as usize, acquired.slot))
     }
 
     fn release_images(&mut self, ctx: &mut VulkanContext) {
@@ -504,8 +617,13 @@ impl SwapchainTarget {
     /// queue is what covers both.
     fn drain_in_flight(&mut self, ctx: &mut VulkanContext) {
         for index in 0..self.slots.len() {
-            if let Some(fence) = self.slots[index].in_flight.take() {
-                let _ = fence.wait(FRAME_WAIT_TIMEOUT);
+            if let Some((_, fence)) = self.slots[index].in_flight.take() {
+                let waited = fence.wait(FRAME_WAIT_TIMEOUT);
+                // A loss seen here is the context's only while it still has
+                // this target's device; after a recovery it has another.
+                if ctx.has_device(&self.device) {
+                    let _ = noticed(ctx, waited);
+                }
                 ctx.retire_fence(fence);
             }
             // After the fence, since the submission was sampling them.
@@ -567,7 +685,10 @@ impl SwapchainTarget {
     /// touches the presentable image, and that is exactly the root.
     ///
     /// The layer targets stay with this slot until its fence retires, since the
-    /// submission is still sampling them.
+    /// submission is still sampling them. `images` are the caller's, and are
+    /// being read until [`Self::completed_serial`] reaches the serial this
+    /// frame was given, which [`Self::last_serial`] reads right after. A call
+    /// that fails gives none, and `images` are then free as before it.
     pub fn submit_recording(
         &mut self,
         ctx: &mut VulkanContext,
@@ -576,7 +697,7 @@ impl SwapchainTarget {
     ) -> Result<()> {
         // Before the layers are drawn, rather than after drawing them for a
         // frame that cannot be presented.
-        self.usable(ctx)?;
+        let (_, slot) = self.drawable(ctx)?;
         // The swapchain image is the root this frame lands in, so its format is
         // what a layer has to be able to hold.
         let transient = emblema_core::execute_layers::<emblema_hal_vulkan::VulkanHal>(
@@ -594,12 +715,10 @@ impl SwapchainTarget {
         // Kept whichever way the submission went. On success the fence is
         // reading them; on failure there is no fence, and dropping them here
         // rather than leaking is what the slot's own release does anyway.
-        let slot = self.acquired.as_ref().map(|a| a.slot);
-        match slot {
-            Some(slot) if outcome.is_ok() => {
-                self.slots[slot].retained.extend(transient.into_textures())
-            }
-            _ => transient.destroy(ctx),
+        if outcome.is_ok() {
+            self.slots[slot].retained.extend(transient.into_textures());
+        } else {
+            transient.destroy(ctx);
         }
         outcome
     }
@@ -609,7 +728,11 @@ impl SwapchainTarget {
     /// What a frame with layers needs: the pass that lands in the presentable
     /// image is the one that composites them, so it samples the targets they
     /// were rendered into. Those must outlive this submission, and the caller
-    /// keeps them until the fence for this slot retires.
+    /// keeps them until [`Self::completed_serial`] reaches this frame's
+    /// [`Self::last_serial`].
+    ///
+    /// A frame is drawn once: a second call before [`PresentTarget::present`]
+    /// is refused.
     pub fn submit_textured(
         &mut self,
         ctx: &mut VulkanContext,
@@ -617,11 +740,7 @@ impl SwapchainTarget {
         pass: emblema_hal::PassDescriptor,
         textures: &[&emblema_hal_vulkan::VulkanTexture],
     ) -> Result<()> {
-        self.usable(ctx)?;
-        let Some(acquired) = self.acquired.as_ref() else {
-            return Err(Error::Unsupported("submit without a matching acquire"));
-        };
-        let (index, slot) = (acquired.index as usize, acquired.slot);
+        let (index, slot) = self.drawable(ctx)?;
 
         let wait = [self.slots[slot].acquired];
         let signal = [self.rendered[index]];
@@ -640,7 +759,8 @@ impl SwapchainTarget {
                 presents: true,
             },
         )?;
-        self.slots[slot].in_flight = Some(fence);
+        self.last_serial += 1;
+        self.slots[slot].in_flight = Some((self.last_serial, fence));
         if let Some(acquired) = self.acquired.as_mut() {
             acquired.submitted = true;
         }
@@ -677,7 +797,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         // display the renderer runs, and it normally does not block: the frame
         // being waited on is two frames old.
         let slot = self.slot;
-        if let Some(fence) = self.slots[slot].in_flight.take() {
+        if let Some((serial, fence)) = self.slots[slot].in_flight.take() {
             self.cpu_waits += 1;
             match fence.wait(FRAME_WAIT_TIMEOUT) {
                 Ok(true) => {}
@@ -686,7 +806,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 // as releasing it would, is what a caller that never blocks
                 // cannot have. It stays, to be waited on again next time.
                 Ok(false) => {
-                    self.slots[slot].in_flight = Some(fence);
+                    self.slots[slot].in_flight = Some((serial, fence));
                     return Err(Error::Timeout {
                         what: "the frame last drawn into this slot to finish",
                     });
@@ -701,7 +821,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                 // Not known to be over, so kept where the next acquisition
                 // waits on it again, rather than dropped and leaked.
                 Err(e) => {
-                    self.slots[slot].in_flight = Some(fence);
+                    self.slots[slot].in_flight = Some((serial, fence));
                     return Err(e);
                 }
             }
@@ -981,6 +1101,16 @@ fn only_the_chosen_transform_differs(
     transform != capabilities.current_transform
         && choose_transform(capabilities) == transform
         && resolve_extent(capabilities, extent) == extent
+}
+
+/// Pass `result` on, recording a lost device on the context first: a fence
+/// reaches the device without going through the context, which would otherwise
+/// not know.
+fn noticed<T>(ctx: &VulkanContext, result: Result<T>) -> Result<T> {
+    if matches!(result, Err(Error::DeviceLost)) {
+        ctx.mark_lost();
+    }
+    result
 }
 
 /// A driver's error from the swapchain's own calls, telling the context

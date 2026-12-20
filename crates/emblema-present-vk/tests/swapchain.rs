@@ -25,7 +25,9 @@
 use emblema_hal::{Batch, BlendMode, Extent2D, Material, PassDescriptor, PixelFormat, Vertex};
 use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext, VulkanHal};
 use emblema_present::PresentTarget;
-use emblema_present_vk::{create_headless_surface, destroy_surface, PresentMode, SwapchainTarget};
+use emblema_present_vk::{
+    create_headless_surface, destroy_surface, FrameSerial, PresentMode, SwapchainTarget,
+};
 
 const SIZE: Extent2D = Extent2D {
     width: 64,
@@ -929,4 +931,229 @@ fn a_surface_function_the_instance_was_made_without_is_refused_not_called() {
 
     let errors = ctx.validation_messages();
     assert!(errors.is_empty(), "validation: {errors:?}");
+}
+
+/// Draw into an acquired frame, without presenting it.
+fn submit_one(ctx: &mut VulkanContext, target: &mut SwapchainTarget) -> emblema_hal::Result<()> {
+    let mut batch = Batch::new();
+    batch
+        .push(&FULL, &QUAD, Material::solid([1.0; 4]), BlendMode::Src)
+        .expect("push");
+    target.submit(ctx, &batch, PassDescriptor::clear([0.0; 4]))
+}
+
+#[test]
+fn each_frame_has_a_serial_and_finishes() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        assert_eq!(target.last_serial(), FrameSerial::NONE);
+        assert_eq!(
+            target.completed_serial(ctx).expect("none"),
+            FrameSerial::NONE
+        );
+        target
+            .wait_for_serial(ctx, FrameSerial::NONE)
+            .expect("nothing to wait for");
+
+        let mut done = FrameSerial::NONE;
+        for frame in 1..=6 {
+            target.acquire(ctx).expect("acquire");
+            assert_eq!(target.last_serial().get(), frame - 1, "acquiring gave one");
+            submit_one(ctx, target).expect("submit");
+            assert_eq!(target.last_serial().get(), frame);
+            // Two slots, so the frame two before has been waited for; and never
+            // back, nor past what was submitted.
+            let now = target.completed_serial(ctx).expect("completed");
+            assert!(now >= done && now <= target.last_serial());
+            assert!(now.get() + 2 >= frame, "{now:?} at frame {frame}");
+            done = now;
+            target.present(ctx).expect("present");
+            assert_eq!(target.last_serial().get(), frame, "presenting gave one");
+        }
+
+        let last = target.last_serial();
+        assert!(matches!(
+            target.wait_for_serial(ctx, FrameSerial::new(last.get() + 1)),
+            Err(emblema_hal::Error::Unsupported(_))
+        ));
+        target.wait_for_serial(ctx, last).expect("wait");
+        assert_eq!(target.completed_serial(ctx).expect("completed"), last);
+    });
+}
+
+/// A frame whose window changed under it is drawn all the same, and what it
+/// read is free once it has been.
+#[test]
+fn serials_go_on_through_a_rebuild_and_count_a_frame_never_presented() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        present_one(ctx, target).expect("frame");
+        target.acquire(ctx).expect("acquire");
+        submit_one(ctx, target).expect("submit");
+        let unseen = target.last_serial();
+        assert_eq!(unseen.get(), 2);
+        let to = Extent2D::new(96, 48);
+        resize_surface(to);
+        target.reconfigure(ctx, to).expect("reconfigure");
+        assert_eq!(target.last_serial(), unseen, "a rebuild moved the serial");
+        assert_eq!(target.completed_serial(ctx).expect("completed"), unseen);
+
+        present_one(ctx, target).expect("frame");
+        assert_eq!(target.last_serial().get(), 3);
+        target
+            .wait_for_serial(ctx, target.last_serial())
+            .expect("wait");
+    });
+}
+
+#[test]
+fn a_frame_is_drawn_once_and_a_refused_drawing_has_no_serial() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        assert!(submit_one(ctx, target).is_err(), "nothing was acquired");
+        assert_eq!(target.last_serial(), FrameSerial::NONE);
+
+        target.acquire(ctx).expect("acquire");
+        submit_one(ctx, target).expect("submit");
+        assert!(matches!(
+            submit_one(ctx, target),
+            Err(emblema_hal::Error::Unsupported(_))
+        ));
+        // Nor are its layers drawn for nothing.
+        let mut canvas = emblema_core::Canvas::new(target.extent());
+        canvas.save_layer(emblema_core::Layer::opacity(0.5));
+        canvas
+            .draw_rect(
+                emblema_core::Rect::new(0.0, 0.0, 32.0, 32.0),
+                &emblema_core::Paint::fill(emblema_core::Color::linear(1.0, 0.0, 0.0, 1.0)),
+            )
+            .expect("rect");
+        canvas.restore();
+        let recording = canvas.finish();
+        assert!(recording.passes.len() > 1, "no layer, so no proof");
+        let before = ctx.submissions();
+        assert!(target.submit_recording(ctx, &recording, &[]).is_err());
+        assert_eq!(ctx.submissions(), before, "a refused frame was drawn");
+        assert_eq!(target.last_serial().get(), 1);
+        target.present(ctx).expect("the first drawing is presented");
+    });
+}
+
+/// What the serial promises: an image a frame with layers samples can be
+/// destroyed once the serial is reached. Validation is what would object.
+#[test]
+fn what_a_frame_sampled_is_free_once_its_serial_is_reached() {
+    use emblema_core::{Canvas, Color, Layer, Paint, Rect};
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let mut waiting = Vec::new();
+        for _ in 0..5 {
+            let size = Extent2D::new(8, 8);
+            let mut image = ctx
+                .create_texture(&emblema_hal::TextureDescriptor::sampled(
+                    size,
+                    PixelFormat::Rgba8Unorm,
+                ))
+                .expect("image");
+            ctx.write_texture(&mut image, &[200; 8 * 8 * 4])
+                .expect("write");
+            let extent = target.extent();
+            let all = Rect::new(0.0, 0.0, extent.width as f32, extent.height as f32);
+            let mut canvas = Canvas::new(extent);
+            canvas.clear(Color::linear(0.0, 0.0, 0.0, 1.0));
+            canvas.save_layer(Layer::opacity(0.5));
+            canvas
+                .draw_rect(all, &Paint::image(0, all))
+                .expect("the image");
+            canvas.restore();
+            let recording = canvas.finish();
+
+            target.acquire(ctx).expect("acquire");
+            target
+                .submit_recording(ctx, &recording, &[&image])
+                .expect("submit");
+            waiting.push((target.last_serial(), image));
+            target.present(ctx).expect("present");
+
+            let done = target.completed_serial(ctx).expect("completed");
+            while waiting.first().is_some_and(|(serial, _)| *serial <= done) {
+                ctx.destroy_texture(waiting.remove(0).1);
+            }
+            assert!(waiting.len() <= 2, "{} frames behind", waiting.len());
+        }
+        target
+            .wait_for_serial(ctx, target.last_serial())
+            .expect("wait");
+        for (_, image) in waiting {
+            ctx.destroy_texture(image);
+        }
+    });
+}
+
+#[test]
+fn a_lost_device_is_what_the_serials_report() {
+    let Some((mut ctx, surface)) = setup() else {
+        return;
+    };
+    let mut target =
+        SwapchainTarget::new(&mut ctx, surface, SIZE, PresentMode::Fifo).expect("swapchain");
+    present_one(&mut ctx, &mut target).expect("frame");
+    let last = target.last_serial();
+    let lost = |target: &SwapchainTarget, ctx: &VulkanContext| {
+        matches!(
+            target.completed_serial(ctx),
+            Err(emblema_hal::Error::DeviceLost)
+        ) && matches!(
+            target.wait_for_serial(ctx, last),
+            Err(emblema_hal::Error::DeviceLost)
+        )
+    };
+    ctx.mark_lost();
+    assert!(lost(&target, &ctx), "lost");
+    // Recovered, the context has another device and these fences are not its.
+    ctx.recover().expect("recover");
+    assert!(lost(&target, &ctx), "recovered");
+    assert!(!ctx.is_lost(), "asking marked the new device lost");
+    target.destroy(&mut ctx);
+    // SAFETY: the swapchain built on it has just been destroyed.
+    unsafe { destroy_surface(&ctx, surface) };
+}
+
+/// Asking does not wait, and does not count a frame still being drawn.
+///
+/// A frame heavy enough is still drawing when it is asked about. How heavy
+/// that is depends on the GPU, so it grows until one is: were the question to
+/// wait, or to count every frame submitted, none ever would be.
+#[test]
+fn asking_about_a_frame_still_drawing_does_not_wait_for_it() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let size = Extent2D::new(1024, 1024);
+        resize_surface(size);
+        target.reconfigure(ctx, size).expect("reconfigure");
+        let mut layers = 8;
+        loop {
+            target.acquire(ctx).expect("acquire");
+            let mut batch = Batch::new();
+            for _ in 0..layers {
+                batch
+                    .push(
+                        &FULL,
+                        &QUAD,
+                        Material::solid([0.1, 0.1, 0.1, 0.1]),
+                        BlendMode::SrcOver,
+                    )
+                    .expect("push");
+            }
+            target
+                .submit(ctx, &batch, PassDescriptor::clear([0.0; 4]))
+                .expect("submit");
+            let last = target.last_serial();
+            let seen = target.completed_serial(ctx).expect("completed");
+            target.present(ctx).expect("present");
+            target.wait_for_serial(ctx, last).expect("wait");
+            assert_eq!(target.completed_serial(ctx).expect("completed"), last);
+            if seen < last {
+                assert_eq!(seen.get(), last.get() - 1, "the frame before was done");
+                break;
+            }
+            layers *= 2;
+            assert!(layers <= 1024, "no frame was ever seen still drawing");
+        }
+    });
 }
