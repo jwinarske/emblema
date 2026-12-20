@@ -442,12 +442,19 @@ fn only_so_much_is_held_for_what_is_recorded() {
     let Some(mut ctx) = context() else { return };
     let size = Extent2D::new(1024, 1024);
     let bytes = vec![9; 4 << 20];
+    // What one takes, which is the driver's to say: it may pad an image, or keep
+    // something beside it.
+    let desc = TextureDescriptor::sampled(size, PixelFormat::Rgba8Unorm);
+    let empty = ctx.memory_used().device;
+    let one = ctx.create_texture(&desc).expect("image");
+    let each = ctx.memory_used().device - empty;
+    ctx.destroy_texture(one);
+    let fit = (64 << 20) / each;
+    assert!((1..=16).contains(&fit), "{each} bytes each");
     let before = ctx.submissions();
-    for i in 0..17 {
+    for i in 0..=fit {
         assert_eq!(ctx.submissions(), before, "waited at {i}");
-        let mut texture = ctx
-            .create_texture(&TextureDescriptor::sampled(size, PixelFormat::Rgba8Unorm))
-            .expect("image");
+        let mut texture = ctx.create_texture(&desc).expect("image");
         ctx.record_write_texture(&mut texture, &bytes)
             .expect("write");
         ctx.destroy_texture(texture);
