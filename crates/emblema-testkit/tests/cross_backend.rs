@@ -367,6 +367,21 @@ where
     1
 }
 
+/// `scene` draws something its stripped copy `plain` does not.
+fn changes_the_picture<H: Hal>(ctx: &mut H::Context, backend: &str, scene: &Scene, plain: &Scene)
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let with = render_scene::<H>(ctx, scene).expect("featured");
+    let without = render_scene::<H>(ctx, plain).expect("plain");
+    assert_ne!(
+        with.pixels, without.pixels,
+        "{backend}: {} renders the same with its features stripped, so whatever \
+         it asks for is not reaching the picture",
+        scene.name
+    );
+}
+
 #[test]
 fn a_feature_a_scene_asks_for_has_to_change_the_picture() {
     // The gap every other test here leaves open. Comparing two backends says
@@ -382,13 +397,13 @@ fn a_feature_a_scene_asks_for_has_to_change_the_picture() {
     // Asking it of every scene that carries a feature costs one render each
     // and cannot be forgotten.
     let mut vulkan = Validated::new(DevicePreference::Auto).ok();
-    let gles = GlesValidated::new(DisplayTarget::Surfaceless).ok();
+    let mut gles = GlesValidated::new(DisplayTarget::Surfaceless).ok();
     if vulkan.is_none() && gles.is_none() {
         eprintln!("skipping: no backend available");
         return;
     }
 
-    let mut checked = 0;
+    let (mut on_vulkan, mut on_gles) = (0, 0);
     for scene in catalog()
         .into_iter()
         .chain(corpus())
@@ -412,22 +427,35 @@ fn a_feature_a_scene_asks_for_has_to_change_the_picture() {
             .as_mut()
             .filter(|ctx| scene.supported_by(ctx.capabilities()))
         {
-            let with = render_scene::<VulkanHal>(ctx, &scene).expect("featured");
-            let without = render_scene::<VulkanHal>(ctx, &plain).expect("plain");
-            assert_ne!(
-                with.pixels, without.pixels,
-                "{} renders the same with its features stripped, so whatever it \
-                 asks for is not reaching the picture",
-                scene.name
-            );
-            checked += 1;
+            changes_the_picture::<VulkanHal>(ctx, "vulkan", &scene, &plain);
+            on_vulkan += 1;
+        }
+        // On both, where there are both: a backend can drop a feature the other
+        // one draws, and a device may have this one alone.
+        if let Some(ctx) = gles
+            .as_mut()
+            .filter(|ctx| scene.supported_by(ctx.capabilities()))
+        {
+            changes_the_picture::<GlesHal>(ctx, "gles", &scene, &plain);
+            on_gles += 1;
         }
     }
-    assert!(
-        checked > 0,
-        "no scene in either list carries a feature, which cannot be right"
-    );
-    eprintln!("checked {checked} scene(s) for a feature that does nothing");
+    // Each by itself: one backend's count would otherwise stand in for another
+    // that drew nothing.
+    for (backend, ran, checked) in [
+        ("vulkan", vulkan.is_some(), on_vulkan),
+        ("gles", gles.is_some(), on_gles),
+    ] {
+        if !ran {
+            eprintln!("skipping {backend}: no context");
+            continue;
+        }
+        assert!(
+            checked > 0,
+            "{backend}: no scene in either list carries a feature, which cannot be right"
+        );
+        eprintln!("checked {checked} scene(s) on {backend} for a feature that does nothing");
+    }
 }
 
 /// A stated color arrives as the bytes it states, on every backend.
