@@ -199,6 +199,64 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     assert_eq!(ctx.pipeline_count(), 16);
 }
 
+/// One pipeline at a time, and each the one its draw wants.
+#[test]
+fn a_variant_is_prepared_one_pipeline_at_a_time() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        eprintln!("skipping: no four-sample rendering");
+        return;
+    }
+    // Not the masks a clip draws with, which are the core variant's.
+    ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 4)
+        .expect("prepare");
+    let shape = ShaderVariant {
+        material: MaterialVariant::Shape,
+        ..ShaderVariant::CORE
+    };
+    let mut count = ctx.pipeline_count();
+    for samples in [4, 1] {
+        for clipped in [false, true] {
+            for again in [false, true] {
+                ctx.prepare_variant_at(PixelFormat::Rgba8Unorm, samples, clipped, shape)
+                    .expect("prepare one");
+                count += usize::from(!again);
+                assert_eq!(ctx.pipeline_count(), count);
+            }
+            let batch = if clipped {
+                clipped_with(ellipse())
+            } else {
+                let mut plain = Batch::new();
+                plain
+                    .push(&INNER, &QUAD, ellipse(), BlendMode::SrcOver)
+                    .expect("push");
+                plain
+            };
+            render(&mut ctx, &batch, samples);
+            assert_eq!(
+                ctx.pipeline_count(),
+                count,
+                "the draw at {samples} samples, clipped {clipped}, built its own"
+            );
+        }
+    }
+    // Which together are what `prepare_variant` builds.
+    ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
+        .expect("prepare the variant");
+    assert_eq!(ctx.pipeline_count(), count);
+
+    let runtime = ShaderVariant {
+        material: MaterialVariant::Runtime,
+        ..ShaderVariant::CORE
+    };
+    for (samples, shader) in [(4, runtime), (3, shape), (0, shape), (128, shape)] {
+        assert!(ctx
+            .prepare_variant_at(PixelFormat::Rgba8Unorm, samples, false, shader)
+            .is_err());
+    }
+    assert_eq!(ctx.pipeline_count(), count);
+}
+
 /// A clip narrowed, filled through by `blend` reading what is under it from
 /// slot 0, and widened back: a canvas's advanced draw on a device whose blend
 /// unit has no advanced modes.

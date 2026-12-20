@@ -227,6 +227,33 @@ impl VulkanContext {
         self.prepare(format, samples, shader, false)
     }
 
+    /// Build one pipeline of [`VulkanContext::prepare_variant`]'s: the one for
+    /// a pass at exactly `samples`, with a stencil where the pass is `clipped`
+    /// and without where it is not.
+    ///
+    /// For a caller that prepares between frames, which a compile holds up for
+    /// as long as it takes: this is the least there is to do at a time. A
+    /// multisampled frame can have passes at one sample too, so one prepared at
+    /// `samples` alone may still leave a draw to build its own. The two a
+    /// clip's mask is drawn with are [`VulkanContext::prepare_pipelines`]'s
+    /// alone.
+    pub fn prepare_variant_at(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        clipped: bool,
+        shader: ShaderVariant,
+    ) -> Result<()> {
+        self.alive()?;
+        if shader.material == MaterialVariant::Runtime {
+            return Err(Error::Unsupported(
+                "a runtime program is built by the draw that names it",
+            ));
+        }
+        self.check_prepared_samples(samples)?;
+        self.prepare_at(format, samples, clipped, shader, false)
+    }
+
     /// `shader`'s source-over pipelines (`Src` for one that reads its
     /// destination) at one sample and at `samples`, with and without a
     /// stencil; with `masks`, the two a clip's mask is drawn with as well.
@@ -237,56 +264,80 @@ impl VulkanContext {
         shader: ShaderVariant,
         masks: bool,
     ) -> Result<()> {
+        self.check_prepared_samples(samples)?;
+        // Refused before anything is built.
+        crate::stencil::stencil_format(self)?;
+        let counts: &[u32] = if samples > 1 { &[1, samples] } else { &[1] };
+        for &samples in counts {
+            for clipped in [false, true] {
+                self.prepare_at(format, samples, clipped, shader, masks)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_prepared_samples(&self, samples: u32) -> Result<()> {
         if !samples.is_power_of_two() {
             return Err(Error::Unsupported("sample count is not a power of two"));
         }
         if !self.capabilities().sample_counts.supports(samples) {
             return Err(Error::Unsupported("sample count not supported by device"));
         }
+        Ok(())
+    }
+
+    /// [`Self::prepare`], for one sample count, with a stencil or without.
+    fn prepare_at(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        clipped: bool,
+        shader: ShaderVariant,
+        masks: bool,
+    ) -> Result<()> {
         let format = vk_format(format);
-        let stencil = crate::stencil::stencil_format(self)?;
-        let counts: &[u32] = if samples > 1 { &[1, samples] } else { &[1] };
-        for &samples in counts {
-            for stencil in [None, Some(stencil)] {
-                // Compatible with the preserving and presenting passes of the
-                // same attachments, so the pipelines built here serve them too.
-                let render_pass = self.ensure_render_pass(RenderPassKey {
+        let stencil = if clipped {
+            Some(crate::stencil::stencil_format(self)?)
+        } else {
+            None
+        };
+        // Compatible with the preserving and presenting passes of the
+        // same attachments, so the pipelines built here serve them too.
+        let render_pass = self.ensure_render_pass(RenderPassKey {
+            format,
+            clears: true,
+            samples,
+            presents: false,
+            stencil,
+        })?;
+        // A mask writes the stencil alone, and a canvas draws it with
+        // `Src`: the blend is part of a pipeline's key, so it is the
+        // one built here. A draw that reads its destination blends in
+        // the shader and asks the blend unit for `Src`
+        // (`BatchDraw::unit_blend`), so that is its pipeline's key.
+        let content = if shader.reads_destination {
+            BlendMode::Src
+        } else {
+            BlendMode::SrcOver
+        };
+        let mut wanted = vec![(ClipRole::Content, content)];
+        if masks && stencil.is_some() {
+            wanted.push((ClipRole::Narrow, BlendMode::Src));
+            wanted.push((ClipRole::Widen, BlendMode::Src));
+        }
+        for (role, blend) in wanted {
+            self.ensure_pipeline(
+                PipelineKey {
                     format,
-                    clears: true,
+                    blend,
                     samples,
-                    presents: false,
                     stencil,
-                })?;
-                // A mask writes the stencil alone, and a canvas draws it with
-                // `Src`: the blend is part of a pipeline's key, so it is the
-                // one built here. A draw that reads its destination blends in
-                // the shader and asks the blend unit for `Src`
-                // (`BatchDraw::unit_blend`), so that is its pipeline's key.
-                let content = if shader.reads_destination {
-                    BlendMode::Src
-                } else {
-                    BlendMode::SrcOver
-                };
-                let mut wanted = vec![(ClipRole::Content, content)];
-                if masks && stencil.is_some() {
-                    wanted.push((ClipRole::Narrow, BlendMode::Src));
-                    wanted.push((ClipRole::Widen, BlendMode::Src));
-                }
-                for (role, blend) in wanted {
-                    self.ensure_pipeline(
-                        PipelineKey {
-                            format,
-                            blend,
-                            samples,
-                            stencil,
-                            program: None,
-                            role,
-                            shader,
-                        },
-                        render_pass,
-                    )?;
-                }
-            }
+                    program: None,
+                    role,
+                    shader,
+                },
+                render_pass,
+            )?;
         }
         Ok(())
     }
