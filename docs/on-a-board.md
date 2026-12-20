@@ -7148,10 +7148,29 @@ So `avoid-advanced-blend` is on there, as it is on V3D. Whether
 a later Mesa still does it, or a Mali-G52 does, is not known.
 `an_advanced_fill_has_no_seam_between_its_triangles` looks for it on any device
 that uses the modes; `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off` has it look on
-this one. A solid fill
-has no seam there: the test drew only those at first, and passed on the phone with
-the workaround off. It draws circles as well now, which read a varying as the
-shapes that showed the seam do.
+this one. It draws four rectangles and a circle through a canvas, and compares the
+pixels inside each with each other. On the phone with the workaround off it fails
+in 14 of the 15 modes, every one at four samples and none at one; hue alone shows
+nothing. With it on, all of `blend_modes` passes.
+
+| at 4 samples | levels apart | in the rectangle 12 wide, 24 tall |
+|---|---|---|
+| overlay | 28 | 14 |
+| hard-light | 25 | 13 |
+| multiply | 23 | 12 |
+| difference | 20 | 10 |
+| screen, color-burn, soft-light | 16 | 8 |
+| color-dodge, color | 13 | 6 |
+| darken | 12 | 6 |
+| lighten | 10 | 5 |
+| exclusion | 8 | 4 |
+| luminosity | 5 | 2 |
+| saturation | 3 | 2 |
+
+Against the shader's result a rectangle 28 wide and 11 tall was 42 off in overlay,
+the worst seen. The same rectangles and circles pushed into a `Batch` by hand have
+no seam there, at four samples too. What the canvas does differently was not
+looked for.
 
 `the_two_shapes_still_agree_under_perspective` fails there too, 1.11% apart in
 area, and passes with llvmpipe on the same phone. Why is not known.

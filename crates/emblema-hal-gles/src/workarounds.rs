@@ -47,7 +47,7 @@ const RULES: &[Rule<Driver>] = &[
     },
     // The same on Mesa's Panfrost on a Mali-T860. There, at four samples, some
     // samples are blended twice where a shape's two triangles meet: a faint
-    // diagonal seam, up to 36 levels from the equation. Measured 2026-12-20 on a
+    // diagonal seam, up to 42 levels from the equation. Measured 2026-12-20 on a
     // PinePhone Pro with Mesa 24.0.2. At one sample it is right, and so is
     // llvmpipe of the same Mesa at four. The whole extension is done without all
     // the same, since a context answers for it once and frames are drawn at four.

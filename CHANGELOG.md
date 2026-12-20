@@ -97,7 +97,7 @@ below. Breaking:
 **Advanced blend modes have no seam on a Mali-T860.** Panfrost's
 `GL_KHR_blend_equation_advanced` there (Mesa 24.0.2) blends some samples twice
 where a shape's two triangles meet, at four samples: a faint diagonal line, up to
-36 levels off. `avoid-advanced-blend` is on for that GPU, so `advanced_blend` is
+42 levels off. `avoid-advanced-blend` is on for that GPU, so `advanced_blend` is
 false, and a canvas made `with_advanced_blends_in_shader` draws those modes right.
 One made without it is refused them there now.
 

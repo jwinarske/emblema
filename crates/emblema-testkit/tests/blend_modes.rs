@@ -1103,133 +1103,82 @@ fn shapes_and_gradients_blend_in_the_unit_as_in_the_shader() {
     eprintln!("compared {compared} modes' shapes between the blend unit and the shader");
 }
 
-/// How far the pixels of one flat draw are from each other, where the draw is
-/// two triangles, at `samples`.
+/// How far apart the pixels inside one flat shape are, for each shape, where it
+/// is drawn as two triangles at `samples`.
 ///
 /// Every pixel looked at is covered whole and blends one source over one
 /// destination, so all of them are the same color, and a sample blended twice
 /// where the triangles meet is not.
-fn seam<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> u8
+///
+/// Through a canvas. The same rectangles pushed into a batch, as
+/// `[0, 1, 2, 0, 2, 3]` over a translucent clear, had no seam on the Mali-T860
+/// this is for, and neither did circles; from a canvas they have (2026-12-20).
+fn seams<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> Vec<(String, u8)>
 where
     H::Context: HalContext<Hal = H>,
 {
-    let extent = Extent2D::new(32, 32);
-    let (source, _, destination) = colors(mode);
-    let mut worst = 0;
-    // In pixels: the diagonal through pixel corners, and two slopes across them.
-    for [left, top, right, bottom] in [[0, 0, 32, 32], [3, 4, 15, 28], [2, 9, 30, 20]] {
-        let x = |at: i32| at as f32 / 16.0 - 1.0;
-        let corners = [
-            [x(left), x(top)],
-            [x(right), x(top)],
-            [x(right), x(bottom)],
-            [x(left), x(bottom)],
-        ];
-        let mut batch = Batch::new();
-        batch
-            .push(&corners, &QUAD, Material::solid(source), mode)
-            .expect("push");
-        let mut target = ctx
-            .create_texture(&TextureDescriptor::offscreen(
-                extent,
-                PixelFormat::Rgba8Unorm,
-            ))
-            .expect("target");
-        let pass = PassDescriptor {
-            samples,
-            ..PassDescriptor::clear(destination)
-        };
-        ctx.submit_batch(&mut target, &batch, pass).expect("draw");
-        let pixels = ctx.read_texture(&mut target).expect("read");
-        ctx.destroy_texture(target);
-        let at = |x: i32, y: i32| &pixels[((y * 32 + x) * 4) as usize..][..4];
-        // Inside by a pixel, whichever way up a backend's rows are.
-        let (top, bottom) = (top.max(32 - bottom), bottom.min(32 - top));
-        let first = at(left + 1, top + 1);
-        for y in top + 1..bottom - 1 {
-            for x in left + 1..right - 1 {
-                for (a, b) in at(x, y).iter().zip(first) {
-                    worst = worst.max(a.abs_diff(*b));
-                }
-            }
-        }
-    }
-    worst
-}
+    use emblema_core::{Canvas, Color, Paint, Rect};
+    use glam::Vec2;
 
-/// The same inside a circle, whose fragments each work out from a varying how
-/// far they are covered. A solid fill reads no varying, and on the Mali-T860
-/// this was written for has no seam (2026-12-20).
-fn seam_in_a_circle<H: Hal>(ctx: &mut H::Context, mode: BlendMode, samples: u32) -> u8
-where
-    H::Context: HalContext<Hal = H>,
-{
-    let extent = Extent2D::new(32, 32);
-    let (source, _, destination) = colors(mode);
-    let mut worst = 0;
-    // Centered down the target, so the same whichever way up its rows are.
-    for (across, radius) in [(10.0f32, 8.0f32), (16.0, 14.0), (20.0, 11.0)] {
-        let x = |at: f32| at / 16.0 - 1.0;
-        let (left, right) = (x(across - radius), x(across + radius));
-        let (top, bottom) = (x(16.0 - radius), x(16.0 + radius));
-        let circle = Material::Ellipse {
-            color: source,
-            half_size: [radius; 2],
-            // From the clip space back to pixels from the center, by columns.
-            to_local: [
-                16.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                16.0,
-                0.0,
-                0.0,
-                16.0 - across,
-                0.0,
-                1.0,
-                0.0,
-            ],
-            stroke: 0.0,
-        };
-        let mut batch = Batch::new();
-        batch
-            .push(
-                &[[left, top], [right, top], [right, bottom], [left, bottom]],
-                &QUAD,
-                circle,
-                mode,
-            )
-            .expect("push");
-        let mut target = ctx
-            .create_texture(&TextureDescriptor::offscreen(
-                extent,
-                PixelFormat::Rgba8Unorm,
-            ))
-            .expect("target");
-        // Asked of the pass: a canvas draws at one sample where nothing it was
-        // given needs more, which a circle does not.
-        let pass = PassDescriptor {
-            samples,
-            ..PassDescriptor::clear(destination)
-        };
-        ctx.submit_batch(&mut target, &batch, pass).expect("draw");
-        let pixels = ctx.read_texture(&mut target).expect("read");
-        ctx.destroy_texture(target);
-        // Two pixels in from the edge, where each is covered whole.
-        let mut inside = pixels.chunks_exact(4).enumerate().filter(|(i, _)| {
-            let (x, y) = ((i % 32) as f32 + 0.5, (i / 32) as f32 + 0.5);
-            (x - across).hypot(y - 16.0) < radius - 2.0
-        });
+    // In pixels, with no edge through one: the diagonal through pixel corners,
+    // and two slopes across them.
+    let rects = [
+        [0.0, 0.0, 32.0, 32.0],
+        [2.0, 8.0, 18.0, 24.0],
+        [3.0, 4.0, 15.0, 28.0],
+        [2.0, 9.0, 30.0, 20.0],
+    ];
+    let fill = Paint::fill(Color::srgb(0.2, 0.4, 0.9, 0.8)).with_blend(mode);
+    let mut render = |draw: &dyn Fn(&mut Canvas)| {
+        let mut canvas = Canvas::new(Extent2D::new(32, 32)).with_samples(samples);
+        canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+        draw(&mut canvas);
+        let recording = canvas.finish();
+        emblema_core::render_offscreen_into::<H>(ctx, &recording, &[], PixelFormat::Rgba8Unorm)
+            .expect("drawn")
+    };
+    let spread = |pixels: &[u8], inside: &dyn Fn(Vec2) -> bool| {
+        let mut inside = pixels
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| inside(Vec2::new((i % 32) as f32 + 0.5, (i / 32) as f32 + 0.5)));
         let (_, first) = inside.next().expect("a pixel inside");
-        assert_ne!(first, &pixels[..4], "{mode}: the circle drew nothing");
-        for (_, pixel) in inside {
-            for (a, b) in pixel.iter().zip(first) {
-                worst = worst.max(a.abs_diff(*b));
-            }
-        }
+        inside
+            .flat_map(|(_, pixel)| pixel.iter().zip(first))
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
+    };
+
+    let mut found = Vec::new();
+    for [left, top, right, bottom] in rects {
+        let pixels = render(&|canvas| {
+            canvas
+                .draw_rect(Rect::new(left, top, right, bottom), &fill)
+                .expect("rectangle");
+        });
+        // Inside by a pixel.
+        let worst = spread(&pixels, &|at| {
+            at.x > left + 1.0 && at.x < right - 1.0 && at.y > top + 1.0 && at.y < bottom - 1.0
+        });
+        found.push((
+            format!("the rectangle {left},{top} to {right},{bottom}"),
+            worst,
+        ));
     }
-    worst
+    // A canvas draws a circle alone at one sample, and at `samples` where a
+    // rectangle is in the pass, which is here in a corner the circle leaves.
+    let (center, radius) = (Vec2::new(10.0, 16.0), 8.0);
+    let pixels = render(&|canvas| {
+        let plain = Paint::fill(Color::srgb(0.2, 0.4, 0.9, 1.0));
+        canvas
+            .draw_rect(Rect::new(20.0, 4.0, 30.0, 28.0), &plain)
+            .expect("rectangle");
+        canvas.draw_circle(center, radius, &fill).expect("circle");
+    });
+    let worst = spread(&pixels, &|at| at.distance(center) < radius - 2.0);
+    found.push(("the circle".into(), worst));
+    found
 }
 
 fn check_seams<H: Hal>(ctx: &mut H::Context, backend: &str) -> usize
@@ -1246,10 +1195,7 @@ where
             continue;
         }
         for mode in BlendMode::ADVANCED {
-            for (shape, worst) in [
-                ("a solid fill", seam::<H>(ctx, *mode, samples)),
-                ("a circle", seam_in_a_circle::<H>(ctx, *mode, samples)),
-            ] {
+            for (shape, worst) in seams::<H>(ctx, *mode, samples) {
                 expect_true!(
                     worst <= 1,
                     "{backend} {mode} at {samples} samples: {shape} is {worst} apart from itself"
