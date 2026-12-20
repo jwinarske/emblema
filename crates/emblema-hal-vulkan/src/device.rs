@@ -1106,6 +1106,15 @@ pub struct VulkanContext {
     /// [`ContextConfig::sample_destination`], or a device for which
     /// [`fetches_under_clears`] holds.
     pub(crate) samples_destination: bool,
+    /// Recorded and not submitted: the next submission takes them. See
+    /// `crate::recorded`. In a cell because some submissions have the context
+    /// shared.
+    pub(crate) pending: std::cell::RefCell<Vec<crate::recorded::Recorded>>,
+    /// How many times this context has reached the queue; see
+    /// [`Self::submissions`].
+    pub(crate) submitted: std::cell::Cell<u64>,
+    /// Submitted and waited for, and not released yet.
+    pub(crate) finished: std::cell::RefCell<Vec<crate::recorded::Recorded>>,
     /// What is drawn into an imported dma-buf is in its memory; see
     /// [`loses_draws_into_imports`].
     #[cfg(all(unix, feature = "dma-buf"))]
@@ -1636,6 +1645,9 @@ impl VulkanContext {
             #[cfg(feature = "gpu")]
             vertex_reads_render_targets,
             samples_destination,
+            pending: Default::default(),
+            submitted: Default::default(),
+            finished: Default::default(),
             #[cfg(all(unix, feature = "dma-buf"))]
             draws_reach_imports,
             api_version: api,
@@ -1856,6 +1868,7 @@ impl VulkanContext {
     /// Release what a context holds of its own device's, so that a retired
     /// one counts only the caller's handles.
     fn release_held(&mut self) {
+        self.discard_recorded();
         if let Some(texture) = self.placeholder.take() {
             self.destroy_texture(texture);
         }
@@ -2251,6 +2264,27 @@ impl VulkanContext {
         self.physical_device
     }
 
+    /// How many submissions this context has made to its queue.
+    ///
+    /// For a caller counting what a frame costs: one with layers is one, unless
+    /// they are multisampled or clipped and of more than four sizes.
+    pub fn submissions(&self) -> u64 {
+        self.submitted.get()
+    }
+
+    /// Count one; see [`Self::submissions`].
+    pub(crate) fn count_submission(&self) {
+        self.submitted.set(self.submitted.get() + 1);
+    }
+
+    pub(crate) fn command_pool(&self) -> vk::CommandPool {
+        self.command_pool
+    }
+
+    /// The queue this context submits to.
+    ///
+    /// For a caller with commands of its own. What this context has recorded
+    /// and not submitted is not on it yet: [`Self::finish_recorded`] first.
     pub fn raw_queue(&self) -> vk::Queue {
         self.queue
     }
@@ -2325,18 +2359,48 @@ impl VulkanContext {
             .expect("allocator is taken only in Drop")
     }
 
-    /// Submit a recorded command buffer with an exportable fence, without
-    /// waiting.
+    /// Submit a pass, and what was recorded before it, with an exportable
+    /// fence and without waiting.
+    ///
+    /// Where it fails, what was not submitted is left for
+    /// [`Self::release_finished`].
     pub(crate) fn submit_exportable(
         &self,
-        cmd: vk::CommandBuffer,
-        framebuffer: vk::Framebuffer,
-        view: vk::ImageView,
+        last: crate::recorded::Recorded,
         sync: FrameSync<'_>,
     ) -> Result<crate::fence::VulkanFence> {
-        unsafe { self.device.end_command_buffer(cmd) }
-            .map_err(|e| backend_err("end_command_buffer", e))?;
+        let cmd = last.cmd;
+        let mut recorded = self.pending.take();
+        recorded.push(last);
+        match self.submit_frame(&recorded, cmd, sync) {
+            Ok((fence, semaphore, loader)) => Ok(crate::fence::VulkanFence::new(
+                self.device.clone(),
+                fence,
+                recorded,
+                semaphore,
+                loader,
+                self.generation.clone(),
+            )),
+            Err(e) => {
+                self.finished.borrow_mut().extend(recorded);
+                Err(e)
+            }
+        }
+    }
 
+    /// The submission [`Self::submit_exportable`] makes of `recorded`, whose
+    /// last command buffer is `cmd`.
+    #[allow(clippy::type_complexity)]
+    fn submit_frame(
+        &self,
+        recorded: &[crate::recorded::Recorded],
+        cmd: vk::CommandBuffer,
+        sync: FrameSync<'_>,
+    ) -> Result<(
+        vk::Fence,
+        Option<vk::Semaphore>,
+        Option<ash::khr::external_semaphore_fd::Device>,
+    )> {
         // The fence is plain: it is what decides when this submission's
         // resources may be released, and exporting would reset it.
         let info = vk::FenceCreateInfo::default();
@@ -2385,7 +2449,21 @@ impl VulkanContext {
             .wait_semaphores(sync.wait)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(&signals);
-        if let Err(e) = unsafe { self.device.queue_submit(self.queue, &[submit], fence) } {
+        // What was recorded before goes first, in the same call and under the
+        // same fence, as a batch of its own: the semaphores are about the last
+        // pass's image, and layers should not wait for one to be acquired.
+        let before: Vec<vk::CommandBuffer> = recorded[..recorded.len() - 1]
+            .iter()
+            .map(|r| r.cmd)
+            .collect();
+        let both = [vk::SubmitInfo::default().command_buffers(&before), submit];
+        let submits = if before.is_empty() {
+            &both[1..]
+        } else {
+            &both[..]
+        };
+        self.count_submission();
+        if let Err(e) = unsafe { self.device.queue_submit(self.queue, submits, fence) } {
             unsafe {
                 if let Some(semaphore) = semaphore {
                     self.device.destroy_semaphore(semaphore, None);
@@ -2397,17 +2475,7 @@ impl VulkanContext {
 
         let loader = can_export
             .then(|| ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device));
-        Ok(crate::fence::VulkanFence::new(
-            self.device.clone(),
-            fence,
-            self.command_pool,
-            cmd,
-            framebuffer,
-            view,
-            semaphore,
-            loader,
-            self.generation.clone(),
-        ))
+        Ok((fence, semaphore, loader))
     }
 
     /// Allocate and begin a command buffer for a single submission.
@@ -2580,6 +2648,9 @@ impl VulkanContext {
     /// return the fence that signals when the device has finished it.
     #[cfg(feature = "gpu")]
     pub(crate) fn submit_one_shot_deferred(&self, cmd: vk::CommandBuffer) -> Result<vk::Fence> {
+        // Its fence is released by something that knows nothing of what was
+        // recorded, so that goes first, and is waited for.
+        self.flush_recorded()?;
         unsafe { self.device.end_command_buffer(cmd) }
             .map_err(|e| backend_err("end_command_buffer", e))?;
         let fence = unsafe {
@@ -2589,6 +2660,7 @@ impl VulkanContext {
         .map_err(|e| backend_err("create_fence", e))?;
         let cmds = [cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        self.count_submission();
         if let Err(e) = unsafe { self.device.queue_submit(self.queue, &[submit], fence) } {
             // SAFETY: nothing was submitted, so nothing will signal it.
             unsafe { self.device.destroy_fence(fence, None) };
@@ -2656,24 +2728,7 @@ impl VulkanContext {
         let fence = unsafe { self.device.create_fence(&fence_info, None) }
             .map_err(|e| backend_err("create_fence", e))?;
 
-        let cmds = [cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-        let submitted = unsafe { self.device.queue_submit(self.queue, &[submit], fence) };
-
-        let result = match submitted {
-            Ok(()) => unsafe {
-                self.device
-                    .wait_for_fences(&[fence], true, u64::MAX)
-                    .map_err(|e| match e {
-                        vk::Result::TIMEOUT => Error::Timeout {
-                            what: "a fence to signal",
-                        },
-                        other => self.driver_err("wait_for_fences", other),
-                    })
-            },
-            Err(e) => Err(self.driver_err("queue_submit", e)),
-        };
-
+        let result = self.submit_recorded_and_wait(Some(cmd), fence);
         unsafe { self.device.destroy_fence(fence, None) };
         result
     }
@@ -2697,10 +2752,11 @@ impl VulkanContext {
     ///
     /// One a deferred submission still uses is freed when its fence retires.
     pub fn release_pass_buffers(&mut self) {
+        self.release_finished();
         for (texture, view) in self.kept_color.drain() {
             // SAFETY: `drain` gives only what no submission is using.
             unsafe { self.device.destroy_image_view(view, None) };
-            self.destroy_texture(texture);
+            self.free_texture(texture);
         }
         for buffer in self.kept_stencil.drain() {
             buffer.destroy(self);
@@ -2716,6 +2772,7 @@ impl Drop for VulkanContext {
         drop(std::mem::take(&mut self.retired));
         // The allocator must free its memory while the device is still alive,
         // so it is dropped explicitly before anything else is destroyed.
+        self.discard_recorded();
         self.pipelines.destroy(&self.device);
         #[cfg(feature = "gpu")]
         {
@@ -2761,8 +2818,8 @@ impl Drop for VulkanContext {
             }
         }
         drop(self.allocator.take());
-        // SAFETY: every submission this context made was waited on before the
-        // call that made it returned, so nothing is in flight. Objects are
+        // SAFETY: every submission this context made has finished, waited on
+        // by the call that made it or by the caller, whose fence it was. Objects are
         // destroyed inside-out: the pool here, then the device and the
         // instance by `owner`, dropped with the context's fields -- unless a
         // pipeline is being built on another thread, whose build then does it.

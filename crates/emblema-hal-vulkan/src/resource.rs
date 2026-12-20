@@ -291,6 +291,15 @@ impl VulkanContext {
             // free; dropped as it is.
             crate::device::Maker::Other => return,
         }
+        // What is recorded may read it, and has not run. A caller that keeps to
+        // the order `record_batch_textured` asks for never waits here.
+        let _ = self.finish_recorded();
+        self.free_texture(texture);
+    }
+
+    /// Release a texture of this device's that no recording or submission is
+    /// using.
+    pub(crate) fn free_texture(&mut self, texture: VulkanTexture) {
         // Freeing has to match how the memory was obtained, or the pool is told
         // about an allocation it never made.
         match texture.memory {
@@ -300,7 +309,7 @@ impl VulkanContext {
             #[cfg(feature = "dma-buf")]
             TextureMemory::Dedicated(memory) => {
                 // SAFETY: nothing else holds this allocation, and every
-                // submission using the image was waited on.
+                // submission using the image has finished.
                 unsafe { self.raw_device().free_memory(memory, None) };
             }
             // Nothing to free and nothing to destroy: whoever created the
@@ -308,8 +317,8 @@ impl VulkanContext {
             TextureMemory::Borrowed => return,
         }
         // SAFETY: the caller has given up the texture, and every submission
-        // that used it was waited on before returning from the call that made
-        // it.
+        // that used it has finished: waited on by the call that made it, or by
+        // the caller, whose fence it was.
         unsafe { self.raw_device().destroy_image(texture.image, None) };
     }
 
@@ -334,12 +343,18 @@ impl VulkanContext {
         Ok(())
     }
 
-    /// Clear a texture to a solid color.
-    ///
-    /// Records, submits, and waits. Batching belongs to the renderer, which
-    /// does not exist yet; doing it here would be an abstraction guessing at
-    /// its caller.
+    /// Clear a texture to a solid color, and wait for it.
     pub fn clear_texture(&mut self, texture: &mut VulkanTexture, color: [f32; 4]) -> Result<()> {
+        self.record_clear(texture, color)?;
+        self.finish_recorded()
+    }
+
+    /// [`Self::clear_texture`], to go to the GPU with the next submission.
+    pub(crate) fn record_clear(
+        &mut self,
+        texture: &mut VulkanTexture,
+        color: [f32; 4],
+    ) -> Result<()> {
         self.alive()?;
         self.owns(&*texture)?;
         let device = self.raw_device().clone();
@@ -368,10 +383,18 @@ impl VulkanContext {
         }
         texture.layout.set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
-        self.submit_one_shot(cmd)
+        let recorded = crate::recorded::Recorded {
+            cmd,
+            ..Default::default()
+        };
+        if let Err(e) = unsafe { device.end_command_buffer(cmd) } {
+            self.release_recorded(recorded);
+            return Err(backend_err("end_command_buffer", e));
+        }
+        self.keep_recorded(recorded);
+        Ok(())
     }
 
-    /// Copy a texture back to host memory, tightly packed.
     /// Fill a texture from host memory, tightly packed and top row first.
     ///
     /// The mirror of [`Self::read_texture`], and stated in the same layout, so
@@ -382,6 +405,18 @@ impl VulkanContext {
     /// pixels onto the device is not — without this an image shader would have
     /// nothing to sample but what the renderer itself drew.
     pub fn write_texture(&mut self, texture: &mut VulkanTexture, pixels: &[u8]) -> Result<()> {
+        self.record_write_texture(texture, pixels)?;
+        self.finish_recorded()
+    }
+
+    /// [`Self::write_texture`], to go to the GPU with the next submission this
+    /// context makes, as [`Self::record_batch_textured`] does. The pixels are
+    /// copied before this returns.
+    pub fn record_write_texture(
+        &mut self,
+        texture: &mut VulkanTexture,
+        pixels: &[u8],
+    ) -> Result<()> {
         self.alive()?;
         self.owns(&*texture)?;
         texture.check_not_lent()?;
@@ -393,50 +428,14 @@ impl VulkanContext {
             });
         }
         let device = self.raw_device().clone();
+        let mut recorded = crate::recorded::Recorded::default();
+        let staged = self.upload(pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let buffer = staged.buffer;
+        recorded.buffers.push(staged);
 
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { device.create_buffer(&buffer_info, None) }
-            .map_err(|e| backend_err("create_buffer", e))?;
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let mut allocation = self
-            .allocate(&AllocationCreateDesc {
-                name: "upload",
-                requirements,
-                location: MemoryLocation::CpuToGpu,
-                linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| {
-                unsafe { device.destroy_buffer(buffer, None) };
-                Error::OutOfMemory {
-                    what: "upload buffer",
-                }
-                .with_detail(e)
-            })?;
-        if let Err(e) =
-            unsafe { device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) }
-        {
-            let _ = self.free(allocation, MemoryLocation::CpuToGpu);
-            unsafe { device.destroy_buffer(buffer, None) };
-            return Err(backend_err("bind_buffer_memory", e));
-        }
-
-        let staged = match allocation.mapped_slice_mut() {
-            Some(slice) => {
-                slice[..pixels.len()].copy_from_slice(pixels);
-                Ok(())
-            }
-            None => Err(Error::Backend {
-                backend: "vulkan",
-                detail: "upload allocation was not host-visible".into(),
-            }),
-        };
-
-        let outcome = staged.and_then(|()| {
+        let outcome = (|| {
             let cmd = self.begin_one_shot()?;
+            recorded.cmd = cmd;
             transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(
@@ -464,16 +463,22 @@ impl VulkanContext {
             // In the same submission as the copy that fed it, so the chain is
             // never a submission behind the level it was built from.
             generate_mipmaps(&device, cmd, texture);
-            self.submit_one_shot(cmd)
-        });
-
-        let _ = self.free(allocation, MemoryLocation::CpuToGpu);
-        // SAFETY: the submission above was waited on, so the copy has finished
-        // reading from this buffer.
-        unsafe { device.destroy_buffer(buffer, None) };
-        outcome
+            unsafe { device.end_command_buffer(cmd) }
+                .map_err(|e| backend_err("end_command_buffer", e))
+        })();
+        match outcome {
+            Ok(()) => {
+                self.keep_recorded(recorded);
+                Ok(())
+            }
+            Err(e) => {
+                self.release_recorded(recorded);
+                Err(e)
+            }
+        }
     }
 
+    /// Copy a texture back to host memory, tightly packed.
     pub fn read_texture(&mut self, texture: &mut VulkanTexture) -> Result<Vec<u8>> {
         self.alive()?;
         self.owns(&*texture)?;

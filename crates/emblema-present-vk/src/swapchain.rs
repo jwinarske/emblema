@@ -560,13 +560,11 @@ impl SwapchainTarget {
     ///
     /// This is the call a frame loop wants, and until it existed a frame with
     /// layers could not be presented at all: the swapchain took a batch, and a
-    /// recording with layers is several. The layer passes are rendered first,
-    /// each into a target of its own, through the waiting submission — they are
-    /// prerequisites of the root rather than part of the frame's pacing, and
-    /// waiting for them is what makes them ordered before it without a
-    /// semaphore per layer. Only the root goes through the synchronized path,
-    /// which is right: the acquire and present semaphores are about the pass
-    /// that touches the presentable image, and that is exactly the root.
+    /// recording with layers is several. The layers are recorded first, each
+    /// into a target of its own, and go to the GPU with the root in one
+    /// submission, so nothing here waits for them. Only the root is gated on
+    /// the acquire and present semaphores, which are about the pass that
+    /// touches the presentable image, and that is exactly the root.
     ///
     /// The layer targets stay with this slot until its fence retires, since the
     /// submission is still sampling them.

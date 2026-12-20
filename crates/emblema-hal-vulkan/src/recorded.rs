@@ -1,0 +1,187 @@
+//! Work that is recorded and not submitted yet.
+//!
+//! A frame's layers are drawn before the pass that samples them, and nothing
+//! outside the GPU needs to know when each is done. Waiting for each one on
+//! the CPU costs a round trip a layer, with the GPU idle in between, so they
+//! are recorded here and go to the queue with the next submission, whatever it
+//! is. Each pass's own barriers order it after the ones before it, as they do
+//! for frames in flight.
+//!
+//! What a recording holds is released once the submission that took it has
+//! finished: by the fence, for one nothing waited for, or through
+//! [`VulkanContext::release_finished`] for one that was waited for.
+
+use crate::device::VulkanContext;
+use crate::render::{PassBuffers, StagedBuffer};
+use crate::resource::backend_err;
+use ash::vk;
+use emblema_hal::{Error, Result};
+
+/// How many multisample buffers, and how many stencil buffers, the recorded
+/// passes may hold before another size has to wait for them.
+///
+/// Layers of one size share a buffer, so this counts sizes and not layers.
+/// Four sizes of layer and the root are one submission.
+pub(crate) const SIZES_RECORDED: usize = 5;
+
+/// A command buffer that has been ended, and everything it reads.
+#[derive(Default)]
+pub(crate) struct Recorded {
+    pub(crate) cmd: vk::CommandBuffer,
+    pub(crate) framebuffer: vk::Framebuffer,
+    pub(crate) view: vk::ImageView,
+    /// Which of the context's kept multisample and stencil buffers the pass
+    /// renders through, shared with other submissions meanwhile.
+    pub(crate) pass_buffers: PassBuffers,
+    /// Geometry, paints, or the pixels of an upload.
+    pub(crate) buffers: Vec<StagedBuffer>,
+    pub(crate) bindings: Option<crate::sampling::Bindings>,
+    pub(crate) materials: Option<crate::materials::Materials>,
+}
+
+impl VulkanContext {
+    /// Keep a recording for the next submission.
+    ///
+    /// Releases what has finished first, so that a caller who only ever
+    /// records and reads back doesn't gather it without end.
+    pub(crate) fn keep_recorded(&mut self, recorded: Recorded) {
+        self.release_finished();
+        self.pending.get_mut().push(recorded);
+    }
+
+    /// Submit what has been recorded and wait for it. Nothing where nothing
+    /// has been.
+    ///
+    /// Every submission this context makes takes what was recorded before it,
+    /// so this is only for a caller about to reach the queue some other way,
+    /// or to destroy what a recording reads.
+    pub fn finish_recorded(&mut self) -> Result<()> {
+        let result = self.flush_recorded();
+        self.release_finished();
+        result
+    }
+
+    /// [`Self::finish_recorded`] without the release, for a caller that has
+    /// the context shared.
+    pub(crate) fn flush_recorded(&self) -> Result<()> {
+        if self.pending.borrow().is_empty() {
+            return Ok(());
+        }
+        // Given up where it can't be submitted, as it is where the submission
+        // fails: the caller is told, and may go on to destroy what it reads.
+        let give_up = |e| {
+            self.finished.borrow_mut().extend(self.pending.take());
+            Err(e)
+        };
+        if let Err(e) = self.alive() {
+            return give_up(e);
+        }
+        let fence = match unsafe {
+            self.raw_device()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        } {
+            Ok(fence) => fence,
+            Err(e) => return give_up(backend_err("create_fence", e)),
+        };
+        let result = self.submit_recorded_and_wait(None, fence);
+        // SAFETY: waited on, or never submitted.
+        unsafe { self.raw_device().destroy_fence(fence, None) };
+        result
+    }
+
+    /// Submit what has been recorded, and `last` after it, and wait.
+    pub(crate) fn submit_recorded_and_wait(
+        &self,
+        last: Option<vk::CommandBuffer>,
+        fence: vk::Fence,
+    ) -> Result<()> {
+        let taken = self.pending.take();
+        let cmds: Vec<vk::CommandBuffer> = taken.iter().map(|r| r.cmd).chain(last).collect();
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        let device = self.raw_device();
+        self.count_submission();
+        let submitted = unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) };
+        let result = match submitted {
+            Ok(()) => {
+                unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| match e {
+                    vk::Result::TIMEOUT => Error::Timeout {
+                        what: "a fence to signal",
+                    },
+                    other => self.driver_err("wait_for_fences", other),
+                })
+            }
+            Err(e) => Err(self.driver_err("queue_submit", e)),
+        };
+        // Finished, or never submitted, or on a device that is lost: nothing
+        // reads them in any case.
+        self.finished.borrow_mut().extend(taken);
+        result
+    }
+
+    /// Before a pass makes a multisample or stencil buffer of a size no other
+    /// has: submit and wait, where the passes recorded already hold
+    /// [`SIZES_RECORDED`] of either.
+    ///
+    /// A buffer is the size of its target times its samples, and a recorded
+    /// pass holds its own until the frame is done, so a frame of many layers
+    /// each of another size would hold one for each.
+    pub(crate) fn make_room_for_a_pass_buffer(&mut self) -> Result<()> {
+        let full = {
+            let pending = self.pending.get_mut();
+            let held = |of: fn(&PassBuffers) -> Option<crate::kept::Use>| {
+                let mut seen: Vec<crate::kept::Use> = Vec::with_capacity(SIZES_RECORDED);
+                for id in pending.iter().filter_map(|r| of(&r.pass_buffers)) {
+                    if !seen.contains(&id) {
+                        seen.push(id);
+                    }
+                }
+                seen.len() >= SIZES_RECORDED
+            };
+            held(|b| b.color) || held(|b| b.stencil)
+        };
+        if full {
+            self.finish_recorded()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Release the recordings whose submissions have been waited for.
+    pub(crate) fn release_finished(&mut self) {
+        for recorded in std::mem::take(self.finished.get_mut()) {
+            self.release_recorded(recorded);
+        }
+    }
+
+    /// Release what was recorded and never submitted, with the rest.
+    pub(crate) fn discard_recorded(&mut self) {
+        let pending = std::mem::take(self.pending.get_mut());
+        self.finished.get_mut().extend(pending);
+        self.release_finished();
+    }
+
+    /// Release what one recording holds. The GPU has finished with it, or
+    /// never had it.
+    pub(crate) fn release_recorded(&mut self, mut recorded: Recorded) {
+        let device = self.raw_device().clone();
+        // SAFETY: the caller's to say; see above. Each is null where the
+        // recording made none, which destroying and freeing allow.
+        unsafe {
+            device.destroy_framebuffer(recorded.framebuffer, None);
+            device.destroy_image_view(recorded.view, None);
+            if recorded.cmd != vk::CommandBuffer::null() {
+                device.free_command_buffers(self.command_pool(), &[recorded.cmd]);
+            }
+        }
+        for buffer in recorded.buffers {
+            self.release(buffer);
+        }
+        if let Some(bindings) = recorded.bindings {
+            bindings.destroy(self);
+        }
+        if let Some(materials) = recorded.materials {
+            materials.destroy(&device);
+        }
+        self.release_pass_buffers_of(&mut recorded.pass_buffers);
+    }
+}

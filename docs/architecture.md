@@ -1629,9 +1629,9 @@ uniform across the draw and the translator's own analysis accepts it there.
 **A recording is submitted, not just a batch.** A frame with layers is several
 passes, and for a while the presentation paths took a batch — so such a frame
 could be rendered offscreen and never displayed. The layer passes are
-prerequisites of the root rather than part of the frame's pacing: they go
-through the waiting submission, which is what orders them before the root
-without a semaphore each. Only the root goes through the synchronized path,
+prerequisites of the root rather than part of the frame's pacing: they are
+recorded, and go to the queue with the root in one submission, where the
+barriers between passes order them. Only the root is gated on semaphores,
 which is the right split, because the acquire and present semaphores are about
 the pass that touches the image being displayed and that is exactly the root.
 

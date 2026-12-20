@@ -30,7 +30,8 @@
 //! [`CAPACITY`] of each that nothing is using. A buffer here is the size of
 //! its target times its sample count, 33 MB for a 1920x1080 target at four
 //! samples, so keeping one per size ever drawn would hold memory nothing uses.
-//! Two covers a frame and the layer inside it; a submission that finds none
+//! Two covers a frame and the layers inside it where those are one size; a frame
+//! of more has them all in use at once, up to `recorded::SIZES_RECORDED`. A submission that finds none
 //! makes its own, and the least recently used of those idle is freed to make
 //! room.
 

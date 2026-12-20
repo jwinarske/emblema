@@ -24,6 +24,7 @@ pub mod hal;
 pub(crate) mod kept;
 pub(crate) mod materials;
 mod owner;
+pub(crate) mod recorded;
 pub mod render;
 pub mod resource;
 pub mod sampling;

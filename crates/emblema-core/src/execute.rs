@@ -93,7 +93,7 @@ where
                 PixelFormat::Rgba16Float,
             ))
             .and_then(
-                |mut texture| match ctx.write_texture(&mut texture, &ramp.texels) {
+                |mut texture| match ctx.record_write_texture(&mut texture, &ramp.texels) {
                     Ok(()) => Ok(texture),
                     Err(e) => {
                         ctx.destroy_texture(texture);
@@ -163,6 +163,11 @@ pub fn resolve_sources<'a, H: Hal>(
 /// different call from the one that renders offscreen and waits. Without this
 /// split, a frame with layers could be rendered offscreen and never presented.
 ///
+/// Recorded rather than submitted, where the backend can: they go to the GPU
+/// with the root, in the one submission the caller makes of it, so a frame
+/// waits for its layers no more often than for anything else. A caller that
+/// submits no root calls [`HalContext::finish_recorded`].
+///
 /// The returned textures are the caller's to destroy, and must outlive the
 /// submission that samples them.
 pub fn execute_layers<H: Hal>(
@@ -179,7 +184,7 @@ where
     let mut transient = Transient::<H>::empty();
     transient.ramps = upload_ramps::<H>(ctx, recording)?;
 
-    // Layers rendered in order, so one is always finished before the pass that
+    // Layers rendered in order, so one always comes before the pass that
     // samples it -- which is the order a recording stores them in, since a
     // layer is filed when it is restored and cannot be composited before that.
     for pass in &recording.passes[..recording.passes.len() - 1] {
@@ -187,7 +192,7 @@ where
             let mut target =
                 ctx.create_texture(&TextureDescriptor::offscreen(pass.extent, format))?;
             let result =
-                ctx.submit_batch_textured(&mut target, &pass.batch, pass.descriptor, &table);
+                ctx.record_batch_textured(&mut target, &pass.batch, pass.descriptor, &table);
             Ok((target, result))
         });
         match outcome {
@@ -280,11 +285,11 @@ where
 
 /// Render a recording's layers, then submit its root without waiting.
 ///
-/// The shape a display path needs. Everything but the root is a prerequisite of
-/// it rather than part of the frame's pacing, so those go through the waiting
-/// submission and are ordered before the root by having finished; only the root
-/// produces a fence, because the fence is what a page flip is gated on and the
-/// root is the pass that fills the image being flipped.
+/// The shape a display path needs. The layers are recorded and go to the GPU
+/// with the root, ordered before it by the barriers between them, so the one
+/// fence covers the whole frame. It is what a page flip is gated on. Nothing
+/// here waits, but where a backend would hold too much memory by not waiting:
+/// Vulkan's does for multisampled or clipped layers of more than four sizes.
 ///
 /// Both halves of the return travel together until the fence retires: the layer
 /// targets are what the submission is still sampling. Handing them back rather
