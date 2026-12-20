@@ -7056,7 +7056,12 @@ natively, with no sysroot to borrow and nothing to link against that is not
 already there. `emblema-present-drm` is left out, as it is on any non-Linux
 build: it is the DRM/KMS crate and has no counterpart here.
 
-There is no native Vulkan driver on the machine. What answers
+**2026-12-20:** a Snapdragon X laptop with Qualcomm's own driver installed too,
+Vulkan 1.3.295, lists it beside Dozen. `DevicePreference::Auto` takes that one
+since, and what follows is Dozen's alone. `VK_LOADER_DRIVERS_DISABLE=*dzn*`
+hides Dozen from the loader.
+
+There was no native Vulkan driver on the machine. What answers
 `vkEnumeratePhysicalDevices` is Microsoft's Dozen -- Mesa's Vulkan-on-D3D12 --
 which offers two devices: the Qualcomm Adreno X1-85, and WARP, Direct3D's
 software rasterizer. Both report Vulkan 1.2.359, and both are Dozen as much as
