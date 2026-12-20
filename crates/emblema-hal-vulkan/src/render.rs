@@ -6,6 +6,7 @@
 //! fixed cost of beginning a pass and waiting on a fence dwarfs the drawing.
 
 use crate::device::VulkanContext;
+use crate::recorded::Recorded;
 use crate::resource::{backend_err, transition, vk_format, VulkanTexture};
 use ash::vk;
 use emblema_hal::{
@@ -337,7 +338,7 @@ impl VulkanContext {
     }
 
     /// Record and submit a whole batch as one render pass, with a texture table
-    /// its image paints index.
+    /// its image paints index, and wait for it.
     pub fn submit_batch_textured(
         &mut self,
         target: &mut VulkanTexture,
@@ -345,15 +346,62 @@ impl VulkanContext {
         pass: PassDescriptor,
         textures: &[&VulkanTexture],
     ) -> Result<()> {
+        let before = target.layout();
+        self.record_batch_textured(target, batch, pass, textures)?;
+        let outcome = self.finish_recorded();
+        if outcome.is_err() {
+            target.set_layout(before);
+        }
+        outcome
+    }
+
+    /// Record a whole batch as one render pass, to go to the GPU with the next
+    /// submission this context makes.
+    ///
+    /// For a pass whose result only a later one needs, a layer above all:
+    /// nothing waits for it, and a frame of any number of layers is one
+    /// submission. Whatever the batch samples has to live until that
+    /// submission has finished, and destroying a texture meanwhile submits
+    /// and waits first.
+    pub fn record_batch_textured(
+        &mut self,
+        target: &mut VulkanTexture,
+        batch: &Batch,
+        pass: PassDescriptor,
+        textures: &[&VulkanTexture],
+    ) -> Result<()> {
+        self.usable_in_a_pass(target, textures)?;
+        self.check_pass(batch, pass)?;
+        // Nothing to draw still clears, which is what a caller submitting an
+        // empty scene expects. With no clear either, there is nothing to do.
+        if batch.is_empty() {
+            return match pass.clear {
+                Some(c) => self.record_clear(target, c),
+                None => Ok(()),
+            };
+        }
+        let recorded = self.record_pass(target, batch, pass, textures, false)?;
+        self.keep_recorded(recorded);
+        Ok(())
+    }
+
+    /// That this context can draw into `target` and sample `textures`.
+    fn usable_in_a_pass(
+        &mut self,
+        target: &VulkanTexture,
+        textures: &[&VulkanTexture],
+    ) -> Result<()> {
         self.alive()?;
-        self.owns(&*target)?;
+        self.owns(target)?;
         for texture in textures {
             self.owns(*texture)?;
         }
         self.release_retired();
-        let format = vk_format(target.format());
-        let clear = pass.clear;
+        Ok(())
+    }
 
+    /// What every pass is refused for before anything is made for it.
+    fn check_pass(&self, batch: &Batch, pass: PassDescriptor) -> Result<()> {
         self.capabilities().check_blend_modes(batch)?;
         if !pass.samples.is_power_of_two() {
             return Err(Error::Unsupported("sample count is not a power of two"));
@@ -361,7 +409,7 @@ impl VulkanContext {
         if !self.capabilities().sample_counts.supports(pass.samples) {
             return Err(Error::Unsupported("sample count not supported by device"));
         }
-        if pass.is_multisampled() && clear.is_none() {
+        if pass.is_multisampled() && pass.clear.is_none() {
             // A multisample pass renders into a transient buffer and resolves
             // out of it. Preserving would mean seeding that buffer with the
             // target's existing contents, and there is no reverse of a resolve
@@ -374,256 +422,7 @@ impl VulkanContext {
                  reverse of",
             ));
         }
-
-        // Nothing to draw still clears, which is what a caller submitting an
-        // empty scene expects. With no clear either, there is nothing to do.
-        if batch.is_empty() {
-            return match clear {
-                Some(c) => self.clear_texture(target, c),
-                None => Ok(()),
-            };
-        }
-
-        let stencil_format = self.stencil_format_for(batch)?;
-        let pass_key = RenderPassKey {
-            format,
-            clears: clear.is_some(),
-            samples: pass.samples,
-            presents: false,
-            stencil: stencil_format,
-        };
-        let render_pass = self.ensure_render_pass(pass_key)?;
-        for draw in batch.draws() {
-            self.ensure_pipeline(
-                PipelineKey {
-                    format,
-                    program: draw.material.program(),
-                    blend: draw.unit_blend(),
-                    shader: draw.shader_variant(),
-                    samples: pass.samples,
-                    stencil: stencil_format,
-                    role: draw.stencil.role,
-                },
-                render_pass,
-            )?;
-        }
-
-        let bindings = crate::sampling::build(self, batch, textures)?;
-
-        let device = self.raw_device().clone();
-        let vertex_buffer = self.upload(
-            cast_bytes(batch.vertices()),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        )?;
-        let index_buffer = self.upload(
-            cast_bytes(batch.indices()),
-            vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-        let (material_buffer, materials) =
-            crate::materials::build(self, batch, target.format(), textures)?;
-
-        let result = self.record_batch(
-            &device,
-            target,
-            format,
-            render_pass,
-            batch,
-            vertex_buffer.buffer,
-            index_buffer.buffer,
-            pass,
-            stencil_format,
-            &bindings,
-            &materials,
-            textures,
-        );
-
-        self.release(vertex_buffer);
-        self.release(index_buffer);
-        self.release(material_buffer);
-        materials.destroy(&device);
-        bindings.destroy(self);
-        result
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_batch(
-        &mut self,
-        device: &ash::Device,
-        target: &mut VulkanTexture,
-        format: vk::Format,
-        render_pass: vk::RenderPass,
-        batch: &Batch,
-        vertex_buffer: vk::Buffer,
-        index_buffer: vk::Buffer,
-        pass: PassDescriptor,
-        stencil_format: Option<vk::Format>,
-        bindings: &crate::sampling::Bindings,
-        materials: &crate::materials::Materials,
-        sampled: &[&VulkanTexture],
-    ) -> Result<()> {
-        let layout = self.pipeline_cache().layout().expect("ensured above");
-        let extent = target.extent();
-        let clear = pass.clear;
-
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(target.raw_image())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1),
-            );
-        let view = unsafe { device.create_image_view(&view_info, None) }
-            .map_err(|e| backend_err("create_image_view", e))?;
-
-        // The multisample buffer is transient: rendered into, resolved out of,
-        // and discarded. So is the stencil buffer. Neither is made here unless
-        // the context keeps none that fits: see `crate::kept`.
-        let mut pass_buffers = PassBuffers::default();
-        let attached = self.share_pass_buffers(target, pass, stencil_format, &mut pass_buffers);
-        let (multisample, stencil) = match attached {
-            Ok(views) => views,
-            Err(e) => {
-                unsafe { device.destroy_image_view(view, None) };
-                return Err(e);
-            }
-        };
-
-        let mut attachments: Vec<vk::ImageView> = match multisample {
-            // Order matches the render pass: the multisample attachment first,
-            // then the resolve target the caller reads.
-            Some(ms_view) => vec![ms_view, view],
-            None => vec![view],
-        };
-        if let Some(stencil) = stencil {
-            attachments.push(stencil);
-        }
-        let fb_info = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&attachments)
-            .width(extent.width)
-            .height(extent.height)
-            .layers(1);
-        let framebuffer = match unsafe { device.create_framebuffer(&fb_info, None) } {
-            Ok(fb) => fb,
-            Err(e) => {
-                unsafe { device.destroy_image_view(view, None) };
-                self.release_pass_buffers_of(&mut pass_buffers);
-                return Err(backend_err("create_framebuffer", e));
-            }
-        };
-
-        let previous_layout = target.layout();
-        let outcome = (|| -> Result<()> {
-            let cmd = self.begin_one_shot()?;
-
-            // A texture of the `gpu` module's may have been written by a
-            // submission nothing waited for.
-            #[cfg(feature = "gpu")]
-            if sampled.iter().any(|texture| texture.is_lent()) {
-                self.repeat_pending_barriers(cmd);
-            }
-            // Before the render pass begins, since a layout transition is not
-            // legal inside one. Whatever left these in a color-attachment or
-            // transfer layout, a shader cannot read them there.
-            crate::sampling::transition_for_sampling(device, cmd, sampled);
-
-            if clear.is_none() {
-                // Loading requires the attachment already be in the layout the
-                // render pass declares, and the texture may be sitting in
-                // whatever a previous readback left it in.
-                transition(
-                    device,
-                    cmd,
-                    target.raw_image(),
-                    previous_layout,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                );
-            }
-
-            // One clear value per attachment, even though the resolve target's
-            // load operation discards it. The stencil starts at zero, which is
-            // the depth unclipped content draws at, so a pass with no clip
-            // draws behaves exactly as one with no stencil attachment.
-            let mut clear_values = vec![vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: clear.unwrap_or([0.0; 4]),
-                },
-            }];
-            clear_values.resize(attachments.len(), vk::ClearValue::default());
-            let clear_values = &clear_values[..];
-            let area = vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: extent.width,
-                    height: extent.height,
-                },
-            };
-            let begin = vk::RenderPassBeginInfo::default()
-                .render_pass(render_pass)
-                .framebuffer(framebuffer)
-                .render_area(area)
-                .clear_values(clear_values);
-
-            let viewport = pass_viewport(pass, extent);
-
-            unsafe {
-                device.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
-                device.cmd_set_viewport(cmd, 0, &[viewport]);
-                device.cmd_set_scissor(cmd, 0, &[area]);
-                device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
-                device.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32);
-
-                let recording = PassRecording {
-                    device,
-                    cmd,
-                    layout,
-                    area,
-                    bindings,
-                    materials,
-                };
-                let mut state = RecordedState::at_pass_start(area);
-                for (index, draw) in batch.draws().iter().enumerate() {
-                    let pipeline = self
-                        .pipeline_cache()
-                        .pipeline(PipelineKey {
-                            format,
-                            program: draw.material.program(),
-                            blend: draw.unit_blend(),
-                            shader: draw.shader_variant(),
-                            samples: pass.samples,
-                            stencil: stencil_format,
-                            role: draw.stencil.role,
-                        })
-                        .expect("ensured above");
-                    record_draw(&recording, draw, index, pipeline, &mut state);
-                }
-
-                device.cmd_end_render_pass(cmd);
-            }
-
-            self.submit_one_shot(cmd)
-        })();
-
-        // SAFETY: the submission above was waited on, so neither object is in
-        // use regardless of the result.
-        unsafe {
-            device.destroy_framebuffer(framebuffer, None);
-            device.destroy_image_view(view, None);
-        }
-        // Kept for the next submission, which in a frame loop is this one
-        // again. Whatever the outcome: the buffers are sound either way.
-        self.release_pass_buffers_of(&mut pass_buffers);
-
-        if outcome.is_ok() {
-            // The render pass declares this as its final layout, so the next
-            // operation must transition from here rather than from whatever
-            // the texture held before.
-            target.set_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        }
-        outcome
+        Ok(())
     }
 
     /// The multisample and stencil buffers a pass renders through, kept ones
@@ -647,6 +446,7 @@ impl VulkanContext {
             let (id, view) = match self.kept_color.share(&key) {
                 Some((id, (_, view))) => (id, *view),
                 None => {
+                    self.make_room_for_a_pass_buffer()?;
                     let made = self.create_multisample_buffer(target, pass.samples)?;
                     let (id, (_, view)) = self.kept_color.keep(key, made);
                     (id, *view)
@@ -667,6 +467,7 @@ impl VulkanContext {
                 let (id, view) = match self.kept_stencil.share(&key) {
                     Some((id, buffer)) => (id, buffer.view),
                     None => {
+                        self.make_room_for_a_pass_buffer()?;
                         let made = match crate::stencil::create(self, extent, pass.samples, format)
                         {
                             Ok(made) => made,
@@ -689,12 +490,12 @@ impl VulkanContext {
 
     /// A pass is done with its buffers: the GPU has finished it, or it was
     /// never submitted. Frees what that leaves past what is kept.
-    fn release_pass_buffers_of(&mut self, uses: &mut PassBuffers) {
+    pub(crate) fn release_pass_buffers_of(&mut self, uses: &mut PassBuffers) {
         if let Some(id) = uses.color.take() {
             for (texture, view) in self.kept_color.release(id) {
                 // SAFETY: released by its last user, so in no submission.
                 unsafe { self.raw_device().destroy_image_view(view, None) };
-                self.destroy_texture(texture);
+                self.free_texture(texture);
             }
         }
         if let Some(id) = uses.stencil.take() {
@@ -754,7 +555,7 @@ impl VulkanContext {
         match unsafe { device.create_image_view(&info, None) } {
             Ok(view) => Ok((texture, view)),
             Err(e) => {
-                self.destroy_texture(texture);
+                self.free_texture(texture);
                 Err(backend_err("create_image_view", e))
             }
         }
@@ -802,92 +603,19 @@ impl VulkanContext {
         textures: &[&VulkanTexture],
         sync: crate::device::FrameSync<'_>,
     ) -> Result<crate::fence::VulkanFence> {
-        self.alive()?;
-        self.owns(&*target)?;
-        for texture in textures {
-            self.owns(*texture)?;
-        }
-        self.release_retired();
-        if !pass.samples.is_power_of_two() {
-            return Err(Error::Unsupported("sample count is not a power of two"));
-        }
-        if !self.capabilities().sample_counts.supports(pass.samples) {
-            return Err(Error::Unsupported("sample count not supported by device"));
-        }
-        if pass.is_multisampled() && pass.clear.is_none() {
-            // As the waiting form refuses it, and for its reason.
-            return Err(Error::Unsupported(
-                "a multisampled pass must clear: give the pass a clear color, \
-                 or draw it at one sample",
-            ));
-        }
-        let format = vk_format(target.format());
+        self.usable_in_a_pass(target, textures)?;
+        self.check_pass(batch, pass)?;
         if batch.is_empty() {
             return Err(Error::Unsupported("deferred submission of an empty batch"));
         }
-
-        let stencil_format = self.stencil_format_for(batch)?;
-        let pass_key = RenderPassKey {
-            format,
-            clears: pass.clear.is_some(),
-            samples: pass.samples,
-            presents: sync.presents,
-            stencil: stencil_format,
-        };
-        let render_pass = self.ensure_render_pass(pass_key)?;
-        for draw in batch.draws() {
-            self.ensure_pipeline(
-                PipelineKey {
-                    format,
-                    program: draw.material.program(),
-                    blend: draw.unit_blend(),
-                    shader: draw.shader_variant(),
-                    samples: pass.samples,
-                    stencil: stencil_format,
-                    role: draw.stencil.role,
-                },
-                render_pass,
-            )?;
-        }
-
-        let device = self.raw_device().clone();
-        let vertex_buffer = self.upload(
-            cast_bytes(batch.vertices()),
-            vk::BufferUsageFlags::VERTEX_BUFFER,
-        )?;
-        let index_buffer = self.upload(
-            cast_bytes(batch.indices()),
-            vk::BufferUsageFlags::INDEX_BUFFER,
-        )?;
-
-        let result = self.record_deferred(
-            &device,
-            target,
-            format,
-            render_pass,
-            batch,
-            vertex_buffer.buffer,
-            index_buffer.buffer,
-            pass,
-            stencil_format,
-            textures,
-            sync,
-        );
-
-        // The geometry buffers are host-visible and were fully written before
-        // submission, so releasing them here would free memory the GPU is still
-        // reading. They are retained until the fence retires.
-        match result {
-            Ok(mut fence) => {
-                // Held by this fence rather than by the context, so that
-                // retiring one frame cannot free another's geometry.
-                fence.retained.push(vertex_buffer);
-                fence.retained.push(index_buffer);
-                Ok(fence)
-            }
+        let before = target.layout();
+        let recorded = self.record_pass(target, batch, pass, textures, sync.presents)?;
+        match self.submit_exportable(recorded, sync) {
+            Ok(fence) => Ok(fence),
             Err(e) => {
-                self.release(vertex_buffer);
-                self.release(index_buffer);
+                // What was not submitted is nothing's to read.
+                self.release_finished();
+                target.set_layout(before);
                 Err(e)
             }
         }
@@ -911,48 +639,93 @@ impl VulkanContext {
         // Waits for the submission, then releases what it held -- in that
         // order, since the buffers are what the submission was reading.
         fence.retire();
-        for buffer in std::mem::take(&mut fence.retained) {
-            self.release(buffer);
-        }
-        // After the wait inside `retire`, so nothing is still reading the sets.
-        if let Some(bindings) = fence.bindings.take() {
-            bindings.destroy(self);
-        }
-        if let Some(materials) = fence.materials.take() {
-            materials.destroy(&self.raw_device().clone());
-        }
-        // The GPU is done with them, and the next submission's are these.
-        let mut pass_buffers = std::mem::take(
+        let recorded = std::mem::take(
             fence
-                .pass_buffers
+                .recorded
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        self.release_pass_buffers_of(&mut pass_buffers);
+        for recorded in recorded {
+            self.release_recorded(recorded);
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_deferred(
+    /// Record one render pass: everything it needs made, its command buffer
+    /// ended, and `target` left in the layout the pass leaves it in.
+    ///
+    /// The batch is not empty, and the caller has checked the rest.
+    fn record_pass(
         &mut self,
-        device: &ash::Device,
         target: &mut VulkanTexture,
-        format: vk::Format,
-        render_pass: vk::RenderPass,
         batch: &Batch,
-        vertex_buffer: vk::Buffer,
-        index_buffer: vk::Buffer,
         pass: PassDescriptor,
-        stencil_format: Option<vk::Format>,
         textures: &[&VulkanTexture],
-        sync: crate::device::FrameSync<'_>,
-    ) -> Result<crate::fence::VulkanFence> {
-        // The pool these sets come from cannot be destroyed while the command
-        // buffer reading them is in flight, and a deferred submission is in
-        // flight for as long as the caller likes -- so the bindings travel with
-        // the fence, alongside the framebuffer and view they sit next to here.
-        let bindings = crate::sampling::build(self, batch, textures)?;
+        presents: bool,
+    ) -> Result<Recorded> {
+        let mut recorded = Recorded::default();
+        match self.record_pass_into(&mut recorded, target, batch, pass, textures, presents) {
+            Ok(()) => Ok(recorded),
+            Err(e) => {
+                self.release_recorded(recorded);
+                Err(e)
+            }
+        }
+    }
+
+    fn record_pass_into(
+        &mut self,
+        recorded: &mut Recorded,
+        target: &mut VulkanTexture,
+        batch: &Batch,
+        pass: PassDescriptor,
+        textures: &[&VulkanTexture],
+        presents: bool,
+    ) -> Result<()> {
+        let format = vk_format(target.format());
+        let stencil_format = self.stencil_format_for(batch)?;
+        let render_pass = self.ensure_render_pass(RenderPassKey {
+            format,
+            clears: pass.clear.is_some(),
+            samples: pass.samples,
+            presents,
+            stencil: stencil_format,
+        })?;
+        // Resolved before recording so the loop below needs nothing from the
+        // cache, which keeps it free of borrows on the context.
+        let mut pipelines = Vec::with_capacity(batch.draws().len());
+        for draw in batch.draws() {
+            let key = PipelineKey {
+                format,
+                program: draw.material.program(),
+                blend: draw.unit_blend(),
+                shader: draw.shader_variant(),
+                samples: pass.samples,
+                stencil: stencil_format,
+                role: draw.stencil.role,
+            };
+            self.ensure_pipeline(key, render_pass)?;
+            pipelines.push(self.pipeline_cache().pipeline(key).expect("ensured above"));
+        }
+
+        let device = self.raw_device().clone();
+        let device = &device;
+        recorded.bindings = Some(crate::sampling::build(self, batch, textures)?);
+        let vertices = self.upload(
+            cast_bytes(batch.vertices()),
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?;
+        let vertex_buffer = vertices.buffer;
+        recorded.buffers.push(vertices);
+        let indices = self.upload(
+            cast_bytes(batch.indices()),
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        )?;
+        let index_buffer = indices.buffer;
+        recorded.buffers.push(indices);
         let (material_buffer, materials) =
             crate::materials::build(self, batch, target.format(), textures)?;
+        recorded.buffers.push(material_buffer);
+        recorded.materials = Some(materials);
         let layout = self.pipeline_cache().layout().expect("ensured above");
         let extent = target.extent();
 
@@ -966,23 +739,14 @@ impl VulkanContext {
                     .level_count(1)
                     .layer_count(1),
             );
-        let view = unsafe { device.create_image_view(&view_info, None) }
+        recorded.view = unsafe { device.create_image_view(&view_info, None) }
             .map_err(|e| backend_err("create_image_view", e))?;
+        let view = recorded.view;
 
         // The pass's multisample and stencil buffers, shared with the
-        // submissions in flight and used by this one until its fence retires:
-        // the use travels with the fence like the framebuffer they are
-        // attached through. Until the submission is made nothing reads any of
-        // this, so a failure before then releases it.
-        let mut pass_buffers = PassBuffers::default();
-        let attached = self.share_pass_buffers(target, pass, stencil_format, &mut pass_buffers);
-        let (multisample, stencil) = match attached {
-            Ok(views) => views,
-            Err(e) => {
-                unsafe { device.destroy_image_view(view, None) };
-                return Err(e);
-            }
-        };
+        // submissions in flight, and used by this one until it has finished.
+        let (multisample, stencil) =
+            self.share_pass_buffers(target, pass, stencil_format, &mut recorded.pass_buffers)?;
 
         // Order matches the render pass: the multisample attachment first, the
         // resolve target the caller reads, then the stencil.
@@ -999,48 +763,12 @@ impl VulkanContext {
             .width(extent.width)
             .height(extent.height)
             .layers(1);
-        let framebuffer = match unsafe { device.create_framebuffer(&fb_info, None) } {
-            Ok(fb) => fb,
-            Err(e) => {
-                unsafe { device.destroy_image_view(view, None) };
-                self.release_pass_buffers_of(&mut pass_buffers);
-                return Err(backend_err("create_framebuffer", e));
-            }
-        };
-
-        // Pipelines are resolved before recording so the loop below needs
-        // nothing from the cache, which keeps the recording free of borrows on
-        // the context while it holds the command buffer.
-        let pipelines: Vec<vk::Pipeline> = batch
-            .draws()
-            .iter()
-            .map(|draw| {
-                self.pipeline_cache()
-                    .pipeline(PipelineKey {
-                        format,
-                        program: draw.material.program(),
-                        blend: draw.unit_blend(),
-                        shader: draw.shader_variant(),
-                        samples: pass.samples,
-                        stencil: stencil_format,
-                        role: draw.stencil.role,
-                    })
-                    .expect("ensured above")
-            })
-            .collect();
+        recorded.framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
+            .map_err(|e| backend_err("create_framebuffer", e))?;
 
         let previous_layout = target.layout();
-        let cmd = match self.begin_one_shot() {
-            Ok(cmd) => cmd,
-            Err(e) => {
-                unsafe {
-                    device.destroy_framebuffer(framebuffer, None);
-                    device.destroy_image_view(view, None);
-                }
-                self.release_pass_buffers_of(&mut pass_buffers);
-                return Err(e);
-            }
-        };
+        let cmd = self.begin_one_shot()?;
+        recorded.cmd = cmd;
 
         // SAFETY: every object below belongs to this device and the command
         // buffer is in the recording state.
@@ -1056,7 +784,11 @@ impl VulkanContext {
             // layout its own pass left it in, which a shader cannot read.
             crate::sampling::transition_for_sampling(device, cmd, textures);
 
-            if pass.clear.is_none() {
+            // And so must one that was just uploaded to or cleared, which may
+            // be recorded ahead of this: the render pass orders itself after
+            // earlier passes, and not after a copy.
+            let copied_to = previous_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            if pass.clear.is_none() || copied_to {
                 transition(
                     device,
                     cmd,
@@ -1083,7 +815,7 @@ impl VulkanContext {
             };
             let begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
-                .framebuffer(framebuffer)
+                .framebuffer(recorded.framebuffer)
                 .render_area(area)
                 .clear_values(&clear_values);
             let viewport = pass_viewport(pass, extent);
@@ -1094,13 +826,15 @@ impl VulkanContext {
             device.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0]);
             device.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32);
 
+            let bindings = recorded.bindings.as_ref().expect("made above");
+            let materials = recorded.materials.as_ref().expect("made above");
             let recording = PassRecording {
                 device,
                 cmd,
                 layout,
                 area,
-                bindings: &bindings,
-                materials: &materials,
+                bindings,
+                materials,
             };
             let mut state = RecordedState::at_pass_start(area);
             for (index, (draw, pipeline)) in batch.draws().iter().zip(&pipelines).enumerate() {
@@ -1109,24 +843,16 @@ impl VulkanContext {
             device.cmd_end_render_pass(cmd);
         }
 
-        let mut fence = match self.submit_exportable(cmd, framebuffer, view, sync) {
-            Ok(fence) => fence,
-            Err(e) => {
-                // Not submitted, so nothing is reading the pass's buffers.
-                self.release_pass_buffers_of(&mut pass_buffers);
-                return Err(e);
-            }
-        };
-        fence.pass_buffers = std::sync::Mutex::new(pass_buffers);
-        fence.bindings = Some(bindings);
-        fence.materials = Some(materials);
-        fence.retained.push(material_buffer);
-        target.set_layout(if sync.presents {
+        unsafe { device.end_command_buffer(cmd) }
+            .map_err(|e| backend_err("end_command_buffer", e))?;
+        // The layout the render pass declares as its last, so the next
+        // operation transitions from here.
+        target.set_layout(if presents {
             vk::ImageLayout::PRESENT_SRC_KHR
         } else {
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
         });
-        Ok(fence)
+        Ok(())
     }
 
     fn ensure_render_pass(&mut self, key: RenderPassKey) -> Result<vk::RenderPass> {
@@ -1237,7 +963,7 @@ impl VulkanContext {
 
     pub(crate) fn release(&mut self, staged: StagedBuffer) {
         let _ = self.free(staged.allocation, MemoryLocation::CpuToGpu);
-        // SAFETY: every submission using this buffer was waited on before the
+        // SAFETY: every submission using this buffer has finished before the
         // call that made it returned.
         unsafe { self.raw_device().destroy_buffer(staged.buffer, None) };
     }
@@ -1246,9 +972,8 @@ impl VulkanContext {
 /// Which of the context's kept multisample and stencil buffers a pass
 /// renders through.
 ///
-/// A waiting submission holds this on its stack. A deferred one hands it to
-/// its fence, since the GPU may be writing them until it signals, and the
-/// fence's retiring releases them.
+/// Held by the pass's [`Recorded`], since the GPU may be writing them until
+/// the submission that takes it has finished.
 #[derive(Debug, Default)]
 pub(crate) struct PassBuffers {
     pub(crate) color: Option<crate::kept::Use>,

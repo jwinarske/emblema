@@ -28,6 +28,32 @@ needs `Gradient` with the same fields as well. So does one that prepares plain
 `Core` itself and never calls `prepare_pipelines`. A variant left out changes no
 picture: it compiles in the frame that first needs it.
 
+**A frame with layers is one submission on Vulkan.** Each layer used to be
+submitted and waited for before the next was recorded, with the GPU idle in
+between (#490). `execute`, `execute_deferred` and `SwapchainTarget` now record
+the layers and any gradient texture, and send them with the root in one
+submission, under its one fence. `execute` still returns when the frame is
+done; `execute_deferred` and `SwapchainTarget` no longer wait for the frame's
+layers. GLES is as it was.
+
+A multisampled or clipped pass holds its buffers until the frame is done, where
+each layer's were freed or used again before the next. Layers of one size share
+them. A frame whose layers come in more than four sizes is submitted in parts,
+each waited for, so that it holds no more than seven of each kind.
+
+For a caller of the HAL:
+- `execute_layers` returns with the layers recorded. The next submission takes
+  them, a readback included. A caller that makes none calls `finish_recorded`.
+- `HalContext` has `record_batch_textured`, `record_write_texture` and
+  `finish_recorded`, each with a default, so a backend outside this workspace
+  still builds.
+- Destroying a texture while something is recorded submits that and waits. A
+  caller using `raw_queue` while something is recorded calls `finish_recorded`
+  first.
+- A deferred submission now refuses a blend mode the device can't do, as the
+  waiting one does.
+- `VulkanContext::submissions` counts them.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`

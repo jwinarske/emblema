@@ -225,6 +225,42 @@ pub trait HalContext {
         textures: &[&<Self::Hal as Hal>::Texture],
     ) -> Result<()>;
 
+    /// [`Self::submit_batch_textured`], for a pass whose result only later work
+    /// on this context needs: a layer, above all.
+    ///
+    /// It reaches the GPU no later than the next submission, in order, and
+    /// nothing waits for it, so a frame of many layers costs one submission
+    /// rather than one each. Whatever it draws into or samples must live until
+    /// that submission has finished; destroying such a texture sooner is safe
+    /// and waits. An error in running it is the later submission's.
+    ///
+    /// The default submits at once, which keeps every promise but the speed.
+    fn record_batch_textured(
+        &mut self,
+        target: &mut <Self::Hal as Hal>::Texture,
+        batch: &Batch,
+        pass: PassDescriptor,
+        textures: &[&<Self::Hal as Hal>::Texture],
+    ) -> Result<()> {
+        self.submit_batch_textured(target, batch, pass, textures)
+    }
+
+    /// [`Self::write_texture`], on the terms of [`Self::record_batch_textured`].
+    /// The pixels are the caller's again once it returns.
+    fn record_write_texture(
+        &mut self,
+        texture: &mut <Self::Hal as Hal>::Texture,
+        pixels: &[u8],
+    ) -> Result<()> {
+        self.write_texture(texture, pixels)
+    }
+
+    /// Submit whatever is recorded and wait for it. Needed only where nothing
+    /// else will be submitted, since every submission takes it along.
+    fn finish_recorded(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Copy a target back to host memory, tightly packed.
     ///
     /// Part of the trait rather than a backend extra because the offscreen

@@ -32,10 +32,6 @@ use std::time::Duration;
 pub struct VulkanFence {
     device: ash::Device,
     fence: vk::Fence,
-    pub(crate) command_pool: vk::CommandPool,
-    pub(crate) command_buffer: vk::CommandBuffer,
-    pub(crate) framebuffer: vk::Framebuffer,
-    pub(crate) view: vk::ImageView,
     /// Signaled alongside the fence, and the thing actually exported.
     ///
     /// Separate from the fence because exporting resets what it came from, and
@@ -44,41 +40,25 @@ pub struct VulkanFence {
     /// Carried here rather than reached for through a context, because the HAL
     /// trait exports from a fence alone and a fence has no way back to one.
     export: Option<ash::khr::external_semaphore_fd::Device>,
-    /// Geometry the submission is still reading.
+    /// What the submission runs and reads: its own pass, and whatever had been
+    /// recorded before it and went with it.
     ///
     /// Held by the fence rather than by the context, because "still in use"
     /// is a property of one submission and the context may have several
     /// outstanding. A single list on the context is correct only while at most
     /// one frame is in flight; with two, retiring the older fence frees the
-    /// newer frame's buffers out from under the GPU.
-    pub(crate) retained: Vec<crate::render::StagedBuffer>,
-    /// Descriptor sets and views for the textures the submission samples.
+    /// newer frame's buffers out from under the GPU. Released to the context
+    /// when the fence retires.
     ///
-    /// Here for the same reason the framebuffer is: a descriptor pool cannot be
-    /// destroyed while a command buffer that reads sets from it is in flight,
-    /// and a deferred submission is in flight for as long as the caller likes.
-    /// Held as an option because a submission that samples nothing needs no
-    /// pool at all.
-    ///
-    /// The textures themselves stay with the caller rather than joining them
+    /// The textures it samples stay with the caller rather than joining them
     /// here: a fence is handed to a page flip and so has to stay `Send`, and a
     /// texture tracks its own image layout in a cell.
-    pub(crate) bindings: Option<crate::sampling::Bindings>,
-    /// The paint set the submission reads, on the same terms as `bindings`:
-    /// its pool cannot be destroyed while a command buffer using it is still
-    /// in flight, and a deferred submission is in flight for as long as the
-    /// caller likes.
-    pub(crate) materials: Option<crate::materials::Materials>,
-    /// Which of the context's kept multisample and stencil buffers the pass
-    /// rendered through, which the GPU may be writing until this signals.
-    /// Released to the context, which other submissions may share them
-    /// from meanwhile, when the fence retires.
     ///
     /// Behind a mutex for what a fence has to be, not for anything that is
     /// done with it: a fence is shared with the thread a page flip is waited
-    /// on, a texture tracks its layout in a cell, and nothing reaches these
-    /// through a shared fence. Only its owner takes them out.
-    pub(crate) pass_buffers: std::sync::Mutex<crate::render::PassBuffers>,
+    /// on, and nothing reaches these through a shared fence. Only its owner
+    /// takes them out.
+    pub(crate) recorded: std::sync::Mutex<Vec<crate::recorded::Recorded>>,
     /// Whether the semaphore's payload has been exported, which can be done
     /// once: see [`HalFence::export_sync_file`] here.
     #[cfg(feature = "sync-file")]
@@ -89,14 +69,10 @@ pub struct VulkanFence {
 }
 
 impl VulkanFence {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: ash::Device,
         fence: vk::Fence,
-        command_pool: vk::CommandPool,
-        command_buffer: vk::CommandBuffer,
-        framebuffer: vk::Framebuffer,
-        view: vk::ImageView,
+        recorded: Vec<crate::recorded::Recorded>,
         semaphore: Option<vk::Semaphore>,
         export: Option<ash::khr::external_semaphore_fd::Device>,
         generation: crate::generation::Tag,
@@ -105,16 +81,9 @@ impl VulkanFence {
             generation,
             device,
             fence,
-            command_pool,
-            command_buffer,
-            framebuffer,
-            view,
             semaphore,
             export,
-            retained: Vec::new(),
-            bindings: None,
-            materials: None,
-            pass_buffers: std::sync::Mutex::default(),
+            recorded: std::sync::Mutex::new(recorded),
             #[cfg(feature = "sync-file")]
             exported: std::sync::atomic::AtomicBool::new(false),
             retired: false,
@@ -125,7 +94,8 @@ impl VulkanFence {
         self.export.is_some() && self.semaphore.is_some()
     }
 
-    /// Release everything, after waiting for the work to finish.
+    /// Wait for the work to finish and release the fence's own objects. What
+    /// the work read is the context's to release after.
     ///
     /// Explicit rather than a `Drop` impl: the objects belong to a device this
     /// type only borrows, and dropping one silently while the GPU still reads
@@ -138,10 +108,6 @@ impl VulkanFence {
         // SAFETY: waiting first guarantees nothing below is still in use.
         unsafe {
             let _ = self.device.wait_for_fences(&[self.fence], true, u64::MAX);
-            self.device.destroy_framebuffer(self.framebuffer, None);
-            self.device.destroy_image_view(self.view, None);
-            self.device
-                .free_command_buffers(self.command_pool, &[self.command_buffer]);
             if let Some(semaphore) = self.semaphore.take() {
                 self.device.destroy_semaphore(semaphore, None);
             }
