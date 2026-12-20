@@ -95,6 +95,14 @@ the driver are taken to have the same fault. Vulkan still has no way to a
 display on that board without a compositor: the display refuses the memory
 Vulkan allocates itself. No other device refuses anything new.
 
+**On Windows a GPU's own driver is taken over Dozen.** Dozen is Mesa's Vulkan on
+Direct3D 12, which can be installed beside the GPU's own driver. Both looked
+alike to `DevicePreference::Auto`, so the order they were listed in decided. On a
+Snapdragon X it chose Dozen, which took about twice as long to send a frame of 14
+passes: 4.3 ms, where Qualcomm's driver takes 2.2. Dozen is still used where
+there is no other driver for that kind of GPU, and `DevicePreference::Index` or
+`Uuid` still names a device outright.
+
 ## 0.9.2 — 2026-12-18
 
 Two pull requests past 0.9.1: #482 and #485, both for callers of the `gpu`
