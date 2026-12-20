@@ -4919,7 +4919,8 @@ impl Canvas {
     /// -- is a second call.
     ///
     /// A loop over [`Self::draw_vertices`] would end up as one draw too, since
-    /// a batch merges adjacent draws that differ in nothing. What this saves
+    /// a batch merges adjacent draws that differ in nothing, but for those in an
+    /// advanced blend mode that may overlap. What this saves
     /// is the per-sprite arithmetic rather than the draw calls.
     ///
     /// `sheet` is the size of the uploaded texture in texels, which the paint
