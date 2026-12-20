@@ -229,8 +229,9 @@ impl VulkanContext {
     }
 
     /// Build one pipeline of [`VulkanContext::prepare_variant`]'s, or the two
-    /// of a variant that reads its destination: what is for a pass at exactly `samples`, with a stencil where the pass is `clipped`
-    /// and without where it is not.
+    /// of a variant that reads its destination: what is for a pass at exactly
+    /// `samples`, with a stencil where the pass is `clipped` and without where
+    /// it is not.
     ///
     /// For a caller that prepares between frames, which a compile holds up for
     /// as long as it takes: this is the least there is to do at a time. A

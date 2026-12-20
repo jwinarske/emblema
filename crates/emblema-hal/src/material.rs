@@ -84,11 +84,11 @@ pub mod layout {
     ///
     /// The second float holds the tint blend, and for a draw that reads its
     /// destination the draw's own mode above it and whether the shader writes
-    /// the whole result (`BatchDraw::to_uniform_sampling`), the third the dither, and the
-    /// last the draw's opacity; see [`DITHER`] and [`OPACITY`]. Four unrelated
-    /// things share a slot because the slot is a four-component vector whether
-    /// or not anything fills it, and a fifth vector would cost every draw
-    /// sixteen bytes to carry three unused floats.
+    /// the whole result (`BatchDraw::to_uniform_sampling`), the third
+    /// the dither, and the last the draw's opacity; see [`DITHER`] and
+    /// [`OPACITY`]. Unrelated things share a slot because the slot is a
+    /// four-component vector whether or not anything fills it, and a fifth
+    /// vector would cost every draw sixteen bytes to carry three unused floats.
     pub const FILTER_PARAMS: usize = 60;
     /// The dither amplitude, in the target's storage units, with zero meaning
     /// no dithering.

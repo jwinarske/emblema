@@ -1596,10 +1596,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         //
         // With 1024 in the slot the result is whole and the blend unit writes
         // it in place (`Src`). Without it the draw is one of pieces that can
-        // overlap, as glyphs do: each reads what was under all of them, and where a later one
-        // covered nothing it wrote that back over an earlier one (#504). So
-        // what shows of the target through the draw is left out, and the blend
-        // unit, set to source-over, adds it from the target itself.
+        // overlap, as glyphs do: each reads what was under all of them, and
+        // where a later one covered nothing it wrote that back over an earlier
+        // one (#504). So what shows of the target through the draw is left out,
+        // and the blend unit, set to source-over, adds it from the target
+        // itself.
         //
         // Masks and shifts, and a factor for the share: with a division, a
         // remainder and a branch the GC7000UL's Vulkan driver took a fifth
