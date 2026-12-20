@@ -135,7 +135,8 @@ pub mod output;
 pub mod pacing;
 pub mod target;
 
+pub use emblema_present::FrameSerial;
 pub use output::{CommitRequest, DmaBufPlanes, FbHandle, Mode, OutputEvent, ScanoutOutput};
-pub use target::{DrmScanoutTarget, FrameSerial, DEFAULT_RING_DEPTH};
+pub use target::{DrmScanoutTarget, DEFAULT_RING_DEPTH};
 
 pub use kms::KmsOutput;

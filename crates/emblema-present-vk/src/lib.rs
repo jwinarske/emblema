@@ -6,6 +6,7 @@
 
 pub mod swapchain;
 
+pub use emblema_present::FrameSerial;
 pub use swapchain::{PresentMode, SwapchainTarget};
 
 /// The instance extensions this crate calls into, by the names

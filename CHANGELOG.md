@@ -54,6 +54,17 @@ For a caller of the HAL:
   waiting one does.
 - `VulkanContext::submissions` counts them.
 
+**A window says which frames the GPU has finished.** `SwapchainTarget` numbers
+each frame submitted with a `FrameSerial`, as `DrmScanoutTarget` does:
+`last_serial()` names the latest, `completed_serial()` gives the newest the GPU
+is done with, without waiting, and `wait_for_serial()` waits for one. An image a
+frame reads can be tagged with the first and freed when the second reaches it.
+`FrameSerial` is now in `emblema-present`; `emblema-present-drm` still exports
+it, and `emblema-present-vk` does too.
+
+Drawing a second time into one acquired frame of a `SwapchainTarget` is now
+refused. It waited on a semaphore nothing would signal again.
+
 **Displays that take no format modifiers.** `imx-drm`, on the i.MX 8M Plus, is
 one. `KmsOutput` found no formats on such a display, so no target could be made
 for it, and it described every framebuffer with a flag the kernel refuses there.

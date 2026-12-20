@@ -12,7 +12,9 @@
 //! it can render and export, and the intersection decides what is allocated.
 
 pub mod negotiate;
+pub mod serial;
 pub mod target;
 
 pub use negotiate::{negotiate, negotiate_non_linear, Negotiated, PREFERRED_FORMATS};
+pub use serial::{completed_through, FrameSerial};
 pub use target::{OffscreenTarget, PresentTarget};
