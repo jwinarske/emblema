@@ -372,7 +372,8 @@ impl Context {
     /// one at exactly `samples`, with a clip or without.
     ///
     /// Under Vulkan `prepare_variant` builds four pipelines, or two at one
-    /// sample, and this one of them. For preparing between frames, where the
+    /// sample, and this one of them; twice as many of each for a variant that
+    /// reads its destination. For preparing between frames, where the
     /// next frame waits for whatever is being built. What draws a clip's own
     /// mask is built by [`Context::prepare_pipelines`] alone.
     pub fn prepare_variant_at(

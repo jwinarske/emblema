@@ -109,6 +109,19 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**Points, sprites and glyphs of one call no longer erase each other in an advanced
+mode.** Where a later one was transparent, over its neighbor's box, it wrote back
+what had been there before the call, and letters lost parts. In the shader
+(`with_advanced_blends_in_shader`) the blend unit adds what shows through such
+a draw now, so it is asked for `SrcOver` there where it was asked for `Src`, and `prepare_variant`
+builds both for a variant that reads its destination, twice the pipelines. A 32-bit float target the
+device can't blend still gets the whole result from the shader, so there they still
+erase each other. In a GLES driver's own modes without the coherent extension, a
+pixel with no alpha is left out, but not in a caller's own program, and an edge
+that is partly covered can still undo part of a neighbor. Two that both cover a
+pixel still don't blend with each other (#504). `BatchDraw` has a new field, `pieces`, and
+`BatchDraw::to_uniform_sampling` takes whether the device blends the target.
+
 **A window can show a frame that draws nothing.** `SwapchainTarget` refused a
 recording with an empty root, so an application with a blank screen had no first
 frame. It now shows its background color, as `DrmScanoutTarget` does, and a

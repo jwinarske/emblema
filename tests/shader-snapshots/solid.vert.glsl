@@ -292,7 +292,7 @@ float separable_b(int mode_1, float cb_2, float cs_2) {
     }
 }
 
-vec4 blend_tint(int mode_2, vec4 src, vec4 dst) {
+vec4 blend_tint(int mode_2, vec4 src, vec4 dst, float under_share) {
     float sa = 0.0;
     float da = 0.0;
     vec3 cs_3 = vec3(0.0);
@@ -311,43 +311,43 @@ vec4 blend_tint(int mode_2, vec4 src, vec4 dst) {
             return dst;
         }
         case 3: {
-            float _e9 = sa;
-            return (src + (dst * (1.0 - _e9)));
+            float _e10 = sa;
+            return (src + (dst * (1.0 - _e10)));
         }
         case 4: {
-            float _e14 = da;
-            return (dst + (src * (1.0 - _e14)));
+            float _e15 = da;
+            return (dst + (src * (1.0 - _e15)));
         }
         case 5: {
-            float _e19 = da;
-            return (src * _e19);
+            float _e20 = da;
+            return (src * _e20);
         }
         case 6: {
-            float _e21 = sa;
-            return (dst * _e21);
+            float _e22 = sa;
+            return (dst * _e22);
         }
         case 7: {
-            float _e23 = da;
-            return (src * (1.0 - _e23));
+            float _e24 = da;
+            return (src * (1.0 - _e24));
         }
         case 8: {
-            float _e27 = sa;
-            return (dst * (1.0 - _e27));
+            float _e28 = sa;
+            return (dst * (1.0 - _e28));
         }
         case 9: {
-            float _e31 = da;
-            float _e33 = sa;
-            return ((src * _e31) + (dst * (1.0 - _e33)));
+            float _e32 = da;
+            float _e34 = sa;
+            return ((src * _e32) + (dst * (1.0 - _e34)));
         }
         case 10: {
-            float _e38 = sa;
-            float _e40 = da;
-            return ((dst * _e38) + (src * (1.0 - _e40)));
+            float _e39 = sa;
+            float _e41 = da;
+            return ((dst * _e39) + (src * (1.0 - _e41)));
         }
         case 11: {
-            float _e45 = da;
-            float _e49 = sa;
-            return ((src * (1.0 - _e45)) + (dst * (1.0 - _e49)));
+            float _e46 = da;
+            float _e50 = sa;
+            return ((src * (1.0 - _e46)) + (dst * (1.0 - _e50)));
         }
         case 12: {
             return min((src + dst), vec4(1.0));
@@ -359,47 +359,46 @@ vec4 blend_tint(int mode_2, vec4 src, vec4 dst) {
             break;
         }
     }
-    float _e62 = sa;
-    if ((_e62 > 0.0)) {
-        float _e66 = sa;
-        cs_3 = clamp((src.xyz / vec3(_e66)), vec3(0.0), vec3(1.0));
+    float _e63 = sa;
+    if ((_e63 > 0.0)) {
+        float _e67 = sa;
+        cs_3 = clamp((src.xyz / vec3(_e67)), vec3(0.0), vec3(1.0));
     }
-    float _e77 = da;
-    if ((_e77 > 0.0)) {
-        float _e81 = da;
-        cb_3 = clamp((dst.xyz / vec3(_e81)), vec3(0.0), vec3(1.0));
+    float _e78 = da;
+    if ((_e78 > 0.0)) {
+        float _e82 = da;
+        cb_3 = clamp((dst.xyz / vec3(_e82)), vec3(0.0), vec3(1.0));
     }
     if ((mode_2 >= 25)) {
-        vec3 _e92 = cb_3;
-        vec3 _e93 = cs_3;
-        vec3 _e94 = nonseparable_b(mode_2, _e92, _e93);
-        mixed = _e94;
+        vec3 _e93 = cb_3;
+        vec3 _e94 = cs_3;
+        vec3 _e95 = nonseparable_b(mode_2, _e93, _e94);
+        mixed = _e95;
     } else {
-        float _e96 = cb_3.x;
-        float _e98 = cs_3.x;
-        float _e99 = separable_b(mode_2, _e96, _e98);
-        float _e101 = cb_3.y;
-        float _e103 = cs_3.y;
-        float _e104 = separable_b(mode_2, _e101, _e103);
-        float _e106 = cb_3.z;
-        float _e108 = cs_3.z;
-        float _e109 = separable_b(mode_2, _e106, _e108);
-        mixed = vec3(_e99, _e104, _e109);
+        float _e97 = cb_3.x;
+        float _e99 = cs_3.x;
+        float _e100 = separable_b(mode_2, _e97, _e99);
+        float _e102 = cb_3.y;
+        float _e104 = cs_3.y;
+        float _e105 = separable_b(mode_2, _e102, _e104);
+        float _e107 = cb_3.z;
+        float _e109 = cs_3.z;
+        float _e110 = separable_b(mode_2, _e107, _e109);
+        mixed = vec3(_e100, _e105, _e110);
     }
-    float _e111 = sa;
-    float _e112 = da;
-    vec3 _e116 = cs_3;
-    float _e118 = sa;
-    float _e119 = da;
-    vec3 _e121 = mixed;
-    float _e124 = sa;
-    float _e127 = da;
-    vec3 _e129 = cb_3;
-    vec3 rgb = ((((_e111 * (1.0 - _e112)) * _e116) + ((_e118 * _e119) * _e121)) + (((1.0 - _e124) * _e127) * _e129));
-    float _e132 = sa;
-    float _e133 = da;
+    float _e112 = sa;
+    float _e113 = da;
+    vec3 _e117 = cs_3;
+    float _e119 = sa;
+    float _e120 = da;
+    vec3 _e122 = mixed;
+    vec3 covered_1 = (((_e112 * (1.0 - _e113)) * _e117) + ((_e119 * _e120) * _e122));
+    float _e125 = sa;
+    float _e128 = da;
+    float through = (((1.0 - _e125) * _e128) * under_share);
+    vec3 _e131 = cb_3;
     float _e134 = sa;
-    return vec4(rgb, (_e132 + (_e133 * (1.0 - _e134))));
+    return vec4((covered_1 + (through * _e131)), (_e134 + through));
 }
 
 float ordered_dither(vec2 frag) {

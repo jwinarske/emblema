@@ -316,9 +316,9 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     };
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, reads)
         .expect("prepare the variant");
-    // The variant's `Src` at one and four samples, with a stencil and
-    // without: four more.
-    assert_eq!(ctx.pipeline_count(), 16);
+    // The variant's `Src` and source-over at one and four samples, with a
+    // stencil and without: eight more.
+    assert_eq!(ctx.pipeline_count(), 20);
     let mut under = ctx
         .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
         .expect("texture");
@@ -355,7 +355,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     assert_clean_of_errors(&ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        16,
+        20,
         "a destination read's first draw built a pipeline prepare_variant should have"
     );
 }

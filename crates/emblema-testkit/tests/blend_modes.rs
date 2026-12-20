@@ -1242,3 +1242,175 @@ fn an_advanced_fill_has_no_seam_between_its_triangles() {
     }
     eprintln!("looked for a seam in {checked} advanced fills");
 }
+
+/// Draws pieces of one kind: those named, in one call.
+type Pieces = fn(&mut emblema_core::Canvas, &[usize], BlendMode);
+
+/// Two that overlap, where the second covers little or nothing of what it
+/// overlaps: round points, sprites and glyphs whose left half is empty.
+const PIECES: [(&str, Pieces); 3] = [
+    ("points", |canvas, which, mode| {
+        use emblema_core::{Color, LineCap, Paint, PointMode, Style};
+        let mut paint = Paint::stroke(Color::srgb(0.35, 0.5, 0.8, 1.0), 12.0).with_blend(mode);
+        if let Style::Stroke(stroke) = &mut paint.style {
+            stroke.cap = LineCap::Round;
+        }
+        let points: Vec<_> = which
+            .iter()
+            .map(|&i| glam::Vec2::new([7.0, 14.0][i], 16.0))
+            .collect();
+        canvas
+            .draw_points(PointMode::Points, &points, &paint)
+            .expect("points");
+    }),
+    ("sprites", |canvas, which, mode| {
+        use emblema_core::{Paint, Rect, SourceRect, Sprite};
+        let sprites: Vec<_> = which
+            .iter()
+            .map(|&i| {
+                let at = glam::Vec2::new([4.0, 8.0][i], 12.0);
+                let source = SourceRect::new(0.0, 0.0, 8.0, 8.0);
+                Sprite::new(source, glam::Affine2::from_translation(at))
+            })
+            .collect();
+        let paint = Paint::image(0, Rect::from_size(32.0, 32.0)).with_blend(mode);
+        canvas
+            .draw_atlas(&sprites, Extent2D::new(8, 8), &paint)
+            .expect("sprites");
+    }),
+    ("glyphs", |canvas, which, mode| {
+        use emblema_core::{Color, Paint, PositionedGlyph};
+        let (atlas, key) = half_empty_glyph();
+        let place = atlas.get(key).expect("placed");
+        let glyphs: Vec<_> = which
+            .iter()
+            .map(|&i| PositionedGlyph::new(key, [[4.0, 8.0][i], 12.0], place))
+            .collect();
+        let paint = Paint::fill(Color::srgb(0.35, 0.5, 0.8, 1.0)).with_blend(mode);
+        canvas
+            .draw_glyphs(&glyphs, &atlas, 1, &paint)
+            .expect("glyphs");
+    }),
+];
+
+/// An atlas of one glyph, eight texels square, its left half empty.
+fn half_empty_glyph() -> (emblema_core::Atlas, emblema_core::GlyphKey) {
+    let key = emblema_core::GlyphKey {
+        subpixel: 0,
+        font: 1,
+        glyph: 1,
+        size: 16,
+    };
+    let texels = (0..64).map(|i| if i % 8 < 4 { 0 } else { 255 }).collect();
+    let mut atlas = emblema_core::Atlas::new(64);
+    let coverage = emblema_core::Coverage {
+        width: 8,
+        height: 8,
+        texels,
+    };
+    atlas.insert(key, &coverage).expect("the glyph");
+    (atlas, key)
+}
+
+fn check_pieces<H: Hal>(ctx: &mut H::Context, backend: &str, in_shader: bool) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    use emblema_core::{Canvas, Color};
+
+    if !in_shader && !ctx.capabilities().advanced_blend {
+        return 0;
+    }
+    let (atlas, _) = half_empty_glyph();
+    let side = Extent2D::new(atlas.size(), atlas.size());
+    let mut letters = ctx
+        .create_texture(&TextureDescriptor::offscreen(side, PixelFormat::R8Unorm))
+        .expect("glyphs");
+    ctx.write_texture(&mut letters, atlas.texels())
+        .expect("write");
+    let mut sheet = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(8, 8),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("sheet");
+    let texels: Vec<u8> = (0..64)
+        .flat_map(|i| {
+            if i % 8 < 4 {
+                [0; 4]
+            } else {
+                [90, 128, 204, 255]
+            }
+        })
+        .collect();
+    ctx.write_texture(&mut sheet, &texels).expect("write");
+
+    let mut checked = 0;
+    for &mode in BlendMode::ADVANCED {
+        for (kind, pieces) in PIECES {
+            let mut draw = |which: &[usize]| {
+                let mut canvas =
+                    Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+                canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+                if !which.is_empty() {
+                    pieces(&mut canvas, which, mode);
+                }
+                let recording = canvas.finish();
+                let images = [&sheet, &letters];
+                let format = PixelFormat::Rgba8Unorm;
+                emblema_core::render_offscreen_into::<H>(ctx, &recording, &images, format)
+                    .expect("drawn")
+            };
+            let (none, first, second, both) = (draw(&[]), draw(&[0]), draw(&[1]), draw(&[0, 1]));
+            let mut overlapped = 0;
+            let mut worst = 0;
+            for i in (0..none.len()).step_by(4) {
+                let at = |pixels: &Vec<u8>| [0, 1, 2, 3].map(|c| pixels[i + c]);
+                // Where one of them draws nothing, the other is as if alone.
+                let alone = if at(&second) == at(&none) {
+                    overlapped += usize::from(at(&first) != at(&none));
+                    at(&first)
+                } else if at(&first) == at(&none) {
+                    at(&second)
+                } else {
+                    continue;
+                };
+                for (a, b) in at(&both).iter().zip(alone) {
+                    worst = worst.max(a.abs_diff(b));
+                }
+            }
+            expect_true!(overlapped > 0, "{backend} {mode}: the {kind} drew nothing");
+            expect_true!(
+                worst <= 1,
+                "{backend} {mode}: {kind} of one call changed each other by {worst} \
+                 where only one of them draws"
+            );
+            checked += 1;
+        }
+    }
+    ctx.destroy_texture(sheet);
+    ctx.destroy_texture(letters);
+    checked
+}
+
+/// Pieces of one call that overlap leave each other alone where only one of them
+/// draws. A later one's empty corner used to put back what had been under both
+/// (#504).
+#[gtest]
+fn the_pieces_of_one_call_do_not_erase_each_other() {
+    let mut checked = 0;
+    for in_shader in [true, false] {
+        for (preference, label) in [
+            (DevicePreference::Auto, "vulkan/auto"),
+            (DevicePreference::Software, "vulkan/software"),
+        ] {
+            if let Ok(mut ctx) = Validated::new(preference) {
+                checked += check_pieces::<VulkanHal>(&mut ctx, label, in_shader);
+            }
+        }
+        if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+            checked += check_pieces::<GlesHal>(&mut ctx, "gles", in_shader);
+        }
+    }
+    eprintln!("checked {checked} overlapping pairs of one call");
+}

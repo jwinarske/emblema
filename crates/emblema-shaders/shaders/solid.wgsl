@@ -1140,6 +1140,7 @@ fn filtered(premultiplied: vec4<f32>) -> vec4<f32> {
             i32(paint.recolor[0].x + 0.5),
             paint.filter_offset,
             premultiplied,
+            1.0,
         );
     }
 
@@ -1325,7 +1326,12 @@ fn nonseparable_b(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
 /// an extension -- but neither of these colors is in the framebuffer. What a
 /// caller attaches to a vertex or a sprite and what the paint produced are
 /// both here, so combining them is arithmetic and every mode is available.
-fn blend_tint(mode: i32, src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
+///
+/// `under_share` is how much of what shows of `dst` through `src` an advanced
+/// mode's result holds: one for all of it, and zero where the blend unit adds
+/// it, as it does for some of the draws that read what is under them. A factor
+/// rather than a branch: see the end of `fs_main`.
+fn blend_tint(mode: i32, src: vec4<f32>, dst: vec4<f32>, under_share: f32) -> vec4<f32> {
     // See the note in `gradient_space`. These two feed the splats in
     // `src.rgb / sa` and `dst.rgb / da`, which are the constructs.
     var sa = src.a;
@@ -1410,8 +1416,9 @@ fn blend_tint(mode: i32, src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     }
     // The general compositing formula: the source where the backdrop is not,
     // the backdrop where the source is not, and the blend where both are.
-    let rgb = sa * (1.0 - da) * cs + sa * da * mixed + (1.0 - sa) * da * cb;
-    return vec4<f32>(rgb, sa + da * (1.0 - sa));
+    let covered = sa * (1.0 - da) * cs + sa * da * mixed;
+    let through = (1.0 - sa) * da * under_share;
+    return vec4<f32>(covered + through * cb, sa + through);
 }
 
 /// An eight-by-eight ordered dither, in (-63/128, +63/128).
@@ -1554,7 +1561,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let packed_modes = i32(paint.filter_params.y + 0.5);
     var tint_mode = packed_modes;
     if (DST_READ) {
-        tint_mode = packed_modes % 32;
+        tint_mode = packed_modes & 31;
     }
     // `Modulate` is the mode a draw that asked for nothing gets, white being
     // its identity, and it is `src * dst` outright -- the same line the switch
@@ -1568,7 +1575,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // Through a `var`, for the reason `shade` gives for `in.clip`:
             // passed directly, the atlas tests' tint arrived wrong (#438).
             var tint = in.tint;
-            tinted = blend_tint(tint_mode, shaded, tint);
+            tinted = blend_tint(tint_mode, shaded, tint, 1.0);
         }
     }
     // Faded after the blend and before the filter, as upstream's atlas and
@@ -1582,12 +1589,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // lands (`uncovered`).
     tinted = tinted * covers;
     if (DST_READ) {
-        // The draw's mode against what is under it, which the blend unit then
-        // writes in place (`Src`). Coverage is already in `tinted`, and the
-        // composite is linear in the source's alpha, so a partly covered
-        // fragment comes out between the destination and the full blend by
-        // exactly its coverage. The texture is the target's size and place,
-        // so the fragment's own pixel is the one to read.
+        // The draw's mode against what is under it. Coverage is already in
+        // `tinted`, and the composite is linear in the source's alpha, so a
+        // partly covered fragment comes out between the destination and the
+        // full blend by exactly its coverage.
+        //
+        // With 1024 in the slot the result is whole and the blend unit writes
+        // it in place (`Src`). Without it the draw is one of pieces that can
+        // overlap, as glyphs do: each reads what was under all of them, and
+        // where a later one covered nothing it wrote that back over an earlier
+        // one (#504). So what shows of the target through the draw is left out,
+        // and the blend unit, set to source-over, adds it from the target
+        // itself.
+        //
+        // Masks and shifts, and a factor for the share: with a division, a
+        // remainder and a branch the GC7000UL's Vulkan driver took a fifth
+        // longer over a full-target draw, and with these no longer than before.
+        //
+        // The texture is the target's size and place, so the fragment's own
+        // pixel is the one to read.
         var under: vec4<f32>;
         if (DST_SAMPLED) {
             // On the GC7000UL's Vulkan driver a fetch of pixels a pass's clear
@@ -1618,7 +1638,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             under = textureLoad(destination_texture, vec2<i32>(in.position.xy), 0);
         }
-        tinted = blend_tint(packed_modes / 32, tinted, under);
+        tinted = blend_tint((packed_modes >> 5u) & 31, tinted, under, f32(packed_modes >> 10u));
     }
     // Through a `var` too, though nothing measured failed this way, so that
     // no argument here is a member of `in`.
