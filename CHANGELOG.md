@@ -77,6 +77,14 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**A shape blends with one of the same paint drawn just before it, in an advanced
+mode.** On a GLES driver without `GL_KHR_blend_equation_advanced_coherent`,
+radeonsi for one, the second of two overlapping shapes blended with what was under
+both, as if the first were not there. They were sent as one draw. Where they may
+overlap each is its own now, as two of different paints were. That costs a draw
+each on Vulkan too, where they were right. What one call draws is still one draw:
+points, sprites or glyphs that overlap in one don't blend with each other.
+
 **A window can show a frame that draws nothing.** `SwapchainTarget` refused a
 recording with an empty root, so an application with a blank screen had no first
 frame. It now shows its background color, as `DrmScanoutTarget` does, and a
