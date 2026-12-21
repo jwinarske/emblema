@@ -207,7 +207,8 @@ pub struct BufferDescriptor {
 /// at a time and places textures and buffers inside: `device` for memory only
 /// the device reads, a texture's, and `host` for memory the host writes
 /// through, an upload's or a frame's vertices. Something larger than a block
-/// has one of its own.
+/// has one of its own, and so does an image larger than half of one, where a
+/// backend can say so: two such would leave nearly half of a block each empty.
 ///
 /// The default is 256 MiB and 64 MiB, which suits a driver that backs memory
 /// as it is touched. One that backs a block with pages when it is made charges

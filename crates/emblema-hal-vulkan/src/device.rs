@@ -791,6 +791,11 @@ pub struct VulkanContext {
     allocator: Option<gpu_allocator::vulkan::Allocator>,
     memory_used: emblema_hal::MemoryUse,
     memory_peak: emblema_hal::MemoryUse,
+    /// The size of the block an image is placed in. An image larger than half
+    /// of it is given memory of its own: see [`Self::allocate_image`].
+    image_block: u64,
+    /// How many allocations of their own are live, and how many there may be.
+    dedicated: Dedicated,
     pipelines: PipelineCache,
     command_pool: vk::CommandPool,
     device: ash::Device,
@@ -1315,17 +1320,19 @@ impl VulkanContext {
         // Android emulator's gfxstream over SwiftShader lists a device-only
         // type that no color image may use, and its textures took host blocks
         // (#462).
-        let blocks = {
+        let (blocks, image_block) = {
             // SAFETY: the instance and the physical device are live.
             let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
             let device_only = textures_reach_device_only_memory(&device, &memory);
             if device_only {
-                blocks
+                (blocks, allocator_block(blocks.device))
             } else {
-                emblema_hal::MemoryBlocks {
+                let host = blocks.host.max(blocks.device);
+                let blocks = emblema_hal::MemoryBlocks {
                     device: blocks.device,
-                    host: blocks.host.max(blocks.device),
-                }
+                    host,
+                };
+                (blocks, allocator_block(host))
             }
         };
 
@@ -1370,6 +1377,17 @@ impl VulkanContext {
             allocator: Some(allocator),
             memory_used: emblema_hal::MemoryUse::default(),
             memory_peak: emblema_hal::MemoryUse::default(),
+            image_block,
+            // Core from 1.1. Before it the allocation would name a structure
+            // from an extension this context did not enable.
+            dedicated: Dedicated {
+                live: 0,
+                limit: if api >= ApiVersion::V1_1 {
+                    limits.max_memory_allocation_count / 2
+                } else {
+                    0
+                },
+            },
             pipelines: PipelineCache::default(),
             command_pool,
             device,
@@ -1943,8 +1961,9 @@ impl VulkanContext {
         self.owner.instance.messenger.is_some()
     }
 
-    /// The device memory held in blocks, in bytes: what has been taken from
-    /// the driver, which is more than what textures and buffers occupy.
+    /// The device memory taken from the driver, in bytes: the blocks, which
+    /// are more than what textures and buffers in them occupy, and the memory
+    /// of the images given their own.
     pub fn memory_reserved(&self) -> u64 {
         self.allocator
             .as_ref()
@@ -2085,6 +2104,9 @@ impl VulkanContext {
     ) -> std::result::Result<gpu_allocator::vulkan::Allocation, gpu_allocator::AllocationError>
     {
         let allocation = self.allocator_mut().allocate(desc)?;
+        if allocation.is_dedicated() {
+            self.dedicated.live += 1;
+        }
         let size = allocation.size();
         let (used, peak) = match desc.location {
             gpu_allocator::MemoryLocation::GpuOnly => {
@@ -2109,14 +2131,57 @@ impl VulkanContext {
             _ => &mut self.memory_used.host,
         };
         *used = used.saturating_sub(size);
+        if allocation.is_dedicated() {
+            self.dedicated.live = self.dedicated.live.saturating_sub(1);
+        }
         self.allocator_mut().free(allocation)
+    }
+
+    /// [`Self::allocate`], for an image's memory: in a block, or of its own
+    /// where the image is larger than half a block.
+    ///
+    /// In a block, two images just over half of one cannot share it, so each
+    /// took a block and left nearly half of it empty. A Flutter homescreen
+    /// whose animation held 120 frames of 12.06 MiB, in blocks of 24 MiB, held
+    /// 3.05 GB of GPU memory this way where Impeller held 1.99 GB, and 2.00 GB
+    /// with memory of their own, as fl-engine measured it. The rule is the one AMD's Vulkan Memory
+    /// Allocator applies, and the block it measures by is the one the image
+    /// would be placed in.
+    ///
+    /// Back in a block once half of `maxMemoryAllocationCount` are allocations
+    /// of their own: a driver may allow as few as 4096 in all, and the blocks,
+    /// buffers and imports need some.
+    pub(crate) fn allocate_image(
+        &mut self,
+        name: &str,
+        image: vk::Image,
+        requirements: vk::MemoryRequirements,
+    ) -> std::result::Result<gpu_allocator::vulkan::Allocation, gpu_allocator::AllocationError>
+    {
+        let own = self.dedicated.takes(requirements.size, self.image_block);
+        self.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+            name,
+            requirements,
+            location: gpu_allocator::MemoryLocation::GpuOnly,
+            linear: false,
+            allocation_scheme: if own {
+                gpu_allocator::vulkan::AllocationScheme::DedicatedImage(image)
+            } else {
+                gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged
+            },
+        })
+    }
+
+    /// How many allocations of their own the images of this context hold now.
+    pub fn dedicated_allocations(&self) -> u32 {
+        self.dedicated.live
     }
 
     /// What is allocated from the blocks now, in bytes: `device` what only
     /// the device reads, textures and a pass's buffers, and `host` what the
     /// host writes or reads through, an upload's staging and a frame's
-    /// vertices. Less than [`Self::memory_reserved`], which is the blocks
-    /// themselves. Memory an image was imported or exported with is not from
+    /// vertices. No more than [`Self::memory_reserved`], which is the blocks
+    /// themselves and the memory of the images given their own. Memory an image was imported or exported with is not from
     /// a block and is not counted.
     pub fn memory_used(&self) -> emblema_hal::MemoryUse {
         self.memory_used
@@ -3097,6 +3162,29 @@ fn detect_capabilities(
     }
 }
 
+/// The size of the blocks the allocator makes when asked for `size`:
+/// `gpu_allocator::AllocationSizes` holds it between 4 and 256 MiB and rounds it
+/// up to a multiple of 4 MiB.
+fn allocator_block(size: u64) -> u64 {
+    const STEP: u64 = 4 << 20;
+    size.clamp(STEP, 256 << 20).div_ceil(STEP) * STEP
+}
+
+/// Allocations of their own: how many are live and how many there may be.
+#[derive(Clone, Copy, Debug)]
+struct Dedicated {
+    live: u32,
+    limit: u32,
+}
+
+impl Dedicated {
+    /// Whether an image of `size` bytes, placed in blocks of `block`, is given
+    /// memory of its own.
+    fn takes(self, size: u64, block: u64) -> bool {
+        size > block / 2 && self.live < self.limit
+    }
+}
+
 /// Whether a texture can be placed in device memory the host cannot map.
 ///
 /// Asked of a small image made the way `create_texture` makes a render target,
@@ -3173,6 +3261,36 @@ fn api_version_string(v: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over half a block, and while there is room under the driver's count.
+    #[test]
+    fn an_image_over_half_a_block_has_memory_of_its_own() {
+        const MIB: u64 = 1 << 20;
+        let free = Dedicated {
+            live: 0,
+            limit: 2048,
+        };
+        assert!(!free.takes(12 * MIB, 24 * MIB));
+        assert!(free.takes(12 * MIB + 1, 24 * MIB));
+        let full = Dedicated {
+            live: 2048,
+            limit: 2048,
+        };
+        assert!(!full.takes(20 * MIB, 24 * MIB));
+        // A driver that reports no allocations to spare gets none, and so
+        // does one before Vulkan 1.1.
+        assert!(!Dedicated { live: 0, limit: 0 }.takes(20 * MIB, 24 * MIB));
+    }
+
+    /// Measured against the block the allocator makes, not the one asked for.
+    #[test]
+    fn the_block_an_image_is_measured_by_is_the_allocators() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(allocator_block(1), 4 * MIB);
+        assert_eq!(allocator_block(10 * MIB), 12 * MIB);
+        assert_eq!(allocator_block(24 * MIB), 24 * MIB);
+        assert_eq!(allocator_block(512 * MIB), 256 * MIB);
+    }
 
     /// Each workaround changes what it is for, on and off and one at a time:
     /// what is decided is what the context does, after a recovery too.

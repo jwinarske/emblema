@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use emblema_hal::{Error, Result};
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::Allocation;
 use gpu_allocator::MemoryLocation;
 
 use super::{PixelFormat, StorageMode};
@@ -820,13 +820,7 @@ impl VulkanContext {
             }
         }
         let allocation = self
-            .allocate(&AllocationCreateDesc {
-                name: "gpu texture",
-                requirements,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
+            .allocate_image("gpu texture", image, requirements)
             .map_err(|e| {
                 Error::OutOfMemory {
                     what: "gpu texture memory",
