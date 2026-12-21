@@ -18,7 +18,7 @@ use crate::render::sample_flags;
 use crate::resource::{backend_err, WithDetail};
 use ash::vk;
 use emblema_hal::{Error, Extent2D, Result};
-use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
+use gpu_allocator::vulkan::Allocation;
 use gpu_allocator::MemoryLocation;
 
 /// A stencil attachment and the memory behind it.
@@ -116,13 +116,7 @@ pub fn create(
         unsafe { device.create_image(&info, None) }.map_err(|e| backend_err("create_image", e))?;
 
     let requirements = unsafe { device.get_image_memory_requirements(image) };
-    let allocation = match ctx.allocate(&AllocationCreateDesc {
-        name: "stencil",
-        requirements,
-        location: MemoryLocation::GpuOnly,
-        linear: false,
-        allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-    }) {
+    let allocation = match ctx.allocate_image("stencil", image, requirements) {
         Ok(allocation) => allocation,
         Err(e) => {
             unsafe { device.destroy_image(image, None) };

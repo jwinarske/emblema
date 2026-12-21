@@ -253,13 +253,7 @@ impl VulkanContext {
 
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let allocation = self
-            .allocate(&AllocationCreateDesc {
-                name: "texture",
-                requirements,
-                location: MemoryLocation::GpuOnly,
-                linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
+            .allocate_image("texture", image, requirements)
             .map_err(|e| {
                 unsafe { device.destroy_image(image, None) };
                 Error::OutOfMemory {

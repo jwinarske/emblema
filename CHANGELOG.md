@@ -109,6 +109,19 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**A large texture no longer leaves half a block empty.** On Vulkan, every image
+was placed in one of the allocator's blocks, so two just over half a block could
+not share one and each took a block of its own. A Flutter homescreen whose
+animation holds 120 mipmapped frames of 1080x1920 held 3.05 GB of GPU memory in
+24 MiB blocks, against Impeller's 1.99 GB. An image larger than half the block it
+would go in now has memory of its own, as AMD's Vulkan Memory Allocator does it,
+and fl-engine measured 2.00 GB for the same screen. 120 such textures alone, in
+24 MiB blocks on RADV, reserve 1456 MiB where they reserved 2880. It matters most
+on an application's first run, before its blocks are sized from what it used.
+Once half of the driver's `maxMemoryAllocationCount` are such allocations, and on
+a Vulkan 1.0 device, images go into blocks as before.
+`VulkanContext::dedicated_allocations` says how many there are.
+
 **Points, sprites and glyphs of one call no longer erase each other in an advanced
 mode.** Where a later one was transparent, over its neighbor's box, it wrote back
 what had been there before the call, and letters lost parts. In the shader

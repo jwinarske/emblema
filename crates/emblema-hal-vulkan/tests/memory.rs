@@ -9,7 +9,7 @@
 mod common;
 
 use emblema_hal::{Extent2D, MemoryBlocks, PixelFormat, TextureDescriptor};
-use emblema_hal_vulkan::{ContextConfig, DevicePreference, VulkanContext};
+use emblema_hal_vulkan::{ApiVersion, ContextConfig, DevicePreference, VulkanContext};
 
 const MIB: u64 = 1 << 20;
 
@@ -131,6 +131,56 @@ fn a_texture_is_placed_in_a_device_block_on_any_device() {
     ctx.destroy_texture(tex);
 }
 
+/// Two textures just over half a block each: a block apiece, nearly half of
+/// each empty, before they were given memory of their own (fl-engine's ICS
+/// homescreen held a gigabyte more than Impeller for it). A texture under half
+/// a block still shares one.
+#[test]
+fn a_texture_over_half_a_block_is_given_memory_of_its_own() {
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 16 * MIB,
+        host: 16 * MIB,
+    })) else {
+        return;
+    };
+    let large = TextureDescriptor::offscreen(Extent2D::new(2048, 1100), PixelFormat::Rgba8Unorm);
+    let small = TextureDescriptor::offscreen(Extent2D::new(1024, 1024), PixelFormat::Rgba8Unorm);
+    let mut textures = Vec::new();
+    for _ in 0..2 {
+        textures.push(ctx.create_texture(&large).expect("large"));
+    }
+    assert_eq!(ctx.dedicated_allocations(), 2);
+    let used = ctx.memory_used().device;
+    assert!(used > 16 * MIB, "two textures over half of 16 MiB: {used}");
+    // What the two need, where two blocks were 32 MiB.
+    assert_eq!(ctx.memory_reserved(), used);
+    textures.push(ctx.create_texture(&small).expect("small"));
+    assert_eq!(ctx.dedicated_allocations(), 2);
+    assert_eq!(ctx.memory_reserved(), used + 16 * MIB);
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    assert_eq!(ctx.dedicated_allocations(), 0);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// Blocks asked for below the allocator's least are made at 4 MiB, and an image
+/// is measured against that: 1.4 MiB fits in half of one.
+#[test]
+fn an_image_is_measured_against_the_block_the_allocator_makes() {
+    let Some(mut ctx) = context(Some(MemoryBlocks { device: 1, host: 1 })) else {
+        return;
+    };
+    let texture = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(600, 600),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    assert_eq!(ctx.dedicated_allocations(), 0);
+    ctx.destroy_texture(texture);
+}
+
 /// What is in use and the most that has been, by kind: a texture is the
 /// device's, the staging its write goes through the host's, and a peak
 /// outlasts what made it.
@@ -169,4 +219,35 @@ fn what_is_in_use_and_its_peak_are_counted_by_kind() {
     assert_eq!(ctx.memory_used(), before);
     assert_eq!(ctx.memory_peak(), peak, "a peak is not lowered by a free");
     assert!(ctx.memory_reserved() >= ctx.memory_used().device);
+}
+
+/// Memory of its own is core from Vulkan 1.1, and a context held to 1.0 does
+/// not enable the extension it needs before that: such a context places every
+/// image in a block.
+#[test]
+fn a_vulkan_1_0_context_places_every_image_in_a_block() {
+    let config = ContextConfig {
+        validation: true,
+        max_api_version: Some(ApiVersion::V1_0),
+        ..Default::default()
+    };
+    let blocks = MemoryBlocks {
+        device: 16 * MIB,
+        host: 16 * MIB,
+    };
+    let mut ctx = match VulkanContext::with_memory(config, blocks) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            common::unmade(DevicePreference::Auto, e);
+            return;
+        }
+    };
+    let texture = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(2048, 1100),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    assert_eq!(ctx.dedicated_allocations(), 0);
+    ctx.destroy_texture(texture);
 }
