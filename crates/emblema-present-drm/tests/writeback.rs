@@ -226,6 +226,9 @@ struct Writeback {
     crtc: control::crtc::Handle,
     plane: control::plane::Handle,
     mode: control::Mode,
+    /// Whether the card is `vkms`, which imports any memory: a refusal there
+    /// is a failure, where on hardware it can be the memory that is declined.
+    vkms: bool,
     /// What the destination buffer will be, chosen from
     /// `WRITEBACK_PIXEL_FORMATS` rather than assumed.
     fourcc: Fourcc,
@@ -365,6 +368,7 @@ impl Writeback {
             crtc,
             plane,
             mode,
+            vkms: driver == "vkms",
             fourcc,
             connector_props,
             crtc_props,
@@ -403,7 +407,17 @@ fn writeback_format(
 
 /// Draw the scene, hand the export to the controller, and read back what it
 /// composited.
-fn composite(wb: &mut Writeback, ctx: &mut Validated) -> std::result::Result<Image, String> {
+///
+/// `None` where a display controller declines the memory of the export, which
+/// is not a failure of anything here: `vc4` on a Raspberry Pi 4 has no IOMMU and
+/// takes only physically contiguous memory, and a render device's memory is
+/// that only by chance, one allocation to the next. `KmsOutput::import_dmabuf`
+/// reports the same refusal as unsupported, and the suites that go through it
+/// skip on it. On `vkms`, which takes any memory, the refusal is an error.
+fn composite(
+    wb: &mut Writeback,
+    ctx: &mut Validated,
+) -> std::result::Result<Option<Image>, String> {
     let extent = wb.extent();
 
     // Linear is a valid answer: vkms accepts nothing else, and the point is
@@ -452,10 +466,30 @@ fn composite(wb: &mut Writeback, ctx: &mut Validated) -> std::result::Result<Ima
     let mut handles = [None; 4];
     let mut owned = Vec::new();
     for (i, plane) in exported.planes.iter().enumerate().take(4) {
-        let handle = wb
+        let handle = match wb
             .device
             .prime_fd_to_buffer(std::os::fd::AsFd::as_fd(&plane.fd))
-            .map_err(|e| format!("prime_fd_to_buffer: {e}"))?;
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                for imported in owned {
+                    let _ = wb.device.close_buffer(imported);
+                }
+                ctx.destroy_texture(source);
+                // A dma-buf was handed over, so EINVAL declines the memory
+                // behind it and not the request.
+                let declined = e.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error());
+                if declined && !wb.vkms {
+                    eprintln!(
+                        "skipping: the display declined the memory of the exported buffer, \
+                         as one that scans out only physically contiguous memory declines \
+                         a render device's"
+                    );
+                    return Ok(None);
+                }
+                return Err(format!("prime_fd_to_buffer: {e}"));
+            }
+        };
         handles[i] = Some(handle);
         owned.push(handle);
         pitches[i] = plane.stride;
@@ -573,7 +607,7 @@ fn composite(wb: &mut Writeback, ctx: &mut Validated) -> std::result::Result<Ima
             .device
             .map_dumb_buffer(&mut dumb)
             .map_err(|e| format!("map_dumb_buffer: {e}"))?;
-        Ok(as_image(&mapping, extent, pitch))
+        Ok(Some(as_image(&mapping, extent, pitch)))
     });
 
     let _ = wb.device.destroy_framebuffer(dest_fb);
@@ -683,7 +717,8 @@ fn the_capture_holds_a_picture_and_not_one_flat_color() {
         return;
     };
     let image = match composite(&mut wb, &mut ctx) {
-        Ok(image) => image,
+        Ok(Some(image)) => image,
+        Ok(None) => return,
         Err(e) => panic!("{e}"),
     };
     let first = image.pixel(0, 0);
@@ -711,7 +746,8 @@ fn a_quadrant_reads_back_the_color_it_was_drawn() {
         return;
     };
     let image = match composite(&mut wb, &mut ctx) {
-        Ok(image) => image,
+        Ok(Some(image)) => image,
+        Ok(None) => return,
         Err(e) => panic!("{e}"),
     };
     for want in EXPECTED {
@@ -736,7 +772,8 @@ fn the_controller_composited_what_the_renderer_drew() {
     };
     let extent = wb.extent();
     let captured = match composite(&mut wb, &mut ctx) {
-        Ok(image) => image,
+        Ok(Some(image)) => image,
+        Ok(None) => return,
         Err(e) => panic!("{e}"),
     };
     let drawn = match offscreen(&mut ctx, extent) {
