@@ -158,6 +158,34 @@ fn snapshotted_shaders() -> usize {
     sources::SHADER_SOURCES.len()
 }
 
+/// No module carries a debug instruction, `OpSourceContinued` through
+/// `OpLine`. naga writes `OpName` and `OpMemberName` by default only when it
+/// is built with debug assertions, so a debug build embedded one module and a
+/// release build another, and a driver that takes a name to mean something --
+/// one has -- could fail in one profile alone. The snapshots would say so in a
+/// release build and not why; this says why in either, and of every module
+/// the build's walk found, the variants included.
+#[test]
+fn no_module_carries_debug_instructions() {
+    const DEBUG_OPCODES: std::ops::RangeInclusive<u32> = 2..=8;
+    assert!(!emblema_shaders::MODULES.is_empty());
+    for (name, words) in emblema_shaders::MODULES {
+        // Five words of header, then instructions: the low half of the first
+        // word is the opcode and the high half the word count.
+        let mut at = 5;
+        while at < words.len() {
+            let (opcode, count) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+            assert!(count > 0, "{name}: an instruction of no words at {at}");
+            assert!(
+                !DEBUG_OPCODES.contains(&opcode),
+                "{name}: debug instruction {opcode} at word {at}"
+            );
+            at += count;
+        }
+        assert_eq!(at, words.len(), "{name}: the last instruction overruns");
+    }
+}
+
 #[test]
 fn the_translated_spirv_is_what_it_was() {
     check("solid.spv.txt", &digest(emblema_shaders::SOLID_SPV));

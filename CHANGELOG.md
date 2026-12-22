@@ -12,6 +12,15 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant` and `SolidKinds` each have a new
 value, which a `match` naming every one has to handle.
 
+**A debug build and a release build embed the same shaders.** The SPIR-V built
+into `emblema-shaders` carried names in a debug build and not in a release
+one, because the translator adds them by default only when it is
+itself built with debug assertions. The shader snapshot tests described the
+debug modules and failed in a release build, and an application shipped
+modules no test had compared. Neither profile carries them now, which is what
+release builds have always had; a capture in a tool such as RenderDoc shows
+ids where a debug build showed names.
+
 **Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
 gradient of two to four stops, clamped past its ends, now has a shader of its
 own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from
