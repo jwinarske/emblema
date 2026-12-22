@@ -11,13 +11,19 @@
 //! the next upload of its size. Sizes are rounded up to a few, so that a frame
 //! whose geometry grew a little still finds last frame's buffer.
 
-/// The most the idle buffers may hold between them, in bytes.
-pub(crate) const IDLE_BYTES: u64 = 64 << 20;
+/// The most the idle buffers may hold between them, in bytes: room for the
+/// pixels of one 3840x2160 texture, the largest upload likely to repeat. It
+/// was 64 MiB at first, and an application that loads many images of many
+/// sizes held nearly all of it: Wonderous on a Mali-G57 went from 32 MiB of
+/// host memory at its most to 56 to 64.
+pub(crate) const IDLE_BYTES: u64 = 32 << 20;
 
 /// How many submissions may finish without a buffer before it is freed. A
-/// frame is one or a few submissions, so this is a second or more of an
-/// animation, and no more than that of an upload that will not come again.
-pub(crate) const IDLE_SUBMISSIONS: u64 = 256;
+/// frame is one or a few submissions, so this is a quarter of a second or
+/// more of an animation: long enough for a frame's buffers to be there for
+/// the next, and not for an image's staging to outlast the page it loaded
+/// with.
+pub(crate) const IDLE_SUBMISSIONS: u64 = 64;
 
 /// The size a buffer for `size` bytes is made at.
 ///
@@ -172,13 +178,16 @@ mod tests {
     #[test]
     fn what_is_kept_is_held_to_a_size_by_freeing_the_longest_unused() {
         let mut idle = Idle::default();
-        assert!(idle.give("a", 32 << 20).is_empty());
-        assert!(idle.give("b", 32 << 20).is_empty());
+        let half = IDLE_BYTES / 2;
+        assert!(idle.give("a", half).is_empty());
+        assert!(idle.give("b", half).is_empty());
         assert_eq!(idle.give("c", 4 << 20), ["a"]);
-        assert_eq!(idle.bytes(), 36 << 20);
+        assert_eq!(idle.bytes(), half + (4 << 20));
         // One too large to keep at all is handed straight back.
         assert_eq!(idle.give("huge", IDLE_BYTES + 1), ["huge"]);
-        assert_eq!(idle.bytes(), 36 << 20);
+        assert_eq!(idle.bytes(), half + (4 << 20));
+        // And the pixels of a 4K texture are not too large.
+        assert!(capacity_for(3840 * 2160 * 4) <= IDLE_BYTES);
     }
 
     #[test]
