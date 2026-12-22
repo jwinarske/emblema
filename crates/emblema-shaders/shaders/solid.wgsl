@@ -943,9 +943,20 @@ fn disc_coverage(point: vec2<f32>, axes: vec2<f32>) -> f32 {
     // positive outside, in no particular units.
     let implicit = length(point / axes) - 1.0;
     // How fast it changes across a pixel, which is what turns it into pixels
-    // without ever forming a distance. Taken before the outline, since `abs`
-    // creases on the curve.
-    let gradient = vec2<f32>(dpdx(implicit), dpdy(implicit));
+    // without ever forming a distance.
+    //
+    // By the chain rule, from how fast `point` changes across a pixel, and
+    // not by differencing the function itself. The function is a cone, and
+    // the fragments of one 2x2 quad are what a derivative differences: a disc
+    // smaller than the quad and centered on the corner its four fragments
+    // share has the same value at all four, so the difference was zero, the
+    // edge had no width, and each fragment was all in or all out. A point a
+    // pixel across was drawn at some pixel corners and not at others. `point`
+    // is linear across the triangle, so its own derivative is the same at
+    // every fragment.
+    let scaled = point / axes;
+    let along = scaled / (axes * max(length(scaled), 1e-6));
+    let gradient = vec2<f32>(dot(along, dpdx(point)), dot(along, dpdy(point)));
     let per_pixel = max(length(gradient), 1e-6);
 
     var stroke = paint.params.w;

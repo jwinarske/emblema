@@ -1176,10 +1176,13 @@ ninety-two levels.
 
 Two things it declines rather than does. A paint that is not one solid color
 keeps the per-point route, since a field carries one color by construction and
-`dart:ui` allows any paint on `drawPoints`. And a mask blur or an image filter
-does too, because those want a layer around the draw and this route skips the
-machinery that builds one — a rule `analytic_stroke` already states, and which
-two tests that walk every call taking a paint caught this route breaking.
+`dart:ui` allows any paint on `drawPoints`. And a mask blur does too, because
+it wants a layer around the draw and this route skips the machinery that builds
+one — a rule `analytic_stroke` already states, and which a test that walks
+every call taking a paint caught this route breaking. An image filter is not
+declined: the field is drawn into a layer and the layer filtered, once for all
+the points, which is what upstream's one geometry handed to the filters comes
+to (`draw_points_filtered`).
 
 **A nine-patch is one draw, and the half-texel inset is what makes it one.**
 It was nine, and the cost table is what pointed at it: four nine-patches in a

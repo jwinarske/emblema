@@ -78,6 +78,30 @@ the levels it does not draw keep their contents. The pass still draws the
 first level only: the smaller levels are not made again from it. A pass that
 presents is refused for such a texture, with `Error::Unsupported`.
 
+**`draw_points` draws what Impeller does.** Four things change, each checked
+against Impeller's source at Flutter 3.50.2. `PointMode::Polygon` is a line from
+each point to the next, each with its own caps and no join; it was one path
+through the points, with joins, and a miter reached past each corner. A
+translucent polygon is now darker where two of its lines overlap, and a polygon
+costs what its lines do: under an advanced blend mode or a mask blur that is a
+draw, or a pass, for each segment where it was a few for the whole. A point with
+a butt cap is a square, as with a square cap; it drew nothing. A point of width
+zero is not drawn; it was a point one pixel across. And an image filter on the
+paint filters the points together, once; each point was filtered on its own. A
+caller that wants the joined run draws a path. A mask blur is still applied to
+each point.
+
+**A small point or ellipse is drawn on every pixel corner.** A round point or an
+ellipse about a pixel across, centered on the corner four pixels share, was
+drawn at some such corners and not at others: one in four of a grid of one-pixel
+points on whole coordinates was missing. The edge's width was taken by
+differencing the shape's function across the pixel, and at such a corner the
+difference is zero. It is now taken by the chain rule from how fast the position
+changes, which is the same everywhere. An edge pixel of a larger point or
+ellipse can differ by a few levels, toward the exact coverage. A circle is drawn
+as a rounded rectangle, which still differences, so a circle that small can
+still go missing.
+
 **One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
 the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
 pass: at one sample count, with a clip or without. `prepare_pipelines` is still
