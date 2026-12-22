@@ -67,7 +67,8 @@ fn a_context_takes_memory_in_the_blocks_it_was_given() {
     };
     let reserved = reserved_after_a_write(&mut ctx);
     // A device where every memory type is host-visible takes both from host
-    // blocks; either way nothing near the default's 320 MiB.
+    // blocks; either way nothing near the 320 MiB that blocks of 256 and
+    // 64 MiB came to.
     assert!(
         (4 * MIB..=20 * MIB).contains(&reserved),
         "{} MiB reserved",
@@ -75,13 +76,14 @@ fn a_context_takes_memory_in_the_blocks_it_was_given() {
     );
 }
 
+/// The default, and that a context made without sizes takes blocks of it.
 #[test]
-fn the_default_blocks_are_as_they_were() {
+fn the_default_blocks_are_32_mib() {
     assert_eq!(
         MemoryBlocks::default(),
         MemoryBlocks {
-            device: 256 * MIB,
-            host: 64 * MIB
+            device: 32 * MIB,
+            host: 32 * MIB
         }
     );
     let Some(mut ctx) = context(None) else {
@@ -89,7 +91,7 @@ fn the_default_blocks_are_as_they_were() {
     };
     let reserved = reserved_after_a_write(&mut ctx);
     assert!(
-        (64 * MIB..=320 * MIB).contains(&reserved),
+        (32 * MIB..=64 * MIB).contains(&reserved),
         "{} MiB reserved",
         reserved / MIB
     );
