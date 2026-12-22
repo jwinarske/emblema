@@ -86,7 +86,10 @@ pub struct TextureDescriptor {
     pub usage: TextureUsage,
     /// Sample count for MSAA targets. 1 means single-sampled.
     pub sample_count: u32,
-    /// How many mip levels this texture holds. 1 is the image alone.
+    /// How many mip levels this texture holds. 1 is the image alone, and 0 is
+    /// read as 1. More than [`mip_levels_for`] the extent is refused with
+    /// [`crate::Error::LimitExceeded`], and more than one for a texture of
+    /// several samples with [`crate::Error::Unsupported`].
     ///
     /// A chain is not made for every texture, because it costs a third again
     /// in memory and a pass of downsampling on upload, and most textures here

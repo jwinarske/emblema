@@ -86,6 +86,14 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**`create_texture` refuses more mip levels than the size has.** A
+`TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
+driver, and Vulkan does not require a driver to handle one: RADV aborted the
+process inside `vkCreateImage` for a 1080x1920 texture asked for 12 levels.
+Both backends now return `Error::LimitExceeded` with the count the size
+allows. More than one level for a texture of several samples, which is the
+same kind of request, is `Error::Unsupported`.
+
 **Driver workarounds can be turned on and off.** What emblema does differently on
 a driver that draws wrong was fixed in the code, and drivers change. Each such
 workaround now has a name, and a registry says which driver needs which, up to

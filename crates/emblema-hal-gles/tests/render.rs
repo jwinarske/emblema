@@ -212,6 +212,24 @@ fn index_offsets_address_each_draw_correctly() {
     assert_eq!(pixel(&pixels, SIZE / 2, SIZE / 2), [0, 0, 0, 255], "middle");
 }
 
+/// `glTexStorage2D` answers more levels than the size has with an error and
+/// leaves the texture without storage; refused before it, with the count.
+#[test]
+fn more_mip_levels_than_the_size_has_are_refused_before_the_driver() {
+    let Some(mut ctx) = context() else { return };
+    let mut desc = TextureDescriptor::mipmapped(Extent2D::new(1080, 1920), PixelFormat::Rgba8Unorm);
+    assert_eq!(desc.mip_levels, 11);
+    let whole = ctx.create_texture(&desc).expect("a complete chain");
+    ctx.destroy_texture(whole);
+    desc.mip_levels = 12;
+    match ctx.create_texture(&desc) {
+        Err(emblema_hal::Error::LimitExceeded {
+            requested, limit, ..
+        }) => assert_eq!((requested, limit), (12, 11)),
+        other => panic!("expected LimitExceeded, got {other:?}", other = other.err()),
+    }
+}
+
 #[test]
 fn an_empty_batch_still_clears() {
     let Some(mut ctx) = context() else { return };

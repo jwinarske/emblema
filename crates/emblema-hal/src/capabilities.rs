@@ -529,6 +529,31 @@ impl Capabilities {
     /// framebuffer-incomplete number on one backend and a driver error on the
     /// other, neither of which names what was missing.
     pub fn check_texture(&self, desc: &crate::TextureDescriptor) -> crate::Result<()> {
+        // First, so both backends say the same of a descriptor that is wrong
+        // in this way and in another.
+        if desc.extent.is_empty() {
+            return Err(crate::Error::Unsupported("zero-sized texture"));
+        }
+        // No device has it, and here because what a driver does with it is
+        // not an error: asking Vulkan for more levels than the size has is
+        // outside what `vkCreateImage` must handle, and one driver aborts the
+        // process inside it. GLES answers `GL_INVALID_OPERATION` and leaves a
+        // texture with no storage. Zero is read as one by both backends.
+        let complete = crate::mip_levels_for(desc.extent);
+        if desc.mip_levels > complete {
+            return Err(crate::Error::LimitExceeded {
+                what: "texture mip levels",
+                requested: u64::from(desc.mip_levels),
+                limit: u64::from(complete),
+            });
+        }
+        // The same kind of request: Vulkan allows an image of several samples
+        // one level, and need not survive being asked for more.
+        if desc.sample_count > 1 && desc.mip_levels > 1 {
+            return Err(crate::Error::Unsupported(
+                "mip levels for a multisampled texture",
+            ));
+        }
         // Refused for every device rather than for some, because this is not a
         // capability: the pipeline carries sRGB-encoded components, so a target
         // that applies the transfer on write applies it twice and the picture
@@ -826,6 +851,51 @@ mod tests {
         assert!(caps
             .check_texture(&crate::TextureDescriptor::offscreen(extent, Rgba32Float))
             .is_ok());
+
+        // A chain as long as the size has, and no longer, whichever axis is
+        // the long one; a count of zero is one level.
+        for (extent, complete) in [
+            (Extent2D::new(1, 1), 1),
+            (Extent2D::new(4, 4), 3),
+            (Extent2D::new(1080, 1920), 11),
+            (Extent2D::new(2048, 3), 12),
+        ] {
+            let mut desc = crate::TextureDescriptor::mipmapped(extent, Rgba8Unorm);
+            assert_eq!(desc.mip_levels, complete);
+            assert!(caps.check_texture(&desc).is_ok(), "{extent:?} complete");
+            desc.mip_levels = 0;
+            assert!(caps.check_texture(&desc).is_ok(), "{extent:?} zero");
+            desc.mip_levels = complete + 1;
+            match caps.check_texture(&desc) {
+                Err(crate::Error::LimitExceeded {
+                    requested, limit, ..
+                }) => assert_eq!(
+                    (requested, limit),
+                    (u64::from(complete) + 1, u64::from(complete))
+                ),
+                other => panic!("{extent:?}: one level too many gave {other:?}"),
+            }
+            desc.mip_levels = u32::MAX;
+            assert!(caps.check_texture(&desc).is_err(), "{extent:?} max");
+        }
+
+        // Several samples and several levels; either alone is allowed here.
+        let mut both = crate::TextureDescriptor::mipmapped(Extent2D::new(16, 16), Rgba8Unorm);
+        both.sample_count = 4;
+        assert!(matches!(
+            caps.check_texture(&both),
+            Err(crate::Error::Unsupported(_))
+        ));
+        both.mip_levels = 1;
+        assert!(caps.check_texture(&both).is_ok());
+
+        // No size is refused as that, whatever else the descriptor asks.
+        let mut empty = crate::TextureDescriptor::offscreen(Extent2D::new(0, 64), Rgba8Unorm);
+        empty.mip_levels = 8;
+        assert!(matches!(
+            caps.check_texture(&empty),
+            Err(crate::Error::Unsupported("zero-sized texture"))
+        ));
         let mipmapped = crate::TextureDescriptor::mipmapped(extent, R32Float);
         assert!(
             caps.check_texture(&mipmapped).is_err(),
