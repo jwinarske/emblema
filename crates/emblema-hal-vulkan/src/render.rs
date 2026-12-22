@@ -1078,7 +1078,7 @@ impl VulkanContext {
     /// What the upload buffers kept between submissions hold, in bytes, by
     /// the sizes they were made at: counted in [`Self::memory_used`]'s `host`,
     /// and no submission's at the moment. At most 32 MiB, and each is freed
-    /// once 64 submissions have finished without it, or when
+    /// once 16 submissions have finished without it, or when
     /// [`Self::release_pass_buffers`] is called, or when an allocation fails
     /// for want of memory.
     pub fn kept_upload_bytes(&self) -> u64 {

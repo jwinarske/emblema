@@ -19,25 +19,31 @@
 pub(crate) const IDLE_BYTES: u64 = 32 << 20;
 
 /// How many submissions may finish without a buffer before it is freed. A
-/// frame is one or a few submissions, so this is a quarter of a second or
-/// more of an animation: long enough for a frame's buffers to be there for
-/// the next, and not for an image's staging to outlast the page it loaded
-/// with.
-pub(crate) const IDLE_SUBMISSIONS: u64 = 64;
+/// frame is one or a few submissions, so this is a few frames: long enough
+/// for a frame's buffers to be there for the next, and not for an image's
+/// staging to outlast the page it loaded with.
+pub(crate) const IDLE_SUBMISSIONS: u64 = 16;
 
 /// The size a buffer for `size` bytes is made at.
 ///
-/// A power of two up to 4 MiB, where sizes vary from frame to frame and a
-/// buffer twice too large costs little; a multiple of 4 MiB above, where a
-/// texture's pixels are the same size every time and doubling would not be
-/// little.
+/// Four sizes to each doubling up to 4 MiB, where sizes vary from frame to
+/// frame: a frame whose geometry grew a little still finds last frame's
+/// buffer, and a buffer is at most a quarter larger than what it holds. Plain
+/// powers of two made it up to twice as large, and a gallery's 4 MiB of host
+/// memory became 8. A multiple of 1 MiB above, where a texture's pixels are
+/// the same size every time.
 pub(crate) fn capacity_for(size: u64) -> u64 {
-    const STEP: u64 = 4 << 20;
-    if size <= STEP {
-        size.max(256).next_power_of_two()
-    } else {
-        size.div_ceil(STEP) * STEP
+    const LARGE: u64 = 4 << 20;
+    const STEP: u64 = 1 << 20;
+    if size > LARGE {
+        return size.div_ceil(STEP) * STEP;
     }
+    let size = size.max(256);
+    let above = size.next_power_of_two();
+    // The four sizes in the doubling that ends at `above`.
+    let quarter = above / 8;
+    let below = above / 2;
+    below + (size - below).div_ceil(quarter) * quarter
 }
 
 struct Entry<T> {
@@ -147,12 +153,35 @@ mod tests {
     fn a_size_is_rounded_to_one_of_a_few() {
         assert_eq!(capacity_for(0), 256);
         assert_eq!(capacity_for(1), 256);
-        assert_eq!(capacity_for(257), 512);
+        assert_eq!(capacity_for(256), 256);
+        assert_eq!(capacity_for(257), 320);
+        assert_eq!(capacity_for(320), 320);
+        assert_eq!(capacity_for(321), 384);
+        assert_eq!(capacity_for(449), 512);
+        assert_eq!(capacity_for(512), 512);
+        assert_eq!(capacity_for((1 << 20) + 1), (1 << 20) + (1 << 18));
         assert_eq!(capacity_for(4 << 20), 4 << 20);
-        assert_eq!(capacity_for((4 << 20) + 1), 8 << 20);
-        // A 4K texture's pixels: 31.6 MiB, kept at 32 and not at 64.
+        assert_eq!(capacity_for((4 << 20) + 1), 5 << 20);
+        // A 4K texture's pixels: 31.6 MiB, kept at 32.
         assert_eq!(capacity_for(3840 * 2160 * 4), 32 << 20);
-        assert_eq!(capacity_for((32 << 20) + 1), 36 << 20);
+    }
+
+    /// Never smaller than what it holds, and never more than a quarter larger
+    /// past the least size.
+    #[test]
+    fn a_buffer_is_at_most_a_quarter_larger_than_what_it_holds() {
+        let mut size = 1u64;
+        while size < 64 << 20 {
+            for size in [size - 1, size, size + 1, size + size / 3] {
+                let capacity = capacity_for(size);
+                assert!(capacity >= size, "{size} in {capacity}");
+                if size >= 256 {
+                    assert!(capacity * 4 <= size * 5 + 4, "{size} in {capacity}");
+                }
+                assert_eq!(capacity_for(capacity), capacity, "{capacity} is a size");
+            }
+            size *= 2;
+        }
     }
 
     #[test]

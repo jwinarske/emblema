@@ -113,9 +113,9 @@ points, sprites or glyphs that overlap in one don't blend with each other.
 buffer each for its vertices, its indices and its materials, and every texture
 write one for its pixels: created, memory allocated and bound, and all of it
 undone when the submission finished. A buffer is now kept when its submission
-finishes and handed to the next upload of its size, sizes being rounded up to a
-power of two up to 4 MiB and to a multiple of 4 MiB above. What is kept is held
-to 32 MiB. A buffer is freed once 64 submissions have finished without it, when
+finishes and handed to the next upload of its size, sizes being rounded up to one
+of four in each doubling up to 4 MiB and to a multiple of 1 MiB above. What is kept is held
+to 32 MiB. A buffer is freed once 16 submissions have finished without it, when
 `release_pass_buffers` is called, and when an allocation fails, which is then
 tried again. `VulkanContext::kept_upload_bytes` says how much is kept;
 `memory_used` counts it as the host's, where it showed nothing once a write had
