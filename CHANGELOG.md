@@ -97,6 +97,23 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
+**Points, sprites and glyphs of one call blend with each other.** In an
+advanced blend mode every piece of a `draw_points`, `draw_atlas` or
+`draw_glyphs` call blended with what was under the call, so where two covered a
+pixel the later one showed as if the earlier were not there. A call whose
+pieces overlap is now drawn a layer of them at a time, each layer holding
+pieces that are apart and coming after every earlier piece it overlaps, which
+gives what a call for each piece gives. In a blend unit that is a draw for each
+layer. In the shader (`with_advanced_blends_in_shader`) it is a cut of the pass
+for each, a copy of the target, so one call makes at most
+`SHADER_OVERLAP_LAYERS` of them, eight: the pieces past that are drawn with the
+last layer and blend with all the layers before it, and with each other as
+they did before. A call whose pieces are apart is one draw as it was, and so
+is every call in an ordinary mode. `draw_vertices` draws a mesh as given, and
+sprites under an image filter or a mask blur are still filtered together. A
+call that fails at a later layer, for a glyph its atlas doesn't hold, has drawn
+the layers before it.
+
 **`create_texture` refuses more mip levels than the size has.** A
 `TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
 driver, and Vulkan does not require a driver to handle one: RADV aborted the
@@ -249,8 +266,7 @@ builds both for a variant that reads its destination, twice the pipelines. A 32-
 device can't blend still gets the whole result from the shader, so there they still
 erase each other. In a GLES driver's own modes without the coherent extension, a
 pixel with no alpha is left out, but not in a caller's own program, and an edge
-that is partly covered can still undo part of a neighbor. Two that both cover a
-pixel still don't blend with each other (#504). `BatchDraw` has a new field, `pieces`, and
+that is partly covered can still undo part of a neighbor. `BatchDraw` has a new field, `pieces`, and
 `BatchDraw::to_uniform_sampling` takes whether the device blends the target.
 
 **A window can show a frame that draws nothing.** `SwapchainTarget` refused a
