@@ -9526,6 +9526,158 @@ fn a_caller_can_fill_a_shape_with_their_own_fragment_program() {
     );
 }
 
+/// A caller's program drawn with an advanced blend mode blends by it, where
+/// the mode is computed in the shader as where a blend unit has it. The mode
+/// is the built-in fragment stage's to compute and a program has its own, so
+/// the mode was dropped: an opaque effect replaced what was under it, as
+/// source-over would (#506). Held to a solid paint of the effect's color,
+/// which has always blended: the whole picture, for a shape, a translucent
+/// one, a mitered stroke whose tips reach past the path, and a mesh.
+#[test]
+fn an_effect_blends_by_an_advanced_mode_in_the_shader_too() {
+    let square = Rect::new(32.0, 32.0, 96.0, 96.0);
+    let corners = vec![
+        Vec2::new(32.0, 32.0),
+        Vec2::new(96.0, 32.0),
+        Vec2::new(96.0, 96.0),
+        Vec2::new(32.0, 96.0),
+    ];
+    let mesh = emblema::Vertices::indexed(
+        emblema::VertexMode::Triangles,
+        corners,
+        Vec::new(),
+        vec![0, 1, 2, 0, 2, 3],
+    )
+    .expect("mesh");
+    let zigzag = {
+        let mut b = PathBuilder::new();
+        b.move_to(Vec2::new(30.0, 100.0))
+            .line_to(Vec2::new(64.0, 30.0))
+            .line_to(Vec2::new(98.0, 100.0));
+        b.build()
+    };
+    let mitered = Style::Stroke(StrokeStyle {
+        join: LineJoin::Miter,
+        cap: LineCap::Square,
+        ..StrokeStyle::new(12.0)
+    });
+
+    let mut checked = 0;
+    for backend in [BackendPreference::Vulkan, BackendPreference::Gles] {
+        let Ok(mut ctx) = Context::new(backend) else {
+            continue;
+        };
+        let program = ctx
+            .register_program(&emblema::RuntimeProgram {
+                spirv: emblema_shaders::EFFECT_SPV.to_vec(),
+                glsl_es: emblema_shaders::EFFECT_FS_GLSL.to_string(),
+            })
+            .expect("register");
+        let backend = format!("{:?}", ctx.backend());
+        for in_shader in [true, false] {
+            if !in_shader && !ctx.capabilities().advanced_blend {
+                continue;
+            }
+            for &mode in emblema::BlendMode::ADVANCED {
+                let mut draw = |effect: bool, what: &str| {
+                    let alpha = if what == "translucent shape" {
+                        0.5
+                    } else {
+                        1.0
+                    };
+                    let paint = if effect {
+                        let mut uniforms = vec![0.0; emblema::RUNTIME_FLOATS];
+                        uniforms[0..4].copy_from_slice(&[0.5, 0.5, 0.5, alpha]);
+                        uniforms[4..8].copy_from_slice(&[0.5, 0.5, 0.5, alpha]);
+                        Paint::runtime_effect(program, uniforms)
+                    } else {
+                        Paint::fill(Color::srgb(0.5, 0.5, 0.5, alpha))
+                    }
+                    .with_anti_alias(false)
+                    .with_blend(mode);
+                    let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(in_shader);
+                    canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+                    match what {
+                        "mesh" => canvas.draw_vertices(&mesh, &paint).expect("mesh"),
+                        "mitered stroke" => canvas
+                            .draw_path(&zigzag, &paint.with_style(mitered))
+                            .expect("stroke"),
+                        _ => canvas.draw_rect(square, &paint).expect("rect"),
+                    };
+                    render(&mut ctx, canvas)
+                };
+                for what in ["shape", "translucent shape", "mitered stroke", "mesh"] {
+                    let (solid, effect) = (draw(false, what), draw(true, what));
+                    let worst = solid
+                        .iter()
+                        .zip(&effect)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    let place = if in_shader { "shader" } else { "unit" };
+                    assert!(
+                        worst <= 2,
+                        "{backend} {mode} in the {place}: an effect on a {what} is \
+                         {worst} from a solid paint of its color"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("compared {checked} effects with a solid paint");
+}
+
+/// An effect with a mask blur and an advanced mode keeps its blur where the
+/// mode is computed in the shader: the layer the effect is drawn into reaches
+/// as far as the blur does. Sized by the path alone, the layer cut the halo
+/// off. Held to the same draw blending by source-over, which never took the
+/// layer: both have a halo, of the same reach.
+#[test]
+fn a_blurred_effect_keeps_its_halo_under_an_advanced_mode_in_the_shader() {
+    let Some(mut ctx) = context() else { return };
+    let program = ctx
+        .register_program(&emblema::RuntimeProgram {
+            spirv: emblema_shaders::EFFECT_SPV.to_vec(),
+            glsl_es: emblema_shaders::EFFECT_FS_GLSL.to_string(),
+        })
+        .expect("register");
+    let mut draw = |mode: emblema::BlendMode| {
+        let mut uniforms = vec![0.0; emblema::RUNTIME_FLOATS];
+        uniforms[0..4].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        uniforms[4..8].copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
+        let paint = Paint::runtime_effect(program, uniforms)
+            .with_blend(mode)
+            .with_mask_blur(6.0);
+        let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(true);
+        canvas.clear(Color::WHITE);
+        canvas
+            .draw_rect(Rect::new(40.0, 40.0, 88.0, 88.0), &paint)
+            .expect("rect");
+        render(&mut ctx, canvas)
+    };
+    // Black multiplied into white is the black laid over it.
+    let (over, multiplied) = (
+        draw(emblema::BlendMode::SrcOver),
+        draw(emblema::BlendMode::Multiply),
+    );
+    let halo = pixel(&multiplied, 36, 64)[0];
+    assert!(
+        (8..248).contains(&halo),
+        "four pixels outside the shape is in its halo, and is {halo}"
+    );
+    let worst = over
+        .iter()
+        .zip(&multiplied)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        worst <= 2,
+        "the blur is {worst} from the same under source-over"
+    );
+}
+
 #[test]
 fn an_effects_uniforms_travel_with_the_paint_that_names_it() {
     // Two draws with the same program and different uniforms, in one

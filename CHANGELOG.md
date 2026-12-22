@@ -129,6 +129,19 @@ where a shape's two triangles meet, at four samples: a faint diagonal line, up t
 false, and a canvas made `with_advanced_blends_in_shader` draws those modes right.
 One made without it is refused them there now.
 
+**A runtime effect blends by an advanced mode in the shader.** With
+`with_advanced_blends_in_shader`, a draw filled by a caller's program ignored
+an advanced blend mode: the mode is computed by the built-in fragment shader
+and a program has its own, so the effect replaced what was under it and
+nothing said so. Such a draw now goes into a layer that is composited by the
+mode, a shape and a mesh alike, as a shape already did for a color filter. That is
+a layer for each such draw. Where the device's blend unit has the modes
+nothing changes. The layer such a shape is drawn into, for a color filter or an
+image filter as well, now reaches as far as a mitered corner, a square cap and a mask
+blur do: each was cut off at the layer's edge. And a pass that such a layer is
+composited into is antialiased where the draw asked to be, so a path clip around it
+keeps its smooth edge.
+
 **A shape blends with one of the same paint drawn just before it, in an advanced
 mode.** On a GLES driver without `GL_KHR_blend_equation_advanced_coherent`,
 radeonsi for one, the second of two overlapping shapes blended with what was under

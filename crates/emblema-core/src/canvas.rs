@@ -1324,6 +1324,12 @@ impl Canvas {
         self.batch.read_destination_from(slot);
     }
 
+    /// Whether a draw blending by `blend` has the mode computed by the
+    /// built-in fragment shader, from a copy of what is under it.
+    fn blends_in_the_shader(&self, blend: BlendMode) -> bool {
+        self.advanced_blends_in_shader && blend.is_advanced()
+    }
+
     /// Sample count to use when anything is antialiased.
     pub fn with_samples(mut self, samples: u32) -> Self {
         self.samples = samples.max(1);
@@ -2630,7 +2636,14 @@ impl Canvas {
         // So the filter is applied to the image the program drew instead, which
         // is what it means anyway. It costs a layer, which is what every other
         // filter that acts on a finished image already costs.
-        if matches!(paint.shader, Shader::RuntimeEffect { .. }) && !paint.color_filter.is_identity()
+        //
+        // An advanced mode blended in the shader is the same case. The mode is
+        // computed by the built-in fragment stage from a copy of what is under
+        // the draw, and a caller's program has neither: the mode was dropped
+        // and the effect replaced what it covered (#506). The layer's
+        // composite is a draw of the built-in stage, which has both.
+        if matches!(paint.shader, Shader::RuntimeEffect { .. })
+            && (!paint.color_filter.is_identity() || self.blends_in_the_shader(paint.blend))
         {
             return self.draw_effect_filtered(path, paint);
         }
@@ -3212,13 +3225,49 @@ impl Canvas {
         }
     }
 
-    /// A caller's program drawn into a layer, and the layer recolored.
+    /// A mesh filled by a caller's program, drawn into a layer that is
+    /// composited by the paint's advanced mode: [`Self::draw_effect_filtered`]
+    /// for a mesh, and for the mode alone. The program cannot blend by a mode
+    /// computed in the shader, and the composite can.
+    fn draw_effect_mesh_blended(&mut self, mesh: &Vertices, paint: &Paint) -> Result<&mut Self> {
+        let (mut min, mut max) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+        for point in mesh.positions() {
+            min = min.min(*point);
+            max = max.max(*point);
+        }
+        if !min.is_finite() || !max.is_finite() {
+            return Err(Error::Unsupported("a mesh position is not a finite number"));
+        }
+        let (min, max) = transformed_bounds(self.transform, min, max).unwrap_or_else(unbounded);
+        self.save_layer_device_bounds(Layer::opacity(1.0).with_blend(paint.blend), min, max);
+        let inner = paint.clone().with_blend(BlendMode::SrcOver);
+        let failure = self.draw_vertices(mesh, &inner).err();
+        self.restore();
+        if paint.anti_alias {
+            self.anti_alias = true;
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(self),
+        }
+    }
+
+    /// A caller's program drawn into a layer, and the layer recolored, or
+    /// composited by a mode the program cannot blend by, or both.
     ///
-    /// The bounds are the path's own, widened by a stroke where there is one.
-    /// Nothing here reaches past that: a color filter moves colors rather than
-    /// pixels, so the region it can affect is the region that was drawn.
+    /// The bounds are the path's own, widened by a stroke where there is one
+    /// and by a mask blur's reach. Nothing here reaches past that: a color
+    /// filter moves colors rather than pixels, so the region it can affect is
+    /// the region that was drawn.
     fn draw_effect_filtered(&mut self, path: &Path, paint: &Paint) -> Result<&mut Self> {
         let bounds = self.filter_bounds(path, paint);
+        // A mask blur on the paint is drawn inside the layer and reaches past
+        // the path. Without its reach the layer cut the halo off, and the
+        // shape came out with the hard edge it has without a blur.
+        let bounds = match paint.mask_blur > 0.0 {
+            true => bounds.outset(self.mask_blur_reach(Masked::Path(path), paint)),
+            false => bounds,
+        };
         let (min, max) = transformed_bounds(
             self.transform,
             Vec2::new(bounds.left, bounds.top),
@@ -3248,6 +3297,12 @@ impl Canvas {
             .with_blend(BlendMode::SrcOver);
         let failure = self.draw_path(path, &inner).err();
         self.restore();
+        // The layer took the antialiasing the draw asked for, and the pass
+        // the layer is composited into needs it as it would for the draw
+        // itself: a path clip there has its edge resolved by the samples.
+        if paint.anti_alias {
+            self.anti_alias = true;
+        }
         match failure {
             Some(e) => Err(e),
             None => Ok(self),
@@ -3334,7 +3389,19 @@ impl Canvas {
             // wider than the width it asked for. A bound taken from the asked
             // width would cut the widening off at the edge of the layer.
             Style::Stroke(stroke) if stroke.width.is_finite() => {
-                thin_stroke(self.transform, stroke.width, Zero::IsAHairline).0 / 2.0
+                // Half the width from the path, and farther at a mitered
+                // corner, by up to the limit, and at the corners of a square
+                // cap. Half the width alone cut both off at the layer's edge.
+                let miter = match stroke.join {
+                    LineJoin::Miter if stroke.miter_limit.is_finite() => stroke.miter_limit,
+                    _ => 1.0,
+                };
+                let cap = match stroke.cap {
+                    LineCap::Square => std::f32::consts::SQRT_2,
+                    _ => 1.0,
+                };
+                miter.max(cap) * thin_stroke(self.transform, stroke.width, Zero::IsAHairline).0
+                    / 2.0
             }
             _ => 0.0,
         };
@@ -4800,6 +4867,14 @@ impl Canvas {
                 "a mask blur over a mesh with per-vertex colors has no color for \
                  its halo; draw the mesh into a blurred layer instead",
             ));
+        }
+
+        // A caller's program cannot blend by a mode computed in the shader,
+        // as in `draw_path`; the layer's composite does it.
+        if matches!(paint.shader, Shader::RuntimeEffect { .. })
+            && self.blends_in_the_shader(paint.blend)
+        {
+            return self.draw_effect_mesh_blended(mesh, paint);
         }
 
         let textured = !mesh.texture_coords().is_empty();
