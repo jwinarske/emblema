@@ -800,19 +800,13 @@ impl VulkanContext {
         }
         let extent = target.extent();
 
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(target.raw_image())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(format)
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1),
-            );
-        recorded.view = unsafe { device.create_image_view(&view_info, None) }
-            .map_err(|e| backend_err("create_image_view", e))?;
-        let view = recorded.view;
+        // The texture's own, kept for every pass into it; or one for this
+        // pass, of an image the texture only borrows.
+        let target_view = target.target_view(device)?;
+        if target_view.owned {
+            recorded.view = target_view.view;
+        }
+        let view = target_view.view;
 
         // The pass's multisample and stencil buffers, shared with the
         // submissions in flight, and used by this one until it has finished.
@@ -828,14 +822,30 @@ impl VulkanContext {
         if let Some(stencil) = stencil {
             attachments.push(stencil);
         }
-        let fb_info = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&attachments)
-            .width(extent.width)
-            .height(extent.height)
-            .layers(1);
-        recorded.framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
-            .map_err(|e| backend_err("create_framebuffer", e))?;
+        // A framebuffer of the kept view alone is kept with it. One that
+        // names a multisample or stencil buffer is this pass's: those are
+        // shared between passes and freed when none uses them.
+        let alone = !target_view.owned && attachments.len() == 1;
+        let kept = alone
+            .then(|| target.kept_framebuffer(render_pass))
+            .flatten();
+        let framebuffer = match kept {
+            Some(framebuffer) => framebuffer,
+            None => {
+                let fb_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&attachments)
+                    .width(extent.width)
+                    .height(extent.height)
+                    .layers(1);
+                let framebuffer = unsafe { device.create_framebuffer(&fb_info, None) }
+                    .map_err(|e| backend_err("create_framebuffer", e))?;
+                if !(alone && target.keep_framebuffer(render_pass, framebuffer)) {
+                    recorded.framebuffer = framebuffer;
+                }
+                framebuffer
+            }
+        };
 
         let previous_layout = target.layout();
         let cmd = self.begin_one_shot()?;
@@ -894,7 +904,7 @@ impl VulkanContext {
             };
             let begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
-                .framebuffer(recorded.framebuffer)
+                .framebuffer(framebuffer)
                 .render_area(area)
                 .clear_values(&clear_values);
             let viewport = pass_viewport(pass, extent);

@@ -161,7 +161,10 @@ pub struct Bindings {
     /// `None` where the batch samples nothing and only the context's
     /// placeholder set is needed, which costs no allocation at all.
     kept: Option<Sets>,
+    /// The view of each texture supplied, in their order.
     views: Vec<vk::ImageView>,
+    /// Those of them made for this submission, which it destroys.
+    owned: Vec<vk::ImageView>,
     /// One set per distinct tuple of slots a draw asks for, and the tuple it
     /// answers to.
     ///
@@ -186,6 +189,7 @@ impl Bindings {
         Self {
             kept: None,
             views: Vec::new(),
+            owned: Vec::new(),
             sets: Vec::new(),
             placeholder,
         }
@@ -214,7 +218,7 @@ impl Bindings {
 
     /// The submission that used these is over, or never was.
     pub fn release(self, ctx: &mut VulkanContext) {
-        for view in self.views {
+        for view in self.owned {
             // SAFETY: as above. The sets still name it, and are written before
             // they are read again.
             unsafe { ctx.raw_device().destroy_image_view(view, None) };
@@ -410,45 +414,31 @@ pub fn build(
 
     let mut bindings = Bindings {
         kept: Some(ctx.take_image_sets(tuples.len())?),
-        views: Vec::new(),
+        views: Vec::with_capacity(textures.len()),
+        owned: Vec::new(),
         sets: Vec::new(),
         placeholder,
     };
 
     // One view per supplied texture, reused by every set that names it. Views
     // are per image rather than per set because a set is a tuple of images and
-    // two tuples naming the same texture want the same view.
-    let mut views: Vec<vk::ImageView> = Vec::with_capacity(textures.len());
+    // two tuples naming the same texture want the same view. A texture of
+    // this context's keeps its own from one pass to the next; a view of an
+    // image a texture only borrows is made here and destroyed with these.
     for texture in textures {
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(texture.raw_image())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(crate::resource::vk_format(texture.format()))
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    // Whatever the image has. A view over one level of a
-                    // mipmapped image is a view a sampler cannot minify
-                    // through, and the failure is silent -- the chain is there,
-                    // the sampler is willing, and every read still lands on the
-                    // largest level.
-                    //
-                    // Said as a number rather than as `REMAINING_MIP_LEVELS`,
-                    // which means the same thing and which one driver takes
-                    // literally: see `docs/on-a-board.md`.
-                    .level_count(texture.mip_levels)
-                    .layer_count(1),
-            );
-        match unsafe { device.create_image_view(&view_info, None) } {
-            Ok(view) => views.push(view),
+        match texture.sampled_view(&device) {
+            Ok(view) => {
+                bindings.views.push(view.view);
+                if view.owned {
+                    bindings.owned.push(view.view);
+                }
+            }
             Err(e) => {
-                bindings.views = views;
                 bindings.release(ctx);
-                return Err(backend_err("create_image_view", e));
+                return Err(e);
             }
         }
     }
-    bindings.views = views;
 
     // A binding the tuple leaves empty still has to be written, because a
     // pipeline must have every binding it declares bound however unreachable

@@ -379,6 +379,7 @@ impl VulkanContext {
 
         Ok(VulkanTexture {
             generation: Some(self.generation.clone()),
+            views: Default::default(),
             image,
             memory: TextureMemory::Dedicated(memory),
             extent,
@@ -703,6 +704,7 @@ impl VulkanContext {
 
         Ok(VulkanTexture {
             generation: Some(self.generation.clone()),
+            views: Default::default(),
             image: vk_image,
             memory: TextureMemory::Dedicated(memory),
             extent,

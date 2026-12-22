@@ -48,6 +48,8 @@ pub struct VulkanTexture {
     /// [`Self::wrap_image`], which no device here made and whose device the
     /// caller answers for.
     pub(crate) generation: Option<crate::generation::Tag>,
+    /// The views and framebuffers kept for the passes that use it.
+    pub(crate) views: crate::views::Views,
 }
 
 /// Where a texture's memory came from.
@@ -100,6 +102,7 @@ impl VulkanTexture {
                 ..TextureUsage::default()
             },
             generation: None,
+            views: Default::default(),
         }
     }
 
@@ -275,6 +278,7 @@ impl VulkanContext {
             acquire: std::cell::Cell::new(None),
             usage: desc.usage,
             mip_levels: desc.mip_levels.max(1),
+            views: Default::default(),
         })
     }
 
@@ -321,6 +325,8 @@ impl VulkanContext {
     /// Release a texture of this device's that no recording or submission is
     /// using.
     pub(crate) fn free_texture(&mut self, texture: VulkanTexture) {
+        // Its views and framebuffers first, which are of the image.
+        texture.destroy_views(self.raw_device());
         // Freeing has to match how the memory was obtained, or the pool is told
         // about an allocation it never made.
         match texture.memory {

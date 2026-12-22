@@ -109,6 +109,24 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**A texture keeps its views, and a context its command buffers.** On Vulkan a
+pass made a view of its target, a view of each texture it sampled, a framebuffer
+and a command buffer, and destroyed them when its submission finished. A desktop
+driver does each in a fraction of a microsecond. Vivante's takes 59 for a view
+and 40 for a command buffer, and a Mali-G57 12 and 14. A texture now keeps the view it is rendered into, the view it is
+sampled through, and a framebuffer for each render pass that attaches it alone,
+until it is destroyed; a pass with a multisample or stencil buffer still makes
+its framebuffer. A context keeps up to 64 command buffers that finished
+submissions recorded into, and loads the entry points a completion fence is
+exported through once and not for every submission. An image a texture only
+wraps keeps nothing, since nothing is told when it goes.
+
+Recording a pass that samples two textures, in a frame of twenty layers, took
+235 microseconds on an i.MX 8M Plus and now takes between 52 and 65; on a Fire
+Max 11 it took 89 to 92 and now takes 55 to 58, in two runs of three. A Raspberry
+Pi 5 and a desktop show no change. `VulkanTexture::kept_views` and `VulkanContext::spare_command_buffers`
+say what is kept.
+
 **The default memory blocks are 32 MiB, down from 256 MiB and 64 MiB.** A Vulkan
 context holds what it uses rounded up to whole blocks of each kind of memory, and
 keeps the last block of a kind when it empties, so a 256 MiB block left up to

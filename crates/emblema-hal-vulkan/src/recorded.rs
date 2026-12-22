@@ -40,7 +40,9 @@ const HELD_TEXTURES: usize = 64;
 #[derive(Default)]
 pub(crate) struct Recorded {
     pub(crate) cmd: vk::CommandBuffer,
+    /// The pass's own framebuffer, where its target keeps none for it.
     pub(crate) framebuffer: vk::Framebuffer,
+    /// The pass's own view of its target, where the target keeps none.
     pub(crate) view: vk::ImageView,
     /// Which of the context's kept multisample and stencil buffers the pass
     /// renders through, shared with other submissions meanwhile.
@@ -227,10 +229,8 @@ impl VulkanContext {
         unsafe {
             device.destroy_framebuffer(recorded.framebuffer, None);
             device.destroy_image_view(recorded.view, None);
-            if recorded.cmd != vk::CommandBuffer::null() {
-                device.free_command_buffers(self.command_pool(), &[recorded.cmd]);
-            }
         }
+        self.end_one_shot(recorded.cmd);
         for buffer in recorded.buffers {
             self.release(buffer);
         }
