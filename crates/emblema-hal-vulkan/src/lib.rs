@@ -29,6 +29,7 @@ pub mod render;
 pub mod resource;
 pub mod sampling;
 pub(crate) mod sets;
+pub(crate) mod staged;
 pub mod stencil;
 pub mod validation;
 mod workarounds;

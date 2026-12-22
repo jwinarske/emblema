@@ -200,9 +200,15 @@ impl VulkanContext {
 
     /// Release the recordings whose submissions have been waited for.
     pub(crate) fn release_finished(&mut self) {
-        for recorded in std::mem::take(self.finished.get_mut()) {
+        let finished = std::mem::take(self.finished.get_mut());
+        if finished.is_empty() {
+            return;
+        }
+        for recorded in finished {
             self.release_recorded(recorded);
         }
+        // Once for the submission, however many recordings it carried.
+        self.age_staged();
     }
 
     /// Release what was recorded and never submitted, with the rest.

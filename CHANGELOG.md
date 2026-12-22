@@ -109,6 +109,24 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**Upload buffers are kept between submissions.** On Vulkan every pass made a
+buffer each for its vertices, its indices and its materials, and every texture
+write one for its pixels: created, memory allocated and bound, and all of it
+undone when the submission finished. A buffer is now kept when its submission
+finishes and handed to the next upload of its size, sizes being rounded up to a
+power of two up to 4 MiB and to a multiple of 4 MiB above. What is kept is held
+to 64 MiB. A buffer is freed once 256 submissions have finished without it, when
+`release_pass_buffers` is called, and when an allocation fails, which is then
+tried again. `VulkanContext::kept_upload_bytes` says how much is kept;
+`memory_used` counts it as the host's, where it showed nothing once a write had
+returned.
+
+It matters most where an upload is over half of a memory block on a device with
+one kind of memory, which took a block from the driver and gave it back for each
+upload. Writing a 3840x2160 texture on lavapipe took 3.1 ms with 256 MiB blocks
+and 11.0 ms with 32 MiB ones; it now takes 3.2 ms with either. A 1920x1080 write
+with 16 MiB blocks went from 2.1 ms to 0.3 ms.
+
 **`VulkanContext::memory_reserved` no longer builds a report.** It asked the
 allocator for a report of every live allocation, names copied, to read one sum
 from it. It now sums the blocks' sizes and allocates nothing, so an embedder can
