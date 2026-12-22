@@ -8,7 +8,7 @@
 //! reach the same picture from the same effect, which is what says the
 //! interface is the interface rather than one backend's habit.
 
-use emblema_hal::workarounds::{Setting, Workaround, Workarounds};
+use emblema_hal::workarounds::{Reason, Setting, Workaround, Workarounds};
 use emblema_hal::{
     Batch, BlendMode, Extent2D, Hal, HalContext, Material, PassDescriptor, PixelFormat,
     RuntimeProgram, TextureDescriptor,
@@ -353,11 +353,38 @@ fn a_program_reads_its_texture_through_the_sampling_it_asked_for() {
 /// as given: the same bytes.
 ///
 /// The rewrite adds reads on a branch no fragment takes, so nothing it adds
-/// should reach a pixel. This is where that is checked away from the board:
-/// on a Vivante driver both contexts rewrite and the comparison says nothing,
-/// which is why it runs on whatever GLES is here.
+/// should reach a pixel. This is where that is checked away from the board,
+/// on whatever GLES is here that does not need the rewrite.
+///
+/// On a driver that needs it the comparison is not made. A setting is what
+/// the application says, so the context told `Off` compiles the source as
+/// given there too, and that is the draw the workaround exists to prevent:
+/// on a Vivante driver it writes past a block of the driver's heap, and
+/// took this program down with a segfault. There is no picture drawn without
+/// the rewrite to compare with on such a driver.
+///
+/// Nor where the environment decides it, which outranks what a context is
+/// told: both contexts are then the same, and the comparison says nothing.
 #[test]
 fn keeping_block_arrays_live_changes_no_pixel() {
+    let Ok(as_decided) = keeping_arrays(Setting::Auto) else {
+        eprintln!("skipping: no GLES context");
+        return;
+    };
+    let decision = as_decided
+        .workarounds()
+        .iter()
+        .find(|d| d.workaround == Workaround::KeepUniformArrays)
+        .copied()
+        .expect("a GLES context decides this one");
+    drop(as_decided);
+    if decision.active || decision.reason == Reason::Environment {
+        eprintln!(
+            "skipping: {decision}, so there are not two pictures to compare, and \
+             a draw without it on a driver that needs it is the fault it prevents"
+        );
+        return;
+    }
     type Render = fn(&mut emblema_hal_gles::GlesContext, u32) -> Vec<u8>;
     let cases: [(&str, RuntimeProgram, Render); 3] = [
         ("effect", program(), render::<GlesHal>),
