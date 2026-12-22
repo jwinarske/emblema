@@ -99,6 +99,7 @@ impl VulkanContext {
         let every_level = (0..desc.mip_levels).all(|level| texture.layout.written(level, 0));
         Ok(VulkanTexture {
             generation: Some(self.generation.clone()),
+            views: Default::default(),
             image: texture.image,
             memory: TextureMemory::Borrowed,
             extent: Extent2D::new(desc.width, desc.height),

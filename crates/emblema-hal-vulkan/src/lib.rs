@@ -32,6 +32,7 @@ pub(crate) mod sets;
 pub(crate) mod staged;
 pub mod stencil;
 pub mod validation;
+pub(crate) mod views;
 mod workarounds;
 
 pub use compiled::PIPELINE_CACHE_LIMIT;

@@ -243,6 +243,11 @@ pub fn surface_extensions() -> &'static [&'static str] {
     ]
 }
 
+/// How many command buffers are kept for the next recording. A frame of
+/// layers records one for each pass and gives them all back when it is done,
+/// so this is the passes of a frame; past it they are freed, as all were.
+const SPARE_COMMANDS: usize = 64;
+
 /// The loader's own instance extension for enumerating portability drivers
 /// -- MoltenVK is one -- which it otherwise hides. See `with_memory`.
 const PORTABILITY_ENUMERATION: &str = "VK_KHR_portability_enumeration";
@@ -800,6 +805,10 @@ pub struct VulkanContext {
     dedicated: Dedicated,
     pipelines: PipelineCache,
     command_pool: vk::CommandPool,
+    /// Command buffers nothing is executing, for the next to record into.
+    spare_commands: std::cell::RefCell<Vec<vk::CommandBuffer>>,
+    /// The entry points a completion fence is exported through, loaded once.
+    sync_fd: std::cell::OnceCell<ash::khr::external_semaphore_fd::Device>,
     device: ash::Device,
     physical_device: vk::PhysicalDevice,
     queue: vk::Queue,
@@ -1395,6 +1404,8 @@ impl VulkanContext {
             },
             pipelines: PipelineCache::default(),
             command_pool,
+            spare_commands: std::cell::RefCell::new(Vec::new()),
+            sync_fd: std::cell::OnceCell::new(),
             device,
             physical_device,
             queue,
@@ -2090,10 +2101,6 @@ impl VulkanContext {
         self.submitted.set(self.submitted.get() + 1);
     }
 
-    pub(crate) fn command_pool(&self) -> vk::CommandPool {
-        self.command_pool
-    }
-
     /// The queue this context submits to.
     ///
     /// For a caller with commands of its own. What this context has recorded
@@ -2346,26 +2353,67 @@ impl VulkanContext {
             return Err(self.driver_err("queue_submit", e));
         }
 
-        let loader = can_export
-            .then(|| ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device));
+        // Loaded once: it is an entry point looked up by name for each, and
+        // on Vivante's driver 8 microseconds a submission.
+        let loader = can_export.then(|| {
+            self.sync_fd
+                .get_or_init(|| {
+                    ash::khr::external_semaphore_fd::Device::new(&self.instance, &self.device)
+                })
+                .clone()
+        });
         Ok((fence, semaphore, loader))
     }
 
-    /// Allocate and begin a command buffer for a single submission.
+    /// Begin a command buffer for a single submission: one an earlier
+    /// submission has finished with, or a new one.
+    ///
+    /// Allocating and freeing one for every pass is 40 microseconds on
+    /// Vivante's driver and 14 on a Mali-G57, where beginning one again is 7
+    /// and 1. The pool resets a buffer when it is begun.
     pub(crate) fn begin_one_shot(&self) -> Result<vk::CommandBuffer> {
-        let info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let buffers = unsafe { self.device.allocate_command_buffers(&info) }
-            .map_err(|e| backend_err("allocate_command_buffers", e))?;
-        let cmd = buffers[0];
+        let spare = self.spare_commands.borrow_mut().pop();
+        let cmd = match spare {
+            Some(cmd) => cmd,
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(self.command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                unsafe { self.device.allocate_command_buffers(&info) }
+                    .map_err(|e| backend_err("allocate_command_buffers", e))?[0]
+            }
+        };
 
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        unsafe { self.device.begin_command_buffer(cmd, &begin) }
-            .map_err(|e| backend_err("begin_command_buffer", e))?;
+        if let Err(e) = unsafe { self.device.begin_command_buffer(cmd, &begin) } {
+            // SAFETY: never begun, so in no submission.
+            unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
+            return Err(backend_err("begin_command_buffer", e));
+        }
         Ok(cmd)
+    }
+
+    /// How many command buffers are kept for the next recording.
+    pub fn spare_command_buffers(&self) -> usize {
+        self.spare_commands.borrow().len()
+    }
+
+    /// Give back a command buffer nothing is executing: one that was never
+    /// submitted, or whose submission has finished. Kept for the next
+    /// [`Self::begin_one_shot`], up to [`SPARE_COMMANDS`] of them.
+    pub(crate) fn end_one_shot(&self, cmd: vk::CommandBuffer) {
+        if cmd == vk::CommandBuffer::null() {
+            return;
+        }
+        let mut spare = self.spare_commands.borrow_mut();
+        if spare.len() < SPARE_COMMANDS {
+            spare.push(cmd);
+        } else {
+            // SAFETY: the caller's to say; see above.
+            unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
+        }
     }
 
     /// On a driver that loses pending barriers, make the image that
@@ -2523,9 +2571,13 @@ impl VulkanContext {
     pub(crate) fn submit_one_shot_deferred(&self, cmd: vk::CommandBuffer) -> Result<vk::Fence> {
         // Its fence is released by something that knows nothing of what was
         // recorded, so that goes first, and is waited for.
-        self.flush_recorded()?;
-        unsafe { self.device.end_command_buffer(cmd) }
-            .map_err(|e| backend_err("end_command_buffer", e))?;
+        let flushed = self.flush_recorded();
+        // Ended whatever that came to: the caller gives the buffer back on a
+        // failure, and one given back is begun again, which a buffer still
+        // being recorded into may not be.
+        let ended = unsafe { self.device.end_command_buffer(cmd) };
+        flushed?;
+        ended.map_err(|e| backend_err("end_command_buffer", e))?;
         let fence = unsafe {
             self.device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
@@ -2576,8 +2628,7 @@ impl VulkanContext {
     /// never submitted, or whose submission has finished.
     #[cfg(feature = "gpu")]
     pub(crate) fn free_one_shot(&self, cmd: vk::CommandBuffer) {
-        // SAFETY: the caller's to say; see above.
-        unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
+        self.end_one_shot(cmd);
     }
 
     /// End, submit, and wait for a one-shot command buffer, then free it.
@@ -2587,9 +2638,9 @@ impl VulkanContext {
     /// this path runs per frame.
     pub(crate) fn submit_one_shot(&self, cmd: vk::CommandBuffer) -> Result<()> {
         let result = self.submit_and_wait(cmd);
-        // SAFETY: the submission was waited on above, or never made, so the
-        // buffer is no longer in use either way.
-        unsafe { self.device.free_command_buffers(self.command_pool, &[cmd]) };
+        // The submission was waited on above, or never made, so the buffer is
+        // no longer in use either way.
+        self.end_one_shot(cmd);
         result
     }
 
