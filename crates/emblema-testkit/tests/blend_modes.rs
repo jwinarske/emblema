@@ -1247,7 +1247,8 @@ fn an_advanced_fill_has_no_seam_between_its_triangles() {
 type Pieces = fn(&mut emblema_core::Canvas, &[usize], BlendMode);
 
 /// Two that overlap, where the second covers little or nothing of what it
-/// overlaps: round points, sprites and glyphs whose left half is empty.
+/// overlaps: round points, sprites and glyphs whose left half is empty. And
+/// a third, which covers part of what the first does.
 const PIECES: [(&str, Pieces); 3] = [
     ("points", |canvas, which, mode| {
         use emblema_core::{Color, LineCap, Paint, PointMode, Style};
@@ -1257,7 +1258,7 @@ const PIECES: [(&str, Pieces); 3] = [
         }
         let points: Vec<_> = which
             .iter()
-            .map(|&i| glam::Vec2::new([7.0, 14.0][i], 16.0))
+            .map(|&i| glam::Vec2::new([7.0, 14.0, 11.0][i], 16.0))
             .collect();
         canvas
             .draw_points(PointMode::Points, &points, &paint)
@@ -1268,9 +1269,18 @@ const PIECES: [(&str, Pieces); 3] = [
         let sprites: Vec<_> = which
             .iter()
             .map(|&i| {
-                let at = glam::Vec2::new([4.0, 8.0][i], 12.0);
+                let at = glam::Vec2::new([4.0, 8.0, 6.0][i], 12.0);
                 let source = SourceRect::new(0.0, 0.0, 8.0, 8.0);
-                Sprite::new(source, glam::Affine2::from_translation(at))
+                // Each in a color of its own, the first and the third each
+                // darker than the other in some channel. Under half the modes
+                // two pieces of one color blend to what one of them does, and
+                // only sprites can differ within a call.
+                let color = match i {
+                    0 => emblema_core::Color::linear(0.6, 1.0, 1.0, 1.0),
+                    2 => emblema_core::Color::linear(1.0, 0.45, 0.7, 1.0),
+                    _ => emblema_core::Color::WHITE,
+                };
+                Sprite::new(source, glam::Affine2::from_translation(at)).with_color(color)
             })
             .collect();
         let paint = Paint::image(0, Rect::from_size(32.0, 32.0)).with_blend(mode);
@@ -1284,7 +1294,7 @@ const PIECES: [(&str, Pieces); 3] = [
         let place = atlas.get(key).expect("placed");
         let glyphs: Vec<_> = which
             .iter()
-            .map(|&i| PositionedGlyph::new(key, [[4.0, 8.0][i], 12.0], place))
+            .map(|&i| PositionedGlyph::new(key, [[4.0, 8.0, 6.0][i], 12.0], place))
             .collect();
         let paint = Paint::fill(Color::srgb(0.35, 0.5, 0.8, 1.0)).with_blend(mode);
         canvas
@@ -1312,15 +1322,11 @@ fn half_empty_glyph() -> (emblema_core::Atlas, emblema_core::GlyphKey) {
     (atlas, key)
 }
 
-fn check_pieces<H: Hal>(ctx: &mut H::Context, backend: &str, in_shader: bool) -> usize
+/// The sheet the sprites read and the atlas the glyphs do, in that order.
+fn piece_textures<H: Hal>(ctx: &mut H::Context) -> [H::Texture; 2]
 where
     H::Context: HalContext<Hal = H>,
 {
-    use emblema_core::{Canvas, Color};
-
-    if !in_shader && !ctx.capabilities().advanced_blend {
-        return 0;
-    }
     let (atlas, _) = half_empty_glyph();
     let side = Extent2D::new(atlas.size(), atlas.size());
     let mut letters = ctx
@@ -1344,6 +1350,19 @@ where
         })
         .collect();
     ctx.write_texture(&mut sheet, &texels).expect("write");
+    [sheet, letters]
+}
+
+fn check_pieces<H: Hal>(ctx: &mut H::Context, backend: &str, in_shader: bool) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    use emblema_core::{Canvas, Color};
+
+    if !in_shader && !ctx.capabilities().advanced_blend {
+        return 0;
+    }
+    let [sheet, letters] = piece_textures::<H>(ctx);
 
     let mut checked = 0;
     for &mode in BlendMode::ADVANCED {
@@ -1413,4 +1432,85 @@ fn the_pieces_of_one_call_do_not_erase_each_other() {
         }
     }
     eprintln!("checked {checked} overlapping pairs of one call");
+}
+
+/// Two pieces of one call, the second covering part of the first, against
+/// the same two in a call each: the same picture, so the second blended with
+/// the first where both draw and not with what was under the call.
+fn check_pieces_that_share_pixels<H: Hal>(
+    ctx: &mut H::Context,
+    backend: &str,
+    in_shader: bool,
+) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    use emblema_core::{Canvas, Color};
+
+    if !in_shader && !ctx.capabilities().advanced_blend {
+        return 0;
+    }
+    let [sheet, letters] = piece_textures::<H>(ctx);
+
+    let mut checked = 0;
+    for &mode in BlendMode::ADVANCED {
+        for (kind, pieces) in PIECES {
+            let mut draw = |calls: &[&[usize]]| {
+                let mut canvas =
+                    Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+                canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+                for which in calls {
+                    pieces(&mut canvas, which, mode);
+                }
+                let recording = canvas.finish();
+                let images = [&sheet, &letters];
+                let format = PixelFormat::Rgba8Unorm;
+                emblema_core::render_offscreen_into::<H>(ctx, &recording, &images, format)
+                    .expect("drawn")
+            };
+            let none = draw(&[]);
+            let (first, third) = (draw(&[&[0]]), draw(&[&[2]]));
+            let (one_call, two_calls) = (draw(&[&[0, 2]]), draw(&[&[0], &[2]]));
+            let mut shared = 0;
+            let mut worst = 0;
+            for i in (0..none.len()).step_by(4) {
+                let at = |pixels: &Vec<u8>| [0, 1, 2, 3].map(|c| pixels[i + c]);
+                shared += usize::from(at(&first) != at(&none) && at(&third) != at(&none));
+                for (a, b) in at(&one_call).iter().zip(at(&two_calls)) {
+                    worst = worst.max(a.abs_diff(b));
+                }
+            }
+            expect_true!(shared > 0, "{backend} {mode}: the {kind} share no pixel");
+            expect_true!(
+                worst <= 1,
+                "{backend} {mode}: {kind} of one call are {worst} from the same in a call each"
+            );
+            checked += 1;
+        }
+    }
+    ctx.destroy_texture(sheet);
+    ctx.destroy_texture(letters);
+    checked
+}
+
+/// Pieces of one call that cover the same pixels blend with each other there,
+/// as they do drawn in a call each. Each used to blend with what was under
+/// the call, so the later one showed as if the earlier were not there (#504).
+#[gtest]
+fn the_pieces_of_one_call_blend_with_each_other() {
+    let mut checked = 0;
+    for in_shader in [true, false] {
+        for (preference, label) in [
+            (DevicePreference::Auto, "vulkan/auto"),
+            (DevicePreference::Software, "vulkan/software"),
+        ] {
+            if let Ok(mut ctx) = Validated::new(preference) {
+                checked += check_pieces_that_share_pixels::<VulkanHal>(&mut ctx, label, in_shader);
+            }
+        }
+        if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+            checked += check_pieces_that_share_pixels::<GlesHal>(&mut ctx, "gles", in_shader);
+        }
+    }
+    eprintln!("checked {checked} pairs of one call that share pixels");
 }
