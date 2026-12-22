@@ -17321,8 +17321,12 @@ fn a_field_of_points_is_one_draw_with_the_edge_each_dot_had() {
             worst = worst.max((f32::from(pixel(&field_pixels, x, y)[0]) - covered).abs());
         }
     }
+    // A rasterizer places a vertex on a grid of its own, as coarse as a
+    // sixteenth of a pixel, and an edge moved by that is sixteen levels
+    // lighter or darker: within one here on a desktop's driver, and eight and
+    // a half on SwiftShader.
     assert!(
-        worst <= 3.0,
+        worst <= 17.0,
         "a dot of the field is {worst} levels from the coverage of a circle"
     );
     let from_circles = field_pixels
