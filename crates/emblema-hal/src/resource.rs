@@ -210,12 +210,20 @@ pub struct BufferDescriptor {
 /// has one of its own, and so does an image larger than half of one, where a
 /// backend can say so: two such would leave nearly half of a block each empty.
 ///
-/// The default is 256 MiB and 64 MiB, which suits a driver that backs memory
-/// as it is touched. One that backs a block with pages when it is made charges
-/// for all of it at the first texture: on a VisionFive 2 that was 100 ms for
-/// the device block and 38 for the host one, and 320 MiB held for an
-/// application using 57. An embedder that knows its targets picks blocks near
-/// what it will use.
+/// The default is 32 MiB for both. What a context holds is what it uses
+/// rounded up to whole blocks, and the last block of a memory type is kept
+/// when it empties, so the larger the block the more sits unused: with
+/// 256 MiB blocks a Flutter application using 290 to 335 MiB on a Mali-G57
+/// held 768, and with 16 to 32 MiB blocks 323 to 399. The other cost of a
+/// large block is a driver that backs it with pages when it is made: on a
+/// VisionFive 2 a 256 MiB block took 100 ms at the first texture. The cost of
+/// a small one is a block made more often, in whatever frame first needs it,
+/// once or a few times while an application loads: the longest draw of that
+/// application went from 5 ms to 13 to 20 ms on the Mali with 16 MiB blocks,
+/// and from 15 ms to 57 to 59 ms on a Raspberry Pi 4 with 32 MiB ones. On a
+/// device with one kind of memory, an upload over 32 MiB or a readback near
+/// a block's size also takes memory from the driver each time. An embedder
+/// that knows its targets picks its own.
 ///
 /// A device with one kind of memory, every type of it mapped by the host, has
 /// no block of the first kind: there the larger of the two is the size of
@@ -232,8 +240,8 @@ pub struct MemoryBlocks {
 impl Default for MemoryBlocks {
     fn default() -> Self {
         Self {
-            device: 256 << 20,
-            host: 64 << 20,
+            device: 32 << 20,
+            host: 32 << 20,
         }
     }
 }

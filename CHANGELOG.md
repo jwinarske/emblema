@@ -109,6 +109,40 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**The default memory blocks are 32 MiB, down from 256 MiB and 64 MiB.** A Vulkan
+context holds what it uses rounded up to whole blocks of each kind of memory, and
+keeps the last block of a kind when it empties, so a 256 MiB block left up to
+that much unused. Measured through fl-engine on a Fire Max 11 (Mali-G57) with
+fixed blocks of 16, 32 and 64 MiB, against blocks it sized itself from what an
+earlier run had used, up to the old default: a gallery using 101 MiB reserved
+103, 133 and 165 where it reserved 224; Wonderous, using 290 to 335, reserved
+323 to 348, 399 and 421 where it reserved 448 on a first run and 768 on later
+ones; flutter_scene's Car, using about 255, reserved 262, 254 and 293 to 357
+where it reserved 336 to 488. Median frame times did not change.
+
+What it costs is a block made more often, in the frame that first needs it. The
+longest draw in Wonderous, once or a few times while it loaded, went from 5 ms to
+13 to 20 ms on that tablet with 16 MiB blocks, and on a Raspberry Pi 4, whose
+driver fills a block as it is made, from 15 ms to 57 to 59 ms with 32 MiB ones.
+An image over 16 MiB now has memory of its own from the driver, where it was
+placed in a block: about 1 ms to make and free a 3840x2160 one on RADV, where it
+was a microsecond. An upload of up to 32 MiB does not pay for the smaller block,
+since upload buffers are kept: a 3840x2160 write on a Raspberry Pi 5 takes 12 to
+13 ms with 32 MiB blocks as with 256.
+
+Two things do pay, on a device with one kind of memory, where they were placed
+in the 256 MiB block and now take memory from the driver and give it back each
+time. An upload over 32 MiB is not kept: a 4096x4096 write on lavapipe went from
+10 ms to 32 ms. And the buffer a readback goes through is not kept at all: a
+3840x2160 one, 31.6 MiB, no longer fits a block that holds anything else, and
+went from 3.6 ms to 12.6 ms. A device with host memory of its own, RADV, shows
+neither. An embedder that reads back or uploads at those sizes every frame on
+such a device sets larger blocks.
+
+An embedder that passed its own `MemoryBlocks` sees no change; one that relied on
+the default and wants the old sizes passes
+`MemoryBlocks { device: 256 << 20, host: 64 << 20 }`.
+
 **Upload buffers are kept between submissions.** On Vulkan every pass made a
 buffer each for its vertices, its indices and its materials, and every texture
 write one for its pixels: created, memory allocated and bound, and all of it
