@@ -150,6 +150,24 @@ fn an_oversized_texture_is_refused_with_the_limit_reported() {
     }
 }
 
+/// One driver aborts the process inside `vkCreateImage` when asked for more
+/// levels than the size has, which Vulkan does not require it to survive.
+#[test]
+fn more_mip_levels_than_the_size_has_are_refused_before_the_driver() {
+    let Some(mut ctx) = context() else { return };
+    let mut desc = TextureDescriptor::mipmapped(Extent2D::new(1080, 1920), PixelFormat::Rgba8Unorm);
+    assert_eq!(desc.mip_levels, 11);
+    let whole = ctx.create_texture(&desc).expect("a complete chain");
+    ctx.destroy_texture(whole);
+    desc.mip_levels = 12;
+    match ctx.create_texture(&desc) {
+        Err(emblema_hal::Error::LimitExceeded {
+            requested, limit, ..
+        }) => assert_eq!((requested, limit), (12, 11)),
+        other => panic!("expected LimitExceeded, got {other:?}", other = other.err()),
+    }
+}
+
 #[test]
 fn a_zero_sized_texture_is_refused() {
     let Some(mut ctx) = context() else { return };
