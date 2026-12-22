@@ -849,6 +849,8 @@ pub struct VulkanContext {
     /// that use them. See `kept.rs`.
     pub(crate) kept_color:
         crate::kept::Kept<crate::kept::ColorKey, (crate::resource::VulkanTexture, vk::ImageView)>,
+    /// Upload buffers no submission is using, kept for the next of their size.
+    pub(crate) staged: crate::staged::Idle<crate::render::StagedBuffer>,
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
     /// Descriptor sets between the submissions that use them. See `sets.rs`.
@@ -1408,6 +1410,7 @@ impl VulkanContext {
             placeholder: None,
             placeholder_binding: None,
             kept_color: crate::kept::Kept::default(),
+            staged: crate::staged::Idle::default(),
             kept_stencil: crate::kept::Kept::default(),
             kept_sets: crate::sets::KeptSets::default(),
             enabled_extensions: enabled,
@@ -2117,7 +2120,16 @@ impl VulkanContext {
         desc: &gpu_allocator::vulkan::AllocationCreateDesc<'_>,
     ) -> std::result::Result<gpu_allocator::vulkan::Allocation, gpu_allocator::AllocationError>
     {
-        let allocation = self.allocator_mut().allocate(desc)?;
+        let allocation = match self.allocator_mut().allocate(desc) {
+            Ok(allocation) => allocation,
+            // The upload buffers kept for later are memory nothing is using:
+            // given back, the allocation may fit after all.
+            Err(_) if !self.staged.is_empty() => {
+                self.release_staged();
+                self.allocator_mut().allocate(desc)?
+            }
+            Err(e) => return Err(e),
+        };
         // Only an allocation takes memory from the driver, so the most ever
         // taken is known here and nowhere else has to ask.
         self.reserved_peak = self.reserved_peak.max(self.memory_reserved());
@@ -2197,9 +2209,11 @@ impl VulkanContext {
     /// What is allocated from the blocks now, in bytes: `device` what only
     /// the device reads, textures and a pass's buffers, and `host` what the
     /// host writes or reads through, an upload's staging and a frame's
-    /// vertices. No more than [`Self::memory_reserved`], which is the blocks
-    /// themselves and the memory of the images given their own. Memory an image was imported or exported with is not from
-    /// a block and is not counted.
+    /// vertices, the ones kept between submissions for the next upload
+    /// included ([`Self::kept_upload_bytes`]). No more than
+    /// [`Self::memory_reserved`], which is the blocks themselves and the
+    /// memory of the images given their own. Memory an image was imported or
+    /// exported with is not from a block and is not counted.
     pub fn memory_used(&self) -> emblema_hal::MemoryUse {
         self.memory_used
     }
@@ -2601,8 +2615,8 @@ impl VulkanContext {
         self.kept_color.len() + self.kept_stencil.len()
     }
 
-    /// Free the multisample and stencil buffers kept between submissions, and
-    /// the descriptor pools.
+    /// Free the multisample and stencil buffers and the upload buffers kept
+    /// between submissions, and the descriptor pools.
     ///
     /// A context keeps the last few a pass used, since a frame loop asks for
     /// the same ones every frame. They are the largest allocations a context
@@ -2622,6 +2636,7 @@ impl VulkanContext {
             buffer.destroy(self);
         }
         self.release_kept_sets();
+        self.release_staged();
     }
 }
 

@@ -212,7 +212,8 @@ fn an_image_is_measured_against_the_block_the_allocator_makes() {
 
 /// What is in use and the most that has been, by kind: a texture is the
 /// device's, the staging its write goes through the host's, and a peak
-/// outlasts what made it.
+/// outlasts what made it. The staging is kept for the next write, and is
+/// counted while it is.
 #[test]
 fn what_is_in_use_and_its_peak_are_counted_by_kind() {
     let Some(mut ctx) = context(None) else {
@@ -234,8 +235,17 @@ fn what_is_in_use_and_its_peak_are_counted_by_kind() {
 
     ctx.write_texture(&mut tex, &vec![0x7f; 256 * 256 * 4])
         .expect("write");
-    // The staging is given back when the write returns, and was counted.
-    assert_eq!(ctx.memory_used(), held);
+    // The staging is kept when the write returns, for the next of its size.
+    let kept = ctx.kept_upload_bytes();
+    assert_eq!(kept, 256 * 256 * 4);
+    let written = ctx.memory_used();
+    assert_eq!(written.device, held.device);
+    assert!(written.host >= held.host + kept, "{} bytes", written.host);
+    // And the next write takes it, where it would have allocated another.
+    ctx.write_texture(&mut tex, &vec![0x3f; 256 * 256 * 4])
+        .expect("a second write");
+    assert_eq!(ctx.kept_upload_bytes(), kept);
+    assert_eq!(ctx.memory_used(), written);
     let peak = ctx.memory_peak();
     assert!(
         peak.host >= before.host + 256 * 256 * 4,
@@ -245,6 +255,11 @@ fn what_is_in_use_and_its_peak_are_counted_by_kind() {
     assert!(peak.device >= held.device);
 
     ctx.destroy_texture(tex);
+    assert_eq!(ctx.memory_used().device, before.device);
+    assert_eq!(ctx.memory_used().host, written.host);
+    // A caller that has stopped drawing gives the kept staging back.
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.kept_upload_bytes(), 0);
     assert_eq!(ctx.memory_used(), before);
     assert_eq!(ctx.memory_peak(), peak, "a peak is not lowered by a free");
     assert!(ctx.memory_reserved() >= ctx.memory_used().device);

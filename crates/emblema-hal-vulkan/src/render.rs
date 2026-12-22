@@ -705,6 +705,7 @@ impl VulkanContext {
         for recorded in recorded {
             self.release_recorded(recorded);
         }
+        self.age_staged();
     }
 
     /// Record one render pass: everything it needs made, its command buffer
@@ -992,31 +993,50 @@ impl VulkanContext {
         Ok(())
     }
 
+    /// A buffer holding `bytes`, for one submission to read.
+    ///
+    /// Host-visible, so the write needs no staging copy. Every per-frame
+    /// buffer comes through here, vertices, indices and materials alike, and
+    /// a texture write's pixels. Its submission over, [`Self::release`] keeps
+    /// it for the next upload of its size (see [`crate::staged`]), so `usage`
+    /// only says what this use is: the buffer is made for all of them.
     pub(crate) fn upload(
         &mut self,
         bytes: &[u8],
         usage: vk::BufferUsageFlags,
     ) -> Result<StagedBuffer> {
+        // A kept buffer serves any of these and no other.
+        assert!(STAGED_USAGE.contains(usage), "{usage:?}");
+        let capacity = crate::staged::capacity_for(bytes.len() as u64);
+        let mut staged = match self.staged.take(capacity) {
+            Some(staged) => staged,
+            None => self.make_staged(capacity)?,
+        };
+        let Some(slice) = staged.allocation.mapped_slice_mut() else {
+            self.destroy_staged(staged);
+            return Err(Error::Backend {
+                backend: "vulkan",
+                detail: "upload allocation was not host-visible".into(),
+            });
+        };
+        slice[..bytes.len()].copy_from_slice(bytes);
+        Ok(staged)
+    }
+
+    fn make_staged(&mut self, capacity: u64) -> Result<StagedBuffer> {
         let device = self.raw_device().clone();
         let info = vk::BufferCreateInfo::default()
-            .size(bytes.len().max(1) as u64)
-            .usage(usage)
+            .size(capacity)
+            .usage(STAGED_USAGE)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { device.create_buffer(&info, None) }
             .map_err(|e| backend_err("create_buffer", e))?;
 
         let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let mut allocation = self
+        let allocation = self
             .allocate(&AllocationCreateDesc {
                 name: "upload",
                 requirements,
-                // Host-visible so the write below needs no staging copy.
-                //
-                // Every per-frame buffer comes through here -- vertices,
-                // indices and materials alike -- and each is allocated, filled
-                // and freed within the submission. This comment used to say
-                // that geometry went through a ring allocator instead. There
-                // is no ring allocator; there never was.
                 location: MemoryLocation::CpuToGpu,
                 linear: true,
                 allocation_scheme: AllocationScheme::GpuAllocatorManaged,
@@ -1028,23 +1048,61 @@ impl VulkanContext {
                     detail: format!("upload allocation: {e}"),
                 }
             })?;
-
-        unsafe { device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) }
-            .map_err(|e| backend_err("bind_buffer_memory", e))?;
-
-        let slice = allocation.mapped_slice_mut().ok_or(Error::Backend {
-            backend: "vulkan",
-            detail: "upload allocation was not host-visible".into(),
-        })?;
-        slice[..bytes.len()].copy_from_slice(bytes);
-
-        Ok(StagedBuffer { buffer, allocation })
+        let staged = StagedBuffer {
+            buffer,
+            allocation,
+            capacity,
+        };
+        if let Err(e) = unsafe {
+            device.bind_buffer_memory(
+                buffer,
+                staged.allocation.memory(),
+                staged.allocation.offset(),
+            )
+        } {
+            self.destroy_staged(staged);
+            return Err(backend_err("bind_buffer_memory", e));
+        }
+        Ok(staged)
     }
 
+    /// Gives back a buffer no submission is using any longer: kept for the
+    /// next upload of its size, and what that pushes out is destroyed.
     pub(crate) fn release(&mut self, staged: StagedBuffer) {
+        let capacity = staged.capacity;
+        for old in self.staged.give(staged, capacity) {
+            self.destroy_staged(old);
+        }
+    }
+
+    /// What the upload buffers kept between submissions hold, in bytes, by
+    /// the sizes they were made at: counted in [`Self::memory_used`]'s `host`,
+    /// and no submission's at the moment. At most 32 MiB, and each is freed
+    /// once 16 submissions have finished without it, or when
+    /// [`Self::release_pass_buffers`] is called, or when an allocation fails
+    /// for want of memory.
+    pub fn kept_upload_bytes(&self) -> u64 {
+        self.staged.bytes()
+    }
+
+    /// Counts a finished submission against the kept upload buffers, and
+    /// destroys the ones unused for too many.
+    pub(crate) fn age_staged(&mut self) {
+        for old in self.staged.tick() {
+            self.destroy_staged(old);
+        }
+    }
+
+    /// Destroys every kept upload buffer.
+    pub(crate) fn release_staged(&mut self) {
+        for old in self.staged.drain() {
+            self.destroy_staged(old);
+        }
+    }
+
+    fn destroy_staged(&mut self, staged: StagedBuffer) {
         let _ = self.free(staged.allocation, MemoryLocation::CpuToGpu);
-        // SAFETY: every submission using this buffer has finished before the
-        // call that made it returned.
+        // SAFETY: no submission is using it; see `release`.
         unsafe { self.raw_device().destroy_buffer(staged.buffer, None) };
     }
 }
@@ -1063,7 +1121,18 @@ pub(crate) struct PassBuffers {
 pub(crate) struct StagedBuffer {
     pub(crate) buffer: vk::Buffer,
     pub(crate) allocation: Allocation,
+    /// The size it was made at, which is what it is kept and found again by.
+    pub(crate) capacity: u64,
 }
+
+/// Every use an upload buffer is put to, so that one kept from any of them
+/// serves the next of its size.
+const STAGED_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_SRC.as_raw(),
+);
 
 /// Where a pass's clip space lands in the target.
 ///
