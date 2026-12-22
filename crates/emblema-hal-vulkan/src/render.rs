@@ -659,6 +659,15 @@ impl VulkanContext {
     ) -> Result<crate::fence::VulkanFence> {
         self.usable_in_a_pass(target, textures)?;
         self.check_pass(batch, pass)?;
+        if sync.presents && target.mip_levels > 1 {
+            // The render pass leaves the level it draws in the presentation
+            // layout and the others where they were, and one layout is
+            // tracked for the image. No image a presentation engine takes
+            // has a chain, so this is refused and not made to work.
+            return Err(Error::Unsupported(
+                "presenting a texture with more than one mip level",
+            ));
+        }
         let pass = if batch.is_empty() {
             // Nothing has an edge to smooth, so no multisample buffer either.
             pass.with_samples(1)
@@ -869,7 +878,16 @@ impl VulkanContext {
             // be recorded ahead of this: the render pass orders itself after
             // earlier passes, and not after a copy.
             let copied_to = previous_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-            if pass.clear.is_none() || copied_to {
+            // And so must a target with a chain of levels that is anywhere
+            // else. A clearing pass moves the level it renders into and no
+            // other, while one layout is tracked for the image: without this
+            // the other levels stayed where they were, and the next
+            // transition named a layout they were never in, which leaves
+            // their contents undefined. This one moves them all from the
+            // layout they are in, so what the smaller levels hold is kept.
+            let chained = target.mip_levels > 1
+                && previous_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            if pass.clear.is_none() || copied_to || chained {
                 // A presentable image is the engine's until the acquire
                 // semaphore, which the submission waits on at this stage.
                 let acquired = if presents {
