@@ -309,7 +309,14 @@ fn spirv_for(
     only: Option<&naga::back::spv::PipelineOptions>,
     path: &Path,
 ) -> Vec<u32> {
-    // naga's defaults but for one: no `OpName` on the varyings. The
+    // The flags are named here and not taken from naga's default, which adds
+    // `DEBUG` when naga itself is built with debug assertions: a build script's
+    // dependencies are in a debug build and are not in a release one, so the
+    // SPIR-V this crate embeds had `OpName`s in one and not
+    // in the other, and the snapshots described the first while an
+    // application shipped the second. No profile has them now, which is what
+    // release builds have always carried. The two flags set are the rest of
+    // naga's default, less `LABEL_VARYINGS`: no `OpName` on the varyings. The
     // specification gives a name no meaning, and Adreno's compiler takes
     // one to be a symbol. Qualcomm's Vulkan 1.1.128 on an SA8155P stops
     // linking on an assertion that a global is not already in its symbol
@@ -317,10 +324,11 @@ fn spirv_for(
     // pair `tint` -- and every pipeline the 2D renderer made there failed
     // with `ERROR_UNKNOWN`. naga's own documentation of the flag says some
     // drivers treat it as semantic.
-    let mut options = naga::back::spv::Options::default();
-    options
-        .flags
-        .remove(naga::back::spv::WriterFlags::LABEL_VARYINGS);
+    use naga::back::spv::WriterFlags;
+    let options = naga::back::spv::Options {
+        flags: WriterFlags::ADJUST_COORDINATE_SPACE | WriterFlags::CLAMP_FRAG_DEPTH,
+        ..Default::default()
+    };
     naga::back::spv::write_vec(module, info, &options, only)
         .unwrap_or_else(|e| panic!("spirv for {}: {e}", path.display()))
 }
