@@ -67,6 +67,17 @@ For a caller of the HAL:
   waiting one does.
 - `VulkanContext::submissions` counts them.
 
+**A texture with mip levels can be drawn into between samplings.** A pass that
+clears its target moved the level it renders into to the attachment layout and
+left the other levels where they were, while the backend tracks one layout for
+the image. The next transition, for sampling, then named a layout those levels
+were not in, and Vulkan leaves the contents of such levels undefined. Every
+call succeeded; only the validation layer reported it. A pass into a texture
+with more than one level now moves every level from the layout it is in, and
+the levels it does not draw keep their contents. The pass still draws the
+first level only: the smaller levels are not made again from it. A pass that
+presents is refused for such a texture, with `Error::Unsupported`.
+
 **One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
 the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
 pass: at one sample count, with a clip or without. `prepare_pipelines` is still
