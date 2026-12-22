@@ -986,9 +986,9 @@ fn basic() -> Vec<Scene> {
             "basic/points-in-all-three-modes",
             // `drawPoints` is marked complete in the parity table and had no
             // plate, so the three modes had never been put in front of the
-            // second backend. A point is a segment of no length, so what is
-            // drawn is the cap alone -- which makes this a test of cap
-            // generation at a degenerate length rather than of geometry.
+            // second backend. A point is drawn as its cap alone, a dot or a
+            // square, which makes this a test of the caps rather than of
+            // geometry.
             PointsSpec {
                 mode: PointMode::Points,
                 points: (0..6).map(|i| [16.0 + i as f32 * 19.0, 24.0]).collect(),
@@ -1028,10 +1028,10 @@ fn basic() -> Vec<Scene> {
         ),
         points_plate(
             "basic/points-as-one-open-run",
-            // One run through all of them, so every interior position is a
-            // join rather than two caps. A butt cap makes the two ends the only
-            // place a cap appears, which is what separates this picture from
-            // the same points drawn as segments.
+            // A line from each point to the next, each with its own two caps
+            // and no join between two, as upstream draws a polygon of points.
+            // With a butt cap every corner shows the notch that leaves, which
+            // is what separates this picture from a path through the points.
             PointsSpec {
                 mode: PointMode::Polygon,
                 points: vec![
@@ -7476,9 +7476,9 @@ fn pictures() -> Vec<Scene> {
         .with_samples(4),
         Scene::tree(
             "dl/depth-values-for-polygon-mode",
-            // The plate above with one thing changed. `Polygon` joins the whole
-            // run into a single open polyline where `Lines` reads it as
-            // separate segments, so the same ten points draw a zig-zag here and
+            // The plate above with one thing changed. `Polygon` draws a segment
+            // from each point to the next where `Lines` reads them two at a
+            // time, so the same ten points draw a zig-zag here and
             // five parallel strokes there -- and the invariant is the same one:
             // several draws out of one call, all needing the depth the clip is
             // tested against, or the run comes back cut in pieces.

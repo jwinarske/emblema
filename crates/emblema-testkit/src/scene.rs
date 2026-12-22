@@ -215,11 +215,11 @@ pub struct NinePatchSpec {
     pub transform: Transform,
 }
 
-/// Points, segments or an open run through a list of positions.
+/// Points, segments, or a segment from each to the next of a list of
+/// positions.
 ///
 /// Its own node rather than a shape, because what a point *is* here is the
-/// stroke's cap applied to a segment of no length -- so a paint with no stroke
-/// draws nothing, and the mode decides how many segments the list becomes
+/// stroke's cap, and the mode decides how many segments the list becomes
 /// rather than what shape it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointsSpec {
@@ -901,7 +901,8 @@ pub enum Node {
     Atlas(Box<AtlasSpec>),
     /// A run of glyphs read from the fixture glyph atlas as coverage.
     Glyphs(Box<GlyphRunSpec>),
-    /// Points, segments, or an open run through a list of positions.
+    /// Points, segments, or a segment from each to the next of a list of
+    /// positions.
     Points(Box<PointsSpec>),
     /// The fixture sheet stretched by its middle, keeping its corners.
     NinePatch(Box<NinePatchSpec>),

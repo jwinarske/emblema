@@ -402,22 +402,24 @@ float rounded_rect_coverage(vec3 clip_4) {
 float disc_coverage(vec2 point_2, vec2 axes) {
     float stroke = 0.0;
     float implicit = (length((point_2 / axes)) - 1.0);
-    float _e6 = dFdx(implicit);
-    float _e7 = dFdy(implicit);
-    vec2 gradient_1 = vec2(_e6, _e7);
+    vec2 scaled = (point_2 / axes);
+    vec2 along = (scaled / (axes * max(length(scaled), 1e-6)));
+    vec2 _e12 = dFdx(point_2);
+    vec2 _e14 = dFdy(point_2);
+    vec2 gradient_1 = vec2(dot(along, _e12), dot(along, _e14));
     float per_pixel_3 = max(length(gradient_1), 1e-6);
-    float _e15 = _group_1_binding_0_fs.params.w;
-    stroke = _e15;
-    float _e17 = stroke;
-    if ((_e17 > 0.0)) {
+    float _e23 = _group_1_binding_0_fs.params.w;
+    stroke = _e23;
+    float _e25 = stroke;
+    if ((_e25 > 0.0)) {
         float k1_ = max(length((point_2 / axes)), 1e-6);
         float k2_ = length((point_2 / (axes * axes)));
-        float _e27 = stroke;
-        stroke = ((_e27 * k2_) / k1_);
+        float _e35 = stroke;
+        stroke = ((_e35 * k2_) / k1_);
     }
-    float _e30 = stroke;
-    float _e31 = coverage_of(implicit, per_pixel_3, _e30);
-    return _e31;
+    float _e38 = stroke;
+    float _e39 = coverage_of(implicit, per_pixel_3, _e38);
+    return _e39;
 }
 
 float ellipse_coverage(vec3 clip_5) {
@@ -876,9 +878,9 @@ vec4 simple_gradient(vec3 clip_8) {
     vec2 _e1 = to_gradient_space(clip_8);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 axis = _e4.zw;
-    float along = (dot(_e1, axis) / max(dot(axis, axis), 1e-6));
+    float along_1 = (dot(_e1, axis) / max(dot(axis, axis), 1e-6));
     float _e15 = _group_1_binding_0_fs.params.y;
-    float t_6 = clamp(((_e15 < 1.5) ? along : length(_e1)), 0.0, 1.0);
+    float t_6 = clamp(((_e15 < 1.5) ? along_1 : length(_e1)), 0.0, 1.0);
     vec4 first_stop = _group_1_binding_0_fs.stops[0];
     vec4 second_stop = _group_1_binding_0_fs.stops[1];
     vec4 third_stop = _group_1_binding_0_fs.stops[2];

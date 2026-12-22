@@ -383,7 +383,7 @@ pub struct Pass {
     pub extent: Extent2D,
 }
 
-/// How a run of points is joined up.
+/// What a list of points is drawn as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PointMode {
     /// Each point on its own, drawn as the stroke's cap.
@@ -391,7 +391,8 @@ pub enum PointMode {
     Points,
     /// Each pair a segment, and an odd point at the end drawn as nothing.
     Lines,
-    /// One open run through all of them.
+    /// A segment from each point to the next, each with its own caps and no
+    /// join between two.
     Polygon,
 }
 
@@ -5037,18 +5038,24 @@ impl Canvas {
         })
     }
 
-    /// Draw a run of points, joined as the mode says.
+    /// Draw a run of points, as the mode says, the way Impeller draws them.
     ///
-    /// A point is a segment of no length, which is what decides how it looks:
-    /// the stroke's cap is the whole of the shape. A round cap gives a dot the
-    /// width across, a square cap a square of that side, and a butt cap --
-    /// which adds nothing to either end of a segment -- gives nothing at all.
-    /// That is not a special case being handled; it is the only reading of a
-    /// zero-length segment that stays consistent with how every other stroke
-    /// is drawn.
+    /// [`PointMode::Points`] draws each point as its cap: a round cap gives a
+    /// dot the width across, and a square cap or a butt cap a square of that
+    /// side. A point of no width is not drawn, where a line of no width is a
+    /// hairline. An image filter on the paint is applied to the points
+    /// together, once, and not to each.
     ///
-    /// Takes the stroke's width even from a paint asking to fill, since there
-    /// is no interior to fill and a point with no width is not a shape.
+    /// [`PointMode::Lines`] draws a line for each two points, and
+    /// [`PointMode::Polygon`] a line from each point to the next. Each is a
+    /// line of its own with its own two caps: a polygon's corners have no
+    /// join, and a translucent one is darker where two of its lines overlap.
+    /// A path gives a joined run.
+    ///
+    /// A paint asking to fill has no stroke, and is drawn with the default
+    /// one: a width of one and a butt cap. `dart:ui` reads `strokeWidth` and
+    /// `strokeCap` whatever the style, so a caller mirroring it passes a
+    /// stroke.
     pub fn draw_points(
         &mut self,
         mode: PointMode,
@@ -5060,9 +5067,6 @@ impl Canvas {
             Style::Stroke(stroke) => *stroke,
             Style::Fill => StrokeStyle::default(),
         };
-        // Negative only, which is upstream's guard -- `PointFieldGeometry`
-        // refuses `radius_ < 0.0` and widens everything else. A width of zero is
-        // a point one pixel across, the same reading a zero-width stroke gets.
         if !stroke.width.is_finite() || stroke.width < 0.0 {
             return Ok(self);
         }
@@ -5087,24 +5091,35 @@ impl Canvas {
             // pixel rather than forming a distance, and a derivative of an
             // interpolated value is as good as one of a computed value.
             PointMode::Points => {
-                let radius = point_radius(self.transform, stroke.width);
-                if !matches!(stroke.cap, LineCap::Round | LineCap::Square) {
-                    // A butt cap extends a segment by nothing, and nothing is
-                    // what a segment of no length becomes.
+                // Upstream's two guards are at two layers, and the outer one
+                // decides: `PointFieldGeometry` refuses a negative radius and
+                // widens every other to half a pixel, but `Canvas::DrawPoints`
+                // has returned before it for a radius of zero or less. So a
+                // width of zero is nothing, and only a width above it is
+                // widened. This used to follow the inner guard alone and drew
+                // a point one pixel across (#507).
+                if stroke.width <= 0.0 {
                     return Ok(self);
                 }
+                // A filter acts on what the call drew, which is the field:
+                // upstream hands one `PointFieldGeometry` to the filters. A
+                // point filtered on its own differs where the results of two
+                // overlap, under a blur for one (#507).
+                if !paint.image_filter.is_identity() {
+                    return self.draw_points_filtered(points, &stroke, paint);
+                }
+                let radius = point_radius(self.transform, stroke.width);
+                // Round is round and everything else is a square: upstream's
+                // dispatcher says of its own that a butt cap "is also treated
+                // as a square". A butt cap used to draw nothing here, on the
+                // reading that a segment of no length has no cap (#507).
                 let round = matches!(stroke.cap, LineCap::Round);
-                // A mask blur or an image filter wants a layer around the
-                // draw, which is machinery the per-point route already reaches
-                // through `draw_circle` and this one skips entirely. Two tests
-                // that walk every call taking a paint caught exactly that: the
-                // field accepted a blur and drew what it draws without one.
-                //
-                // The condition is the same one `analytic_stroke` states for
-                // the same reason, and it is worth keeping the shape of that
-                // rule rather than a list: every route that needs a layer has
-                // to decline here.
-                if paint.mask_blur > 0.0 || !paint.image_filter.is_identity() {
+                // A mask blur wants a layer around the draw, which is
+                // machinery the per-point route already reaches through
+                // `draw_circle` and this one skips entirely. A test that walks
+                // every call taking a paint caught exactly that: the field
+                // accepted a blur and drew what it draws without one.
+                if paint.mask_blur > 0.0 {
                     return self.draw_points_individually(points, &stroke, paint);
                 }
                 let material = self.material_for(paint);
@@ -5172,18 +5187,80 @@ impl Canvas {
                     self.draw_line(pair[0], pair[1], paint)?;
                 }
             }
+            // A line for each two points in a row, as upstream's dispatcher
+            // draws it, and not one path through them all: no corner has a
+            // join, and each line has both its caps. A path was what this
+            // drew, and a miter reached where upstream has none (#507).
             PointMode::Polygon => {
-                if points.len() >= 2 {
-                    let mut b = PathBuilder::new();
-                    b.move_to(points[0]);
-                    for point in &points[1..] {
-                        b.line_to(*point);
-                    }
-                    self.draw_path(&b.build(), paint)?;
+                for pair in points.windows(2) {
+                    self.draw_line(pair[0], pair[1], paint)?;
                 }
             }
         }
         Ok(self)
+    }
+
+    /// The points drawn into a layer, and the layer filtered: one filter of
+    /// the paint's at a time, as [`Self::draw_vertices_filtered`] does it for a
+    /// mesh, and back through `draw_points` for what is left of the chain.
+    fn draw_points_filtered(
+        &mut self,
+        points: &[Vec2],
+        stroke: &StrokeStyle,
+        paint: &Paint,
+    ) -> Result<&mut Self> {
+        if paint
+            .image_filter
+            .nests_deeper_than(ImageFilter::MAX_NESTING)
+        {
+            return Err(Error::Unsupported(
+                "this image filter composes more filters than can be walked",
+            ));
+        }
+        let (outermost, rest) = paint.image_filter.peel();
+        let Some((layer, runtime)) = self.filter_layer(&outermost) else {
+            return Err(Error::Unsupported("this image filter is not implemented"));
+        };
+        // What the points cover: each reaches its radius from its place, and a
+        // round one a pixel more for its edge.
+        // A mask blur on the paint is drawn inside the layer, and its halo
+        // is part of what the filter is handed.
+        let reach = point_radius(self.transform, stroke.width)
+            + 1.0
+            + match paint.mask_blur > 0.0 {
+                true => blur_reach(paint.mask_blur),
+                false => 0.0,
+            };
+        let (mut min, mut max) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+        for point in points.iter().filter(|point| point.is_finite()) {
+            min = min.min(*point - Vec2::splat(reach));
+            max = max.max(*point + Vec2::splat(reach));
+        }
+        if !min.is_finite() || !max.is_finite() {
+            // No point to draw, or a width that reaches past every number.
+            return Ok(self);
+        }
+        let (min, max) = transformed_bounds(self.transform, min, max).unwrap_or_else(unbounded);
+        let basis = BlurBasis::of(self.transform);
+        let (min, max) = rest.covering(min, max, &|sigma| basis.reach(sigma));
+        let _ = self.save_layer_device_bounds_running(
+            layer.with_blend(paint.blend),
+            min,
+            max,
+            runtime,
+            None,
+        );
+        let inner = paint
+            .clone()
+            .with_style(Style::Stroke(*stroke))
+            .with_image_filter(rest)
+            .with_blend(BlendMode::SrcOver);
+        let failure = self.draw_points(PointMode::Points, points, &inner).err();
+        self.restore();
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(self),
+        }
     }
 
     /// The field drawn a point at a time, for a paint a field cannot carry.
@@ -5201,8 +5278,8 @@ impl Canvas {
         paint: &Paint,
     ) -> Result<&mut Self> {
         // Widened on the same terms the field route is, so which route a point
-        // takes stays invisible -- this one is reached for a mask blur, an image
-        // filter or a shader, none of which changes how small a point may be.
+        // takes stays invisible -- this one is reached for a mask blur or a
+        // shader, neither of which changes how small a point may be.
         let radius = point_radius(self.transform, stroke.width);
         // Filled rather than stroked: what is being drawn is the cap itself,
         // and asking the stroker for a segment of no length is asking it for a
@@ -5216,7 +5293,8 @@ impl Canvas {
                 LineCap::Round => {
                     self.draw_circle(*point, radius, &dot)?;
                 }
-                LineCap::Square => {
+                // A butt cap too, as in the field.
+                LineCap::Square | LineCap::Butt => {
                     self.draw_rect(
                         Rect::new(
                             point.x - radius,
@@ -5227,7 +5305,6 @@ impl Canvas {
                         &dot,
                     )?;
                 }
-                LineCap::Butt => {}
             }
         }
         Ok(self)

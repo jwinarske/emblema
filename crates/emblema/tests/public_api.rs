@@ -9307,10 +9307,10 @@ fn the_occluder_flag_is_accepted_and_changes_nothing() {
 
 #[test]
 fn a_point_is_drawn_as_the_cap_it_would_have_had() {
-    // A point is a segment of no length, so the cap is the whole shape. Round
-    // gives a dot, square gives a square, and butt -- which extends a segment
-    // by nothing -- gives nothing. That last one is not a special case; it is
-    // the only reading that stays consistent with how a segment is drawn.
+    // Round gives a dot and everything else a square, a butt cap too:
+    // Impeller's dispatcher says of its own that a butt cap "is also treated
+    // as a square". A butt cap used to draw nothing here, on the reading that
+    // a segment of no length has no cap to show (#507).
     let Some(mut ctx) = context() else { return };
 
     let draw = |ctx: &mut Context, cap: LineCap| {
@@ -9352,11 +9352,151 @@ fn a_point_is_drawn_as_the_cap_it_would_have_had() {
         pixel(&round, 64, 64)[0] > 240 && pixel(&square, 64, 64)[0] > 240,
         "both should cover the point itself"
     );
+    assert!(butt == square, "a butt cap is a square, as a square cap is");
+}
 
-    let first = &butt[0..4];
+/// A point with a butt cap is a square on the route that draws a point at a
+/// time as well, which a paint that is not one color takes.
+#[test]
+fn a_point_with_a_butt_cap_is_a_square_one_at_a_time_too() {
+    let Some(mut ctx) = context() else { return };
+    let mut draw = |cap: LineCap| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::BLACK);
+        let paint = Paint::linear_gradient(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(128.0, 0.0),
+            vec![
+                GradientStop::new(Color::srgb(1.0, 0.0, 0.0, 1.0), 0.0),
+                GradientStop::new(Color::srgb(0.0, 0.0, 1.0, 1.0), 1.0),
+            ],
+        )
+        .with_anti_alias(false)
+        .with_style(Style::Stroke(StrokeStyle {
+            cap,
+            ..StrokeStyle::new(40.0)
+        }));
+        canvas
+            .draw_points(PointMode::Points, &[Vec2::new(64.0, 64.0)], &paint)
+            .expect("points");
+        render(&mut ctx, canvas)
+    };
+    let (square, butt) = (draw(LineCap::Square), draw(LineCap::Butt));
+    assert_ne!(pixel(&butt, 82, 82), [0, 0, 0, 255], "the corner is drawn");
+    assert!(butt == square, "a butt cap is a square, as a square cap is");
+}
+
+/// A polygon is a line from each point to the next, each with its own caps
+/// and no join between two, as Impeller's dispatcher draws it: the same
+/// picture as a `draw_line` for each. It was one path through the points, and
+/// a miter reached past each corner (#507).
+#[test]
+fn a_polygon_of_points_is_a_line_for_each_two_in_a_row() {
+    let Some(mut ctx) = context() else { return };
+    let points = [
+        Vec2::new(16.0, 96.0),
+        Vec2::new(40.0, 32.0),
+        Vec2::new(64.0, 96.0),
+        Vec2::new(88.0, 32.0),
+        Vec2::new(112.0, 96.0),
+    ];
+    for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+        // Translucent, so a place two lines both cover shows as darker.
+        let paint =
+            Paint::fill(Color::srgb(0.0, 0.0, 0.0, 0.5)).with_style(Style::Stroke(StrokeStyle {
+                cap,
+                join: LineJoin::Miter,
+                ..StrokeStyle::new(10.0)
+            }));
+        let mut polygon = Canvas::new(SIZE);
+        polygon.clear(Color::WHITE);
+        polygon
+            .draw_points(PointMode::Polygon, &points, &paint)
+            .expect("polygon");
+        let mut lines = Canvas::new(SIZE);
+        lines.clear(Color::WHITE);
+        for pair in points.windows(2) {
+            lines.draw_line(pair[0], pair[1], &paint).expect("line");
+        }
+        let (polygon, lines) = (render(&mut ctx, polygon), render(&mut ctx, lines));
+        assert!(polygon == lines, "{cap:?}: a polygon is its lines");
+        // Above the corner at (40, 32), where a miter's tip would be and no
+        // cap of either line reaches.
+        assert_eq!(
+            pixel(&polygon, 40, 20),
+            [255, 255, 255, 255],
+            "{cap:?}: no join reaches past a corner"
+        );
+    }
+}
+
+/// An image filter on the paint filters the points together, once, as a layer
+/// around the call does. Impeller hands the filters one geometry holding every
+/// point. Each point used to be filtered on its own, and where the blurs of
+/// two met they were laid over each other and not added (#507).
+#[test]
+fn an_image_filter_takes_the_points_together() {
+    let Some(mut ctx) = context() else { return };
+    // Two dots that touch, so the blur of each is strong where the other's is.
+    let points = [Vec2::new(54.0, 64.0), Vec2::new(74.0, 64.0)];
+    let stroke = Style::Stroke(StrokeStyle {
+        cap: LineCap::Round,
+        ..StrokeStyle::new(20.0)
+    });
+    let plain = Paint::fill(Color::srgb(0.0, 0.0, 0.0, 1.0)).with_style(stroke);
+    let blur = ImageFilter::blur(4.0);
+
+    let mut on_the_paint = Canvas::new(SIZE);
+    on_the_paint.clear(Color::WHITE);
+    on_the_paint
+        .draw_points(
+            PointMode::Points,
+            &points,
+            &plain.clone().with_image_filter(blur.clone()),
+        )
+        .expect("filtered points");
+    let mut around_the_call = Canvas::new(SIZE);
+    around_the_call.clear(Color::WHITE);
+    around_the_call
+        .save_layer_filtered(Layer::opacity(1.0), None, &blur)
+        .expect("layer");
+    around_the_call
+        .draw_points(PointMode::Points, &points, &plain)
+        .expect("points");
+    around_the_call.restore();
+    let mut one_at_a_time = Canvas::new(SIZE);
+    one_at_a_time.clear(Color::WHITE);
+    for point in points {
+        one_at_a_time
+            .draw_points(
+                PointMode::Points,
+                &[point],
+                &plain.clone().with_image_filter(blur.clone()),
+            )
+            .expect("a filtered point");
+    }
+    let on_the_paint = render(&mut ctx, on_the_paint);
+    let around_the_call = render(&mut ctx, around_the_call);
+    let one_at_a_time = render(&mut ctx, one_at_a_time);
+
+    let worst = on_the_paint
+        .iter()
+        .zip(&around_the_call)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
     assert!(
-        butt.chunks_exact(4).all(|texel| texel == first),
-        "a butt cap adds nothing to a segment of no length, so nothing is drawn"
+        worst <= 1,
+        "a filter on the paint is {worst} from a filtered layer around the call"
+    );
+    // Between the two, where each one's blur is about half: together they add.
+    let (together, apart) = (
+        pixel(&on_the_paint, 64, 64)[0],
+        pixel(&one_at_a_time, 64, 64)[0],
+    );
+    assert!(
+        together + 20 < apart,
+        "the two blurs add where they meet: {together} together, {apart} one at a time"
     );
 }
 
@@ -17160,24 +17300,88 @@ fn a_field_of_points_is_one_draw_with_the_edge_each_dot_had() {
         "the field should draw something, got {lit} pixels"
     );
 
-    let differing = field_pixels
-        .chunks_exact(4)
-        .zip(dot_pixels.chunks_exact(4))
-        .filter(|(a, b)| a != b)
-        .count();
-    let worst = field_pixels
+    // The edge each dot has, held to what it is: a pixel is covered by half
+    // less its center's distance outside the circle. This compared the field
+    // with the sixteen circles, which were equal to the last bit while both
+    // differenced their function across the pixel. A point field now takes
+    // the edge's width from the chain rule, which is exact for a circle and is
+    // what lets a point a pixel across be drawn on any pixel corner; a circle
+    // goes through the rounded rectangle, which still differences, and is a
+    // dozen levels softer or harder on a few edge pixels, by the device.
+    // A tessellated dot was ninety-two levels off.
+    let mut worst = 0.0f32;
+    for y in 0..SIZE.height {
+        for x in 0..SIZE.width {
+            let at = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let outside = points
+                .iter()
+                .map(|center| at.distance(*center) - radius)
+                .fold(f32::INFINITY, f32::min);
+            let covered = (0.5 - outside).clamp(0.0, 1.0) * 255.0;
+            worst = worst.max((f32::from(pixel(&field_pixels, x, y)[0]) - covered).abs());
+        }
+    }
+    assert!(
+        worst <= 3.0,
+        "a dot of the field is {worst} levels from the coverage of a circle"
+    );
+    let from_circles = field_pixels
         .iter()
         .zip(&dot_pixels)
         .map(|(a, b)| (*a as i32 - *b as i32).abs())
         .max()
         .unwrap_or(0);
-    assert_eq!(
-        (differing, worst),
-        (0, 0),
-        "one draw should be the same picture as sixteen: {differing} pixel(s) \
-         differ, worst by {worst}. Without the pixel of outset on the quad this \
-         is ninety-two pixels, where the disc meets the quad it is drawn on"
+    assert!(
+        from_circles <= 24,
+        "one draw should be the picture sixteen make, and is {from_circles} from it"
     );
+}
+
+/// A point a pixel across is drawn wherever it is, in the plain field and
+/// in a filtered one.
+///
+/// It used to depend on the pixel corner it was centered on. The fragments
+/// of a 2x2 quad are what a derivative differences, and a disc centered on
+/// the corner the four share has one value of its function at all four: the
+/// edge came out with no width, each fragment all in or all out, and for a
+/// disc half a pixel in radius that is out. One in four of a grid of such
+/// points on whole coordinates was missing, in every mode of drawing them.
+#[test]
+fn a_small_point_is_drawn_on_every_pixel_corner() {
+    let Some(mut ctx) = context() else { return };
+    let points: Vec<Vec2> = (0..100)
+        .map(|i| Vec2::new(14.0 + (i % 10) as f32 * 10.0, 14.0 + (i / 10) as f32 * 10.0))
+        .collect();
+    for (route, filter) in [
+        ("plain", ImageFilter::None),
+        ("blurred", ImageFilter::blur(1.0)),
+    ] {
+        for width in [0.2, 1.0] {
+            let paint = Paint::fill(Color::srgb(0.0, 0.0, 0.0, 1.0))
+                .with_style(Style::Stroke(StrokeStyle {
+                    cap: LineCap::Round,
+                    ..StrokeStyle::new(width)
+                }))
+                .with_image_filter(filter.clone());
+            let mut canvas = Canvas::new(SIZE);
+            canvas.clear(Color::WHITE);
+            canvas
+                .draw_points(PointMode::Points, &points, &paint)
+                .expect("points");
+            let pixels = render(&mut ctx, canvas);
+            // Each point's ink is in the pixels around its corner.
+            let drawn = points
+                .iter()
+                .filter(|point| {
+                    let (x, y) = (point.x as u32, point.y as u32);
+                    [(x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)]
+                        .iter()
+                        .any(|&(x, y)| pixel(&pixels, x, y)[0] < 250)
+                })
+                .count();
+            assert_eq!(drawn, 100, "{route}, width {width}: every point is drawn");
+        }
+    }
 }
 
 /// How far a blur reaches from the center of the frame, in device pixels.
@@ -17725,25 +17929,26 @@ fn a_color_filter_that_recolors_nothing_still_draws_the_shape() {
     );
 }
 
-/// A point smaller than a pixel still covers one, and zero is a point.
+/// A point smaller than a pixel still covers one, and one of no width is not
+/// drawn.
 ///
 /// `PointFieldGeometry` widens a point's radius to `0.5f / max_basis` --
 /// `std::max(radius_, min_size)` -- so the smallest point upstream draws covers
-/// a whole pixel. A radius of zero takes that path like any other, since the
-/// only radius it refuses is a negative one, and nothing is dimmed to pay for
-/// the widening the way a thin stroke is.
+/// a whole pixel, and nothing is dimmed to pay for the widening the way a thin
+/// stroke is. It refuses only a negative radius, but a radius of zero never
+/// reaches it: `Canvas::DrawPoints` returns for a radius of zero or less. This
+/// renderer followed the inner guard alone and drew a point one pixel across
+/// at a width of zero (#507).
 ///
-/// This renderer drew nothing at a width of zero and drew a sub-pixel point at
-/// whatever the sample grid gave it, which is the same pair of faults a thin
-/// stroke had. Both routes are checked, because a point field is one draw for
-/// the whole scatter while a blurred or shaded point falls back to a circle
-/// each: a widening applied to one and not the other would show only on a scene
-/// carrying a filter.
+/// Every route is checked: a field is one draw, a filtered field is that in a
+/// layer, and a point with a mask blur is a circle each. A widening or a
+/// refusal on one and not another would show only on a scene carrying a
+/// filter.
 #[test]
 fn a_point_smaller_than_a_pixel_still_covers_one() {
     let Some(mut ctx) = context() else { return };
 
-    let lit = |ctx: &mut Context, width: f32, blurred: bool| {
+    let lit = |ctx: &mut Context, width: f32, route: &str| {
         let mut canvas = Canvas::new(SIZE);
         canvas.clear(Color::WHITE);
         let mut paint =
@@ -17751,12 +17956,17 @@ fn a_point_smaller_than_a_pixel_still_covers_one() {
                 cap: LineCap::Round,
                 ..StrokeStyle::new(width)
             }));
-        if blurred {
-            // Anything that needs a layer takes the per-point route instead.
-            paint.image_filter = ImageFilter::blur(1.0);
+        match route {
+            "the filtered route" => paint.image_filter = ImageFilter::blur(1.0),
+            "the per-point route" => paint.mask_blur = 1.0,
+            _ => {}
         }
+        // In the middle of a pixel. The per-point route draws a circle,
+        // which is a rounded rectangle, and one that small centered on a
+        // pixel corner can come out with no edge and so not at all. The
+        // field's own corners are `a_small_point_is_drawn_on_every_pixel_corner`.
         canvas
-            .draw_points(PointMode::Points, &[Vec2::new(64.0, 64.0)], &paint)
+            .draw_points(PointMode::Points, &[Vec2::new(64.5, 64.5)], &paint)
             .expect("the point");
         let pixels = render(ctx, canvas);
         (0..128u32)
@@ -17765,18 +17975,18 @@ fn a_point_smaller_than_a_pixel_still_covers_one() {
             .count()
     };
 
-    for blurred in [false, true] {
-        let route = match blurred {
-            true => "the per-point route",
-            false => "the field route",
-        };
-        assert!(
-            lit(&mut ctx, 0.0, blurred) > 0,
-            "{route}: a width of zero is a point one pixel across, and drew \
-             nothing"
+    for route in [
+        "the field route",
+        "the filtered route",
+        "the per-point route",
+    ] {
+        assert_eq!(
+            lit(&mut ctx, 0.0, route),
+            0,
+            "{route}: a point of no width is not drawn"
         );
         assert!(
-            lit(&mut ctx, 0.1, blurred) > 0,
+            lit(&mut ctx, 0.1, route) > 0,
             "{route}: a point a twentieth of a pixel in radius is widened to \
              half of one, and drew nothing"
         );
