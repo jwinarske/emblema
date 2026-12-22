@@ -791,6 +791,8 @@ pub struct VulkanContext {
     allocator: Option<gpu_allocator::vulkan::Allocator>,
     memory_used: emblema_hal::MemoryUse,
     memory_peak: emblema_hal::MemoryUse,
+    /// The most [`Self::memory_reserved`] has been.
+    reserved_peak: u64,
     /// The size of the block an image is placed in. An image larger than half
     /// of it is given memory of its own: see [`Self::allocate_image`].
     image_block: u64,
@@ -1377,6 +1379,7 @@ impl VulkanContext {
             allocator: Some(allocator),
             memory_used: emblema_hal::MemoryUse::default(),
             memory_peak: emblema_hal::MemoryUse::default(),
+            reserved_peak: 0,
             image_block,
             // Core from 1.1. Before it the allocation would name a structure
             // from an extension this context did not enable.
@@ -1963,11 +1966,22 @@ impl VulkanContext {
 
     /// The device memory taken from the driver, in bytes: the blocks, which
     /// are more than what textures and buffers in them occupy, and the memory
-    /// of the images given their own.
+    /// of the images given their own. Memory the allocator does not place is
+    /// not in it: a transient image's lazily allocated memory, and what an
+    /// image was imported or exported with.
+    ///
+    /// A sum over the blocks, so cheap enough to ask every frame.
     pub fn memory_reserved(&self) -> u64 {
         self.allocator
             .as_ref()
-            .map_or(0, |a| a.generate_report().total_capacity_bytes)
+            .map_or(0, gpu_allocator::vulkan::Allocator::capacity)
+    }
+
+    /// The most [`Self::memory_reserved`] has been since the context was
+    /// made or last recovered, a block made and given back between two frames
+    /// included.
+    pub fn memory_reserved_peak(&self) -> u64 {
+        self.reserved_peak
     }
 
     /// Everything the layer has reported for this context so far.
@@ -2104,6 +2118,9 @@ impl VulkanContext {
     ) -> std::result::Result<gpu_allocator::vulkan::Allocation, gpu_allocator::AllocationError>
     {
         let allocation = self.allocator_mut().allocate(desc)?;
+        // Only an allocation takes memory from the driver, so the most ever
+        // taken is known here and nowhere else has to ask.
+        self.reserved_peak = self.reserved_peak.max(self.memory_reserved());
         if allocation.is_dedicated() {
             self.dedicated.live += 1;
         }

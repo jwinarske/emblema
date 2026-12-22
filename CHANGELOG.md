@@ -109,6 +109,13 @@ overlap each is its own now, as two of different paints were. That costs a draw
 each on Vulkan too, where they were right. What one call draws is still one draw:
 points, sprites or glyphs that overlap in one don't blend with each other.
 
+**`VulkanContext::memory_reserved` no longer builds a report.** It asked the
+allocator for a report of every live allocation, names copied, to read one sum
+from it. It now sums the blocks' sizes and allocates nothing, so an embedder can
+ask every frame. `VulkanContext::memory_reserved_peak` is the most it has been
+since the context was made or last recovered, kept where memory is allocated, so
+a block made and given back between two frames is counted.
+
 **A large texture no longer leaves half a block empty.** On Vulkan, every image
 was placed in one of the allocator's blocks, so two just over half a block could
 not share one and each took a block of its own. A Flutter homescreen whose

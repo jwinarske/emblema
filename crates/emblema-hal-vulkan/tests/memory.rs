@@ -164,6 +164,35 @@ fn a_texture_over_half_a_block_is_given_memory_of_its_own() {
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
 
+/// The most ever reserved outlives what reserved it: a second block made for
+/// a texture and given back when the texture goes.
+#[test]
+fn the_most_reserved_is_kept_after_a_block_is_given_back() {
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 16 * MIB,
+        host: 16 * MIB,
+    })) else {
+        return;
+    };
+    assert_eq!(ctx.memory_reserved_peak(), 0);
+    // 6.25 MiB each: two to a block, so five take three blocks.
+    let desc = TextureDescriptor::offscreen(Extent2D::new(1280, 1280), PixelFormat::Rgba8Unorm);
+    let textures: Vec<_> = (0..5)
+        .map(|_| ctx.create_texture(&desc).expect("texture"))
+        .collect();
+    let most = ctx.memory_reserved();
+    assert_eq!(ctx.memory_reserved_peak(), most);
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    assert!(
+        ctx.memory_reserved() < most,
+        "blocks are given back: {} of {most}",
+        ctx.memory_reserved()
+    );
+    assert_eq!(ctx.memory_reserved_peak(), most);
+}
+
 /// Blocks asked for below the allocator's least are made at 4 MiB, and an image
 /// is measured against that: 1.4 MiB fits in half of one.
 #[test]
