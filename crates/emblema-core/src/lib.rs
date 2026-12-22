@@ -21,6 +21,7 @@ pub mod vertices;
 
 pub use canvas::{
     Canvas, Layer, Morphology, Pass, PointMode, Recording, Rect, RoundingRadii, TextureSource,
+    SHADER_OVERLAP_LAYERS,
 };
 pub use color::{Color, ColorSpace};
 pub use emblema_text::{Atlas, AtlasError, AtlasRect, Coverage, GlyphKey, PositionedGlyph};
