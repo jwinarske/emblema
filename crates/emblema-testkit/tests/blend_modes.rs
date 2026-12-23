@@ -1674,3 +1674,154 @@ fn the_pieces_of_one_call_are_blended_with_what_is_under_it_once() {
     }
     eprintln!("checked {checked} pairs of one call that share pixels");
 }
+
+/// A layer composited by an advanced mode is the same picture in a pass that
+/// something else made multisampled. On GLES in the blend unit it was not:
+/// the driver shades such a pass once a sample, and the layer, read through
+/// a linear filter at each sample's place, came out with its edges a pixel
+/// soft (#550).
+fn check_layer_in_a_multisampled_pass<H: Hal>(
+    ctx: &mut H::Context,
+    backend: &str,
+    in_shader: bool,
+) -> usize
+where
+    H::Context: HalContext<Hal = H>,
+{
+    use emblema_core::{Canvas, Color, Layer, LineCap, Paint, PathBuilder, PointMode, Style};
+
+    if !in_shader && !ctx.capabilities().advanced_blend {
+        return 0;
+    }
+    let mut checked = 0;
+    for &mode in BlendMode::ADVANCED {
+        let mut draw = |multisampled: bool| {
+            let mut canvas =
+                Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+            let ground = Color::srgb(0.8, 0.6, 0.4, 1.0);
+            canvas.clear(ground);
+            if multisampled {
+                // A triangle in a corner, the color of what it is on: all it
+                // changes is that the pass has samples.
+                let mut path = PathBuilder::new();
+                path.move_to(glam::Vec2::new(28.0, 28.0))
+                    .line_to(glam::Vec2::new(31.0, 28.0))
+                    .line_to(glam::Vec2::new(31.0, 31.0))
+                    .close();
+                canvas
+                    .draw_path(&path.build(), &Paint::fill(ground))
+                    .expect("path");
+            }
+            // Round and off the pixel grid, for an edge of every coverage.
+            let mut paint = Paint::stroke(Color::srgb(0.35, 0.5, 0.8, 1.0), 11.0);
+            if let Style::Stroke(stroke) = &mut paint.style {
+                stroke.cap = LineCap::Round;
+            }
+            canvas.save_layer(Layer::opacity(1.0).with_blend(mode));
+            let points = [glam::Vec2::new(8.3, 10.6), glam::Vec2::new(14.7, 12.2)];
+            canvas
+                .draw_points(PointMode::Points, &points, &paint)
+                .expect("points");
+            canvas.restore();
+            let recording = canvas.finish();
+            let format = PixelFormat::Rgba8Unorm;
+            emblema_core::render_offscreen_into::<H>(ctx, &recording, &[], format).expect("drawn")
+        };
+        let (plain, multisampled) = (draw(false), draw(true));
+        let mut worst = 0;
+        // Clear of the triangle.
+        for y in 0..24 {
+            for x in 0..24 {
+                let i = (y * 32 + x) * 4;
+                for c in 0..4 {
+                    worst = worst.max(plain[i + c].abs_diff(multisampled[i + c]));
+                }
+            }
+        }
+        expect_true!(
+            worst <= 1,
+            "{backend} {mode}: a layer in a multisampled pass is {worst} from the same in one \
+             that is not"
+        );
+        checked += 1;
+    }
+    checked
+}
+
+#[gtest]
+fn a_layer_blends_the_same_in_a_multisampled_pass() {
+    let mut checked = 0;
+    for in_shader in [true, false] {
+        let route = match in_shader {
+            true => "in the shader",
+            false => "in the blend unit",
+        };
+        for (preference, label) in [
+            (DevicePreference::Auto, "vulkan/auto"),
+            (DevicePreference::Software, "vulkan/software"),
+        ] {
+            if let Ok(mut ctx) = Validated::new(preference) {
+                let label = format!("{label}, {route}");
+                checked +=
+                    check_layer_in_a_multisampled_pass::<VulkanHal>(&mut ctx, &label, in_shader);
+            }
+        }
+        if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+            let label = format!("gles, {route}");
+            checked += check_layer_in_a_multisampled_pass::<GlesHal>(&mut ctx, &label, in_shader);
+        }
+    }
+    expect_true!(checked > 0, "no device drew a layer in a multisampled pass");
+}
+
+/// A layer blurred past the blur's tap budget ends on a smaller pass, and the
+/// composite that scales it up again filters it: read at the nearest texel
+/// it would be blocks as wide as the reduction.
+#[gtest]
+fn a_wide_blur_on_a_layer_is_scaled_up_smoothly() {
+    use emblema_core::{Canvas, Color, Layer, Paint};
+    let mut checked = 0;
+    let mut check = |pixels: Vec<u8>, backend: &str| {
+        // Along the middle row, across the rectangle's blurred edge.
+        let row = |x: usize| i32::from(pixels[(128 * 256 + x) * 4]);
+        let step = (1..256)
+            .map(|x| (row(x) - row(x - 1)).abs())
+            .max()
+            .unwrap_or(0);
+        let flat = (1..256).filter(|&x| row(x) == row(x - 1) && row(x) > 8 && row(x) < 200);
+        expect_true!(
+            step <= 5,
+            "{backend}: a blur of 40 steps by {step} between neighboring pixels"
+        );
+        expect_true!(
+            flat.count() < 60,
+            "{backend}: a blur of 40 is flat between neighboring pixels along its slope"
+        );
+        checked += 1;
+    };
+    let scene = || {
+        let mut canvas = Canvas::new(Extent2D::new(256, 256));
+        canvas.clear(Color::BLACK);
+        canvas.save_layer(Layer::opacity(1.0).with_blur_xy(40.0, 40.0));
+        canvas
+            .draw_rect(
+                emblema_core::Rect::new(64.0, 64.0, 192.0, 192.0),
+                &Paint::fill(Color::WHITE),
+            )
+            .expect("rect");
+        canvas.restore();
+        canvas.finish()
+    };
+    let format = PixelFormat::Rgba8Unorm;
+    if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
+        let pixels =
+            emblema_core::render_offscreen_into::<VulkanHal>(&mut ctx, &scene(), &[], format);
+        check(pixels.expect("drawn"), "vulkan");
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        let pixels =
+            emblema_core::render_offscreen_into::<GlesHal>(&mut ctx, &scene(), &[], format);
+        check(pixels.expect("drawn"), "gles");
+    }
+    expect_true!(checked > 0, "no device drew the blur");
+}
