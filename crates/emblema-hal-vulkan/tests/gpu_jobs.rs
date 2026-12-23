@@ -59,6 +59,13 @@ fn contexts() -> Vec<Validated> {
     all
 }
 
+/// Whether `load_pipeline_cache` takes these bytes back: not what a driver
+/// that keeps nothing gives, which is short of a cache's header (20 bytes
+/// from some builds of lavapipe, a bare header of 32 from others).
+fn taken(data: &[u8]) -> bool {
+    data.len() >= 32
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks_exact(4)
@@ -360,6 +367,180 @@ fn the_same_pipeline_built_twice_is_kept_once() {
         draw(&mut ctx, &program, &culled(), &target);
         draw(&mut ctx, &program, &state, &target);
         assert_eq!(ctx.gpu_pipeline_count(), 2);
+        ctx.gpu_destroy_texture(shown);
+        ctx.gpu_destroy_program(program);
+    }
+}
+
+/// What a job compiles is in the context's cache, and so is what a draw
+/// builds for itself: a later run loads it and compiles neither (#514).
+#[test]
+fn what_a_job_built_is_in_the_context_s_cache() {
+    for mut ctx in contexts() {
+        assert!(ctx.pipeline_cache_data().expect("data").is_empty());
+        let program = flat(&mut ctx);
+        let state = DrawState::default();
+        // Making a job makes the cache, with nothing in it yet.
+        let job = ctx.gpu_pipeline_job(&program, &state, &PLAIN).unwrap();
+        let empty = ctx.pipeline_cache_data().expect("data").len();
+        assert!(ctx.gpu_keep_pipeline(on_a_thread(job)).expect("kept"));
+        let after_a_job = ctx.pipeline_cache_data().expect("data");
+        // Another pipeline, built by the draw that needs it.
+        let shown = attachment(&mut ctx, COLOR, 1);
+        let target = PassTarget {
+            colors: vec![ColorAttachment::cleared(&shown, BLUE)],
+            depth_stencil: None,
+        };
+        draw(&mut ctx, &program, &culled(), &target);
+        let after_a_draw = ctx.pipeline_cache_data().expect("data");
+        eprintln!(
+            "pipeline cache: {empty} bytes empty, {} after a job, {} after a draw",
+            after_a_job.len(),
+            after_a_draw.len()
+        );
+        // A driver that keeps nothing (lavapipe) gives the same bytes
+        // whatever was built, and there is nothing to see of it. One whose
+        // cache grew at the draw keeps what it compiles, and has to have
+        // kept the job's as well.
+        if after_a_draw.len() > empty {
+            assert!(
+                after_a_job.len() > empty,
+                "the job left the cache at {empty} bytes"
+            );
+        } else {
+            eprintln!("this driver keeps no pipeline cache");
+        }
+        // And it is a cache the device takes back.
+        assert_eq!(
+            ctx.load_pipeline_cache(&after_a_draw).expect("loaded"),
+            taken(&after_a_draw)
+        );
+        ctx.gpu_destroy_texture(shown);
+        ctx.gpu_destroy_program(program);
+    }
+}
+
+/// A saved cache loaded while a job made earlier has yet to build: the load
+/// does not wait for it and takes its place, the job builds through the
+/// cache it was made with, and what it compiled is in the context's cache
+/// once it is done and the context has built again.
+#[test]
+fn a_cache_is_loaded_before_a_job_made_earlier_has_run() {
+    // A second context of each kind, to learn what the driver's cache does
+    // when nothing is loaded: how large it is with the first pipeline in
+    // it, and whether the second makes it larger. Not every driver's does:
+    // one that keeps compiled shaders and not pipelines has nothing to add
+    // for a pipeline that differs only in its culling.
+    for (mut ctx, mut plain) in contexts().into_iter().zip(contexts()) {
+        let second_grows = {
+            let program = flat(&mut plain);
+            let shown = attachment(&mut plain, COLOR, 1);
+            let target = PassTarget {
+                colors: vec![ColorAttachment::cleared(&shown, BLUE)],
+                depth_stencil: None,
+            };
+            draw(&mut plain, &program, &DrawState::default(), &target);
+            let one = plain.pipeline_cache_data().expect("data").len();
+            draw(&mut plain, &program, &culled(), &target);
+            let two = plain.pipeline_cache_data().expect("data").len();
+            plain.gpu_destroy_texture(shown);
+            plain.gpu_destroy_program(program);
+            two > one
+        };
+        drop(plain);
+        let program = flat(&mut ctx);
+        let state = DrawState::default();
+        let shown = attachment(&mut ctx, COLOR, 1);
+        let target = PassTarget {
+            colors: vec![ColorAttachment::cleared(&shown, BLUE)],
+            depth_stencil: None,
+        };
+        // Something to save, and to load back.
+        let job = ctx.gpu_pipeline_job(&program, &state, &PLAIN).unwrap();
+        let empty = ctx.pipeline_cache_data().expect("data").len();
+        assert!(ctx.gpu_keep_pipeline(on_a_thread(job)).expect("kept"));
+        let saved = ctx.pipeline_cache_data().expect("data");
+
+        // A job that holds the context's cache, and a load under it.
+        let held = ctx.gpu_pipeline_job(&program, &culled(), &PLAIN).unwrap();
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
+        // Loaded again with the job still unrun: merged into that one.
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
+        assert!(ctx.gpu_keep_pipeline(on_a_thread(held)).expect("kept"));
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+        // Both draw, and the draws are where the two caches are merged.
+        draw(&mut ctx, &program, &culled(), &target);
+        draw(&mut ctx, &program, &state, &target);
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+        let merged = ctx.pipeline_cache_data().expect("data");
+        eprintln!(
+            "pipeline cache: {empty} bytes empty, {} saved, {} after the late job",
+            saved.len(),
+            merged.len()
+        );
+        if second_grows {
+            assert!(
+                merged.len() > saved.len(),
+                "the late job's pipeline is not in the cache"
+            );
+        } else {
+            eprintln!("a second pipeline adds nothing to this driver's cache");
+        }
+        assert_eq!(
+            ctx.load_pipeline_cache(&merged).expect("load"),
+            taken(&merged)
+        );
+        ctx.gpu_destroy_texture(shown);
+        ctx.gpu_destroy_program(program);
+    }
+}
+
+/// Caches loaded on the context's thread while jobs build on others:
+/// nothing waits, every job finishes, and what they built draws.
+#[test]
+fn caches_are_loaded_while_jobs_build() {
+    for mut ctx in contexts() {
+        let program = flat(&mut ctx);
+        let state = DrawState::default();
+        let built = on_a_thread(ctx.gpu_pipeline_job(&program, &state, &PLAIN).unwrap());
+        assert!(ctx.gpu_keep_pipeline(built).expect("kept"));
+        let saved = ctx.pipeline_cache_data().expect("data");
+
+        let mut running = Vec::new();
+        for _ in 0..8 {
+            let job = ctx.gpu_pipeline_job(&program, &culled(), &PLAIN).unwrap();
+            running.push(thread::spawn(move || job.run()));
+            assert_eq!(
+                ctx.load_pipeline_cache(&saved).expect("load"),
+                taken(&saved)
+            );
+        }
+        for built in running {
+            let built = built.join().expect("a job ran");
+            ctx.gpu_keep_pipeline(built).expect("kept or turned away");
+        }
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+
+        let shown = attachment(&mut ctx, COLOR, 1);
+        let target = PassTarget {
+            colors: vec![ColorAttachment::cleared(&shown, BLUE)],
+            depth_stencil: None,
+        };
+        draw(&mut ctx, &program, &culled(), &target);
+        draw(&mut ctx, &program, &state, &target);
+        assert_eq!(ctx.gpu_pipeline_count(), 2);
+        // Still a cache the device writes and takes.
+        let saved = ctx.pipeline_cache_data().expect("data");
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
         ctx.gpu_destroy_texture(shown);
         ctx.gpu_destroy_program(program);
     }

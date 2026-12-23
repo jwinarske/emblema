@@ -114,9 +114,14 @@ pub(crate) struct PipelineCache {
     pub(crate) layout: Option<vk::PipelineLayout>,
     pub(crate) render_passes: HashMap<RenderPassKey, vk::RenderPass>,
     pub(crate) pipelines: HashMap<PipelineKey, vk::Pipeline>,
-    /// The driver's own cache, which every pipeline is built through: null
-    /// until the first is built or a saved one is loaded (`compiled.rs`).
-    pub(crate) driver: vk::PipelineCache,
+    /// The driver's own cache, which every pipeline is built through:
+    /// `None` until the first is built or a saved one is loaded
+    /// (`compiled.rs`).
+    pub(crate) driver: Option<std::sync::Arc<crate::compiled::DriverCache>>,
+    /// Caches a load replaced while a job was still building through them,
+    /// until they can be merged into `driver`: see
+    /// `VulkanContext::settle_pipeline_caches`.
+    pub(crate) superseded: Vec<std::sync::Arc<crate::compiled::DriverCache>>,
 }
 
 impl PipelineCache {
@@ -144,14 +149,14 @@ impl PipelineCache {
             if let Some(layout) = self.layout {
                 device.destroy_pipeline_layout(layout, None);
             }
-            if self.driver != vk::PipelineCache::null() {
-                device.destroy_pipeline_cache(self.driver, None);
-            }
         }
+        // Destroyed here unless a pipeline is being built through it on
+        // another thread, and then when that is done.
+        self.driver = None;
+        self.superseded.clear();
         self.pipelines.clear();
         self.render_passes.clear();
         self.layout = None;
-        self.driver = vk::PipelineCache::null();
     }
 }
 
@@ -1016,7 +1021,7 @@ impl VulkanContext {
         };
         let pipeline = build_pipeline(
             &device,
-            cache,
+            cache.cache,
             key,
             render_pass,
             layout,
