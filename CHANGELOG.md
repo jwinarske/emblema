@@ -74,7 +74,11 @@ lookups took 0.5 ms at the start of a ninety-five second run and 2.3 ms at
 its end with the thread held on a fast core, and 2.1 ms growing to 10.3
 where the scheduler put it; everything else a draw does stayed as it was.
 The finished ones are now forgotten whenever a new submission first uses the
-resource, and a draw finds its own submission first. The memory they took,
+resource, and a draw finds its own submission first. The same run's
+forty-six draws then take 2.7 ms from start to end where they took 4.7 ms
+growing to 13.7, and 0.59 ms on a fast core where 1.1 growing to 2.9; the
+scene holds about 20 frames a second to the end of the run where it fell
+from 16 to under 14. The memory they took,
 eight to twenty-four bytes a resource a submission, no longer grows either.
 
 **A pass's multisample and stencil buffers take lazily allocated memory.**
