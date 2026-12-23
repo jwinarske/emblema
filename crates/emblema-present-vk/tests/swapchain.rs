@@ -319,6 +319,14 @@ fn a_loss_while_a_frame_is_acquired_is_reported_as_one() {
 /// One frame of solid color into `target`, presented.
 fn present_one(ctx: &mut VulkanContext, target: &mut SwapchainTarget) -> emblema_hal::Result<()> {
     target.acquire(ctx)?;
+    present_one_acquired(ctx, target)
+}
+
+/// The same, into the frame already acquired.
+fn present_one_acquired(
+    ctx: &mut VulkanContext,
+    target: &mut SwapchainTarget,
+) -> emblema_hal::Result<()> {
     let mut batch = Batch::new();
     batch
         .push(
@@ -1154,6 +1162,107 @@ fn asking_about_a_frame_still_drawing_does_not_wait_for_it() {
             }
             layers *= 2;
             assert!(layers <= 1024, "no frame was ever seen still drawing");
+        }
+    });
+}
+
+/// A frame asked for without waiting is the frame `acquire` gives, and is
+/// drawn and presented the same; asking never counts as a throttle wait
+/// (#520).
+#[test]
+fn a_frame_is_asked_for_without_waiting() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let mut given = 0;
+        let started = std::time::Instant::now();
+        while given < 8 {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "only {given} frames were given in a minute"
+            );
+            if target.try_acquire(ctx).expect("asked").is_none() {
+                // Not yet: nothing is acquired, and asking again is allowed.
+                assert!(target.acquired_image().is_err());
+                std::thread::yield_now();
+                continue;
+            }
+            // Acquired, as by `acquire`: a second is refused either way.
+            assert!(target.try_acquire(ctx).is_err());
+            assert!(target.acquire(ctx).is_err());
+            present_one_acquired(ctx, target).expect("drawn and presented");
+            given += 1;
+        }
+        assert_eq!(target.presented_frames(), 8);
+        assert_eq!(target.throttle_waits(), 0, "asking was counted as a wait");
+    });
+}
+
+/// A slot whose last frame is still being drawn is "not yet", and nothing
+/// waits for it. How heavy a frame has to be depends on the GPU, so it grows
+/// until one is still drawing two frames on. On lavapipe none ever is, a
+/// present there having waited for the drawing, and all this checks is that
+/// asking is not counted as a wait.
+#[test]
+fn a_slot_still_being_drawn_into_is_not_waited_for() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        let size = Extent2D::new(1024, 1024);
+        resize_surface(size);
+        target.reconfigure(ctx, size).expect("reconfigure");
+        let mut layers = 8;
+        loop {
+            // A heavy frame, then light ones until the heavy one's slot
+            // comes round again.
+            target.acquire(ctx).expect("acquire");
+            let mut batch = Batch::new();
+            for _ in 0..layers {
+                batch
+                    .push(
+                        &FULL,
+                        &QUAD,
+                        Material::solid([0.1, 0.1, 0.1, 0.1]),
+                        BlendMode::SrcOver,
+                    )
+                    .expect("push");
+            }
+            target
+                .submit(ctx, &batch, PassDescriptor::clear([0.0; 4]))
+                .expect("submit");
+            let heavy = target.last_serial();
+            target.present(ctx).expect("present");
+            present_one(ctx, target).expect("a light frame");
+            let waits = target.throttle_waits();
+            let asked = std::time::Instant::now();
+            let ready = target.try_acquire(ctx).expect("asked").is_some();
+            let took = asked.elapsed();
+            let drawing = target.completed_serial(ctx).expect("completed") < heavy;
+            assert_eq!(
+                target.throttle_waits(),
+                waits,
+                "asking was counted as a wait"
+            );
+            if !ready {
+                // Nothing acquired, and the frame is there once it can be.
+                assert!(target.acquired_image().is_err());
+                target.wait_for_serial(ctx, heavy).expect("wait");
+                let started = std::time::Instant::now();
+                while target.try_acquire(ctx).expect("asked").is_none() {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+                    std::thread::yield_now();
+                }
+            } else {
+                assert!(
+                    !drawing,
+                    "a slot was given while its frame was still drawing ({took:?})"
+                );
+            }
+            present_one_acquired(ctx, target).expect("the frame asked for");
+            if !ready {
+                break;
+            }
+            layers *= 2;
+            if layers > 1024 {
+                eprintln!("skipping: no frame was still drawing two frames on");
+                break;
+            }
         }
     });
 }

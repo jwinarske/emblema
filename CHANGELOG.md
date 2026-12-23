@@ -21,6 +21,17 @@ modules no test had compared. Neither profile carries them now, which is what
 release builds have always had; a capture in a tool such as RenderDoc shows
 ids where a debug build showed names.
 
+**A frame can be asked for without waiting.** `PresentTarget::try_acquire`
+is `acquire` that answers `None` where `acquire` would wait: for the frame
+that last used a slot to finish, or for the display to give an image back or
+flip away from one. No frame is acquired after a `None`, so a thread with
+other work for the device does some and asks again; `acquire` is still what
+names a frame or a display that never comes back as a timeout. The swapchain target
+looks at the fence and asks the engine with a timeout of zero, and the DRM
+target takes the events that have arrived and waits for none. Other targets
+have the default, which is `acquire`. What a platform's swapchain does with
+a zero timeout is its own, and was not measured on Android.
+
 **Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
 gradient of two to four stops, clamped past its ends, now has a shader of its
 own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from

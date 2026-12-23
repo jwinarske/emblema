@@ -70,6 +70,9 @@ struct Recording {
     commits_to_refuse: usize,
     /// How many it has refused.
     refused: usize,
+    /// How many of the next commits the display takes and does not flip to,
+    /// as one that has stopped does. Here for the same reason.
+    flips_to_withhold: usize,
 }
 
 /// A display that records what it was asked to do and flips on demand.
@@ -191,8 +194,10 @@ impl ScanoutOutput for FakeOutput {
             had_fence: false,
             allow_modeset: request.allow_modeset,
         });
+        let withheld = log.flips_to_withhold > 0;
+        log.flips_to_withhold -= usize::from(withheld);
         drop(log);
-        if self.auto_flip {
+        if self.auto_flip && !withheld {
             self.pending
                 .push(OutputEvent::FlipComplete { fb: request.fb });
         }
@@ -406,6 +411,75 @@ fn a_buffer_still_on_screen_is_never_handed_back() {
     assert!(
         log.lock().unwrap().waits > 0,
         "acquire spun instead of waiting"
+    );
+
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// Asked without waiting, a ring with no slot free says "not yet" and waits
+/// for no event; with one free it gives the frame `acquire` would (#520).
+#[test]
+fn a_frame_is_asked_for_without_waiting() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("scanout target");
+    target.set_flip_timeout(std::time::Duration::from_millis(50));
+    let batch = scene();
+    let draw = |ctx: &mut VulkanContext, target: &mut DrmScanoutTarget<VulkanHal, FakeOutput>| {
+        // A slot is free of the display, and of the GPU once the frame
+        // last drawn into it has finished. Given then, and the same one
+        // when asked again before it is presented, as `acquire` gives it.
+        let started = std::time::Instant::now();
+        while target.try_acquire(ctx).expect("asked").is_none() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "no slot came free of the GPU in a minute"
+            );
+            std::thread::yield_now();
+        }
+        assert!(target.try_acquire(ctx).expect("asked again").is_some());
+        let image = target.acquire(ctx).expect("the frame already acquired");
+        let fence = ctx
+            .submit_batch_deferred(image, &batch, PassDescriptor::clear([0.0; 4]))
+            .expect("drawn");
+        target.set_frame_fence(fence).expect("fence");
+        target.present(ctx).expect("presented");
+    };
+    for _ in 0..5 {
+        draw(&mut ctx, &mut target);
+    }
+    assert_eq!(log.lock().unwrap().commits.len(), 5);
+
+    // The display takes the next frame and does not flip to it: the frame
+    // it shows and the one it was given are both its own, and there is no
+    // slot. Asking does not wait for one.
+    log.lock().unwrap().flips_to_withhold = 1;
+    draw(&mut ctx, &mut target);
+    let waits = log.lock().unwrap().waits;
+    for _ in 0..3 {
+        assert!(
+            target.try_acquire(&mut ctx).expect("asked").is_none(),
+            "a slot the display holds was handed back"
+        );
+    }
+    assert_eq!(
+        log.lock().unwrap().waits,
+        waits,
+        "asking waited for an event"
+    );
+    // And the wait that `acquire` makes is still there to be had.
+    let error = match target.acquire(&mut ctx) {
+        Ok(_) => panic!("a slot the display holds was handed back"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, emblema_hal::Error::Timeout { .. }),
+        "got {error}"
     );
 
     target.destroy(&mut ctx);
