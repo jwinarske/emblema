@@ -215,6 +215,30 @@ reads in another memory type, as RADV does; and whatever is beyond the count.
 Whether it removes those milliseconds on a board is not measured here yet
 (#554).
 
+**A context says how many memory blocks it has had.**
+`VulkanContext::memory_blocks_peak` gives the most device and host blocks
+there have been at once, as a `HeldBlocks`: what to pass to
+`hold_memory_blocks` on a later run, which until now nothing reported.
+`memory_blocks` is the count at the moment. Only a block one held could
+stand in for is counted: held blocks are, and memory an image or a buffer has
+to itself is not (an image over half a block, an upload over a whole one), nor
+a block only readbacks are in on a device that reads through other memory
+than it writes (RADV), nor a block the allocator keeps empty. A block is of
+the kind of the first thing placed in it, so where textures and buffers share
+blocks each is counted once. A run that holds what the last one said can say
+one more, since a held block has 64 KiB less room, and the run after holds
+that. `Context` has both,
+`None` on GLES (#562).
+
+**Kept upload buffers can be given back on their own.**
+`VulkanContext::release_upload_buffers` frees the upload buffers kept
+between submissions, up to 32 MiB, and leaves the kept multisample and
+stencil buffers and descriptor pools, which `release_pass_buffers` frees
+with them. The kept buffers age by finished submissions only, so an
+application that loaded a large image and then stopped drawing held them
+for as long as it was idle. `Context::release_upload_buffers` is the same,
+and does nothing on GLES (#563).
+
 **A gradient in one call's layer keeps its dither as the call moves.** The
 layer that points, sprites and glyphs of one call are drawn in under an
 advanced mode started at the corner of its content, and a gradient's dither

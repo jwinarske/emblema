@@ -11,6 +11,8 @@
 //! has a small allocation of this module's in it, a pin, which nothing is
 //! ever bound to. A block with something in it is not given back.
 
+use std::collections::HashMap;
+
 use ash::vk;
 use emblema_hal::{Error, HeldBlocks, Result};
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
@@ -36,6 +38,15 @@ pub(crate) struct Held {
     host: Vec<Allocation>,
     /// What was last asked for, which a recovered context asks for again.
     asked: HeldBlocks,
+    /// The blocks with something of the context's in them: the kind of the
+    /// first thing placed in each since it was last empty, and how many
+    /// things are in it now.
+    occupied: HashMap<vk::DeviceMemory, (Kind, u32)>,
+    /// The properties of the memory an upload's staging is placed in, once
+    /// one has been: what a host block that can be held is made of.
+    host_memory: Option<vk::MemoryPropertyFlags>,
+    /// The most blocks of each kind there have been at once.
+    most: HeldBlocks,
 }
 
 /// One of the two kinds of block.
@@ -43,6 +54,9 @@ pub(crate) struct Held {
 enum Kind {
     Device,
     Host,
+    /// A block only readbacks are in, of memory no upload has been placed
+    /// in: not one a held block would stand in for, and not counted.
+    Readback,
 }
 
 impl VulkanContext {
@@ -50,9 +64,8 @@ impl VulkanContext {
     /// now, and keep them when nothing is in them, so that what a later
     /// frame places in a block finds one made. Returns what is held after.
     ///
-    /// Call it once the context is made, with the blocks an earlier run
-    /// ended with. [`Self::memory_peak`] over the block size is more than
-    /// that where images had memory of their own, which it counts too.
+    /// Call it once the context is made, with what
+    /// [`Self::memory_blocks_peak`] said at the end of an earlier run.
     /// Asking for fewer than are held lets the rest go, each when it is next
     /// empty; asking for none holds nothing, and the allocator still keeps
     /// the last block of a memory type, as it always has.
@@ -66,8 +79,9 @@ impl VulkanContext {
     ///
     /// - an image larger than half a block, which is given memory of its
     ///   own: a 1920x1080 target with 16 MiB blocks is one;
-    /// - an upload within 64 KiB of a block's size or over it, since each
-    ///   held block has 64 KiB nothing else can use;
+    /// - an upload within 64 KiB of a block's size or over it, and whatever
+    ///   fills a block to within 64 KiB, since each held block has 64 KiB
+    ///   nothing else can use;
     /// - a readback, on a device that places what the host reads in memory
     ///   of another type than what it writes (RADV does);
     /// - whatever is beyond the count.
@@ -100,6 +114,9 @@ impl VulkanContext {
                 self.hold_more(kind, wanted)?;
             }
         }
+        // A block no longer held is still one of the kind of what is in it,
+        // which may be the other kind than it was held as.
+        self.raise_most();
         Ok(self.held_memory_blocks())
     }
 
@@ -118,13 +135,130 @@ impl VulkanContext {
         }
     }
 
+    /// How many blocks of each kind the context has now: the ones with
+    /// something in them and the ones held. See
+    /// [`Self::memory_blocks_peak`] for what to hold.
+    ///
+    /// Only a block that one held could stand in for is counted. Not
+    /// counted:
+    ///
+    /// - memory an image or a buffer has to itself: an image over half a
+    ///   block, and an upload or a buffer over a whole one;
+    /// - a block only readbacks are in, on a device that places what the
+    ///   host reads in memory of another kind than what it writes (RADV
+    ///   does);
+    /// - a block the allocator keeps with nothing in it, the last of a
+    ///   memory type, unless it is held.
+    ///
+    /// A block is of the kind of the first thing placed in it. On a device
+    /// with one kind of memory textures and buffers share blocks, and each
+    /// block is still counted once.
+    pub fn memory_blocks(&self) -> HeldBlocks {
+        let mut blocks = self.held_memory_blocks();
+        for (memory, (kind, _)) in &self.held.occupied {
+            if !self.is_pinned(*memory) {
+                match kind {
+                    Kind::Device => blocks.device += 1,
+                    Kind::Host => blocks.host += 1,
+                    Kind::Readback => {}
+                }
+            }
+        }
+        blocks
+    }
+
+    /// The most [`Self::memory_blocks`] has been of each kind since the
+    /// context was made or last recovered: what to pass to
+    /// [`Self::hold_memory_blocks`] on a later run. The two counts are each
+    /// the most of its kind, which may not have been at the same moment.
+    ///
+    /// Held blocks are in it, so a run that holds what the last one said
+    /// never says fewer. It can say one more: each held block has 64 KiB
+    /// less room than one not held, so a load that filled its blocks to
+    /// within that needs another, which this then counts and the run after
+    /// holds. A run in which [`Self::memory_reserved_peak`] is what
+    /// [`Self::memory_reserved`] was once the blocks were held made none.
+    pub fn memory_blocks_peak(&self) -> HeldBlocks {
+        self.held.most
+    }
+
+    /// Whether an allocation is in a block, and not memory of its own. The
+    /// allocator gives one over a block's size a block to itself without
+    /// calling it dedicated.
+    fn in_a_block(&self, allocation: &Allocation, location: MemoryLocation) -> bool {
+        let block = match location {
+            MemoryLocation::GpuOnly => self.image_block,
+            _ => self.host_block,
+        };
+        !allocation.is_dedicated() && allocation.size() <= block
+    }
+
+    /// Counts an allocation just made into the block it is in.
+    pub(crate) fn count_placed(&mut self, allocation: &Allocation, location: MemoryLocation) {
+        if !self.in_a_block(allocation, location) {
+            return;
+        }
+        let kind = match location {
+            MemoryLocation::GpuOnly => Kind::Device,
+            MemoryLocation::CpuToGpu => {
+                self.held
+                    .host_memory
+                    .get_or_insert(allocation.memory_properties());
+                Kind::Host
+            }
+            // What the host reads: a host block where it is the memory
+            // uploads are placed in, as on most devices.
+            _ if self.held.host_memory == Some(allocation.memory_properties()) => Kind::Host,
+            _ => Kind::Readback,
+        };
+        // SAFETY: the handle is only a key, never used.
+        let memory = unsafe { allocation.memory() };
+        let entry = self.held.occupied.entry(memory).or_insert((kind, 0));
+        // A block is one more to count when its first thing is placed, or
+        // the first that makes it more than a readback's.
+        let more = kind != Kind::Readback && (entry.1 == 0 || entry.0 == Kind::Readback);
+        if entry.0 == Kind::Readback {
+            entry.0 = kind;
+        }
+        entry.1 += 1;
+        if more {
+            self.raise_most();
+        }
+    }
+
+    /// Counts an allocation about to be freed out of the block it is in.
+    /// `location` is the one it was made with.
+    pub(crate) fn count_removed(&mut self, allocation: &Allocation, location: MemoryLocation) {
+        if !self.in_a_block(allocation, location) {
+            return;
+        }
+        // SAFETY: the handle is only a key, never used.
+        let memory = unsafe { allocation.memory() };
+        if let Some(entry) = self.held.occupied.get_mut(&memory) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                self.held.occupied.remove(&memory);
+            }
+        }
+    }
+
+    /// Takes the counts as they are into the most there have been.
+    fn raise_most(&mut self) {
+        let now = self.memory_blocks();
+        let most = &mut self.held.most;
+        most.device = most.device.max(now.device);
+        most.host = most.host.max(now.host);
+    }
+
     /// Lets every held block go, before the allocator does.
     pub(crate) fn release_held_blocks(&mut self) {
-        let held = std::mem::take(&mut self.held);
+        let device = std::mem::take(&mut self.held.device);
+        let host = std::mem::take(&mut self.held.host);
+        self.held.asked = HeldBlocks::default();
         if self.allocator.is_none() {
             return;
         }
-        for pin in held.device.into_iter().chain(held.host) {
+        for pin in device.into_iter().chain(host) {
             let _ = self.allocator_mut().free(pin);
         }
     }
@@ -132,7 +266,7 @@ impl VulkanContext {
     fn pins(&mut self, kind: Kind) -> &mut Vec<Allocation> {
         match kind {
             Kind::Device => &mut self.held.device,
-            Kind::Host => &mut self.held.host,
+            Kind::Host | Kind::Readback => &mut self.held.host,
         }
     }
 
@@ -159,7 +293,7 @@ impl VulkanContext {
                 false,
                 self.image_block,
             ),
-            Kind::Host => (
+            Kind::Host | Kind::Readback => (
                 self.staging_memory_types()?,
                 MemoryLocation::CpuToGpu,
                 true,
@@ -208,6 +342,7 @@ impl VulkanContext {
         // Before the fillers go: what was taken while the blocks were made is
         // the most reserved, as for any allocation.
         self.reserved_peak = self.reserved_peak.max(self.memory_reserved());
+        self.raise_most();
         for filler in fillers {
             let _ = self.allocator_mut().free(filler);
         }

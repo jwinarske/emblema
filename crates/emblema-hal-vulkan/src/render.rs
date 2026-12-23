@@ -1107,8 +1107,8 @@ impl VulkanContext {
     /// the sizes they were made at: counted in [`Self::memory_used`]'s `host`,
     /// and no submission's at the moment. At most 32 MiB, and each is freed
     /// once 16 submissions have finished without it, or when
-    /// [`Self::release_pass_buffers`] is called, or when an allocation fails
-    /// for want of memory.
+    /// [`Self::release_upload_buffers`] or [`Self::release_pass_buffers`] is
+    /// called, or when an allocation fails for want of memory.
     pub fn kept_upload_bytes(&self) -> u64 {
         self.staged.bytes()
     }
@@ -1119,6 +1119,19 @@ impl VulkanContext {
         for old in self.staged.tick() {
             self.destroy_staged(old);
         }
+    }
+
+    /// Give back the upload buffers kept between submissions, and nothing
+    /// else: the kept multisample and stencil buffers and descriptor pools
+    /// stay, which [`Self::release_pass_buffers`] frees as well.
+    ///
+    /// The kept buffers are aged by finished submissions only, so a caller
+    /// that uploaded a large image and then stopped drawing holds them, up to
+    /// 32 MiB, until it calls this. The next upload allocates its own again.
+    /// One a deferred submission still uses is not among the kept, and is
+    /// kept or freed when that submission's fence retires.
+    pub fn release_upload_buffers(&mut self) {
+        self.release_staged();
     }
 
     /// Destroys every kept upload buffer.

@@ -2156,6 +2156,7 @@ impl VulkanContext {
         if allocation.is_dedicated() {
             self.dedicated.live += 1;
         }
+        self.count_placed(&allocation, desc.location);
         let size = allocation.size();
         let (used, peak) = match desc.location {
             gpu_allocator::MemoryLocation::GpuOnly => {
@@ -2183,6 +2184,7 @@ impl VulkanContext {
         if allocation.is_dedicated() {
             self.dedicated.live = self.dedicated.live.saturating_sub(1);
         }
+        self.count_removed(&allocation, location);
         self.allocator_mut().free(allocation)
     }
 

@@ -125,10 +125,48 @@ impl Context {
         }
     }
 
+    /// The most memory blocks of each kind the context has had at once since
+    /// it was made or last recovered, held ones among them and memory an
+    /// image or a buffer has to itself not: what to pass to
+    /// [`Self::hold_memory_blocks`] on a later run, which may then say one
+    /// more, a held block having a little less room. `None` on a backend
+    /// whose driver places memory itself.
+    pub fn memory_blocks_peak(&self) -> Option<HeldBlocks> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => Some(ctx.memory_blocks_peak()),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => None,
+        }
+    }
+
+    /// The memory blocks of each kind the context has now; see
+    /// [`Self::memory_blocks_peak`].
+    pub fn memory_blocks(&self) -> Option<HeldBlocks> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => Some(ctx.memory_blocks()),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => None,
+        }
+    }
+
+    /// Give back the upload buffers a backend keeps between submissions, for
+    /// an application that has stopped drawing for a while. Nothing is kept
+    /// on a backend whose driver places memory itself, and nothing is done.
+    pub fn release_upload_buffers(&mut self) {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.release_upload_buffers(),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => {}
+        }
+    }
+
     /// Hold this many memory blocks of each kind, made now and kept while
     /// nothing is in them, so that no frame is the one that makes them;
-    /// returns what is held after. For once the context is made, with the
-    /// blocks an earlier run ended with. `None` on a backend whose driver
+    /// returns what is held after. For once the context is made, with what
+    /// [`Self::memory_blocks_peak`] said at the end of an earlier run. `None` on a backend whose driver
     /// places memory itself, where there is nothing to hold.
     ///
     /// `emblema_hal_vulkan::VulkanContext::hold_memory_blocks` has the rest:
