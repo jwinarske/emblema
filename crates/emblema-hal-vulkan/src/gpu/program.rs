@@ -1466,13 +1466,19 @@ mod tests {
                 users.mark(&state, serial);
                 ranges.mark(&state, serial, draw * 8, draw * 8 + 8);
             }
+            // Looked at as they are, before anything that asks who is
+            // using them, which forgets too: the one in flight is kept by
+            // a mark of another, and the ones that are over are not.
+            assert_eq!(*users.0.borrow(), vec![held, serial]);
+            assert_eq!(ranges.0.borrow().len(), 2);
+            assert_eq!(ranges.0.borrow()[0].0, held);
             // The older one again, behind the newest: found, not added.
             users.mark(&state, held);
             ranges.mark(&state, held, 90, 110);
+            assert_eq!(users.0.borrow().len(), 2);
+            assert_eq!(ranges.0.borrow().len(), 2);
             assert!(ranges.overlaps(&state, 16, 24));
             drop(state.finish(serial));
-            assert!(users.0.borrow().len() <= 2);
-            assert!(ranges.0.borrow().len() <= 2);
         }
         assert_eq!(users.live(&state), vec![held]);
         assert!(!ranges.overlaps(&state, 0, 24), "the frames are over");

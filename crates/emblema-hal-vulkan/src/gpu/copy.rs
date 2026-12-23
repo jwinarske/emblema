@@ -263,9 +263,7 @@ impl VulkanContext {
             .written
             .mark(&self.gpu, encoder.serial(), offset, offset + size);
         if self.loses_pending_barriers {
-            // Only there is it read, and only reading it forgets the ones
-            // that are over.
-            let _ = self.gpu.buffers_copied_into.live(&self.gpu);
+            // Only there is it read.
             self.gpu
                 .buffers_copied_into
                 .mark(&self.gpu, encoder.serial());

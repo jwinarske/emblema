@@ -61,20 +61,21 @@ needs `Gradient` with the same fields as well. So does one that prepares plain
 `Core` itself and never calls `prepare_pipelines`. A variant left out changes no
 picture: it compiles in the frame that first needs it.
 
-**A Flutter GPU draw costs the same after an hour as at the start.** Every
-buffer, texture and program remembers the submissions using it, so that one
-destroyed or written under a submission is kept or copied. The ones that had
-finished were forgotten only when the resource was destroyed or written, so
-what a scene draws with every frame remembered every frame there had been,
-and each draw looked through all of them for its own: for every vertex
-buffer, uniform range, texture and the program. On a Fire Max 11 running
-flutter_scene's car, forty-six draws took 0.5 ms of that at the start of a
-ninety-five second run and 2.3 ms at its end with the thread held on a fast
-core, and 2.1 ms growing to 10.3 where the scheduler put it; everything else
-a draw does stayed as it was. The finished ones are now forgotten whenever a
-new submission first uses the resource, and a draw finds its own submission
-first. The memory they took, eight to twenty-four bytes a resource a
-submission, no longer grows either.
+**A Flutter GPU draw no longer costs more the longer an application runs.**
+Every buffer, texture and program remembers the submissions using it, so
+that one destroyed or written under a submission is kept or copied. The ones
+that had finished were forgotten only when something asked who was using the
+resource: a destroy, and for a buffer a write, a read or a copy. So what a
+scene draws with every frame remembered every frame there had been, and each
+draw looked through all of them for its own: for the program and for every
+vertex buffer, index buffer, uniform range and texture. On a Fire Max 11
+running flutter_scene's car, the part of forty-six draws that holds those
+lookups took 0.5 ms at the start of a ninety-five second run and 2.3 ms at
+its end with the thread held on a fast core, and 2.1 ms growing to 10.3
+where the scheduler put it; everything else a draw does stayed as it was.
+The finished ones are now forgotten whenever a new submission first uses the
+resource, and a draw finds its own submission first. The memory they took,
+eight to twenty-four bytes a resource a submission, no longer grows either.
 
 **A pass's multisample and stencil buffers take lazily allocated memory.**
 Both are cleared when their pass begins and discarded when it ends, so a
