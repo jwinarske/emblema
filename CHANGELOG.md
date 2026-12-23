@@ -140,6 +140,17 @@ ordinary mode. `draw_vertices` draws a mesh as given, and sprites
 under an image filter or a mask blur are still filtered together. A call that
 fails, for a glyph its atlas doesn't hold, has drawn nothing.
 
+**Points drawn one at a time cut the pass once.** `draw_points` draws each
+point on its own where the paint is not one color or has a mask blur. Where
+the advanced modes are blended in the shader (`with_advanced_blends_in_shader`)
+each of those draws cut the pass to read what was under it, a copy of the
+target for every point of the call. Such a call now takes the layer above
+whether or not its points overlap, which is one cut: 24 points in a gradient
+were 25 passes and are 3. In a blend unit a draw each costs no pass, and
+points that are apart are drawn as before. A gradient is dithered by where a
+pixel is in its pass, so through the layer its dither falls otherwise than it
+did: by a few levels, six under `Hue`.
+
 **`create_texture` refuses more mip levels than the size has.** A
 `TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
 driver, and Vulkan does not require a driver to handle one: RADV aborted the

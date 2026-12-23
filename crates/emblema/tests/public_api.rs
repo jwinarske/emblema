@@ -19894,3 +19894,81 @@ fn a_float32_surface_reads_back_as_floats_on_both_backends() {
         }
     }
 }
+
+/// Points drawn one at a time, for a gradient or a mask blur, are one cut of
+/// the pass under an advanced mode in the shader and not a cut for each: a
+/// cut is a copy of the target, and a caller decides how many points a call
+/// has. Apart, so that nothing but the count of them asks for the layer, and
+/// the picture is the one a call for each point gives.
+#[test]
+fn points_drawn_one_at_a_time_cut_the_pass_once_in_the_shader() {
+    let stops = || {
+        vec![
+            emblema::GradientStop::new(Color::srgb(0.35, 0.5, 0.8, 1.0), 0.0),
+            emblema::GradientStop::new(Color::srgb(0.8, 0.5, 0.35, 1.0), 1.0),
+        ]
+    };
+    let mut stroke = emblema::StrokeStyle::default();
+    (stroke.width, stroke.cap) = (8.0, emblema::LineCap::Round);
+    // Further apart than a blurred point reaches, twice over.
+    let points: Vec<Vec2> = (0..20)
+        .map(|i| Vec2::new(14.0 + (i % 5) as f32 * 25.0, 14.0 + (i / 5) as f32 * 25.0))
+        .collect();
+    let scene = |blur: f32, in_shader: bool, a_call_each: bool| {
+        // The two things a point is drawn on its own for, one at a time: a
+        // paint that is not one color, and a mask blur on one that is.
+        let paint = match blur > 0.0 {
+            false => Paint::linear_gradient(Vec2::ZERO, Vec2::new(128.0, 0.0), stops()),
+            true => Paint::fill(Color::srgb(0.35, 0.5, 0.8, 1.0)).with_mask_blur(blur),
+        }
+        .with_style(emblema::Style::Stroke(stroke))
+        .with_blend(emblema::BlendMode::Multiply);
+        let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(in_shader);
+        canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+        let calls: Vec<&[Vec2]> = match a_call_each {
+            true => points.chunks(1).collect(),
+            false => vec![&points],
+        };
+        for call in calls {
+            canvas
+                .draw_points(emblema::PointMode::Points, call, &paint)
+                .expect("points");
+        }
+        canvas
+    };
+    for blur in [0.0, 1.5] {
+        let passes =
+            |in_shader, a_call_each| scene(blur, in_shader, a_call_each).finish().passes.len();
+        let (one_call, each) = (passes(true, false), passes(true, true));
+        assert!(
+            each > points.len(),
+            "blur {blur}: a call for each point is {each} passes, so this measures nothing"
+        );
+        // A blurred point is passes of its own for the blur, in the layer
+        // or out of it. What the layer takes away is the cut before each.
+        assert!(
+            one_call + points.len() <= each + 3,
+            "blur {blur}: one call of {} points is {one_call} passes, and a call each {each}",
+            points.len()
+        );
+        eprintln!("blur {blur}: {one_call} passes in one call, {each} in a call each");
+        // In a blend unit a draw each cuts nothing, and nothing is added.
+        assert_eq!(passes(false, false), passes(false, true), "blur {blur}");
+    }
+    // The blurred points and not the gradient, which is dithered by where a
+    // pixel is in its pass: in a layer that is another place, and the two
+    // pictures then differ by the dither and say nothing of the blend.
+    let Some(mut ctx) = context() else { return };
+    let one_call = render(&mut ctx, scene(1.5, true, false));
+    let each = render(&mut ctx, scene(1.5, true, true));
+    let worst = one_call
+        .iter()
+        .zip(&each)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        worst <= 1,
+        "one call of blurred points is {worst} from a call for each point"
+    );
+}

@@ -1265,7 +1265,11 @@ fn points_one_at_a_time(
     }
     let points: Vec<_> = which
         .iter()
-        .map(|&i| glam::Vec2::new([7.0, 22.0, 11.0][i], 16.0))
+        // The second sixteen pixels from the first, which is twice the
+        // dither's period: a layer around either starts on the same phase
+        // of it. And a fourth that is nowhere, for a call of two points that
+        // draws one.
+        .map(|&i| glam::Vec2::new([7.0, 23.0, 11.0, f32::NAN][i], 16.0))
         .collect();
     canvas
         .draw_points(PointMode::Points, &points, &paint)
@@ -1421,7 +1425,18 @@ where
                 emblema_core::render_offscreen_into::<H>(ctx, &recording, &images, format)
                     .expect("drawn")
             };
-            let (none, first, second, both) = (draw(&[]), draw(&[0]), draw(&[1]), draw(&[0, 1]));
+            // A gradient is dithered by where a pixel is in its pass, and in
+            // the shader these points are drawn in a layer when the call has
+            // two and on the target when it has one. So one alone is drawn
+            // with a point that is nowhere, to be in a layer too: the dither
+            // then falls the same, and what is left to differ is the blend.
+            let nowhere: &[usize] = match in_shader && kind == "points in a gradient" {
+                true => &[3],
+                false => &[],
+            };
+            let (none, both) = (draw(&[]), draw(&[0, 1]));
+            let first = draw(&[&[0], nowhere].concat());
+            let second = draw(&[nowhere, &[1]].concat());
             let mut overlapped = 0;
             let mut worst = 0;
             for i in (0..none.len()).step_by(4) {

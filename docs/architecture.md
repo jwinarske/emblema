@@ -470,7 +470,9 @@ under the call once. So a call of points, sprites or glyphs whose pieces
 overlap is drawn into a layer in source-over and the layer composited by the
 mode (`Canvas::pieces_layer`), one pass for the call here and in a blend unit
 alike, and a call whose pieces are apart stays the draw it was, unless it has
-more of them than are compared. The cost of
+more of them than are compared. Points drawn one at a time, for a paint that is
+not one color or for a mask blur, take the layer apart or not where the mode is in the shader: a
+draw each would be a cut each. The cost of
 the shader's route is the cut, one
 full-target redraw per such draw, which is why a canvas does it only when asked:
 whoever makes the canvas knows the device, and a recording does not. Held to the

@@ -1356,15 +1356,25 @@ impl Canvas {
     /// way, and stay the one draw they were -- unless the call has more of
     /// them than are compared ([`OVERLAP_COMPARISONS`]), where it is taken
     /// that two overlap.
+    ///
+    /// `apart_too` asks for the layer whether or not two overlap, for a call
+    /// whose pieces are a draw each and not one draw: where the mode is
+    /// blended in the shader each of those cuts the pass, and the layer is
+    /// one cut for them all.
     fn pieces_layer(
         &self,
         blend: BlendMode,
         boxes: impl ExactSizeIterator<Item = [f32; 4]>,
+        apart_too: bool,
     ) -> Option<(Vec2, Vec2)> {
         if !blend.is_advanced() || boxes.len() < 2 {
             return None;
         }
-        let [left, top, right, bottom] = around_overlapping(&boxes.collect::<Vec<_>>())?;
+        let boxes = boxes.collect::<Vec<_>>();
+        let [left, top, right, bottom] = match apart_too {
+            true => around(&boxes),
+            false => around_overlapping(&boxes),
+        }?;
         Some(
             transformed_bounds(
                 self.transform,
@@ -4810,7 +4820,7 @@ impl Canvas {
             let ([x, w], [y, h]) = ([x.min(x + w), w.abs()], [y.min(y + h), h.abs()]);
             [x, y, x + w, y + h]
         });
-        if let Some(bounds) = self.pieces_layer(paint.blend, boxes) {
+        if let Some(bounds) = self.pieces_layer(paint.blend, boxes, false) {
             let inner = self.begin_pieces_layer(paint, bounds);
             let failure = self.draw_glyphs(glyphs, atlas, atlas_slot, &inner).err();
             self.end_pieces_layer();
@@ -5129,7 +5139,7 @@ impl Canvas {
         let together = !paint.image_filter.is_identity() || paint.mask_blur > 0.0;
         let layer = match together {
             true => None,
-            false => self.pieces_layer(paint.blend, boxes),
+            false => self.pieces_layer(paint.blend, boxes, false),
         };
         if let Some(bounds) = layer {
             let inner = self.begin_pieces_layer(paint, bounds);
@@ -5312,7 +5322,17 @@ impl Canvas {
                 let boxes = points
                     .iter()
                     .map(|p| [p.x - reach, p.y - reach, p.x + reach, p.y + reach]);
-                if let Some(bounds) = self.pieces_layer(paint.blend, boxes) {
+                // Those are a draw each, and where the mode is blended in the
+                // shader each draw cuts the pass to read what is under it: a
+                // copy of the target for every point, with nothing to stop a
+                // caller asking for thousands. So they take the layer whether
+                // or not two overlap, which is one cut. In a blend unit a
+                // draw each costs no pass, and points that are apart stay as
+                // they were.
+                let singly = paint.mask_blur > 0.0
+                    || !matches!(&*paint.effective_shader(), Shader::Solid(_));
+                let apart_too = singly && self.blends_in_the_shader(paint.blend);
+                if let Some(bounds) = self.pieces_layer(paint.blend, boxes, apart_too) {
                     let inner = self.begin_pieces_layer(paint, bounds);
                     let failure = self.draw_points(mode, points, &inner).err();
                     self.end_pieces_layer();
@@ -7021,6 +7041,20 @@ const OVERLAP_COMPARISONS: usize = 1 << 21;
 /// them, so that filing it and looking it up do not cost a cell each.
 const WIDE_PIECE_CELLS: usize = 16;
 
+/// Whether a box covers anything: its numbers finite and its area above zero.
+fn covers(b: &[f32; 4]) -> bool {
+    b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3]
+}
+
+/// The box around those of `boxes` that cover anything; `None` where none
+/// does.
+fn around(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
+    boxes.iter().filter(|b| covers(b)).fold(None, |all, b| {
+        let [l, t, r, m] = all.unwrap_or(*b);
+        Some([l.min(b[0]), t.min(b[1]), r.max(b[2]), m.max(b[3])])
+    })
+}
+
 /// The box around the pieces whose `boxes` these are, where any two of them
 /// overlap; `None` where none do.
 ///
@@ -7036,13 +7070,10 @@ const WIDE_PIECE_CELLS: usize = 16;
 /// not: a layer the call did not need draws the same picture, and a caller
 /// decides how many pieces a call has and how they lie.
 fn around_overlapping(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
-    let covers = |b: &[f32; 4]| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3];
+    let covers = |b: &[f32; 4]| covers(b);
     let meet =
         |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-    let around = boxes.iter().filter(|b| covers(b)).fold(None, |all, b| {
-        let [l, t, r, m] = all.unwrap_or(*b);
-        Some([l.min(b[0]), t.min(b[1]), r.max(b[2]), m.max(b[3])])
-    })?;
+    let around = around(boxes)?;
     // About a piece to a cell where they are spread evenly.
     let side = ((boxes.len() as f32).sqrt().ceil() as usize).clamp(1, 64);
     let width = ((around[2] - around[0]) / side as f32).max(f32::MIN_POSITIVE);
