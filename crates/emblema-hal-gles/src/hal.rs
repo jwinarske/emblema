@@ -103,4 +103,14 @@ impl HalContext for GlesContext {
     fn write_texture(&mut self, texture: &mut GlesTexture, pixels: &[u8]) -> Result<()> {
         GlesContext::write_texture(self, texture, pixels)
     }
+
+    fn write_texture_region(
+        &mut self,
+        texture: &mut GlesTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        GlesContext::write_texture_region(self, texture, origin, extent, pixels)
+    }
 }

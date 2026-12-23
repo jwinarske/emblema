@@ -106,6 +106,16 @@ impl HalContext for VulkanContext {
         VulkanContext::write_texture(self, texture, pixels)
     }
 
+    fn write_texture_region(
+        &mut self,
+        texture: &mut VulkanTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        VulkanContext::write_texture_region(self, texture, origin, extent, pixels)
+    }
+
     #[cfg(feature = "dma-buf")]
     fn create_exportable_texture(
         &mut self,

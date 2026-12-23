@@ -1162,3 +1162,99 @@ fn a_float_render_target_follows_what_the_device_reports() {
 
     assert!(ran > 0, "no backend available");
 }
+
+/// Write a texture whole, then a rectangle of it, and read it back.
+macro_rules! write_a_region {
+    ($ctx:expr, $descriptor:expr, $name:literal) => {{
+        let ctx = &mut $ctx;
+        let descriptor = $descriptor;
+        let extent = descriptor.extent;
+        let bytes = descriptor.format.bytes_per_pixel() as usize;
+        let whole: Vec<u8> = (0..extent.area() as usize * bytes)
+            .map(|i| (i % 199) as u8)
+            .collect();
+        let mut texture = ctx.create_texture(&descriptor).expect("texture");
+        ctx.write_texture(&mut texture, &whole).expect("upload");
+
+        // Three rows of four texels with their top left at (3, 2): off
+        // both axes and not square, so a swapped axis, a row counted from
+        // the bottom or a stride taken from the texture lands elsewhere.
+        let (x, y, width, height) = (3usize, 2usize, 4usize, 3usize);
+        let part: Vec<u8> = (0..width * height * bytes)
+            .map(|i| 200 + (i % 50) as u8)
+            .collect();
+        ctx.write_texture_region(
+            &mut texture,
+            [x as u32, y as u32],
+            Extent2D::new(width as u32, height as u32),
+            &part,
+        )
+        .expect("a rectangle");
+        let mut want = whole.clone();
+        for row in 0..height {
+            let to = ((y + row) * extent.width as usize + x) * bytes;
+            let from = row * width * bytes;
+            want[to..to + width * bytes].copy_from_slice(&part[from..from + width * bytes]);
+        }
+        let got = ctx.read_texture(&mut texture).expect("readback");
+        assert_eq!(got, want, "{}: the rectangle, and only it", $name);
+
+        // Nothing where there is no area, wherever it is said to be.
+        ctx.write_texture_region(&mut texture, [8, 8], Extent2D::new(0, 0), &[])
+            .expect("no area");
+        ctx.write_texture_region(&mut texture, [1, 1], Extent2D::new(0, 5), &[])
+            .expect("no area");
+        // Refused: past the right edge, past the bottom, an origin that
+        // wraps, and bytes that are not the rectangle's.
+        let texel = vec![0u8; bytes];
+        for (origin, size, pixels) in [
+            ([5, 0], Extent2D::new(4, 1), vec![0u8; 4 * bytes]),
+            ([0, 7], Extent2D::new(1, 2), vec![0u8; 2 * bytes]),
+            ([u32::MAX, 0], Extent2D::new(1, 1), texel.clone()),
+            ([0, u32::MAX], Extent2D::new(1, 1), texel.clone()),
+            ([0, 0], Extent2D::new(2, 2), texel.clone()),
+            ([0, 0], Extent2D::new(1, 1), vec![0u8; bytes + 1]),
+        ] {
+            let refused = ctx.write_texture_region(&mut texture, origin, size, &pixels);
+            assert!(
+                refused.is_err(),
+                "{}: {origin:?} {size:?} with {} bytes",
+                $name,
+                pixels.len()
+            );
+        }
+        let got = ctx.read_texture(&mut texture).expect("readback");
+        assert_eq!(got, want, "{}: a refused write changed something", $name);
+        ctx.destroy_texture(texture);
+    }};
+}
+
+#[test]
+fn a_rectangle_of_a_texture_is_written_on_both_backends() {
+    // What a glyph atlas wants: a new glyph is a few hundred bytes, and
+    // the only write there was took the whole texture.
+    let extent = Extent2D::new(8, 8);
+    let kinds = || {
+        [
+            TextureDescriptor::offscreen(extent, PixelFormat::R8Unorm),
+            TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm),
+            // Every level is made again from the first, which the
+            // validation layers hold to the layouts a chain of blits needs.
+            TextureDescriptor::mipmapped(extent, PixelFormat::Rgba8Unorm),
+        ]
+    };
+    let mut ran = 0;
+    if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
+        for kind in kinds() {
+            write_a_region!(ctx, kind, "vulkan");
+        }
+        ran += 1;
+    }
+    if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        for kind in kinds() {
+            write_a_region!(ctx, kind, "gles");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no backend available");
+}

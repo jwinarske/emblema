@@ -6366,6 +6366,88 @@ fn a_glyph_run_draws_its_coverage_tinted_by_the_paint() {
 }
 
 #[test]
+fn a_glyph_added_to_an_atlas_is_uploaded_as_its_rectangle() {
+    // A new glyph is a few hundred bytes and the atlas megabytes, so what
+    // goes to the device is the rectangle that changed. The picture says
+    // it landed where the atlas put it: a rectangle written at the wrong
+    // place, or the wrong way up, draws the other glyph or nothing.
+    let Some(mut ctx) = context() else { return };
+    let (mut atlas, solid, half) = two_glyph_atlas();
+    let mut image = upload_atlas(&mut ctx, &atlas);
+    atlas.mark_clean();
+
+    let late = GlyphKey {
+        subpixel: 0,
+        font: 1,
+        glyph: 3,
+        size: 16,
+    };
+    // Its left half covered and its right half not, top to bottom.
+    let mut texels = vec![0u8; 80];
+    for (i, texel) in texels.iter_mut().enumerate() {
+        if i % 8 < 4 {
+            *texel = 255;
+        }
+    }
+    let rect = atlas
+        .insert(
+            late,
+            &Coverage {
+                width: 8,
+                height: 10,
+                texels,
+            },
+        )
+        .expect("a third glyph");
+    let (dirty, changed) = atlas.dirty_texels().expect("something changed");
+    assert_eq!(dirty, rect, "the new glyph and nothing else");
+    assert_eq!(changed.len(), 80);
+    ctx.write_image_region(
+        &mut image,
+        [dirty.x, dirty.y],
+        Extent2D::new(dirty.width, dirty.height),
+        &changed,
+    )
+    .expect("upload of a rectangle");
+    atlas.mark_clean();
+
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::linear(0.0, 0.0, 0.0, 1.0));
+    canvas
+        .draw_glyphs(
+            &[
+                PositionedGlyph::new(solid, [16.0, 16.0], atlas.get(solid).unwrap()),
+                PositionedGlyph::new(half, [48.0, 16.0], atlas.get(half).unwrap()),
+                PositionedGlyph::new(late, [80.0, 16.0], atlas.get(late).unwrap()),
+            ],
+            &atlas,
+            0,
+            &Paint::fill(Color::linear(1.0, 0.0, 0.0, 1.0)),
+        )
+        .expect("glyphs");
+    let mut surface = ctx
+        .create_surface(SIZE, PixelFormat::Rgba8Unorm)
+        .expect("surface");
+    ctx.draw_with_images(&mut surface, &canvas.finish(), &[&image])
+        .expect("draw");
+    let pixels = ctx.read(&mut surface).expect("read");
+    ctx.destroy_surface(surface);
+    ctx.destroy_image(image);
+
+    assert_eq!(pixel(&pixels, 20, 20), [255, 0, 0, 255], "the first glyph");
+    let faint = pixel(&pixels, 52, 20);
+    assert!(
+        (faint[0] as i32 - 128).abs() <= 2,
+        "the second glyph came back {faint:?}"
+    );
+    for y in [17, 20, 24] {
+        assert_eq!(pixel(&pixels, 81, y), [255, 0, 0, 255], "its left, row {y}");
+        assert_eq!(pixel(&pixels, 86, y), [0, 0, 0, 255], "its right, row {y}");
+    }
+    assert_eq!(pixel(&pixels, 82, 27), [0, 0, 0, 255], "below it");
+}
+
+#[test]
 fn a_run_of_many_glyphs_is_one_draw() {
     // The reason vertices carry texture coordinates at all. A paint is per
     // draw, so coordinates carried there would mean a draw per glyph, and text
@@ -6681,8 +6763,8 @@ fn a_glyph_run_is_correct_after_the_atlas_has_been_repacked() {
     // check that those two together are enough: a caller that re-uploads when
     // told to gets the right picture, and one that does not would get a
     // different glyph's texels rather than a blank.
-    // Fixed at its starting size, because this is about compaction: an atlas
-    // free to grow answers a full one by doubling and never repacks.
+    // Fixed at its starting size, because this is about compaction alone: an
+    // atlas free to grow may double when a compaction frees too little.
     let mut atlas = Atlas::with_limit(32, 32);
     let solid = GlyphKey {
         subpixel: 0,
