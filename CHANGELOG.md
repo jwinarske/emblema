@@ -43,12 +43,14 @@ one set for each program, set of buffers and set of textures and samplers it
 draws with: two for the forty-six draws of flutter_scene's car, where it made
 forty-six of seventeen descriptors each.
 
+- The length of a uniform's range is part of a set, and so is the order a
+  draw lists its uniforms and textures in: draws that differ in either do
+  not share.
 - Descriptor pools are reset and kept for the next submission, up to eight,
   where each submission used to create and destroy its own.
 - A program with more uniform bindings than the device binds by offset
   (`maxDescriptorSetUniformBuffersDynamic`, at least eight) keeps a set for
-  each set of ranges, as before. `gpu_shares_descriptor_sets` says which, and
-  `gpu_descriptor_sets_made` counts sets.
+  each set of ranges, as before.
 - What a format supports is asked of the driver once, not for every filtered
   texture of every draw.
 - Nothing changes in what a draw is given or draws.

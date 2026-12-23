@@ -687,7 +687,13 @@ pub(crate) struct State {
     pub(crate) spare_pools: Vec<super::pass::SetPool>,
     /// What each format was found to support. A draw asks for every
     /// texture it filters, and the answer is the driver's to work out.
-    pub(crate) format_support: Mutex<HashMap<super::PixelFormat, super::FormatSupport>>,
+    pub(crate) format_support: RefCell<HashMap<super::PixelFormat, super::FormatSupport>>,
+    /// How many descriptor pools have been created for draws since the
+    /// context was.
+    pub(crate) pools_made: u64,
+    /// Set by a test: programs made from then on take their uniform
+    /// offsets in their sets, as on a device that binds too few by offset.
+    static_uniforms: bool,
     /// How many descriptor sets have been allocated and written for draws
     /// since the context was: what a test counts to see that draws shared.
     pub(crate) sets_made: u64,
@@ -1116,8 +1122,9 @@ impl VulkanContext {
             .iter()
             .filter(|b| b.kind == BindingKind::UniformBuffer)
             .count();
-        let dynamic_uniforms =
-            uniforms as u64 <= u64::from(self.limits().max_descriptor_set_uniform_buffers_dynamic);
+        let dynamic_uniforms = !self.gpu.static_uniforms
+            && uniforms as u64
+                <= u64::from(self.limits().max_descriptor_set_uniform_buffers_dynamic);
         let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
             .iter()
             .map(|b| {
@@ -1364,19 +1371,20 @@ impl VulkanContext {
         }
     }
 
-    /// How many descriptor sets have been made for draws since the context
-    /// was. Draws of one submission that read the same buffers and textures
-    /// through the same program share one, wherever in the buffers each
-    /// reads; see [`VulkanContext::gpu_draw`].
-    pub fn gpu_descriptor_sets_made(&self) -> u64 {
-        self.gpu.sets_made
+    /// How many descriptor sets and descriptor pools have been made for
+    /// draws since the context was: what a test counts to see that draws
+    /// shared a set and recordings a pool.
+    #[doc(hidden)]
+    pub fn gpu_descriptor_sets_and_pools_made(&self) -> (u64, u64) {
+        (self.gpu.sets_made, self.gpu.pools_made)
     }
 
-    /// Whether draws with `program` share descriptor sets across the ranges
-    /// of the uniform buffers they read: so unless the program has more
-    /// uniform bindings than the device lets a set bind by offset.
-    pub fn gpu_shares_descriptor_sets(&self, program: &Program) -> bool {
-        program.dynamic_uniforms
+    /// Makes programs from now on as on a device that binds fewer uniform
+    /// buffers by offset than they have, for a test of that on a device
+    /// that binds enough.
+    #[doc(hidden)]
+    pub fn gpu_withhold_dynamic_uniforms(&mut self) {
+        self.gpu.static_uniforms = true;
     }
 
     /// How many pipelines have been built for programs still alive: one per

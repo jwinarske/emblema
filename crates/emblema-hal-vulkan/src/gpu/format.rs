@@ -266,23 +266,11 @@ impl VulkanContext {
         }
         // Asked of the device once: a physical device's answer does not
         // change.
-        let known = |state: &super::program::State| {
-            state
-                .format_support
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&format)
-                .copied()
-        };
-        if let Some(support) = known(&self.gpu) {
-            return support;
+        if let Some(support) = self.gpu.format_support.borrow().get(&format) {
+            return *support;
         }
         let support = self.ask_format_support(format);
-        self.gpu
-            .format_support
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(format, support);
+        self.gpu.format_support.borrow_mut().insert(format, support);
         support
     }
 

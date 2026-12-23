@@ -7164,6 +7164,14 @@ fn measuring_stencil_write_masks_after_a_dropped_recording_leaves_none_open() {
     }
 }
 
+fn sets_made(ctx: &Validated) -> u64 {
+    ctx.gpu_descriptor_sets_and_pools_made().0
+}
+
+fn pools_made(ctx: &Validated) -> u64 {
+    ctx.gpu_descriptor_sets_and_pools_made().1
+}
+
 /// A full-target quad of [`textured`] reading the block at `offset` and
 /// `texture` through `sampler`.
 #[allow(clippy::too_many_arguments)]
@@ -7173,7 +7181,7 @@ fn draw_block(
     made: &Made,
     vertices: &Buffer,
     uniforms: &Buffer,
-    offset: u64,
+    (offset, length): (u64, u64),
     texture: &Texture,
     sampler: SamplerDescriptor,
 ) {
@@ -7192,7 +7200,7 @@ fn draw_block(
                 binding: 0,
                 buffer: uniforms,
                 offset,
-                length: 32,
+                length,
             }],
             textures: &[TextureBinding {
                 binding: 1,
@@ -7216,8 +7224,21 @@ fn draw_block(
 /// or another buffer is another set, and so is another recording.
 #[test]
 fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
+    for shared in [true, false] {
+        draws_read_their_own_blocks(shared);
+    }
+}
+
+/// With `shared` false, as on a device that binds too few uniform buffers
+/// by offset: a set for each range, and the same pixels.
+fn draws_read_their_own_blocks(shared: bool) {
     for mut ctx in contexts() {
+        if !shared {
+            ctx.gpu_withhold_dynamic_uniforms();
+        }
         let made = textured(&mut ctx);
+        // The same shaders as another program: another layout's sets.
+        let twin = textured(&mut ctx);
         let color = target(&mut ctx, SIZE, SIZE);
         let white = ctx
             .gpu_create_texture(&TextureDescriptor::sampled(
@@ -7225,17 +7246,18 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
                 1,
                 1,
             ))
-            .unwrap();
-        ctx.gpu_write_texture(&white, 0, 0, &[255; 4]).unwrap();
+            .expect("on a working device");
+        ctx.gpu_write_texture(&white, 0, 0, &[255; 4])
+            .expect("on a working device");
         let gray = ctx
             .gpu_create_texture(&TextureDescriptor::sampled(
                 PixelFormat::R8G8B8A8Unorm,
                 1,
                 1,
             ))
-            .unwrap();
+            .expect("on a working device");
         ctx.gpu_write_texture(&gray, 0, 0, &[128, 128, 128, 255])
-            .unwrap();
+            .expect("on a working device");
         // Two triangles, not indexed.
         let quad: Vec<f32> = vec![
             -1.0, -1.0, 0.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, //
@@ -7264,13 +7286,14 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
         let mut repeating = SamplerDescriptor::default();
         repeating.width_address_mode = SamplerAddressMode::Repeat;
 
-        let before = ctx.gpu_descriptor_sets_made();
-        let mut encoder = ctx.gpu_begin().unwrap();
+        let before = sets_made(&ctx);
+        let mut encoder = ctx.gpu_begin().expect("on a working device");
         let pass = PassTarget {
             colors: vec![ColorAttachment::cleared(&color, BLUE)],
             depth_stencil: None,
         };
-        ctx.gpu_begin_pass(&mut encoder, &pass).unwrap();
+        ctx.gpu_begin_pass(&mut encoder, &pass)
+            .expect("on a working device");
         // Back to front, so that the order of the blocks is not the order
         // of the draws.
         for i in (0..16u64).rev() {
@@ -7280,30 +7303,27 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
                 &made,
                 &vertices,
                 &uniforms,
-                i * slot,
+                (i * slot, 32),
                 &white,
                 nearest,
             );
         }
         assert_eq!(
-            ctx.gpu_descriptor_sets_made() - before,
-            if ctx.gpu_shares_descriptor_sets(&made.program) {
-                1
-            } else {
-                16
-            },
+            sets_made(&ctx) - before,
+            if shared { 1 } else { 16 },
             "sixteen draws of one buffer and one texture"
         );
-        let shared = ctx.gpu_descriptor_sets_made();
-        // What is not the same: a texture, a sampler, a buffer. And then
-        // the first again, which is still kept.
+        let shared_before = sets_made(&ctx);
+        // What is not the same: a texture, a sampler, a buffer, a length, a
+        // program. And then the first again, which is still kept.
+        let block = (0, 32);
         draw_block(
             &mut ctx,
             &mut encoder,
             &made,
             &vertices,
             &uniforms,
-            0,
+            block,
             &gray,
             nearest,
         );
@@ -7313,7 +7333,7 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
             &made,
             &vertices,
             &uniforms,
-            0,
+            block,
             &gray,
             repeating,
         );
@@ -7323,18 +7343,38 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
             &made,
             &vertices,
             &other,
-            0,
+            block,
             &gray,
             nearest,
         );
-        assert_eq!(ctx.gpu_descriptor_sets_made() - shared, 3);
+        draw_block(
+            &mut ctx,
+            &mut encoder,
+            &made,
+            &vertices,
+            &other,
+            (0, 48),
+            &gray,
+            nearest,
+        );
+        draw_block(
+            &mut ctx,
+            &mut encoder,
+            &twin,
+            &vertices,
+            &other,
+            block,
+            &gray,
+            nearest,
+        );
+        assert_eq!(sets_made(&ctx) - shared_before, 5);
         draw_block(
             &mut ctx,
             &mut encoder,
             &made,
             &vertices,
             &uniforms,
-            0,
+            block,
             &white,
             nearest,
         );
@@ -7344,19 +7384,17 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
             &made,
             &vertices,
             &other,
-            0,
+            block,
             &gray,
             nearest,
         );
-        assert_eq!(
-            ctx.gpu_descriptor_sets_made() - shared,
-            3,
-            "kept for the recording"
-        );
-        ctx.gpu_end_pass(&mut encoder).unwrap();
-        ctx.gpu_submit(encoder).unwrap();
+        assert_eq!(sets_made(&ctx) - shared_before, 5, "kept for the recording");
+        ctx.gpu_end_pass(&mut encoder).expect("on a working device");
+        ctx.gpu_submit(encoder).expect("on a working device");
 
-        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        let pixels = ctx
+            .gpu_read_texture(&color, 0, 0)
+            .expect("on a working device");
         for i in 1..16u32 {
             let want = [(i * 16 + 8) as u8, 255 - (i * 16 + 8) as u8, 255, 255];
             for y in [0, 9, 15] {
@@ -7372,25 +7410,31 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
 
         // A set is a recording's: the next one makes its own, from the
         // pool the first has given back.
-        let before = ctx.gpu_descriptor_sets_made();
+        let before = sets_made(&ctx);
+        let pools = pools_made(&ctx);
+        assert_eq!(pools, 1, "one pool so far");
         for _ in 0..3 {
-            let mut encoder = ctx.gpu_begin().unwrap();
-            ctx.gpu_begin_pass(&mut encoder, &pass).unwrap();
+            let mut encoder = ctx.gpu_begin().expect("on a working device");
+            ctx.gpu_begin_pass(&mut encoder, &pass)
+                .expect("on a working device");
             draw_block(
                 &mut ctx,
                 &mut encoder,
                 &made,
                 &vertices,
                 &uniforms,
-                slot * 5,
+                (slot * 5, 32),
                 &gray,
                 nearest,
             );
-            ctx.gpu_end_pass(&mut encoder).unwrap();
-            ctx.gpu_submit(encoder).unwrap();
+            ctx.gpu_end_pass(&mut encoder).expect("on a working device");
+            ctx.gpu_submit(encoder).expect("on a working device");
         }
-        assert_eq!(ctx.gpu_descriptor_sets_made() - before, 3);
-        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(sets_made(&ctx) - before, 3);
+        assert_eq!(pools_made(&ctx), pools, "the first recording's, given back");
+        let pixels = ctx
+            .gpu_read_texture(&color, 0, 0)
+            .expect("on a working device");
         assert!(close(texel(&pixels, SIZE, 5, 4), [44, 84, 128, 255], 1));
 
         for buffer in [vertices, uniforms, other] {
@@ -7400,6 +7444,7 @@ fn draws_that_bind_the_same_share_a_set_and_read_their_own_blocks() {
             ctx.gpu_destroy_texture(texture);
         }
         made.destroy(&mut ctx);
+        twin.destroy(&mut ctx);
     }
 }
 
@@ -7438,7 +7483,7 @@ fn a_recording_of_more_sets_than_a_pool_holds_draws_them_all() {
             depth_stencil: None,
         };
         for round in 0..3u32 {
-            let before = ctx.gpu_descriptor_sets_made();
+            let before = sets_made(&ctx);
             let mut encoder = ctx.gpu_begin().unwrap();
             ctx.gpu_begin_pass(&mut encoder, &pass).unwrap();
             for (i, texture) in textures.iter().enumerate() {
@@ -7484,7 +7529,10 @@ fn a_recording_of_more_sets_than_a_pool_holds_draws_them_all() {
             }
             ctx.gpu_end_pass(&mut encoder).unwrap();
             ctx.gpu_submit(encoder).unwrap();
-            assert_eq!(ctx.gpu_descriptor_sets_made() - before, 150);
+            assert_eq!(sets_made(&ctx) - before, 150);
+            // Sixty-four sets a pool: three, made by the first recording
+            // and used by the ones after.
+            assert_eq!(pools_made(&ctx), 3, "round {round}");
             let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
             for i in 0..150u32 {
                 let (x, y) = ((i + round) % SIZE, ((i + round) / SIZE) % SIZE);
@@ -7558,7 +7606,7 @@ fn each_of_two_uniform_blocks_is_read_at_its_own_offset() {
         }
         let uniforms = buffer_of(&mut ctx, &blocks);
 
-        let before = ctx.gpu_descriptor_sets_made();
+        let before = sets_made(&ctx);
         let mut encoder = ctx.gpu_begin().unwrap();
         ctx.gpu_begin_pass(
             &mut encoder,
@@ -7613,10 +7661,8 @@ fn each_of_two_uniform_blocks_is_read_at_its_own_offset() {
         }
         ctx.gpu_end_pass(&mut encoder).unwrap();
         ctx.gpu_submit(encoder).unwrap();
-        if ctx.gpu_shares_descriptor_sets(&made.program) {
-            // One for each order the draws listed them in.
-            assert_eq!(ctx.gpu_descriptor_sets_made() - before, 2);
-        }
+        // One for each order the draws listed them in.
+        assert_eq!(sets_made(&ctx) - before, 2);
         let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
         for (i, want) in [
             [255, 0, 0, 255],
