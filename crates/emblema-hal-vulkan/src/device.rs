@@ -878,6 +878,8 @@ pub struct VulkanContext {
     /// `gpu_time_out_waits`. Unarmed, and never locked, outside a test.
     #[cfg(feature = "gpu")]
     pub(crate) stalled: Stalled,
+    /// See [`Self::lazily_allocated_pass_buffer_bytes`].
+    pub(crate) lazy_pass_bytes: u64,
     /// The device was made with `independentBlend`.
     #[cfg(feature = "gpu")]
     pub(crate) independent_blend: bool,
@@ -1439,6 +1441,7 @@ impl VulkanContext {
             gpu: crate::gpu::State::default(),
             #[cfg(feature = "gpu")]
             stalled: Stalled::default(),
+            lazy_pass_bytes: 0,
             #[cfg(feature = "gpu")]
             independent_blend,
             #[cfg(feature = "gpu")]
@@ -2224,6 +2227,95 @@ impl VulkanContext {
         })
     }
 
+    /// Give a transient attachment lazily allocated memory, where the
+    /// device has a type of it the image can take: memory a tiling GPU
+    /// commits only if the attachment ever has to leave the tile, which one
+    /// cleared at the start of its pass and discarded at the end never
+    /// does. `None` where there is no such type, as on a desktop GPU, or
+    /// the device would not give memory of it, and the image is then bound
+    /// to nothing: the caller places it in the blocks, which a transient
+    /// image may be as well.
+    ///
+    /// The memory is an allocation of its own, outside the blocks, and is
+    /// in none of the context's memory figures.
+    pub(crate) fn bind_lazily_allocated(
+        &self,
+        image: vk::Image,
+        requirements: vk::MemoryRequirements,
+    ) -> Result<Option<vk::DeviceMemory>> {
+        // SAFETY: the physical device is the context's own.
+        let types = unsafe {
+            self.raw_instance()
+                .get_physical_device_memory_properties(self.raw_physical_device())
+        };
+        let lazy = types
+            .memory_types_as_slice()
+            .iter()
+            .enumerate()
+            .find(|(index, ty)| {
+                requirements.memory_type_bits & (1 << index) != 0
+                    && ty
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+            })
+            .map(|(index, _)| index as u32);
+        let Some(index) = lazy else {
+            return Ok(None);
+        };
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(index);
+        // SAFETY: a type the device listed, at the size the image asked for.
+        // Refused, for want of memory on a driver that commits it at once
+        // or of another allocation to give, is not the pass's failure: the
+        // blocks are where the image went before there was this.
+        let Ok(memory) = (unsafe { self.device.allocate_memory(&info, None) }) else {
+            return Ok(None);
+        };
+        // SAFETY: the image is unbound, and the type is one it accepts.
+        if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+            // SAFETY: bound to nothing.
+            unsafe { self.device.free_memory(memory, None) };
+            return Err(backend_err("bind_image_memory", e));
+        }
+        Ok(Some(memory))
+    }
+
+    /// The size of the multisample and stencil buffers this context holds
+    /// that have lazily allocated memory, in bytes: what they would take
+    /// were they backed. They are in neither [`Self::memory_used`] nor
+    /// [`Self::memory_reserved`]. Zero on a device without such memory,
+    /// where they come from the blocks. How much of it the driver has
+    /// backed is [`Self::lazily_allocated_pass_buffer_commitment`].
+    pub fn lazily_allocated_pass_buffer_bytes(&self) -> u64 {
+        self.lazy_pass_bytes
+    }
+
+    /// How much of [`Self::lazily_allocated_pass_buffer_bytes`] the driver
+    /// has committed memory to, in bytes, by its own account now. Nothing
+    /// on a tiling GPU that never writes these buffers out of the tile; all
+    /// of it on a driver that lists the memory and backs it regardless, or
+    /// once a pass has made the GPU keep them.
+    pub fn lazily_allocated_pass_buffer_commitment(&self) -> u64 {
+        let color = self
+            .kept_color
+            .iter()
+            .filter_map(|(texture, _)| match &texture.memory {
+                crate::resource::TextureMemory::Lazy(memory, _) => Some(*memory),
+                _ => None,
+            });
+        let stencil = self
+            .kept_stencil
+            .iter()
+            .filter_map(crate::stencil::StencilBuffer::lazy_memory);
+        color
+            .chain(stencil)
+            // SAFETY: each is a live allocation of this device's, of a
+            // lazily allocated type, which is what the query is for.
+            .map(|memory| unsafe { self.device.get_device_memory_commitment(memory) })
+            .sum()
+    }
+
     /// How many allocations of their own the images of this context hold now.
     pub fn dedicated_allocations(&self) -> u32 {
         self.dedicated.live
@@ -2236,7 +2328,9 @@ impl VulkanContext {
     /// included ([`Self::kept_upload_bytes`]). No more than
     /// [`Self::memory_reserved`], which is the blocks themselves and the
     /// memory of the images given their own. Memory an image was imported or
-    /// exported with is not from a block and is not counted.
+    /// exported with is not from a block and is not counted, and neither is
+    /// a pass buffer's that is lazily allocated
+    /// ([`Self::lazily_allocated_pass_buffer_bytes`]).
     pub fn memory_used(&self) -> emblema_hal::MemoryUse {
         self.memory_used
     }
@@ -2686,8 +2780,9 @@ impl VulkanContext {
     /// between submissions, and the descriptor pools.
     ///
     /// A context keeps the last few a pass used, since a frame loop asks for
-    /// the same ones every frame. They are the largest allocations a context
-    /// holds, so a caller that has stopped drawing for a while, or is about to
+    /// the same ones every frame. Where the device has no lazily allocated
+    /// memory for them they are the largest allocations a context holds, so
+    /// a caller that has stopped drawing for a while, or is about to
     /// draw at another size, can give them back; the next multisampled or
     /// clipped submission allocates its own again.
     ///

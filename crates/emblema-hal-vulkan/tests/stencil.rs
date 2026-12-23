@@ -385,6 +385,64 @@ fn clipped(clip: [[f32; 2]; 4]) -> Batch {
     batch
 }
 
+/// At a screen's size the two buffers are tens of megabytes, which is what
+/// lazily allocated memory is for: the figures say where they went and how
+/// much of it the driver has backed once a frame has been drawn.
+#[test]
+fn a_screen_sized_pass_s_buffers_are_accounted_for() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        eprintln!("skipping: 4x not supported");
+        return;
+    }
+    let size = Extent2D {
+        width: 1920,
+        height: 1080,
+    };
+    if !ctx.capabilities().can_allocate(size) {
+        eprintln!("skipping: no texture this large");
+        return;
+    }
+    let batch = clipped(rect(6.0, 4.0, 20.0, 25.0));
+    let draw = |ctx: &mut VulkanContext| {
+        let mut target = ctx
+            .create_texture(&TextureDescriptor::offscreen(size, PixelFormat::Rgba8Unorm))
+            .expect("texture");
+        ctx.submit_batch(
+            &mut target,
+            &batch,
+            PassDescriptor::clear(BACKGROUND).with_samples(4),
+        )
+        .expect("submit");
+        ctx.destroy_texture(target);
+    };
+    // What a context makes at its first pass, first.
+    render(&mut ctx, &batch, 1);
+    ctx.release_pass_buffers();
+    let (used, reserved) = (ctx.memory_used().device, ctx.memory_reserved());
+    for _ in 0..3 {
+        draw(&mut ctx);
+    }
+    let lazy = ctx.lazily_allocated_pass_buffer_bytes();
+    let committed = ctx.lazily_allocated_pass_buffer_commitment();
+    let pooled = ctx.memory_used().device - used;
+    eprintln!(
+        "1920x1080 at 4 samples: {lazy} bytes lazily allocated, {committed} of them \
+         committed, {pooled} bytes from the blocks, {} more reserved",
+        ctx.memory_reserved() - reserved
+    );
+    let (color, stencil) = (1920 * 1080 * 4 * 4, 1920 * 1080 * 4);
+    assert!(
+        lazy + pooled >= color + stencil,
+        "{lazy} lazily allocated and {pooled} from the blocks"
+    );
+    assert!(committed <= lazy, "{committed} committed of {lazy}");
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.lazily_allocated_pass_buffer_bytes(), 0);
+    assert_eq!(ctx.lazily_allocated_pass_buffer_commitment(), 0);
+    assert_eq!(ctx.memory_used().device, used);
+}
+
 #[test]
 fn a_pass_s_buffers_are_kept_and_carry_nothing_over() {
     let Some(mut ctx) = context() else { return };
@@ -399,8 +457,34 @@ fn a_pass_s_buffers_are_kept_and_carry_nothing_over() {
     let one = clipped(rect(6.0, 4.0, 20.0, 25.0));
     let other = clipped(rect(2.0, 10.0, 30.0, 14.0));
     assert_eq!(ctx.pass_buffers_kept(), 0);
+    assert_eq!(ctx.lazily_allocated_pass_buffer_bytes(), 0);
+    // What a context makes at its first pass and keeps is made first, so
+    // that what is counted below is the pass buffers alone.
+    render(&mut ctx, &one, 1);
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.pass_buffers_kept(), 0);
+    let used = ctx.memory_used().device;
     let first = render(&mut ctx, &one, 4);
     assert_eq!(ctx.pass_buffers_kept(), 2, "one color, one stencil");
+    // Where the device has lazily allocated memory they are of it, and
+    // take nothing from the blocks (#521); where it has none, both are from
+    // the blocks as they were. Four samples of four bytes for the color,
+    // and at least one byte a sample for the stencil.
+    let lazy = ctx.lazily_allocated_pass_buffer_bytes();
+    let pooled = ctx.memory_used().device - used;
+    let (color, stencil) = (32 * 32 * 4 * 4, 32 * 32 * 4);
+    // A device may give it to one and not the other, so only the sum is
+    // held to.
+    let committed = ctx.lazily_allocated_pass_buffer_commitment();
+    eprintln!(
+        "pass buffers: {lazy} bytes lazily allocated, {committed} of them committed, \
+         {pooled} bytes from the blocks"
+    );
+    assert!(
+        lazy + pooled >= color + stencil,
+        "{lazy} lazily allocated and {pooled} from the blocks"
+    );
+    assert!(committed <= lazy, "{committed} committed of {lazy}");
 
     let between = render(&mut ctx, &other, 4);
     assert_eq!(bounds(&between), Some(Scissor::new(2, 10, 28, 4)));
@@ -413,6 +497,8 @@ fn a_pass_s_buffers_are_kept_and_carry_nothing_over() {
 
     ctx.release_pass_buffers();
     assert_eq!(ctx.pass_buffers_kept(), 0);
+    assert_eq!(ctx.lazily_allocated_pass_buffer_bytes(), 0);
+    assert_eq!(ctx.memory_used().device, used);
     assert_eq!(render(&mut ctx, &one, 4), first);
 }
 

@@ -11,7 +11,7 @@ use crate::resource::{backend_err, transition_after, vk_format, VulkanTexture};
 use ash::vk;
 use emblema_hal::{
     Batch, BlendMode, ClipRole, Error, Extent2D, MaterialVariant, PassDescriptor, PixelFormat,
-    Result, ShaderVariant, TextureDescriptor, TextureUsage,
+    Result, ShaderVariant,
 };
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
 use gpu_allocator::MemoryLocation;
@@ -576,21 +576,10 @@ impl VulkanContext {
         target: &VulkanTexture,
         samples: u32,
     ) -> Result<(VulkanTexture, vk::ImageView)> {
-        let desc = TextureDescriptor {
-            extent: target.extent(),
-            format: target.format(),
-            usage: TextureUsage {
-                render_target: true,
-                ..TextureUsage::default()
-            },
-            sample_count: samples,
-            // A multisample buffer is resolved, never sampled, so a chain over
-            // it would be levels nothing reads.
-            mip_levels: 1,
-            #[cfg(feature = "dma-buf")]
-            external: None,
-        };
-        let texture = self.create_texture(&desc)?;
+        // One level: it is resolved, never sampled, so a chain over it would
+        // be levels nothing reads.
+        let texture =
+            self.create_multisample_attachment(target.extent(), target.format(), samples)?;
 
         let device = self.raw_device().clone();
         let info = vk::ImageViewCreateInfo::default()
