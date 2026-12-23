@@ -297,3 +297,177 @@ fn a_vulkan_1_0_context_places_every_image_in_a_block() {
     assert_eq!(ctx.dedicated_allocations(), 0);
     ctx.destroy_texture(texture);
 }
+
+/// Blocks asked for ahead of need are made at once and kept: textures and
+/// uploads are then placed into them, and a block nothing is in is still
+/// there for the next frame (#554).
+#[test]
+fn held_blocks_are_made_at_once_and_kept_while_empty() {
+    use emblema_hal::HeldBlocks;
+
+    let blocks = MemoryBlocks {
+        device: 8 * MIB,
+        host: 4 * MIB,
+    };
+    let Some(mut ctx) = context(Some(blocks)) else {
+        return;
+    };
+    assert_eq!(ctx.held_memory_blocks(), HeldBlocks::default());
+    assert_eq!(ctx.memory_reserved(), 0, "nothing is held until asked");
+
+    let asked = HeldBlocks { device: 3, host: 2 };
+    assert_eq!(ctx.hold_memory_blocks(asked).expect("held"), asked);
+    assert_eq!(ctx.held_memory_blocks(), asked);
+    let reserved = ctx.memory_reserved();
+    // Five blocks, each one of the two sizes: on a device with one kind of
+    // memory all five are the larger.
+    assert!(
+        (3 * 8 * MIB + 2 * 4 * MIB..=5 * 8 * MIB).contains(&reserved),
+        "{reserved}"
+    );
+    assert_eq!(reserved % (4 * MIB), 0, "whole blocks: {reserved}");
+    assert_eq!(ctx.memory_reserved_peak(), reserved);
+    // What keeps them is not the application's use.
+    assert_eq!(ctx.memory_used(), emblema_hal::MemoryUse::default());
+    // Asked again, nothing more is made.
+    assert_eq!(ctx.hold_memory_blocks(asked).expect("held"), asked);
+    assert_eq!(ctx.memory_reserved(), reserved);
+
+    // Textures under half a block, and their uploads, go into what is held:
+    // 2 MiB each, nine of them over three 8 MiB blocks.
+    let desc = TextureDescriptor::offscreen(Extent2D::new(1024, 512), PixelFormat::Rgba8Unorm);
+    let pixels = vec![0x40; 1024 * 512 * 4];
+    for round in 0..3 {
+        let mut textures = Vec::new();
+        for _ in 0..9 {
+            let mut texture = ctx.create_texture(&desc).expect("texture");
+            ctx.write_texture(&mut texture, &pixels).expect("write");
+            textures.push(texture);
+        }
+        assert_eq!(ctx.memory_reserved(), reserved, "round {round}");
+        for texture in textures {
+            ctx.destroy_texture(texture);
+        }
+        // Empty again, and still there.
+        assert_eq!(ctx.memory_reserved(), reserved, "round {round}");
+    }
+    assert_eq!(ctx.memory_reserved_peak(), reserved, "no block was made");
+
+    // Fewer held: the rest go, all but what the allocator keeps of its own,
+    // the last block of a memory type.
+    let fewer = HeldBlocks { device: 1, host: 0 };
+    assert_eq!(ctx.hold_memory_blocks(fewer).expect("held"), fewer);
+    let after = ctx.memory_reserved();
+    assert!(after < reserved && after >= 8 * MIB, "{after}");
+    assert_eq!(
+        ctx.hold_memory_blocks(HeldBlocks::default()).expect("held"),
+        HeldBlocks::default()
+    );
+    assert!(ctx.memory_reserved() <= after);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A block beyond those held is made when it is needed and given back when
+/// it empties, as before, and the held ones stay.
+#[test]
+fn a_block_beyond_those_held_is_given_back() {
+    use emblema_hal::HeldBlocks;
+
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 8 * MIB,
+        host: 8 * MIB,
+    })) else {
+        return;
+    };
+    let asked = HeldBlocks { device: 1, host: 1 };
+    assert_eq!(ctx.hold_memory_blocks(asked).expect("held"), asked);
+    let held = ctx.memory_reserved();
+    assert_eq!(held, 16 * MIB);
+    // 3 MiB each: two to a block beside the pin, so six take three blocks.
+    let desc = TextureDescriptor::offscreen(Extent2D::new(1024, 768), PixelFormat::Rgba8Unorm);
+    let textures: Vec<_> = (0..6)
+        .map(|_| ctx.create_texture(&desc).expect("texture"))
+        .collect();
+    assert!(ctx.memory_reserved() > held);
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    assert_eq!(ctx.memory_reserved(), held);
+    assert!(ctx.memory_reserved_peak() > held);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A count is bounded, and a recovered context holds what the lost one did.
+#[test]
+fn held_blocks_are_bounded_and_survive_a_recovery() {
+    use emblema_hal::HeldBlocks;
+
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 4 * MIB,
+        host: 4 * MIB,
+    })) else {
+        return;
+    };
+    let most = emblema_hal_vulkan::MOST_HELD;
+    let held = ctx
+        .hold_memory_blocks(HeldBlocks {
+            device: u32::MAX,
+            host: 0,
+        })
+        .expect("held");
+    // As many as asked up to the bound, or as many as the driver had.
+    assert!(held.device >= 1 && held.device <= most, "{held:?}");
+    assert_eq!(held.host, 0);
+    assert_eq!(ctx.memory_reserved(), u64::from(held.device) * 4 * MIB);
+
+    let asked = HeldBlocks { device: 2, host: 1 };
+    assert_eq!(ctx.hold_memory_blocks(asked).expect("held"), asked);
+    ctx.recover().expect("recovered");
+    assert_eq!(ctx.held_memory_blocks(), asked);
+    assert_eq!(ctx.memory_reserved(), 3 * 4 * MIB);
+    ctx.mark_lost();
+    assert!(ctx.hold_memory_blocks(asked).is_err(), "a lost context");
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// Held on a context with textures live: as many blocks are held as asked,
+/// one of them perhaps a block the textures are in, and they stay when the
+/// textures go.
+#[test]
+fn blocks_are_held_on_a_context_already_in_use() {
+    use emblema_hal::HeldBlocks;
+
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 8 * MIB,
+        host: 8 * MIB,
+    })) else {
+        return;
+    };
+    // 3 MiB each, twelve of them, and one block of the three held early.
+    let desc = TextureDescriptor::offscreen(Extent2D::new(1024, 768), PixelFormat::Rgba8Unorm);
+    let mut textures: Vec<_> = (0..6)
+        .map(|_| ctx.create_texture(&desc).expect("texture"))
+        .collect();
+    let one = HeldBlocks { device: 1, host: 0 };
+    assert_eq!(ctx.hold_memory_blocks(one).expect("held"), one);
+    textures.extend((0..6).map(|_| ctx.create_texture(&desc).expect("texture")));
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    let small = TextureDescriptor::offscreen(Extent2D::new(64, 64), PixelFormat::Rgba8Unorm);
+    let kept = ctx.create_texture(&small).expect("texture");
+
+    let three = HeldBlocks { device: 3, host: 1 };
+    assert_eq!(ctx.hold_memory_blocks(three).expect("held"), three);
+    let reserved = ctx.memory_reserved();
+    // The call may have taken more while it ran than it ended with.
+    assert!(ctx.memory_reserved_peak() >= reserved);
+    ctx.destroy_texture(kept);
+    // Four held blocks at least, and nothing given back that was held.
+    assert!(ctx.memory_reserved() >= 4 * 8 * MIB, "{reserved}");
+    let empty = ctx.memory_reserved();
+    let again = ctx.create_texture(&desc).expect("texture");
+    assert_eq!(ctx.memory_reserved(), empty, "placed in a held block");
+    ctx.destroy_texture(again);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}

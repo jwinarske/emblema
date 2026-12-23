@@ -1155,7 +1155,7 @@ pub(crate) struct StagedBuffer {
 
 /// Every use an upload buffer is put to, so that one kept from any of them
 /// serves the next of its size.
-const STAGED_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+pub(crate) const STAGED_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
     vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
         | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
         | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()

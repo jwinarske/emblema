@@ -20027,3 +20027,25 @@ fn a_gradient_through_the_points_layer_is_dithered_by_the_targets_pixels() {
         }
     }
 }
+
+/// An application that does not name its backend can hold memory blocks from
+/// the start, where the backend is one that places memory (#554).
+#[test]
+fn a_context_holds_memory_blocks_where_its_backend_places_memory() {
+    use emblema::HeldBlocks;
+
+    let Some(mut ctx) = context() else { return };
+    let asked = HeldBlocks { device: 1, host: 1 };
+    match ctx.hold_memory_blocks(asked).expect("held") {
+        Some(held) => {
+            assert_eq!(ctx.backend(), emblema::Backend::Vulkan);
+            assert_eq!(held, asked);
+        }
+        None => assert_eq!(ctx.backend(), emblema::Backend::Gles),
+    }
+    // And still draws.
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::WHITE);
+    let pixels = render(&mut ctx, canvas);
+    assert_eq!(pixels[..4], [255, 255, 255, 255]);
+}

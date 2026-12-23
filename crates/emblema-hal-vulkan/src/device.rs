@@ -793,14 +793,18 @@ pub struct VulkanContext {
     // and the instance must outlive the device, so Drop tears down in reverse.
     // The allocator must release its memory before the device goes away, which
     // is why it is an Option -- Drop takes it and drops it explicitly first.
-    allocator: Option<gpu_allocator::vulkan::Allocator>,
+    pub(crate) allocator: Option<gpu_allocator::vulkan::Allocator>,
     memory_used: emblema_hal::MemoryUse,
     memory_peak: emblema_hal::MemoryUse,
     /// The most [`Self::memory_reserved`] has been.
-    reserved_peak: u64,
+    pub(crate) reserved_peak: u64,
     /// The size of the block an image is placed in. An image larger than half
     /// of it is given memory of its own: see [`Self::allocate_image`].
-    image_block: u64,
+    pub(crate) image_block: u64,
+    /// The size of the block an upload's staging is placed in.
+    pub(crate) host_block: u64,
+    /// What keeps the held blocks from being given back; see `held`.
+    pub(crate) held: crate::held::Held,
     /// How many allocations of their own are live, and how many there may be.
     dedicated: Dedicated,
     pipelines: PipelineCache,
@@ -1349,6 +1353,8 @@ impl VulkanContext {
             }
         };
 
+        let host_block = allocator_block(blocks.host);
+
         let allocator =
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: instance.clone(),
@@ -1392,6 +1398,8 @@ impl VulkanContext {
             memory_peak: emblema_hal::MemoryUse::default(),
             reserved_peak: 0,
             image_block,
+            host_block,
+            held: crate::held::Held::default(),
             // Core from 1.1. Before it the allocation would name a structure
             // from an extension this context did not enable.
             dedicated: Dedicated {
@@ -1569,7 +1577,11 @@ impl VulkanContext {
         // Both hold the instance and its messenger, which go with the last.
         let mut old = std::mem::replace(self, next);
         self.retired = std::mem::take(&mut old.retired);
+        // The new device is asked for what the lost one was: a block it
+        // cannot make is one fewer held and not a failed recovery.
+        let held = old.asked_memory_blocks();
         old.release_held();
+        let _ = self.hold_memory_blocks(held);
         self.retired.push(old);
         self.prune_retired();
         Ok(())
@@ -1667,6 +1679,7 @@ impl VulkanContext {
     /// one counts only the caller's handles.
     fn release_held(&mut self) {
         self.discard_recorded();
+        self.release_held_blocks();
         if let Some(texture) = self.placeholder.take() {
             self.destroy_texture(texture);
         }
@@ -2743,6 +2756,7 @@ impl Drop for VulkanContext {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
         }
+        self.release_held_blocks();
         drop(self.allocator.take());
         // SAFETY: every submission this context made has finished, waited on
         // by the call that made it or by the caller, whose fence it was. Objects are
