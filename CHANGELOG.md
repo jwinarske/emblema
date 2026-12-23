@@ -151,6 +151,20 @@ points that are apart are drawn as before. A gradient is dithered by where a
 pixel is in its pass, so through the layer its dither falls otherwise than it
 did: by a few levels, six under `Hue`.
 
+**A gradient in one call's layer keeps its dither as the call moves.** The
+layer that points, sprites and glyphs of one call are drawn in under an
+advanced mode started at the corner of its content, and a gradient's dither
+is placed by where a pixel is in its pass. So the same gradient points a few
+pixels along were dithered otherwise, by up to four levels under `Multiply`,
+and a third point added to a call changed the pixels of the other two. The
+layer now starts a whole number of the dither's eight-pixel tiles from where
+its parent does, so its dither stays where it is on the target as the pieces
+move: it is up to seven pixels larger on the left and on the top. A gradient
+drawn through the layer and one drawn without it still differ by a few
+levels, the one being dithered before it is blended and the other after. A
+layer a caller asks for is still exactly its content's size, as an image
+filter needs and as upstream sizes a subpass.
+
 **`create_texture` refuses more mip levels than the size has.** A
 `TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
 driver, and Vulkan does not require a driver to handle one: RADV aborted the
