@@ -125,7 +125,9 @@ impl VulkanContext {
     /// [`PIPELINE_CACHE_LIMIT`], or with another header) are left alone and
     /// `false` returned: a driver update makes every older cache one of
     /// those, and the caller's next save replaces it. A driver that refuses
-    /// bytes whose header it wrote is `false` as well.
+    /// bytes whose header it wrote is `false` as well, and so is what a
+    /// driver that keeps nothing gives for its data where that is short of
+    /// a header: some builds of lavapipe give 20 bytes.
     ///
     /// Call it before the first pipeline is built for it to matter; after,
     /// it adds to what the context has. While a `gpu::PipelineJob` made

@@ -59,6 +59,13 @@ fn contexts() -> Vec<Validated> {
     all
 }
 
+/// Whether `load_pipeline_cache` takes these bytes back: not what a driver
+/// that keeps nothing gives, which is short of a cache's header (20 bytes
+/// from some builds of lavapipe, a bare header of 32 from others).
+fn taken(data: &[u8]) -> bool {
+    data.len() >= 32
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks_exact(4)
@@ -404,7 +411,10 @@ fn what_a_job_built_is_in_the_context_s_cache() {
             eprintln!("this driver keeps no pipeline cache");
         }
         // And it is a cache the device takes back.
-        assert!(ctx.load_pipeline_cache(&after_a_draw).expect("loaded"));
+        assert_eq!(
+            ctx.load_pipeline_cache(&after_a_draw).expect("loaded"),
+            taken(&after_a_draw)
+        );
         ctx.gpu_destroy_texture(shown);
         ctx.gpu_destroy_program(program);
     }
@@ -453,9 +463,15 @@ fn a_cache_is_loaded_before_a_job_made_earlier_has_run() {
 
         // A job that holds the context's cache, and a load under it.
         let held = ctx.gpu_pipeline_job(&program, &culled(), &PLAIN).unwrap();
-        assert!(ctx.load_pipeline_cache(&saved).expect("load"));
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
         // Loaded again with the job still unrun: merged into that one.
-        assert!(ctx.load_pipeline_cache(&saved).expect("load"));
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
         assert!(ctx.gpu_keep_pipeline(on_a_thread(held)).expect("kept"));
         assert_eq!(ctx.gpu_pipeline_count(), 2);
         // Both draw, and the draws are where the two caches are merged.
@@ -476,7 +492,10 @@ fn a_cache_is_loaded_before_a_job_made_earlier_has_run() {
         } else {
             eprintln!("a second pipeline adds nothing to this driver's cache");
         }
-        assert!(ctx.load_pipeline_cache(&merged).expect("load"));
+        assert_eq!(
+            ctx.load_pipeline_cache(&merged).expect("load"),
+            taken(&merged)
+        );
         ctx.gpu_destroy_texture(shown);
         ctx.gpu_destroy_program(program);
     }
@@ -497,7 +516,10 @@ fn caches_are_loaded_while_jobs_build() {
         for _ in 0..8 {
             let job = ctx.gpu_pipeline_job(&program, &culled(), &PLAIN).unwrap();
             running.push(thread::spawn(move || job.run()));
-            assert!(ctx.load_pipeline_cache(&saved).expect("load"));
+            assert_eq!(
+                ctx.load_pipeline_cache(&saved).expect("load"),
+                taken(&saved)
+            );
         }
         for built in running {
             let built = built.join().expect("a job ran");
@@ -515,7 +537,10 @@ fn caches_are_loaded_while_jobs_build() {
         assert_eq!(ctx.gpu_pipeline_count(), 2);
         // Still a cache the device writes and takes.
         let saved = ctx.pipeline_cache_data().expect("data");
-        assert!(ctx.load_pipeline_cache(&saved).expect("load"));
+        assert_eq!(
+            ctx.load_pipeline_cache(&saved).expect("load"),
+            taken(&saved)
+        );
         ctx.gpu_destroy_texture(shown);
         ctx.gpu_destroy_program(program);
     }
