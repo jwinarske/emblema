@@ -215,6 +215,21 @@ reads in another memory type, as RADV does; and whatever is beyond the count.
 Whether it removes those milliseconds on a board is not measured here yet
 (#554).
 
+**A display target retires its finished frames when asked.**
+`PresentTarget::retire_finished_frames` retires the frames the device has
+finished, without waiting and without acquiring another, on the swapchain and
+DRM targets; it does nothing on the others. A target retired a frame only on
+its way to the next, so what the last two or three frames' submissions used,
+an upload buffer among it, stayed with them for as long as an application
+was idle, where `release_upload_buffers` could not reach it. An upload taken
+by an earlier frame was already retired by the frames after it, which is the
+usual case: this is for the ones drawn last. Call it once idle, after the
+device has had time to finish, and before `release_upload_buffers`: a frame just
+presented is usually not finished, and one not finished is left for the next
+call or the next acquire. It returns how many were left. Nothing is retired
+on a lost device. A frame retired this way is not waited for by the acquire
+that reuses its slot, so `throttle_waits` does not count it (#566).
+
 **A context says how many memory blocks it has had.**
 `VulkanContext::memory_blocks_peak` gives the most device and host blocks
 there have been at once, as a `HeldBlocks`: what to pass to

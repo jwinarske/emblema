@@ -1282,3 +1282,70 @@ fn an_upload_before_a_frame_with_layers_goes_with_it() {
         ctx.destroy_texture(image);
     });
 }
+
+/// An application that has stopped drawing can have its last frames retired
+/// without acquiring another, and then has their upload buffers to give
+/// back. Until then they stay with the frames' fences, and a context asked to
+/// release what it keeps has nothing (#566).
+#[test]
+fn finished_frames_are_retired_without_acquiring_another() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        const BYTES: u64 = 256 * 256 * 4;
+        // A frame first: a context's first pass makes what it draws an
+        // unset image with, and waits for everything recorded to do it.
+        present_one(ctx, target).expect("a first frame");
+        target
+            .wait_for_serial(ctx, target.last_serial())
+            .expect("finished");
+        assert_eq!(target.retire_finished_frames(ctx), 0);
+        ctx.release_upload_buffers();
+        let mut texture = ctx
+            .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+                Extent2D::new(256, 256),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        // An upload the frame's own submission carries, as an image first
+        // shown in a frame is.
+        ctx.record_write_texture(&mut texture, &vec![0x55; BYTES as usize])
+            .expect("write");
+        present_one(ctx, target).expect("frame");
+        let serial = target.last_serial();
+        target.wait_for_serial(ctx, serial).expect("finished");
+
+        // Finished, and still the frame's: nothing is kept, so nothing can
+        // be given back.
+        assert_eq!(ctx.kept_upload_bytes(), 0);
+        ctx.release_upload_buffers();
+        let held = ctx.memory_used().host;
+        assert!(held >= BYTES, "{held}");
+
+        assert_eq!(target.retire_finished_frames(ctx), 0);
+        let kept = ctx.kept_upload_bytes();
+        assert!(kept >= BYTES, "{kept}");
+        ctx.release_upload_buffers();
+        assert_eq!(ctx.kept_upload_bytes(), 0);
+        // No less than what was kept: a driver may round a buffer up.
+        assert!(ctx.memory_used().host <= held - kept);
+
+        // Nothing left to retire, and the frame loop goes on as before.
+        assert_eq!(target.retire_finished_frames(ctx), 0);
+        assert_eq!(target.completed_serial(ctx).expect("completed"), serial);
+        for _ in 0..3 {
+            present_one(ctx, target).expect("a frame after");
+        }
+        // Between a frame's drawing and its presenting is allowed too.
+        target.acquire(ctx).expect("acquire");
+        submit_one(ctx, target).expect("submit");
+        target
+            .wait_for_serial(ctx, target.last_serial())
+            .expect("finished");
+        assert_eq!(target.retire_finished_frames(ctx), 0);
+        target.present(ctx).expect("present");
+        // And on a lost device nothing is retired, nor said to be left.
+        present_one(ctx, target).expect("a last frame");
+        ctx.mark_lost();
+        assert_eq!(target.retire_finished_frames(ctx), 0);
+        ctx.destroy_texture(texture);
+    });
+}

@@ -368,6 +368,9 @@ impl SwapchainTarget {
     ///
     /// Nothing waits between acquiring an image and drawing into it, or between
     /// drawing and presenting: both of those are semaphores.
+    ///
+    /// A frame [`PresentTarget::retire_finished_frames`] retired first is
+    /// not waited for, and not counted.
     pub fn throttle_waits(&self) -> u64 {
         self.cpu_waits
     }
@@ -952,6 +955,33 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     fn reconfigure(&mut self, ctx: &mut VulkanContext, extent: Extent2D) -> Result<()> {
         self.usable(ctx)?;
         self.rebuild(ctx, Some(extent))
+    }
+
+    fn retire_finished_frames(&mut self, ctx: &mut VulkanContext) -> usize {
+        let mut left = 0;
+        for slot in &mut self.slots {
+            // Each time, since asking after a frame is what may find the
+            // device lost.
+            if ctx.is_lost() || !ctx.has_device(&self.device) {
+                return 0;
+            }
+            let Some((serial, fence)) = slot.in_flight.take() else {
+                continue;
+            };
+            // Asked, never waited for. Anything but a plain yes leaves the
+            // frame as it was, for the acquire that comes to this slot.
+            if !matches!(noticed(ctx, fence.is_signaled()), Ok(true)) {
+                slot.in_flight = Some((serial, fence));
+                left += 1;
+                continue;
+            }
+            ctx.retire_fence(fence);
+            // After the fence, since the submission was sampling them.
+            for layer in std::mem::take(&mut slot.retained) {
+                ctx.destroy_texture(layer);
+            }
+        }
+        left
     }
 
     fn destroy(mut self, ctx: &mut VulkanContext) {

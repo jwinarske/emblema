@@ -1501,3 +1501,59 @@ fn a_frame_drawn_again_after_a_refused_commit_retires_both_drawings() {
     }
     recover_destroy_and_check(ctx, target, &log);
 }
+
+/// A display target's finished frames can be retired without acquiring
+/// another, which is what lets a context that has stopped drawing give back
+/// the upload buffers its last frames used (#566).
+#[test]
+fn finished_frames_are_retired_without_acquiring_another() {
+    const BYTES: u64 = 256 * 256 * 4;
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, _log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    let batch = scene();
+    // A frame first: a context's first pass makes what it draws an unset
+    // image with, and waits for everything recorded to do it.
+    frame(&mut ctx, &mut target, &batch).expect("a first frame");
+    let serial = target.last_serial();
+    target.wait_for_serial(&ctx, serial).expect("finished");
+    assert_eq!(target.retire_finished_frames(&mut ctx), 0);
+    ctx.release_upload_buffers();
+
+    let mut texture = ctx
+        .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+            Extent2D::new(256, 256),
+            emblema_hal::PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    // An upload the frame's own submission carries.
+    ctx.record_write_texture(&mut texture, &vec![0x55; BYTES as usize])
+        .expect("write");
+    frame(&mut ctx, &mut target, &batch).expect("frame");
+    let serial = target.last_serial();
+    target.wait_for_serial(&ctx, serial).expect("finished");
+
+    // Finished, and still the frame's.
+    assert_eq!(ctx.kept_upload_bytes(), 0);
+    let held = ctx.memory_used().host;
+    assert_eq!(target.retire_finished_frames(&mut ctx), 0);
+    let kept = ctx.kept_upload_bytes();
+    assert!(kept >= BYTES, "{kept}");
+    ctx.release_upload_buffers();
+    // No less than what was kept: a driver may round a buffer up.
+    assert!(ctx.memory_used().host <= held - kept);
+
+    // Nothing left to retire, and the frame loop goes on as before.
+    assert_eq!(target.retire_finished_frames(&mut ctx), 0);
+    assert_eq!(target.completed_serial(&ctx).expect("completed"), serial);
+    for _ in 0..4 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame after");
+    }
+    ctx.destroy_texture(texture);
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
