@@ -6284,6 +6284,13 @@ impl Canvas {
                 index = filtered;
             }
         }
+        // Whether what is composited is the size it is composited at. A blur
+        // past its tap budget ends on a smaller pass, which the composite
+        // scales up again.
+        let at_size = self
+            .finished
+            .get(index)
+            .is_some_and(|pass| pass.extent == layer.extent);
         // Before the layer's slot is taken in the parent: a cut for an
         // advanced composite moves the parent's slots to the pass it finishes.
         self.prepare_destination(frame.paint.blend);
@@ -6345,9 +6352,20 @@ impl Canvas {
             slot,
             alpha: frame.paint.alpha,
             tile: [TileMode::Clamp; 2],
-            // A layer composites at its own size, so nothing is between texels
-            // to choose between.
-            sampling: Sampling::Linear,
+            // A layer at its own size and on the target's pixels has one
+            // texel to a pixel, and the nearest is it. A linear
+            // filter gives the same at a pixel's center and not elsewhere in
+            // the pixel, and a pass is not always shaded at the center: a
+            // driver that computes an advanced blend mode in the fragment
+            // stage shades a multisampled pass once a sample, each at its own
+            // place, and the layer came out averaged with its neighbors, its
+            // edges a pixel soft (#550). Placed by a matrix, or scaled up from
+            // a blur's smaller pass, it is between texels, and filtered as it
+            // was.
+            sampling: match placement {
+                None if at_size => Sampling::Nearest,
+                _ => Sampling::Linear,
+            },
             source: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 1.0],
         };

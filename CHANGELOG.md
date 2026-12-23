@@ -151,6 +151,18 @@ points that are apart are drawn as before. A gradient is dithered by where a
 pixel is in its pass, so through the layer its dither falls otherwise than it
 did: by a few levels, six under `Hue`.
 
+**A layer keeps its edges in a multisampled pass on GLES.** On GLES, with an
+advanced blend mode done by the blend unit, a layer composited by such a mode
+into a pass that anything had made multisampled came out with its edges a
+pixel soft: by 23 levels under `Multiply` on Mesa's radeonsi (26.3.2), which
+shades such a pass once a sample; the layer was read through a linear filter
+at each sample's place. llvmpipe does not, and never showed it. A layer composited at its own size on the target's pixels is
+now read at the nearest texel, which is the same texel at a pixel's center
+and at its samples. A layer placed by a matrix, or scaled up from the smaller
+pass a wide blur ends on, is filtered as before. Every backend and every mode
+takes the change; in the pictures compared, nothing but those cases moved by
+more than a level.
+
 **Memory blocks can be held from the start.** `VulkanContext::hold_memory_blocks`
 takes a `HeldBlocks` of how many device and host blocks to hold: the missing
 ones are made in that call and kept when nothing is in them, so a later frame
