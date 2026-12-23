@@ -25,6 +25,33 @@ the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
 
+**Filled paths can be kept from frame to frame.** A canvas lasts one frame and
+tessellates everything drawn into it, so a path that never changes was
+flattened and triangulated again every frame. `TessellationCache` keeps the
+triangles: make one, keep it, and give each frame's canvas a clone with
+`Canvas::with_tessellation_cache`. The recording is the same with or without.
+A hundred and sixty concave stars of seventy-two points record in 0.58 ms
+where they took 4.13 on a Raspberry Pi 5, against 1.6 ms to draw them; of
+twelve points, in 0.14 ms where 0.46; a hundred and sixty rounded rectangles
+as paths in 0.22 ms where 0.28 to 0.35. A frame of rectangles, gradients and
+shapes drawn from a distance field gains nothing, having next to nothing to
+tessellate: 0.03 ms either way.
+
+- The key is the path, point for point, its fill rule, and for a path with
+  curves the flattening tolerance, which follows the scale it is drawn at; a
+  path of straight lines is kept once for every scale. Where it is drawn is
+  not part of it.
+- It holds 4 MiB unless made with `TessellationCache::with_budget`, and past
+  that discards what was used longest ago. The budget counts triangles and
+  keys, not the table that finds them. `stats` reports entries, bytes,
+  hits, misses and evictions.
+- A fill is kept the second time it is asked for, so a path that changes
+  every frame costs a hash and pushes nothing out.
+- Not kept: paths of fewer than seven verbs, which are quicker to make than
+  to find; strokes; and one fill of more than a quarter of the budget.
+
+Without a cache nothing changes.
+
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release
 one, because the translator adds them by default only when it is

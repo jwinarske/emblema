@@ -36,7 +36,7 @@ pub use vertices::{SourceRect, Sprite, VertexMode, Vertices};
 pub use emblema_geometry::dash::Dash;
 pub use emblema_geometry::stroke::{LineCap, LineJoin, StrokeStyle};
 pub use emblema_geometry::transform::Transform2D;
-pub use emblema_geometry::{FillRule, Path, PathBuilder};
+pub use emblema_geometry::{CacheStats, FillRule, Path, PathBuilder, TessellationCache};
 pub use emblema_hal::{
     BlendMode, ColorFilter, ColorForm, Extent2D, Gamma, PixelFormat, Sampling, TileMode, MAX_STOPS,
 };

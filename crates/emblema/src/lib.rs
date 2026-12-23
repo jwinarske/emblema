@@ -76,6 +76,7 @@ pub use emblema_core::{
     PointMode, PositionedGlyph, Recording, Rect, RoundingRadii, Sampling, Shader, SourceRect,
     Sprite, StrokeStyle, Style, TileMode, Transform2D, Vec2, VertexMode, Vertices, MAX_STOPS,
 };
+pub use emblema_core::{CacheStats, TessellationCache};
 /// Driver workarounds: what there is, how to turn one on or off in
 /// [`ContextConfig::workarounds`], and how to read what was decided.
 pub mod workarounds {

@@ -19,6 +19,7 @@
 //! slower on every board this targets (`docs/on-a-board.md`); a stroked one is
 //! evaluated.
 
+pub mod cache;
 pub mod dash;
 pub mod flatten;
 pub mod path;
@@ -28,6 +29,7 @@ pub mod superellipse;
 pub mod tessellate;
 pub mod transform;
 
+pub use cache::{CacheStats, TessellationCache};
 pub use flatten::{flatten, DEFAULT_TOLERANCE};
 pub use path::{Convexity, FillRule, Path, PathBuilder, Rect, Verb, MAX_COORDINATE};
 pub use shadow::{ambient_shadow_mesh, shadow_opacity, shadow_reach, ShadowMesh};

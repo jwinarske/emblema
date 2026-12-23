@@ -24,7 +24,7 @@ use emblema_geometry::transform::{
     invert_to_local, max_scale, preserves_axis_alignment, to_local_columns, transformed_bounds,
     unbounded, viewport_projection, Transform2D,
 };
-use emblema_geometry::{FillRule, Path, PathBuilder, Rect as GeometryRect};
+use emblema_geometry::{FillRule, Path, PathBuilder, Rect as GeometryRect, TessellationCache};
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, Error, Extent2D, Material, PassDescriptor,
     PassViewport, Result, Sampling, Scissor, Stop, TileMode, Vertex, MAX_STOPS, MORPHOLOGY_TAPS,
@@ -1305,6 +1305,24 @@ impl Canvas {
     /// (`Canvas::pieces_layer`).
     pub fn with_advanced_blends_in_shader(mut self, on: bool) -> Self {
         self.advanced_blends_in_shader = on;
+        self
+    }
+
+    /// Keep the triangles of filled paths in `cache`, and take from it
+    /// those it already holds.
+    ///
+    /// A canvas lasts one frame and tessellates everything drawn into it,
+    /// so a path that is the same every frame is triangulated every frame.
+    /// For rectangles and rounded rectangles that is next to nothing; for
+    /// concave outlines, icons and the like, it can be most of what
+    /// recording costs. Make one [`TessellationCache`], keep it, and hand
+    /// each frame's canvas a clone: a path it has seen twice, at the scale
+    /// it saw it, costs a lookup and a copy from then on.
+    ///
+    /// The recording is the same with or without. What it costs is the
+    /// cache's budget in memory, 4 MiB unless it was made with another.
+    pub fn with_tessellation_cache(mut self, cache: TessellationCache) -> Self {
+        self.renderer.set_tessellation_cache(Some(cache));
         self
     }
 
@@ -8072,6 +8090,72 @@ mod tests {
 
     fn canvas() -> Canvas {
         Canvas::new(Extent2D::new(128, 128))
+    }
+
+    #[test]
+    fn a_frame_recorded_through_a_tessellation_cache_is_the_same_frame() {
+        // Concave and curved outlines, the same ones at two scales and
+        // under a rotation, a clip path and a stroke: what is kept is in
+        // path space, so nothing of where a path is drawn may leak in.
+        let record = |cache: Option<&TessellationCache>| {
+            let mut canvas = canvas();
+            if let Some(cache) = cache {
+                canvas = canvas.with_tessellation_cache(cache.clone());
+            }
+            let mut star = PathBuilder::new();
+            for i in 0..14 {
+                let angle = i as f32 * std::f32::consts::PI / 7.0;
+                let radius = if i % 2 == 0 { 30.0 } else { 12.0 };
+                let at = Vec2::new(40.0, 40.0) + Vec2::new(angle.cos(), angle.sin()) * radius;
+                if i == 0 {
+                    star.move_to(at);
+                } else {
+                    star.line_to(at);
+                }
+            }
+            star.close();
+            let star = star.build();
+            let pill = Rect::new(10.0, 80.0, 90.0, 110.0).to_rounded_path(11.0);
+            let fill = Paint::fill(Color::WHITE);
+            canvas.clip_path(&pill).unwrap();
+            canvas.draw_path(&star, &fill).unwrap();
+            canvas.draw_path(&pill, &fill).unwrap();
+            canvas.save();
+            canvas.scale(0.5, 0.5);
+            canvas.draw_path(&star, &fill).unwrap();
+            canvas.draw_path(&pill, &fill).unwrap();
+            canvas.rotate(0.3);
+            canvas.draw_path(&star, &fill).unwrap();
+            canvas.restore();
+            canvas
+                .draw_path(&star, &Paint::stroke(Color::WHITE, 3.0))
+                .unwrap();
+            let frame = canvas.finish();
+            frame
+                .passes
+                .iter()
+                .map(|pass| {
+                    (
+                        pass.batch.vertices().to_vec(),
+                        pass.batch.indices().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let plain = record(None);
+        let cache = TessellationCache::new();
+        // A path is kept the second time it is filled, so the first frame
+        // or two fill the cache and the third is answered from it.
+        let first = record(Some(&cache));
+        let second = record(Some(&cache));
+        let filled = cache.stats();
+        assert!(filled.entries >= 2 && filled.hits >= 1, "{filled:?}");
+        let third = record(Some(&cache));
+        assert_eq!(cache.stats().misses, filled.misses, "all of it was kept");
+        assert!(cache.stats().hits > filled.hits);
+        assert!(first == plain, "the frame that met the paths");
+        assert!(second == plain, "the frame that filled the cache");
+        assert!(third == plain, "the frame that was answered from it");
     }
 
     /// The outline a closed oval stroke is filled as stays half the width
