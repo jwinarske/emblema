@@ -203,14 +203,29 @@ fn the_gpu_module_refuses_too_and_still_releases() {
         ctx.gpu_wait(&submission, Duration::from_secs(5)),
         "asking whether a submission is done",
     );
+    // A waiter asks the driver, which on a device only marked lost says
+    // the submission finished; released for the loss, it says so.
+    let waiter = submission.waiter();
+    let asked = std::thread::spawn({
+        let waiter = waiter.clone();
+        move || waiter.wait(Duration::from_secs(5))
+    })
+    .join()
+    .expect("the helper ran");
+    assert!(
+        matches!(asked, Ok(true) | Err(Error::DeviceLost)),
+        "a waiter on a lost device gave {asked:?}"
+    );
 
     // Released at once, with the loss as the answer, and the context ends
     // without waiting out its retirement timeout on anything.
     let started = Instant::now();
     is_lost(ctx.gpu_retire(submission), "retiring a submission");
+    is_lost(waiter.wait(Duration::ZERO), "a waiter, once released");
     ctx.gpu_destroy_buffer(buffer);
     ctx.gpu_destroy_texture(texture);
     drop(ctx);
+    is_lost(waiter.wait(Duration::ZERO), "a waiter, the context gone");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "releasing and ending after a loss took {:?}",

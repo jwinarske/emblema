@@ -2911,6 +2911,173 @@ fn a_deferred_submission_finishes_on_its_own() {
     }
 }
 
+/// A waiter goes to another thread, which blocks on the submission while
+/// this one goes on using the context (#565).
+#[test]
+fn a_submission_is_waited_for_from_another_thread() {
+    use std::time::Duration;
+    fn sendable<T: Send + Sync + Clone + 'static>(_: &T) {}
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let other = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+        let submission = ctx.gpu_submit_deferred(encoder).expect("submitted");
+        let waiter = submission.waiter();
+        sendable(&waiter);
+        let helper = std::thread::spawn({
+            let waiter = waiter.clone();
+            move || waiter.wait(Duration::from_secs(30))
+        });
+        // The context is not waited for by the helper: it records and
+        // submits meanwhile.
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &other);
+        ctx.gpu_submit(encoder)
+            .expect("a second submission meanwhile");
+        assert!(
+            helper.join().expect("the helper ran").expect("waited"),
+            "a small pass took more than thirty seconds"
+        );
+        // What the helper learned is what the context says, without a wait.
+        assert!(ctx.gpu_wait(&submission, Duration::ZERO).unwrap());
+        assert!(submission.waiter().wait(Duration::ZERO).unwrap());
+        ctx.gpu_retire(submission).expect("retired");
+        // Retired: the fence is gone, and the answer is not.
+        assert!(waiter.wait(Duration::ZERO).unwrap());
+        assert!(waiter.wait(Duration::from_secs(1)).unwrap());
+        let pixels = ctx.gpu_read_texture(&color, 0, 0).unwrap();
+        assert_eq!(texel(&pixels, SIZE, 8, 8), bytes_of(RED));
+        for texture in [color, other] {
+            ctx.gpu_destroy_texture(texture);
+        }
+        ctx.gpu_destroy_buffer(vertices);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// Helpers ask in short waits, over and over, while the context retires the
+/// submission under them: the fence is destroyed with none of them on it.
+/// The validation layer, which these contexts run under, reports a fence
+/// destroyed while another thread waits on it.
+#[test]
+fn a_submission_is_retired_while_it_is_waited_for() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        for round in 0..40 {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+            let submission = ctx.gpu_submit_deferred(encoder).expect("submitted");
+            let waiter = submission.waiter();
+            let helpers: Vec<_> = (0..3)
+                .map(|_| {
+                    let waiter = waiter.clone();
+                    std::thread::spawn(move || {
+                        let started = std::time::Instant::now();
+                        while !waiter.wait(Duration::from_micros(50)).expect("waited") {
+                            assert!(started.elapsed() < Duration::from_secs(30));
+                        }
+                    })
+                })
+                .collect();
+            // Every other round the submission is dropped instead, and the
+            // context releases it when next asked for anything, which it is
+            // while the helpers are still asking.
+            if round % 2 == 0 {
+                ctx.gpu_retire(submission).expect("retired");
+            } else {
+                drop(submission);
+                while helpers.iter().any(|helper| !helper.is_finished()) {
+                    let encoder = ctx.gpu_begin().expect("a recording");
+                    ctx.gpu_discard(encoder);
+                }
+            }
+            for helper in helpers {
+                helper.join().expect("a helper finished");
+            }
+        }
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+    }
+}
+
+/// A waiter kept past its context answers that the submission is over, and
+/// so does one asked for only then. A submission kept past it with a waiter
+/// keeps the device, and its fence is destroyed before the device is, which
+/// the validation layer would report otherwise.
+#[test]
+fn a_waiter_outlives_its_context() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let color = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        let mut submissions = Vec::new();
+        for _ in 0..3 {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &color);
+            submissions.push(ctx.gpu_submit_deferred(encoder).expect("submitted"));
+        }
+        let kept = submissions.pop().expect("three");
+        let dropped = submissions.pop().expect("two");
+        let retired = submissions.pop().expect("one");
+        let waiters = [kept.waiter(), dropped.waiter(), retired.waiter()];
+        drop(dropped);
+        ctx.gpu_retire(retired).expect("retired");
+        ctx.gpu_destroy_buffer(vertices);
+        ctx.gpu_destroy_texture(color);
+        made.destroy(&mut ctx);
+        let log = ctx.validation_log();
+        drop(ctx);
+        for waiter in &waiters {
+            assert!(waiter.wait(Duration::from_secs(5)).expect("asked"));
+        }
+        // The same submission asked again, from another thread.
+        let again = kept.waiter();
+        let helper = std::thread::spawn(move || again.wait(Duration::from_secs(5)));
+        assert!(helper.join().expect("the helper ran").expect("asked"));
+        // The device goes here, after the fence nothing else destroyed.
+        drop(kept);
+        drop(waiters);
+        assert!(
+            log.is_clean(),
+            "the device went with something of it left: {:?}",
+            log.messages()
+        );
+    }
+}
+
+/// A submission kept past its context, with no waiter asked for until
+/// then: it keeps the device, answers that it finished, which the context
+/// waited for on its way, and leaves nothing on the device when it goes.
+#[test]
+fn a_submission_kept_past_its_context_takes_its_fence_with_it() {
+    use std::time::Duration;
+    for mut ctx in contexts() {
+        let encoder = ctx.gpu_begin().expect("a recording");
+        let kept = ctx.gpu_submit_deferred(encoder).expect("submitted");
+        let log = ctx.validation_log();
+        // The wrapper checks the log here, the device still alive.
+        drop(ctx);
+        let late = kept.waiter();
+        assert!(late.wait(Duration::ZERO).expect("asked"));
+        let helper = std::thread::spawn(move || late.wait(Duration::from_secs(5)));
+        assert!(helper.join().expect("the helper ran").expect("asked"));
+        drop(kept);
+        assert!(
+            log.is_clean(),
+            "the device went with something of it left: {:?}",
+            log.messages()
+        );
+    }
+}
+
 /// A vertex stage reads what the submission before it wrote, with nothing
 /// waited for between them: the barrier that ends the first covers the
 /// second.

@@ -16,7 +16,7 @@ use super::state::{
     DrawState, IndexType, LoadAction, MinMagFilter, MipFilter, SamplerDescriptor, StoreAction,
 };
 use super::texture::{Layout, Snapshot};
-use super::{Buffer, PixelFormat, Program, Texture};
+use super::{Buffer, PixelFormat, Program, SubmissionWaiter, Texture};
 use crate::resource::backend_err;
 use crate::VulkanContext;
 
@@ -233,6 +233,10 @@ pub(crate) struct Work {
     /// Whether a pass was open when it was dropped, so that the command
     /// buffer can be ended.
     pass_open: bool,
+    /// What a submission shares with its waiters; see `super::wait`.
+    /// Closed before the fence is destroyed. `None` while recording, and
+    /// for what the context submits for itself.
+    watched: Option<Arc<super::wait::Watched>>,
 }
 
 /// Where a dropped recording or submission leaves its [`Work`].
@@ -286,6 +290,7 @@ impl Work {
             layouts: Vec::new(),
             fence: Some(fence),
             pass_open: false,
+            watched: None,
         }
     }
 }
@@ -360,12 +365,39 @@ impl std::fmt::Debug for Encoder {
 /// is done with [`VulkanContext::gpu_wait`], and give it back with
 /// [`VulkanContext::gpu_retire`]. One dropped without that is taken over by
 /// the context, which releases what it held once the device has finished.
+///
+/// The context is to outlive it. One kept past its context can no longer
+/// be given back: it shares the device, as its waiters do, which is then
+/// destroyed where the submission and the last of them are dropped.
 pub struct Submission {
     /// `None` only once consumed.
     work: Option<Work>,
     dropped: Dropped,
     /// The device it was submitted to; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
+}
+
+impl Submission {
+    /// Something that waits for this submission on any thread.
+    ///
+    /// [`VulkanContext::gpu_wait`] asks through the context, and so from
+    /// the context's thread only. A [`SubmissionWaiter`] asks the same of
+    /// the device from whichever thread it is sent to, while the context
+    /// goes on with other work, and goes on answering after the submission
+    /// is retired or dropped. Every waiter of one submission is the same.
+    ///
+    /// Giving the submission back is still [`VulkanContext::gpu_retire`]'s.
+    pub fn waiter(&self) -> SubmissionWaiter {
+        let work = self
+            .work
+            .as_ref()
+            .expect("a submission holds its work until consumed");
+        let watched = work
+            .watched
+            .as_ref()
+            .expect("a submission is watched from when it is made");
+        SubmissionWaiter::new(watched.clone())
+    }
 }
 
 impl Drop for Submission {
@@ -458,6 +490,7 @@ impl VulkanContext {
                 layouts: Vec::new(),
                 fence: None,
                 pass_open: false,
+                watched: None,
             }),
             pass: None,
             last: None,
@@ -1673,6 +1706,7 @@ impl VulkanContext {
         match self.submit_one_shot_deferred(work.cmd) {
             Ok(fence) => {
                 work.fence = Some(fence);
+                work.watched = Some(super::wait::Watched::open(self.owner.clone(), fence));
                 // On the queue now: the transitions it recorded will happen.
                 work.layouts.clear();
                 self.gpu.submit(work.serial);
@@ -1818,6 +1852,10 @@ impl VulkanContext {
     fn finish_work(&mut self, mut work: Work) {
         let device = self.raw_device().clone();
         if let Some(fence) = work.fence.take() {
+            // No waiter is on the fence once this returns; see `super::wait`.
+            if let Some(watched) = work.watched.take() {
+                watched.close(self.is_lost());
+            }
             self.destroy_fence(fence);
         }
         self.free_one_shot(work.cmd);
