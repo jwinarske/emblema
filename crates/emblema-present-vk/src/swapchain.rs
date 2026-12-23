@@ -786,111 +786,26 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     }
 
     fn acquire(&mut self, ctx: &mut VulkanContext) -> Result<&mut VulkanTexture> {
-        // First, before any refusal that would hide it: a frame acquired
-        // before the loss can never be presented, and a caller told only
-        // "one frame is already in flight" would retry for ever.
-        self.usable(ctx)?;
-        if self.acquired.is_some() {
-            return Err(Error::Unsupported(
-                "acquire without a matching present; one frame is already in flight",
-            ));
+        match self.acquire_within(ctx, Some(FRAME_WAIT_TIMEOUT))? {
+            Some(index) => Ok(&mut self.images[index]),
+            None => unreachable!("an acquire that waits answers or fails"),
         }
-        if self.stale {
-            self.rebuild(ctx, None)?;
-            self.engine_rebuilds += 1;
-        }
+    }
 
-        // Before reusing this slot's semaphores, the frame that last used them
-        // has to have finished. This is what bounds how far ahead of the
-        // display the renderer runs, and it normally does not block: the frame
-        // being waited on is two frames old.
-        let slot = self.slot;
-        if let Some((serial, fence)) = self.slots[slot].in_flight.take() {
-            self.cpu_waits += 1;
-            match fence.wait(FRAME_WAIT_TIMEOUT) {
-                Ok(true) => {}
-                // A frame two frames old not finished in that long is a hang
-                // (see `FRAME_WAIT_TIMEOUT`), and waiting on with no bound,
-                // as releasing it would, is what a caller that never blocks
-                // cannot have. It stays, to be waited on again next time.
-                Ok(false) => {
-                    self.slots[slot].in_flight = Some((serial, fence));
-                    return Err(Error::Timeout {
-                        what: "the frame last drawn into this slot to finish",
-                    });
-                }
-                // Over, in the only sense a lost device has: its objects can
-                // be destroyed, and are, rather than dropped with the frame.
-                Err(Error::DeviceLost) => {
-                    ctx.mark_lost();
-                    ctx.retire_fence(fence);
-                    return Err(Error::DeviceLost);
-                }
-                // Not known to be over, so kept where the next acquisition
-                // waits on it again, rather than dropped and leaked.
-                Err(e) => {
-                    self.slots[slot].in_flight = Some((serial, fence));
-                    return Err(e);
-                }
-            }
-            ctx.retire_fence(fence);
-        }
-        // Whatever that frame composited is finished with, and this is the
-        // first moment it is safe to say so.
-        for layer in std::mem::take(&mut self.slots[slot].retained) {
-            ctx.destroy_texture(layer);
-        }
-
-        // Two attempts at most: the first may find the swapchain out of date,
-        // and the rebuild that follows produces one that matches the surface,
-        // so a second failure is a real error rather than a race.
-        for attempt in 0..2 {
-            let result = unsafe {
-                self.loader.acquire_next_image(
-                    self.swapchain,
-                    FRAME_WAIT_TIMEOUT.as_nanos() as u64,
-                    self.slots[slot].acquired,
-                    vk::Fence::null(),
-                )
-            };
-            match result {
-                // Suboptimal still produced an image, and refusing it would
-                // drop a frame that is merely imperfect. The rebuild happens
-                // on the next acquisition instead.
-                Ok((index, suboptimal)) => {
-                    self.stale = suboptimal && self.suboptimal_needs_rebuild(ctx);
-                    // No wait here at all: the render will wait on the
-                    // semaphore acquisition signals, on the device.
-                    self.acquired = Some(Acquired {
-                        index,
-                        slot,
-                        submitted: false,
-                    });
-                    self.slot = (slot + 1) % self.slots.len();
-                    return Ok(&mut self.images[index as usize]);
-                }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
-                    self.rebuild(ctx, None)?;
-                    self.engine_rebuilds += 1;
-                }
-                // The engine's doing rather than a fault: a compositor may hold
-                // every image of a window it is not showing. Mesa's headless
-                // surface waits the time out and then says `NOT_READY`.
-                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
-                    return Err(Error::Timeout {
-                        what: "the display to give back an image to draw into",
-                    })
-                }
-                Err(e) => return Err(driver_err(ctx, "acquire_next_image", e)),
-            }
-        }
-        Err(Error::Unsupported(
-            "the swapchain went out of date twice in a row",
-        ))
+    /// Does not wait for the older frame, nor for the engine: the fence is
+    /// looked at, and the image asked for with a timeout of zero. What a
+    /// platform's swapchain does with that timeout is its own; a driver
+    /// that waits regardless makes this wait too. A swapchain that has to
+    /// be rebuilt first is, and that waits for the frames in flight as it
+    /// does in [`Self::acquire`]; the answer after it may still be `None`.
+    fn try_acquire(&mut self, ctx: &mut VulkanContext) -> Result<Option<&mut VulkanTexture>> {
+        Ok(self
+            .acquire_within(ctx, None)?
+            .map(|index| &mut self.images[index]))
     }
 
     fn present(&mut self, ctx: &mut VulkanContext) -> Result<()> {
-        // As in `acquire`, first: a frame whose drawing failed with the loss
+        // As in `acquire_within`, first: a frame whose drawing failed with the loss
         // was never submitted, and saying so would hide why.
         self.usable(ctx)?;
         let Some((index, submitted)) = self
@@ -1001,6 +916,137 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         let Self { device, .. } = self;
         drop(device);
         ctx.release_retired();
+    }
+}
+
+impl SwapchainTarget {
+    /// Acquire an image, waiting up to `wait` for the frame that last used
+    /// the slot and again for the engine, or for neither when it is `None`.
+    /// The image's index, or `None` only where nothing was waited for and
+    /// either was not ready: the target is then as it was, but for a
+    /// rebuild it was due and the slot's finished frame being retired.
+    fn acquire_within(
+        &mut self,
+        ctx: &mut VulkanContext,
+        wait: Option<std::time::Duration>,
+    ) -> Result<Option<usize>> {
+        // First, before any refusal that would hide it: a frame acquired
+        // before the loss can never be presented, and a caller told only
+        // "one frame is already in flight" would retry for ever.
+        self.usable(ctx)?;
+        if self.acquired.is_some() {
+            return Err(Error::Unsupported(
+                "acquire without a matching present; one frame is already in flight",
+            ));
+        }
+        if self.stale {
+            self.rebuild(ctx, None)?;
+            self.engine_rebuilds += 1;
+        }
+
+        // Before reusing this slot's semaphores, the frame that last used them
+        // has to have finished. This is what bounds how far ahead of the
+        // display the renderer runs, and it normally does not block: the frame
+        // being waited on is two frames old.
+        let slot = self.slot;
+        if let Some((serial, fence)) = self.slots[slot].in_flight.take() {
+            let finished = match wait {
+                Some(timeout) => {
+                    self.cpu_waits += 1;
+                    fence.wait(timeout)
+                }
+                None => fence.is_signaled(),
+            };
+            match finished {
+                Ok(true) => {}
+                // Asked without waiting: not yet, and nothing has changed.
+                Ok(false) if wait.is_none() => {
+                    self.slots[slot].in_flight = Some((serial, fence));
+                    return Ok(None);
+                }
+                // A frame two frames old not finished in that long is a hang
+                // (see `FRAME_WAIT_TIMEOUT`), and waiting on with no bound,
+                // as releasing it would, is what a caller that never blocks
+                // cannot have. It stays, to be waited on again next time.
+                Ok(false) => {
+                    self.slots[slot].in_flight = Some((serial, fence));
+                    return Err(Error::Timeout {
+                        what: "the frame last drawn into this slot to finish",
+                    });
+                }
+                // Over, in the only sense a lost device has: its objects can
+                // be destroyed, and are, rather than dropped with the frame.
+                Err(Error::DeviceLost) => {
+                    ctx.mark_lost();
+                    ctx.retire_fence(fence);
+                    return Err(Error::DeviceLost);
+                }
+                // Not known to be over, so kept where the next acquisition
+                // waits on it again, rather than dropped and leaked.
+                Err(e) => {
+                    self.slots[slot].in_flight = Some((serial, fence));
+                    return Err(e);
+                }
+            }
+            ctx.retire_fence(fence);
+        }
+        // Whatever that frame composited is finished with, and this is the
+        // first moment it is safe to say so.
+        for layer in std::mem::take(&mut self.slots[slot].retained) {
+            ctx.destroy_texture(layer);
+        }
+
+        // Two attempts at most: the first may find the swapchain out of date,
+        // and the rebuild that follows produces one that matches the surface,
+        // so a second failure is a real error rather than a race.
+        for attempt in 0..2 {
+            let result = unsafe {
+                self.loader.acquire_next_image(
+                    self.swapchain,
+                    wait.map_or(0, |timeout| timeout.as_nanos() as u64),
+                    self.slots[slot].acquired,
+                    vk::Fence::null(),
+                )
+            };
+            match result {
+                // Suboptimal still produced an image, and refusing it would
+                // drop a frame that is merely imperfect. The rebuild happens
+                // on the next acquisition instead.
+                Ok((index, suboptimal)) => {
+                    self.stale = suboptimal && self.suboptimal_needs_rebuild(ctx);
+                    // No wait here at all: the render will wait on the
+                    // semaphore acquisition signals, on the device.
+                    self.acquired = Some(Acquired {
+                        index,
+                        slot,
+                        submitted: false,
+                    });
+                    self.slot = (slot + 1) % self.slots.len();
+                    return Ok(Some(index as usize));
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) if attempt == 0 => {
+                    self.rebuild(ctx, None)?;
+                    self.engine_rebuilds += 1;
+                }
+                // The engine's doing rather than a fault: a compositor may hold
+                // every image of a window it is not showing. Mesa's headless
+                // surface waits the time out and then says `NOT_READY`.
+                // Asked without waiting, it is no more than "not yet": the
+                // semaphore was not touched, and the slot is still this one.
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) if wait.is_none() => {
+                    return Ok(None)
+                }
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                    return Err(Error::Timeout {
+                        what: "the display to give back an image to draw into",
+                    })
+                }
+                Err(e) => return Err(driver_err(ctx, "acquire_next_image", e)),
+            }
+        }
+        Err(Error::Unsupported(
+            "the swapchain went out of date twice in a row",
+        ))
     }
 }
 
@@ -1436,6 +1482,12 @@ mod tests {
             assert!(taken.len() <= target.image_count(), "one image twice");
         }
 
+        // Asked without waiting, that is "not yet", as often as it is
+        // asked, and nothing is acquired.
+        for _ in 0..3 {
+            assert!(target.try_acquire(&mut ctx).expect("asked").is_none());
+            assert!(target.acquired_image().is_err());
+        }
         let error = target.acquire(&mut ctx).err();
         assert!(matches!(error, Some(Error::Timeout { .. })), "{error:?}");
         // The GPU has nothing left to do, which is how a caller knows whose
@@ -1456,7 +1508,15 @@ mod tests {
             .swapchains(&swapchains)
             .image_indices(&indices);
         unsafe { target.loader.queue_present(ctx.raw_queue(), &info) }.expect("give it back");
-        target.acquire(&mut ctx).expect("acquire");
+        // The engine says when: not necessarily at once.
+        let started = std::time::Instant::now();
+        while target.try_acquire(&mut ctx).expect("asked").is_none() {
+            assert!(
+                started.elapsed() < FRAME_WAIT_TIMEOUT,
+                "an image given back was not to be had by asking"
+            );
+            std::thread::yield_now();
+        }
         target
             .submit(&mut ctx, &Batch::new(), PassDescriptor::clear([0.0; 4]))
             .expect("submit");

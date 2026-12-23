@@ -3971,7 +3971,7 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-seventy tests in all: twelve taking DRM master, twenty-six against the
+seventy-one tests in all: twelve taking DRM master, twenty-seven against the
 stand-in, five over the `IN_FORMATS` parser and twenty-seven unit. That is what
 it has, which is a different claim from what a board ran -- the figures for
 that are dated, in `docs/on-a-board.md`. They skip

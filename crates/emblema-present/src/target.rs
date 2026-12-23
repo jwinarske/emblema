@@ -26,6 +26,32 @@ pub trait PresentTarget<H: Hal> {
     /// image it is handed.
     fn acquire(&mut self, ctx: &mut H::Context) -> Result<&mut H::Texture>;
 
+    /// As [`Self::acquire`], without waiting: `None` when no frame slot is
+    /// available yet, and no frame is acquired.
+    ///
+    /// For a caller whose thread has other work for the device while a
+    /// frame waits for the display: it asks, does some of that work, and
+    /// asks again. `None` is not an error, and [`Self::acquire`] or another
+    /// try may follow. A frame given is acquired exactly as
+    /// [`Self::acquire`] would have it.
+    ///
+    /// What does not wait is the pacing: the older frame a slot is held
+    /// for, and the display. A target may still take the time it needs to
+    /// rebuild itself after a resize, and may have by the time it answers
+    /// `None`: its extent is to be read again. It may also have retired
+    /// frames that had finished.
+    ///
+    /// A frame that never finishes and a display that has stopped are
+    /// `None` for as long as they are asked about. [`Self::acquire`] is
+    /// what waits long enough to call either a timeout, and a caller that
+    /// only asks sets its own bound.
+    ///
+    /// The default is [`Self::acquire`], which is right for a target that
+    /// never waits there.
+    fn try_acquire(&mut self, ctx: &mut H::Context) -> Result<Option<&mut H::Texture>> {
+        self.acquire(ctx).map(Some)
+    }
+
     /// Submit the acquired frame for display.
     fn present(&mut self, ctx: &mut H::Context) -> Result<()>;
 

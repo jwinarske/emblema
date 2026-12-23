@@ -702,6 +702,27 @@ where
             .sum()
     }
 
+    /// Takes the display's events that have arrived and looks for a slot
+    /// that is free of the display and of the GPU, waiting for neither.
+    fn try_acquire(&mut self, ctx: &mut H::Context) -> Result<Option<&mut H::Texture>> {
+        self.usable(ctx)?;
+        if let Some(index) = self.acquired {
+            self.settle(ctx, index);
+            return Ok(Some(&mut self.slots[index].texture));
+        }
+        let events = self.output.poll_events();
+        if self.drain_events(events) {
+            return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
+        }
+        match self.free_slot(ctx)? {
+            Some(index) => {
+                self.acquired = Some(index);
+                Ok(Some(&mut self.slots[index].texture))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn acquire(&mut self, ctx: &mut H::Context) -> Result<&mut H::Texture> {
         // Nothing drawn on a lost device reaches the display, so the frame is
         // refused before a slot is taken, and the display keeps the last one
