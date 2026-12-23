@@ -762,7 +762,7 @@ impl VulkanContext {
         match submitted {
             Ok((cmd, fence)) => {
                 let serial = self.gpu.begin_submitted();
-                texture.users.mark(serial);
+                texture.users.mark(&self.gpu, serial);
                 self.gpu
                     .adopted
                     .push(super::pass::Work::submitted(serial, cmd, fence));
@@ -943,8 +943,8 @@ impl VulkanContext {
                 // The copy uses both until the device has run it, and the
                 // context is who waits for that.
                 let serial = self.gpu.begin_submitted();
-                texture.users.mark(serial);
-                staging.uses.mark(serial, 0, size);
+                texture.users.mark(&self.gpu, serial);
+                staging.uses.mark(&self.gpu, serial, 0, size);
                 self.gpu
                     .adopted
                     .push(super::pass::Work::submitted(serial, cmd, fence));
@@ -1034,8 +1034,8 @@ impl VulkanContext {
                 // Not known to be over: the context keeps what the copy
                 // uses until it is.
                 let serial = self.gpu.begin_submitted();
-                texture.users.mark(serial);
-                staging.uses.mark(serial, 0, size);
+                texture.users.mark(&self.gpu, serial);
+                staging.uses.mark(&self.gpu, serial, 0, size);
                 self.gpu
                     .adopted
                     .push(super::pass::Work::submitted(serial, cmd, fence));
