@@ -444,6 +444,23 @@ impl VulkanContext {
     ) -> Result<()> {
         self.alive()?;
         self.owns(target)?;
+        // Another module's texture, lent to be sampled: its owner tracks
+        // the layout it is in, a pass here would change that behind it, and
+        // the image may not have been made to be drawn into at all.
+        if target.is_lent() {
+            return Err(Error::Unsupported(
+                "drawing into an image lent to be sampled",
+            ));
+        }
+        // A framebuffer over an image made without the usage is invalid.
+        // A pass that only clears is refused with the rest, as on GLES,
+        // though the waiting form would clear by a copy: `clear_texture`
+        // is that, by name.
+        if !target.usage.render_target {
+            return Err(Error::Unsupported(
+                "drawing into a texture that was not created as a render target",
+            ));
+        }
         for texture in textures {
             self.owns(*texture)?;
         }

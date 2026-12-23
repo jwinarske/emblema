@@ -49,7 +49,8 @@ impl VulkanContext {
     ///
     /// It is an image to draw and nothing else: writing it and reading it
     /// back are this module's, by [`Self::gpu_write_texture`] and
-    /// [`Self::gpu_read_texture`], and the renderer's own are refused. And
+    /// [`Self::gpu_read_texture`], and the renderer's own are refused, as
+    /// are drawing into it, clearing it and presenting it. And
     /// it is drawn between this module's submissions, not within one: a
     /// frame that draws it while a recording that uses the texture is not
     /// yet submitted runs before that recording does.

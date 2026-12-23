@@ -321,18 +321,19 @@ impl GlesContext {
         // Rendering goes to a transient multisample framebuffer and is resolved
         // into the target afterwards, so the target stays single-sampled and
         // directly readable, exactly as on the Vulkan side.
-        let multisample = if pass.is_multisampled() {
-            Some(self.create_multisample_target(extent, target.format, pass.samples)?)
-        } else {
-            None
-        };
         // A batch has to land somewhere, so a target without a framebuffer is a
         // caller error rather than something to work around: it asked for a
-        // texture it could sample and is drawing into it.
+        // texture it could sample and is drawing into it. Before the
+        // multisample target is made, which this way out would not free.
         let Some(target_fbo) = target.framebuffer else {
             return Err(Error::Unsupported(
                 "drawing into a texture that was not created as a render target",
             ));
+        };
+        let multisample = if pass.is_multisampled() {
+            Some(self.create_multisample_target(extent, target.format, pass.samples)?)
+        } else {
+            None
         };
         let render_fbo = multisample.as_ref().map_or(target_fbo, |ms| ms.framebuffer);
 

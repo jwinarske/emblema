@@ -135,15 +135,16 @@ impl VulkanTexture {
         matches!(self.memory, TextureMemory::Borrowed) && self.usage.sampled
     }
 
-    /// Refuses a copy to or from an image that is another module's texture,
-    /// lent to be sampled.
+    /// Refuses a copy to or from, a clear of, or a move to the presentation
+    /// layout of an image that is another module's texture, lent to be
+    /// sampled.
     ///
-    /// Its owner tracks the layout it is in, and a copy here would leave it
-    /// in another that only this handle knew of.
+    /// Its owner tracks the layout it is in, and any of those here would
+    /// leave it in another that only this handle knew of.
     fn check_not_lent(&self) -> Result<()> {
         if self.is_lent() {
             return Err(Error::Unsupported(
-                "writing or reading back an image lent to be sampled",
+                "writing, clearing, presenting or reading back an image lent to be sampled",
             ));
         }
         Ok(())
@@ -359,6 +360,7 @@ impl VulkanContext {
     pub fn transition_for_present(&mut self, texture: &VulkanTexture) -> Result<()> {
         self.alive()?;
         self.owns(texture)?;
+        texture.check_not_lent()?;
         if texture.layout() == vk::ImageLayout::PRESENT_SRC_KHR {
             return Ok(());
         }
@@ -384,6 +386,7 @@ impl VulkanContext {
     ) -> Result<()> {
         self.alive()?;
         self.owns(&*texture)?;
+        texture.check_not_lent()?;
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
 
