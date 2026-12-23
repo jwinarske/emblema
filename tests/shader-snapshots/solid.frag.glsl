@@ -333,6 +333,18 @@ float rounded_rect_distance(vec2 point, vec2 half_size, float radius) {
     return ((min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0)))) - radius);
 }
 
+vec2 rounded_rect_normal(vec2 point_1, vec2 half_size_1, float radius_1) {
+    float r_1 = 0.0;
+    r_1 = radius_1;
+    float _e6 = r_1;
+    vec2 q_1 = ((abs(point_1) - half_size_1) + vec2(_e6));
+    vec2 outside_1 = max(q_1, vec2(0.0));
+    float reach = length(outside_1);
+    vec2 nearer = ((q_1.x > q_1.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    vec2 folded = ((reach > 1e-6) ? (outside_1 / vec2(max(reach, 1e-6))) : nearer);
+    return (folded * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(point_1, vec2(0.0))));
+}
+
 float erf7_(float value) {
     float x_1 = (value * 1.1283792);
     float xx = (x_1 * x_1);
@@ -340,9 +352,9 @@ float erf7_(float value) {
     return (series / sqrt((1.0 + (series * series))));
 }
 
-float power_distance(vec2 point_1, float exponent, float exponent_inv) {
-    float xp = pow(point_1.x, exponent);
-    float yp = pow(point_1.y, exponent);
+float power_distance(vec2 point_2, float exponent, float exponent_inv) {
+    float xp = pow(point_2.x, exponent);
+    float yp = pow(point_2.y, exponent);
     return pow((xp + yp), exponent_inv);
 }
 
@@ -375,45 +387,46 @@ float rounded_rect_coverage(vec3 clip_4) {
     float coverage = 0.0;
     vec2 _e1 = to_gradient_space(clip_4);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
-    vec2 half_size_1 = _e4.zw;
+    vec2 half_size_2 = _e4.zw;
     float _e9 = _group_1_binding_0_fs.params.z;
-    float radius_1 = clamp(_e9, 0.0, min(half_size_1.x, half_size_1.y));
+    float radius_2 = clamp(_e9, 0.0, min(half_size_2.x, half_size_2.y));
     float _e18 = _group_1_binding_0_fs.params.w;
     float stroke_1 = max(_e18, 0.0);
     float half_ = (stroke_1 * 0.5);
     float _e26 = _group_1_binding_0_fs.geometry.y;
-    float grown = ((stroke_1 > 0.0) ? _e26 : radius_1);
-    float _e32 = rounded_rect_distance(_e1, (half_size_1 + vec2(half_)), grown);
-    float _e33 = dFdx(_e32);
-    float _e34 = dFdy(_e32);
-    vec2 gradient = vec2(_e33, _e34);
+    float grown = ((stroke_1 > 0.0) ? _e26 : radius_2);
+    float _e32 = rounded_rect_distance(_e1, (half_size_2 + vec2(half_)), grown);
+    vec2 _e35 = rounded_rect_normal(_e1, (half_size_2 + vec2(half_)), grown);
+    vec2 _e36 = dFdx(_e1);
+    vec2 _e38 = dFdy(_e1);
+    vec2 gradient = vec2(dot(_e35, _e36), dot(_e35, _e38));
     float per_pixel_2 = max(length(gradient), 1e-6);
     coverage = clamp((0.5 - (_e32 / per_pixel_2)), 0.0, 1.0);
-    vec2 shrunk = (half_size_1 - vec2(half_));
+    vec2 shrunk = (half_size_2 - vec2(half_));
     if (((stroke_1 > 0.0) && (min(shrunk.x, shrunk.y) > 0.0))) {
-        float _e59 = rounded_rect_distance(_e1, shrunk, max((radius_1 - half_), 0.0));
-        float _e66 = coverage;
-        coverage = (_e66 - clamp((0.5 - (_e59 / per_pixel_2)), 0.0, 1.0));
+        float _e64 = rounded_rect_distance(_e1, shrunk, max((radius_2 - half_), 0.0));
+        float _e71 = coverage;
+        coverage = (_e71 - clamp((0.5 - (_e64 / per_pixel_2)), 0.0, 1.0));
     }
-    float _e68 = coverage;
-    return _e68;
+    float _e73 = coverage;
+    return _e73;
 }
 
-float disc_coverage(vec2 point_2, vec2 axes) {
+float disc_coverage(vec2 point_3, vec2 axes) {
     float stroke = 0.0;
-    float implicit = (length((point_2 / axes)) - 1.0);
-    vec2 scaled = (point_2 / axes);
+    float implicit = (length((point_3 / axes)) - 1.0);
+    vec2 scaled = (point_3 / axes);
     vec2 along = (scaled / (axes * max(length(scaled), 1e-6)));
-    vec2 _e12 = dFdx(point_2);
-    vec2 _e14 = dFdy(point_2);
+    vec2 _e12 = dFdx(point_3);
+    vec2 _e14 = dFdy(point_3);
     vec2 gradient_1 = vec2(dot(along, _e12), dot(along, _e14));
     float per_pixel_3 = max(length(gradient_1), 1e-6);
     float _e23 = _group_1_binding_0_fs.params.w;
     stroke = _e23;
     float _e25 = stroke;
     if ((_e25 > 0.0)) {
-        float k1_ = max(length((point_2 / axes)), 1e-6);
-        float k2_ = length((point_2 / (axes * axes)));
+        float k1_ = max(length((point_3 / axes)), 1e-6);
+        float k2_ = length((point_3 / (axes * axes)));
         float _e35 = stroke;
         stroke = ((_e35 * k2_) / k1_);
     }
@@ -451,9 +464,9 @@ vec4 blur_along_axis(vec3 clip_6) {
     vec2 step_ = _e4.zw;
     float _e9 = _group_1_binding_0_fs.params.z;
     float sigma = max(_e9, 0.0001);
-    float reach = max(((sigma - 0.5) * 1.7320508), 0.0);
-    float spread = max((reach / 32.0), 1.0);
-    float taps = min(ceil((reach / spread)), 32.0);
+    float reach_1 = max(((sigma - 0.5) * 1.7320508), 0.0);
+    float spread = max((reach_1 / 32.0), 1.0);
+    float taps = min(ceil((reach_1 / spread)), 32.0);
     float denominator = (-0.5 / (sigma * sigma));
     i_2 = -(taps);
     while(true) {

@@ -97,7 +97,7 @@ mod tests {
     /// non-entry-point function, one of whose operands is a value parameter or
     /// a component extracted from one. `docs/on-a-board.md` has the rule and
     /// the probe that established it; `solid.wgsl` carries a `var` at each of
-    /// the seven places it used to happen.
+    /// the eight places it used to happen or would.
     ///
     /// Those `var`s look like noise and will be tidied away by someone who
     /// does not know, which is what this is for. It reads the built SPIR-V
