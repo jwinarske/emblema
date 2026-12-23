@@ -219,11 +219,12 @@ Whether it removes those milliseconds on a board is not measured here yet
 `PresentTarget::retire_finished_frames` retires the frames the device has
 finished, without waiting and without acquiring another, on the swapchain and
 DRM targets; it does nothing on the others. A target retired a frame only on
-its way to the next, so an application that stopped drawing kept what its
-last frames' submissions used, and `release_upload_buffers` had almost
-nothing to give back: 1 MiB of a 16 MiB host peak over a scripted run in a
-window on RADV, as fl-engine measured. Call it once idle, after the device
-has had time to finish, and before `release_upload_buffers`: a frame just
+its way to the next, so what the last two or three frames' submissions used,
+an upload buffer among it, stayed with them for as long as an application
+was idle, where `release_upload_buffers` could not reach it. An upload taken
+by an earlier frame was already retired by the frames after it, which is the
+usual case: this is for the ones drawn last. Call it once idle, after the
+device has had time to finish, and before `release_upload_buffers`: a frame just
 presented is usually not finished, and one not finished is left for the next
 call or the next acquire. It returns how many were left. Nothing is retired
 on a lost device. A frame retired this way is not waited for by the acquire
