@@ -560,6 +560,69 @@ impl VulkanContext {
         self.finish_recorded()
     }
 
+    /// [`Self::write_texture`] for a rectangle of the texture: `extent`
+    /// texels with their top left at `origin`. The rest is left as it was.
+    ///
+    /// A rectangle with no area writes nothing, and one that reaches
+    /// outside the texture is refused. Mip levels, where the texture has
+    /// them, are all made again from the first.
+    pub fn write_texture_region(
+        &mut self,
+        texture: &mut VulkanTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        self.record_write_texture_region(texture, origin, extent, pixels)?;
+        self.finish_recorded()
+    }
+
+    /// [`Self::write_texture_region`], to go to the GPU with the next
+    /// submission this context makes. The pixels are copied before this
+    /// returns.
+    pub fn record_write_texture_region(
+        &mut self,
+        texture: &mut VulkanTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        self.alive()?;
+        self.owns(&*texture)?;
+        texture.check_not_lent()?;
+        let inside = origin[0]
+            .checked_add(extent.width)
+            .is_some_and(|right| right <= texture.extent.width)
+            && origin[1]
+                .checked_add(extent.height)
+                .is_some_and(|bottom| bottom <= texture.extent.height);
+        if !inside {
+            return Err(Error::Backend {
+                backend: "vulkan",
+                detail: format!(
+                    "a {}x{} write at ({}, {}) reaches outside a {}x{} texture",
+                    extent.width,
+                    extent.height,
+                    origin[0],
+                    origin[1],
+                    texture.extent.width,
+                    texture.extent.height
+                ),
+            });
+        }
+        let size = extent.area() * texture.format.bytes_per_pixel() as u64;
+        if pixels.len() as u64 != size {
+            return Err(Error::Backend {
+                backend: "vulkan",
+                detail: format!("the region wants {size} bytes, {} supplied", pixels.len()),
+            });
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        self.record_write(texture, origin, extent, pixels)
+    }
+
     /// [`Self::write_texture`], to go to the GPU with the next submission this
     /// context makes, as [`Self::record_batch_textured`] does. The pixels are
     /// copied before this returns.
@@ -578,6 +641,19 @@ impl VulkanContext {
                 detail: format!("texture wants {size} bytes, {} supplied", pixels.len()),
             });
         }
+        let extent = texture.extent;
+        self.record_write(texture, [0, 0], extent, pixels)
+    }
+
+    /// Record the copy of `pixels` into a rectangle of `texture` that the
+    /// caller has checked lies inside it and matches them in size.
+    fn record_write(
+        &mut self,
+        texture: &mut VulkanTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
         let device = self.raw_device().clone();
         let mut recorded = crate::recorded::Recorded {
             images: vec![texture.image],
@@ -597,13 +673,19 @@ impl VulkanContext {
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
                         .layer_count(1),
                 )
+                .image_offset(vk::Offset3D {
+                    x: origin[0] as i32,
+                    y: origin[1] as i32,
+                    z: 0,
+                })
                 .image_extent(vk::Extent3D {
-                    width: texture.extent.width,
-                    height: texture.extent.height,
+                    width: extent.width,
+                    height: extent.height,
                     depth: 1,
                 });
             // SAFETY: the command buffer is recording, the buffer holds the
-            // staged pixels, and the image is in the layout named here.
+            // staged pixels, the rectangle lies inside the image, and the
+            // image is in the layout named here.
             unsafe {
                 device.cmd_copy_buffer_to_image(
                     cmd,

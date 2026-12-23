@@ -1177,7 +1177,8 @@ pub struct Canvas {
     /// caller that never set a background is compositing onto whatever the surface
     /// already holds, and clearing *that* pass would erase it.
     seeded_by_redraw: bool,
-    /// Whether to leave hidden pixels in the draws that write them.
+    /// Whether to leave hidden pixels in the draws that write them, and to
+    /// record draws that lie outside the clip.
     ///
     /// Culling them is pixel-identical by construction, and the way to check that claim
     /// is to render the same scene both ways and compare. Nothing but a test should want
@@ -1515,6 +1516,63 @@ impl Canvas {
         )
         .unwrap_or_else(unbounded);
         Rect::new(min.x, min.y, max.x, max.y)
+    }
+
+    /// Whether nothing drawn inside `min..max`, or within `reach` of it, can
+    /// touch a pixel: the box, carried through the transform, lies wholly
+    /// outside the scissor in force, or outside the target where there is
+    /// none.
+    ///
+    /// Those two are what the GPU confines a draw to whatever is recorded,
+    /// so leaving such a draw out changes no pixel; what it saves is the
+    /// tessellation and the draw (#522). Not the tracked clip bounds: a
+    /// shaped clip narrows those and no scissor, and what it confines is
+    /// decided a fragment at a time.
+    ///
+    /// `false` wherever the box cannot be trusted to hold the draw: under a
+    /// perspective transform, and for any bound that is not a number. And
+    /// `false` inside a layer, for the reason given in the body.
+    fn misses_the_clip(&self, min: Vec2, max: Vec2, reach: f32) -> bool {
+        // An analytic shape's fringe and the rounding of a scissor's edges,
+        // with room to spare.
+        const SLACK: f32 = 2.0;
+        if self.keep_hidden_draws || !self.transform.is_affine() {
+            return false;
+        }
+        // Not inside a layer. A layer is narrowed to what was drawn into
+        // it, by every vertex recorded, seen or not, and where it is
+        // narrowed to shows: in a color filter that lifts empty pixels, in
+        // where a gradient's dither falls, in how a blur is scaled down.
+        if self.stack.iter().any(|saved| saved.layer.is_some()) {
+            return false;
+        }
+        if !reach.is_finite() {
+            return false;
+        }
+        let reach = Vec2::splat(reach);
+        let Some((min, max)) = transformed_bounds(self.transform, min - reach, max + reach) else {
+            return false;
+        };
+        let (min, max) = (min - self.target.origin, max - self.target.origin);
+        let (left, top, right, bottom) = match self.clip {
+            Some(clip) => (
+                clip.x as f32,
+                clip.y as f32,
+                clip.x as f32 + clip.width as f32,
+                clip.y as f32 + clip.height as f32,
+            ),
+            None => (
+                0.0,
+                0.0,
+                self.target.extent.width as f32,
+                self.target.extent.height as f32,
+            ),
+        };
+        // Each false for a bound that is not a number, which keeps the draw.
+        max.x < left - SLACK
+            || min.x > right + SLACK
+            || max.y < top - SLACK
+            || min.y > bottom + SLACK
     }
 
     /// Narrow the tracked bounds to a rectangle already in device space.
@@ -2767,6 +2825,30 @@ impl Canvas {
         // state rather than an error: a subtree scrolled out of view is clipped
         // away every frame it stays there.
         if self.clip.is_some_and(Scissor::is_empty) {
+            return Ok(self);
+        }
+        // And so does a shape that lies outside the clip, which is most of a
+        // list as it scrolls. A stroke reaches half its width past the
+        // outline, and a miter further, by the miter limit at most. The
+        // width is the one drawn, which for a hairline is a pixel, and the
+        // limit the one the tessellator uses, which is never under two
+        // (`tessellate.rs` halves it for lyon and holds that to one). A
+        // limit that is not a number gives a reach that is not, and such
+        // a box keeps its draw.
+        let bounds = path.bounds();
+        let reach = match &paint.style {
+            Style::Stroke(stroke) => {
+                let drawn = thin_stroke(self.transform, stroke.width, Zero::IsAHairline).0;
+                let limit = if stroke.miter_limit.is_finite() {
+                    stroke.miter_limit.max(2.0)
+                } else {
+                    f32::NAN
+                };
+                drawn.abs() / 2.0 * limit
+            }
+            Style::Fill => 0.0,
+        };
+        if self.misses_the_clip(bounds.min, bounds.max, reach) {
             return Ok(self);
         }
 
@@ -4498,6 +4580,14 @@ impl Canvas {
             rect.right + reach,
             rect.bottom + reach,
         );
+        // The quad is all this draws, so one outside the clip draws nothing.
+        if self.misses_the_clip(
+            Vec2::new(outset.left, outset.top),
+            Vec2::new(outset.right, outset.bottom),
+            0.0,
+        ) {
+            return Ok(self);
+        }
         let render_paint = RenderPaint {
             material,
             filter: paint.color_filter,
@@ -4542,6 +4632,14 @@ impl Canvas {
             rect.right + reach,
             rect.bottom + reach,
         );
+        // The quad is all this draws, so one outside the clip draws nothing.
+        if self.misses_the_clip(
+            Vec2::new(outset.left, outset.top),
+            Vec2::new(outset.right, outset.bottom),
+            0.0,
+        ) {
+            return Ok(self);
+        }
         let render_paint = RenderPaint {
             material,
             filter: paint.color_filter,
@@ -4898,6 +4996,16 @@ impl Canvas {
             let [u0, v0, u1, v1] = rect.uv(atlas.size());
             let [x, y] = glyph.position;
             let [w, h] = glyph.size;
+            // A glyph outside the clip has no quad: of a page of text in a
+            // scrolling view, most of it. After the atlas was asked, so a
+            // glyph nobody added is refused wherever it lies.
+            if self.misses_the_clip(
+                Vec2::new(x.min(x + w), y.min(y + h)),
+                Vec2::new(x.max(x + w), y.max(y + h)),
+                0.0,
+            ) {
+                continue;
+            }
             let corners = [
                 ([x, y], [u0, v0]),
                 ([x + w, y], [u1, v0]),
@@ -6921,7 +7029,8 @@ impl Canvas {
         }
     }
 
-    /// Leave in the parts of each draw a later opaque draw would cover.
+    /// Leave in the parts of each draw a later opaque draw would cover, and
+    /// the draws that lie outside the clip.
     ///
     /// `Batch::cull_occluded` claims to be pixel-identical. The only way to check a
     /// claim like that is to render the same recording with it and without it and
@@ -8717,6 +8826,141 @@ mod tests {
         // differently; the later call applies in the frame the earlier set up.
         let mapped = canvas.transform().project_point2(Vec2::new(1.0, 0.0));
         assert!((mapped - Vec2::new(12.0, 0.0)).length() < 1e-5);
+    }
+
+    /// How many vertices `draw` records on a canvas clipped to the middle.
+    fn recorded_in_a_clip(draw: impl Fn(&mut Canvas)) -> usize {
+        let mut canvas = canvas();
+        canvas.clip_rect(Rect::new(40.0, 40.0, 80.0, 80.0)).unwrap();
+        draw(&mut canvas);
+        canvas.finish().root().batch.vertices().len()
+    }
+
+    #[test]
+    fn a_shape_outside_the_clip_is_not_recorded() {
+        let fill = Paint::fill(Color::WHITE);
+        let far = Rect::new(90.0, 90.0, 110.0, 110.0);
+        assert_eq!(recorded_in_a_clip(|c| drop(c.draw_rect(far, &fill))), 0);
+        assert_eq!(
+            recorded_in_a_clip(|c| drop(c.draw_rrect(far, 4.0, &fill))),
+            0
+        );
+        assert_eq!(
+            recorded_in_a_clip(|c| drop(c.draw_circle(Vec2::splat(100.0), 8.0, &fill))),
+            0
+        );
+        assert_eq!(recorded_in_a_clip(|c| drop(c.draw_oval(far, &fill))), 0);
+        assert_eq!(
+            recorded_in_a_clip(|c| drop(c.draw_line(
+                Vec2::splat(90.0),
+                Vec2::splat(110.0),
+                &Paint::stroke(Color::WHITE, 2.0)
+            ))),
+            0
+        );
+        // Outside the target, with no clip at all.
+        let mut canvas = canvas();
+        canvas
+            .draw_rect(Rect::new(-40.0, 10.0, -10.0, 30.0), &fill)
+            .unwrap()
+            .draw_rect(Rect::new(10.0, 140.0, 30.0, 160.0), &fill)
+            .unwrap();
+        assert_eq!(canvas.finish().root().batch.vertices().len(), 0);
+        // Moved there by the transform.
+        assert_eq!(
+            recorded_in_a_clip(|c| {
+                c.translate(60.0, 0.0);
+                drop(c.draw_rect(Rect::new(40.0, 40.0, 60.0, 60.0), &fill));
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn a_shape_that_may_reach_the_clip_is_recorded() {
+        let fill = Paint::fill(Color::WHITE);
+        // Across an edge, and wholly inside.
+        for rect in [
+            Rect::new(70.0, 70.0, 100.0, 100.0),
+            Rect::new(50.0, 50.0, 60.0, 60.0),
+        ] {
+            assert!(recorded_in_a_clip(|c| drop(c.draw_rect(rect, &fill))) > 0);
+        }
+        // Outside but for its stroke: the outline is ten from the clip and
+        // the stroke eleven either side of it.
+        let wide = Paint::stroke(Color::WHITE, 22.0);
+        let beside = Rect::new(90.0, 40.0, 120.0, 80.0);
+        assert!(recorded_in_a_clip(|c| drop(c.draw_rect(beside, &wide))) > 0);
+        // A box cannot be trusted under a perspective, so nothing is left
+        // out there, wherever it seems to lie.
+        assert!(
+            recorded_in_a_clip(|c| {
+                let mut tilted = Transform2D::IDENTITY.to_column_major_4x4();
+                tilted[3] = 0.001;
+                c.concat_4x4(&tilted);
+                drop(c.draw_rect(Rect::new(90.0, 90.0, 110.0, 110.0), &fill));
+            }) > 0
+        );
+        // And asked to keep everything, it does.
+        assert!(
+            recorded_in_a_clip(|c| {
+                c.keep_hidden_draws();
+                drop(c.draw_rect(Rect::new(90.0, 90.0, 110.0, 110.0), &fill));
+            }) > 0
+        );
+    }
+
+    #[test]
+    fn a_shape_outside_the_target_is_recorded_inside_a_layer() {
+        // A layer is narrowed to what was drawn into it, by every vertex,
+        // and where it ends can show; so what is drawn there is all kept.
+        let fill = Paint::fill(Color::WHITE);
+        let inside = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let outside = Rect::new(300.0, 20.0, 320.0, 40.0);
+        let layer_vertices = |rects: &[Rect]| {
+            let mut canvas = canvas();
+            canvas.save_layer(Layer::opacity(0.5));
+            for rect in rects {
+                canvas.draw_rect(*rect, &fill).unwrap();
+            }
+            canvas.restore();
+            let frame = canvas.finish();
+            assert_eq!(frame.passes.len(), 2);
+            frame.passes[0].batch.vertices().len()
+        };
+        assert!(layer_vertices(&[inside, outside]) > layer_vertices(&[inside]));
+    }
+
+    #[test]
+    fn a_glyph_outside_the_clip_has_no_quad() {
+        use emblema_text::{Coverage, GlyphKey};
+        let key = GlyphKey::new(1, 1, 16);
+        let mut atlas = Atlas::new(64);
+        let coverage = Coverage {
+            width: 8,
+            height: 8,
+            texels: vec![255; 64],
+        };
+        let place = atlas.insert(key, &coverage).expect("the glyph");
+        let run: Vec<_> = [10.0, 50.0, 60.0, 100.0]
+            .iter()
+            .map(|x| PositionedGlyph::new(key, [*x, 50.0], place))
+            .collect();
+        let paint = Paint::fill(Color::WHITE);
+        // Two of the four are in the clip, and each is a quad.
+        assert_eq!(
+            recorded_in_a_clip(|c| drop(c.draw_glyphs(&run, &atlas, 0, &paint))),
+            8
+        );
+        // One the atlas does not hold is refused wherever it lies.
+        let missing = [PositionedGlyph::new(
+            GlyphKey::new(1, 2, 16),
+            [100.0, 100.0],
+            place,
+        )];
+        let mut canvas = canvas();
+        canvas.clip_rect(Rect::new(40.0, 40.0, 80.0, 80.0)).unwrap();
+        assert!(canvas.draw_glyphs(&missing, &atlas, 0, &paint).is_err());
     }
 
     #[test]

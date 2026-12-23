@@ -590,6 +590,40 @@ impl Context {
         }
     }
 
+    /// [`Self::write_image`] for a rectangle of the image: `extent` texels
+    /// with their top left at `origin`, tightly packed and top row first.
+    /// The rest of the image is left as it was.
+    ///
+    /// What a glyph atlas wants: `emblema_text::Atlas::dirty_texels` gives
+    /// the rectangle that changed and its texels, which for a new glyph is
+    /// a few hundred bytes where the atlas is megabytes. A rectangle with
+    /// no area writes nothing, and one that reaches outside the image is
+    /// refused. The image must have been written whole before: what a
+    /// rectangle leaves alone is otherwise whatever the device had there.
+    /// Like [`Self::write_image`], this submits and waits.
+    pub fn write_image_region(
+        &mut self,
+        image: &mut Image,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        match (self, image) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Image::Vulkan(texture)) => {
+                HalContext::write_texture_region(ctx, texture, origin, extent, pixels)
+            }
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Image::Gles(texture)) => {
+                HalContext::write_texture_region(ctx, texture, origin, extent, pixels)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this image was created by a different context",
+            )),
+        }
+    }
+
     /// Release an image.
     ///
     /// Explicit for the same reason a surface is: the memory belongs to the

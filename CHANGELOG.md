@@ -52,6 +52,32 @@ tessellate: 0.03 ms either way.
 
 Without a cache nothing changes.
 
+**A new glyph is uploaded as its own rectangle, and an atlas can give memory
+back.** `Atlas` said only that something had changed, and the one texture
+write took every pixel, so one new glyph sent the whole atlas to the device
+again: 1 to 16 MiB for a few hundred bytes.
+
+- `Atlas::dirty_rect` is one rectangle around everything changed since
+  `mark_clean`, and `Atlas::dirty_texels` that rectangle with its texels,
+  tightly packed. After a repack or a change of size it is the whole atlas.
+  A texture is written whole once, and by rectangle after that.
+- `Context::write_image_region` writes a rectangle of an image, as does
+  `write_texture_region` on the HAL (a new required method of `HalContext`),
+  on `VulkanContext`, with `record_write_texture_region` beside it, and on
+  `GlesContext`. A rectangle outside the texture is refused, one with no area
+  writes nothing, and mip levels are made again.
+- `Atlas::trim` discards what the frame has not asked for and halves the
+  atlas while what is left would fill at most half of the smaller one, never
+  to below the size it was made with; `shrinks` counts the halvings. The
+  atlas discards for itself only when full and never halves for itself, so
+  one that doubled for text long gone kept its size for good. **After a
+  `trim`, `Atlas::size` can be smaller**, and every glyph kept has moved.
+- An insertion that a compaction did not make room for now grows the atlas,
+  where it was refused as full with room left to grow into.
+
+Not measured on a device. The atlas still keeps its texels on the heap, which
+is what it repacks from.
+
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release
 one, because the translator adds them by default only when it is
@@ -176,6 +202,18 @@ zero is not drawn; it was a point one pixel across. And an image filter on the
 paint filters the points together, once; each point was filtered on its own. A
 caller that wants the joined run draws a path. A mask blur is still applied to
 each point.
+
+**A draw outside the clip is not recorded.** A rectangle, a path, a line, a
+rounded rectangle, a circle or an oval that lies wholly outside the clip
+rectangle in force, or outside the target, was tessellated and submitted all
+the same, and the GPU threw every fragment away: most of a list as it scrolls.
+The canvas now leaves such a draw out, and of a run of glyphs the ones that
+lie outside. It decides from a box around the draw that takes in a stroke's
+drawn width and the reach of its miters, against the scissor or the target,
+which is what the GPU confines the draw to. Left as they were: anything drawn
+inside a layer, whose size follows what is drawn into it; a draw under a
+perspective transform; one with a mask blur or an image filter; meshes and
+sprites; and a shaped clip (`clip_path`) is not used to decide.
 
 **A small point or ellipse is drawn on every pixel corner.** A round point or an
 ellipse about a pixel across, centered on the corner four pixels share, was
