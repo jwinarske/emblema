@@ -12,6 +12,19 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant` and `SolidKinds` each have a new
 value, which a `match` naming every one has to handle.
 
+**A deferred submission can be waited for from another thread.**
+`Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
+`Clone`, and whose `wait` asks the device what `VulkanContext::gpu_wait` asks,
+without the context. An application that keeps its context on one thread
+could only ask from that thread, between whatever else it was doing there. A
+waiter goes on answering after the submission is retired or dropped and after
+the context is gone. Retiring is still the context's.
+
+A submission and its waiters share the device until the context has released
+the submission. One kept past its context therefore keeps the device until it
+and its waiters are dropped, and its fence is destroyed with it, where the
+validation layer used to report a fence left on a destroyed device.
+
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release
 one, because the translator adds them by default only when it is

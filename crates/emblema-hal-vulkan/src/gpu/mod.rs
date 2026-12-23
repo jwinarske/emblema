@@ -54,6 +54,7 @@ mod program;
 mod shader;
 mod state;
 mod texture;
+mod wait;
 
 pub use buffer::Buffer;
 pub use copy::TextureRegion;
@@ -75,6 +76,7 @@ pub use state::{
     SamplerDescriptor, StencilFace, StencilOperation, StoreAction, WindingOrder,
 };
 pub use texture::{Texture, TextureDescriptor, TextureType, MAX_PENDING_WRITES};
+pub use wait::SubmissionWaiter;
 
 /// Where a resource's memory lives, as `flutter_gpu`'s `StorageMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

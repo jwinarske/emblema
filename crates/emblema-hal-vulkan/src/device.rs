@@ -1103,6 +1103,7 @@ impl VulkanContext {
             instance: instance.clone(),
             messenger: None,
             _log: validation_log.clone(),
+            _entry: entry.clone(),
         };
         if want_validation {
             let loader = ash::ext::debug_utils::Instance::new(&entry, &instance);

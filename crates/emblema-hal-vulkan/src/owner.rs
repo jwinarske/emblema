@@ -23,6 +23,10 @@ pub(crate) struct InstanceOwner {
     pub(crate) messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// What the messenger writes to, through a pointer of its own.
     pub(crate) _log: Arc<ValidationLog>,
+    /// The loader the instance's functions are in, which must not be
+    /// unloaded before the instance is destroyed: an owner can outlive the
+    /// context, whose own copy goes with it.
+    pub(crate) _entry: ash::Entry,
 }
 
 impl Drop for InstanceOwner {
