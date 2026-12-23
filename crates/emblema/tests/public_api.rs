@@ -20016,9 +20016,13 @@ fn a_gradient_through_the_points_layer_is_dithered_by_the_targets_pixels() {
                     }
                 }
             }
-            assert_eq!(
-                worst, 0,
-                "{mode:?}: a third point at {corner} moved the dither of the other two"
+            // A level and not none: the layer is another size with the
+            // third point in it, and a device may place a gradient across a
+            // pass of another size a bit otherwise (SwiftShader, under
+            // `Hue`). A dither that moved is four levels and more.
+            assert!(
+                worst <= 1,
+                "{mode:?}: a third point at {corner} moved the dither of the other two by {worst}"
             );
         }
     }
