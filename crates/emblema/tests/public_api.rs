@@ -20027,3 +20027,36 @@ fn a_gradient_through_the_points_layer_is_dithered_by_the_targets_pixels() {
         }
     }
 }
+
+/// A circle about a pixel across is drawn wherever it sits on the pixel
+/// grid, with about the ink its area asks for. It used to be whole at some
+/// places and nothing at others: its edge's width was taken by differencing
+/// the distance between neighboring fragments, which around a shape smaller
+/// than they are apart is no slope at all (#555).
+#[test]
+fn a_small_circle_is_drawn_wherever_it_sits_on_the_pixel_grid() {
+    let Some(mut ctx) = context() else { return };
+    for (radius, most_of_ideal) in [(0.3_f32, 3.0), (0.5, 1.6), (0.75, 1.3), (1.0, 1.2)] {
+        let ideal = PI * radius * radius * 255.0;
+        for step in 0..64 {
+            let at = Vec2::new(
+                61.0 + (step % 8) as f32 * 0.25,
+                61.0 + (step / 8) as f32 * 0.25,
+            );
+            let mut canvas = Canvas::new(SIZE);
+            canvas.clear(Color::WHITE);
+            canvas
+                .draw_circle(at, radius, &Paint::fill(Color::BLACK))
+                .expect("circle");
+            let pixels = render(&mut ctx, canvas);
+            let ink: u32 = pixels.chunks(4).map(|p| 255 - u32::from(p[0])).sum();
+            let ink = ink as f32;
+            // Never less than its area, to the edge's own half pixel, and
+            // never the whole pixels a hard edge filled.
+            assert!(
+                ink >= ideal * 0.9 && ink <= ideal * most_of_ideal,
+                "a circle of radius {radius} at {at} is {ink} of ink, and its area is {ideal:.0}"
+            );
+        }
+    }
+}
