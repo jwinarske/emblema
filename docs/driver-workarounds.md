@@ -54,7 +54,7 @@ application. A name that does not exist is an error, not ignored.
 
 | name | what it does | backend | on by default for |
 |---|---|---|---|
-| `avoid-advanced-blend` | does without the driver's advanced blend modes; a canvas made `with_advanced_blends_in_shader` blends them in the shader, and any other is refused them | both | lavapipe; GLES on Mesa's V3D; GLES on Mesa's Panfrost on a Mali-T860 |
+| `avoid-advanced-blend` | does without the driver's advanced blend modes; a canvas made `with_advanced_blends_in_shader` blends them in the shader, and any other is refused them | both | lavapipe; GLES on Mesa's V3D; GLES on Mesa's Panfrost on a Mali-T860; GLES on Mesa's radeonsi |
 | `refuse-subresource-loads` | reports that a pass can't keep what is in a level or slice other than the first | Vulkan | Mesa's driver for PowerVR |
 | `repeat-pending-barriers` | records a submission's last barrier again in the next | Vulkan, `gpu` module | Mesa's V3DV |
 | `refuse-stencil-write-masks` | refuses a stencil write mask that holds bits back | Vulkan, `gpu` module | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |

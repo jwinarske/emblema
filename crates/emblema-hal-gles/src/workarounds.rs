@@ -64,6 +64,36 @@ const RULES: &[Rule<Driver>] = &[
         applies: |d| d.renderer.starts_with("Mali-T860 ") && d.renderer.ends_with("(Panfrost)"),
         versions: Versions::All,
     },
+    // The same on Mesa's radeonsi, where a draw blended by an advanced equation
+    // in a multisampled pass is not the same picture from one frame to the
+    // next, and is the picture blending in the shader gives on none of them.
+    // Measured 2026-12-22 on Mesa 26.3.2 (an AMD Raphael's own GPU), a circle
+    // in `Multiply` over an antialiased triangle at four samples: on the first
+    // frame a context draws, and on a frame after one with no advanced draw,
+    // the circle's own edge is 15 levels from the shader's, Vulkan's and
+    // llvmpipe's, which agree; on a frame after one that had an advanced draw
+    // it is 48 off, and the triangle's edge under the circle's quad is lost,
+    // 65 off. A layer composited by such a mode at four samples is 19 to 24
+    // off on every frame. Setting the blend equation back between passes
+    // changed nothing. Asking for a shading of each sample for those draws
+    // made every frame the first frame's picture, which is steady and still
+    // 15 off. At one sample it is right. Issues #556 and #550; #422 was the
+    // same driver and the same ingredients.
+    //
+    // Why is not known. Mesa lowers the equations into the fragment shader
+    // with a read of the framebuffer, read from its source and not measured,
+    // which would fit a shading rate that follows stale state.
+    //
+    // By `GL_RENDERER`, which radeonsi writes as `<GPU> (radeonsi, ...)`. Any
+    // GPU it drives, where one was measured, and every version, since none is
+    // known to be right. `an_advanced_draw_in_a_multisampled_pass_is_the_same_after_any_frame`,
+    // with this off, says whether a Mesa still has it.
+    Rule {
+        workaround: Workaround::AvoidAdvancedBlend,
+        driver: "Mesa's radeonsi",
+        applies: |d| d.renderer.contains("(radeonsi,"),
+        versions: Versions::All,
+    },
     // A Vivante driver writes past a heap block when a program reads only part of
     // an array in a uniform block; see `crate::live_arrays`.
     Rule {
@@ -135,6 +165,8 @@ mod tests {
             "V3D 4.2",
             "Mali-T860 (Panfrost)",
             "Mali-T860 MC4 (Panfrost)",
+            "AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 21.1.8, DRM 3.64)",
+            "AMD Ryzen 9 9950X 16-Core Processor (radeonsi, raphael_mendocino, ACO, DRM 3.64, 7.3.9)",
         ] {
             assert_eq!(
                 needs("Mesa", wrong),
@@ -144,7 +176,9 @@ mod tests {
         }
         for other in [
             "llvmpipe (LLVM 21.1.8, 256 bits)",
-            "AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 21.1.8, DRM 3.64)",
+            // The same GPU under another driver, and one that only names it.
+            "zink Vulkan 1.4(AMD Radeon RX 7900 XTX (RADV NAVI31) (MESA_RADV))",
+            "radeonsi",
             "Mali-G52 (Panfrost)",
             "Mali-G52 r1 MC1 (Panfrost)",
             // Arm's own driver for the same GPU, which was not measured.
