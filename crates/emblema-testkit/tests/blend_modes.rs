@@ -1243,6 +1243,74 @@ fn an_advanced_fill_has_no_seam_between_its_triangles() {
     eprintln!("looked for a seam in {checked} advanced fills");
 }
 
+/// A frame with an advanced-mode draw in a multisampled pass is the same
+/// picture whatever frame came before it. On Mesa's radeonsi, in the blend
+/// unit, it was not: the first frame a context drew kept the antialiased
+/// edge under the draw, and a frame after one with an advanced draw lost it,
+/// by 67 levels (#556). The registry has that driver do without the unit, so
+/// this passes there by the shader alone; with `avoid-advanced-blend=off` it
+/// says whether a driver still has the fault.
+#[gtest]
+fn an_advanced_draw_in_a_multisampled_pass_is_the_same_after_any_frame() {
+    use emblema_core::{Canvas, Color, Paint, PathBuilder};
+
+    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+        return;
+    };
+    for in_shader in [false, true] {
+        if !in_shader && !ctx.capabilities().advanced_blend {
+            continue;
+        }
+        let mut frame = |antialiased: bool, mode: BlendMode| {
+            let mut canvas =
+                Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+            canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+            if antialiased {
+                // A triangle, for a pass with samples and an edge in them.
+                let mut path = PathBuilder::new();
+                path.move_to(glam::Vec2::new(2.0, 8.0))
+                    .line_to(glam::Vec2::new(22.0, 12.0))
+                    .line_to(glam::Vec2::new(9.0, 26.0))
+                    .close();
+                let paint = Paint::fill(Color::srgb(0.2, 0.7, 0.3, 0.8));
+                canvas.draw_path(&path.build(), &paint).expect("path");
+            }
+            // Over the triangle's edges, and blended as it is drawn.
+            let paint = Paint::fill(Color::srgb(0.35, 0.5, 0.8, 0.9)).with_blend(mode);
+            canvas
+                .draw_circle(glam::Vec2::new(14.3, 15.6), 7.4, &paint)
+                .expect("circle");
+            let recording = canvas.finish();
+            let format = PixelFormat::Rgba8Unorm;
+            emblema_core::render_offscreen_into::<GlesHal>(&mut ctx, &recording, &[], format)
+                .expect("drawn")
+        };
+        for &mode in BlendMode::ADVANCED {
+            // After a frame with no advanced draw, which is also how a
+            // context starts.
+            frame(false, BlendMode::SrcOver);
+            let first = frame(true, mode);
+            // After itself, and after an advanced draw in a pass without
+            // samples.
+            let second = frame(true, mode);
+            frame(false, mode);
+            let third = frame(true, mode);
+            for (name, later) in [("itself", &second), ("a plain pass", &third)] {
+                let worst = first
+                    .iter()
+                    .zip(later.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                expect_true!(
+                    worst <= Some(1),
+                    "gles, in_shader {in_shader}, {mode}: a frame after {name} is {worst:?} \
+                     from the same frame after one with no advanced draw"
+                );
+            }
+        }
+    }
+}
+
 /// Round points in a gradient, blurred by `sigma` where that is above zero.
 fn points_one_at_a_time(
     canvas: &mut emblema_core::Canvas,

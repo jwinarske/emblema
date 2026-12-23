@@ -151,6 +151,18 @@ points that are apart are drawn as before. A gradient is dithered by where a
 pixel is in its pass, so through the layer its dither falls otherwise than it
 did: by a few levels, six under `Hue`.
 
+**GLES on Mesa's radeonsi does without the driver's advanced blend modes.**
+`avoid-advanced-blend` is now on there. A draw blended by one of the driver's
+modes in a multisampled pass was not the same picture from one frame to the
+next: its own edge 15 levels from Vulkan's and llvmpipe's on the first frame a
+context drew and 48 on a frame after one with such a draw, where the
+antialiased edge of whatever was under it was lost as well, by 65. Measured on
+Mesa 26.3.2. A canvas made `with_advanced_blends_in_shader` blends them in the
+shader there now, at the cost of a copy of the target for each such draw, and
+is the same picture on every frame; any other canvas is refused them, as on a
+device without the extension. Set `avoid-advanced-blend=off` to have the
+driver's modes back.
+
 **A gradient in one call's layer keeps its dither as the call moves.** The
 layer that points, sprites and glyphs of one call are drawn in under an
 advanced mode started at the corner of its content, and a gradient's dither
