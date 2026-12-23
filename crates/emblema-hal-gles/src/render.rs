@@ -1427,8 +1427,8 @@ const FRAGMENT_OUTPUT: &str = "    _fs2p_location0 = ";
 /// old destination: a later piece wrote it back over an earlier one (#504).
 /// Pieces of one draw that both cover a pixel still blend once, and a partly
 /// covered edge still takes some of an earlier piece away; a canvas does not
-/// send points, sprites or glyphs that overlap in one draw
-/// (`Canvas::overlap_layers`), and does send a mesh as it was given.
+/// send points, sprites or glyphs that overlap in one draw under such a mode
+/// (`Canvas::pieces_layer`), and does send a mesh as it was given.
 ///
 /// The test is of a local, not of the output read back: the GC7000UL's driver
 /// left nothing out where it was.

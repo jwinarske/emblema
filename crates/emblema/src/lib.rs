@@ -75,7 +75,6 @@ pub use emblema_core::{
     Layer, LineCap, LineJoin, MaskBlurStyle, Morphology, Paint, Path, PathBuilder, PixelFormat,
     PointMode, PositionedGlyph, Recording, Rect, RoundingRadii, Sampling, Shader, SourceRect,
     Sprite, StrokeStyle, Style, TileMode, Transform2D, Vec2, VertexMode, Vertices, MAX_STOPS,
-    SHADER_OVERLAP_LAYERS,
 };
 /// Driver workarounds: what there is, how to turn one on or off in
 /// [`ContextConfig::workarounds`], and how to read what was decided.

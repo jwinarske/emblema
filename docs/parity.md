@@ -57,6 +57,16 @@ enough to re-read, and all three were:
   `PointFieldGeometry` refuses only a negative radius, as the row said, but
   `Canvas::DrawPoints` has returned before it for zero. #507.
 
+- An advanced blend mode on one call of points, sprites or glyphs, read on
+  2026-12-22 from the same checkout (`canvas.cc`,
+  `framebuffer_blend_contents.cc`). A call is one entity, and an advanced
+  mode takes the entity's contents whole: `FramebufferBlendContents` renders
+  them to a snapshot and blends that, and without framebuffer fetch
+  `ColorFilterContents::MakeBlend` takes them as one input against the
+  flipped backdrop. So pieces of one call that overlap are blended with what
+  is under the call once, not each with the last. **Was wrong** between #545
+  and its correction, which blended each overlapping piece in turn. #504.
+
 Two of three wrong is the argument for the date rather than against it, and the
 entries stay after being fixed so the next reader knows what was checked. The
 "was wrong" is the first read's finding, on 2026-09-02. The second found all

@@ -464,15 +464,14 @@ draw, and a blend unit set to source-over adds that from the target, except on a
 32-bit float target the device cannot blend. Coverage is folded into the source before the blend and
 the composite is linear in the source's alpha, so an edge lands between the
 destination and the full blend by exactly its coverage. Pieces of one call
-that both cover a pixel have to blend with each other too, the later with the
-earlier, and one draw gives each of them the same destination. So a call of
-points, sprites or glyphs whose pieces overlap is drawn in layers
-(`Canvas::overlap_layers`): pieces that are apart share a layer, a piece comes
-in a later layer than every earlier piece it overlaps, and each layer is a
-call of its own, with a cut before it here and a draw of its own in a blend
-unit. A run of glyphs each reaching over the next is a layer a glyph, so in
-the shader a call stops at `SHADER_OVERLAP_LAYERS` cuts and draws the rest
-with the last. The cost is the cut, one
+that both cover a pixel are another matter: upstream draws a call as one
+entity, its pieces over each other, and blends what they make with what is
+under the call once. So a call of points, sprites or glyphs whose pieces
+overlap is drawn into a layer in source-over and the layer composited by the
+mode (`Canvas::pieces_layer`), one pass for the call here and in a blend unit
+alike, and a call whose pieces are apart stays the draw it was, unless it has
+more of them than are compared. The cost of
+the shader's route is the cut, one
 full-target redraw per such draw, which is why a canvas does it only when asked:
 whoever makes the canvas knows the device, and a recording does not. Held to the
 same equations and the same one-unit allowance as the blend unit

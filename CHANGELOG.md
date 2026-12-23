@@ -121,22 +121,24 @@ it, and `emblema-present-vk` does too.
 Drawing a second time into one acquired frame of a `SwapchainTarget` is now
 refused. It waited on a semaphore nothing would signal again.
 
-**Points, sprites and glyphs of one call blend with each other.** In an
+**Points, sprites and glyphs of one call are blended once, together.** In an
 advanced blend mode every piece of a `draw_points`, `draw_atlas` or
-`draw_glyphs` call blended with what was under the call, so where two covered a
-pixel the later one showed as if the earlier were not there. A call whose
-pieces overlap is now drawn a layer of them at a time, each layer holding
-pieces that are apart and coming after every earlier piece it overlaps, which
-gives what a call for each piece gives. In a blend unit that is a draw for each
-layer. In the shader (`with_advanced_blends_in_shader`) it is a cut of the pass
-for each, a copy of the target, so one call makes at most
-`SHADER_OVERLAP_LAYERS` of them, eight: the pieces past that are drawn with the
-last layer and blend with all the layers before it, and with each other as
-they did before. A call whose pieces are apart is one draw as it was, and so
-is every call in an ordinary mode. `draw_vertices` draws a mesh as given, and
-sprites under an image filter or a mask blur are still filtered together. A
-call that fails at a later layer, for a glyph its atlas doesn't hold, has drawn
-the layers before it.
+`draw_glyphs` call blended with what was under the call on its own, so where a
+later piece was transparent over an earlier one it put back what had been
+under both. A call whose pieces overlap is now drawn into a layer, each piece
+over the last, and the layer is blended with what is under the call by the
+mode, once: what Impeller does with an entity, and one more pass for the call
+however many pieces it has and however they lie, the points drawn one at a
+time for a gradient or a mask blur among them. Under `Multiply` on a
+background of 204 where one point gives 71, two points of one call that
+overlap give 71 there too. A call for each point gives 25, and so did this
+between #545 and here, which drew overlapping pieces a layer of them at a
+time; `SHADER_OVERLAP_LAYERS`, which that added and no release had, is gone
+with it. A call whose pieces are apart is one draw as it was, unless it has more
+pieces than are compared to find that out, and so is every call in an
+ordinary mode. `draw_vertices` draws a mesh as given, and sprites
+under an image filter or a mask blur are still filtered together. A call that
+fails, for a glyph its atlas doesn't hold, has drawn nothing.
 
 **`create_texture` refuses more mip levels than the size has.** A
 `TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the

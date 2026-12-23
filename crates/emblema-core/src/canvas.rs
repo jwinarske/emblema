@@ -1118,10 +1118,6 @@ pub struct Canvas {
     /// under each such draw, rather than in the device's blend unit. See
     /// [`Canvas::with_advanced_blends_in_shader`].
     advanced_blends_in_shader: bool,
-    /// Set while one call's pieces are being drawn a layer at a time
-    /// ([`Canvas::overlap_layers`]), so the calls that draw the layers do not
-    /// take them apart again.
-    in_layers: bool,
     renderer: Renderer,
     batch: Batch,
     transform: Transform2D,
@@ -1279,7 +1275,6 @@ impl Canvas {
             ramps: Vec::new(),
             backdrops: std::collections::HashMap::new(),
             advanced_blends_in_shader: false,
-            in_layers: false,
         }
     }
 
@@ -1301,10 +1296,9 @@ impl Canvas {
     /// The picture is the same either way, to the precision of the target:
     /// the copy holds what the target holds.
     ///
-    /// One call of points, sprites or glyphs whose pieces overlap cuts once
-    /// for each layer of them, so a later piece blends with an earlier one
-    /// under it, up to [`SHADER_OVERLAP_LAYERS`] cuts for the call: see
-    /// there for what happens past that.
+    /// One call of points, sprites or glyphs whose pieces overlap is drawn
+    /// into a layer and cuts once for the layer, however they overlap
+    /// (`Canvas::pieces_layer`).
     pub fn with_advanced_blends_in_shader(mut self, on: bool) -> Self {
         self.advanced_blends_in_shader = on;
         self
@@ -1341,34 +1335,60 @@ impl Canvas {
         self.advanced_blends_in_shader && blend.is_advanced()
     }
 
-    /// The pieces of one call, by the layer each is drawn in, where they
-    /// overlap and `blend` is an advanced mode; `None` where the call is one
+    /// Where one call's pieces have to be drawn into a layer of their own:
+    /// the layer's bounds on the target, and `None` where the call is one
     /// draw as it stands. `boxes` are the pieces' bounds in the space the
-    /// call was given them in, which the one transform they share takes to
-    /// the target without making two that are apart meet.
+    /// call was given them in.
     ///
-    /// An advanced mode reads what is under a piece. Pieces of one draw all
-    /// read what was under the draw, so where two cover a pixel the later
-    /// one blended with the background and not with the earlier (#504). A
-    /// layer holds pieces that do not overlap, and each is drawn after every
-    /// earlier piece it overlaps, so the calls that draw the layers in turn
-    /// give what a call for each piece would: in the shader each cuts the
-    /// pass and reads the layers before it, and in a blend unit each is a
-    /// draw the driver orders after the last.
-    fn overlap_layers(
+    /// An advanced mode reads what is under a draw. Pieces of one draw all
+    /// read what was under the draw, so where a later one was transparent
+    /// over an earlier it could write the background back there (#504), and
+    /// drawing each after the last blends twice where two have ink. Upstream
+    /// does neither: a call is one entity, whose contents are drawn
+    /// together, each piece over the last, and what they make is blended
+    /// with what is under the call once -- by `FramebufferBlendContents`
+    /// from a snapshot of them, or by `ColorFilterContents::MakeBlend` with
+    /// them as one input. So here they go into a layer in source-over, and
+    /// the layer is composited by the mode: one pass for the call, however
+    /// many pieces and however they lie.
+    ///
+    /// Only where two overlap. Pieces that are apart blend the same either
+    /// way, and stay the one draw they were -- unless the call has more of
+    /// them than are compared ([`OVERLAP_COMPARISONS`]), where it is taken
+    /// that two overlap.
+    fn pieces_layer(
         &self,
         blend: BlendMode,
         boxes: impl ExactSizeIterator<Item = [f32; 4]>,
-    ) -> Option<Vec<Vec<usize>>> {
-        if self.in_layers || !blend.is_advanced() || boxes.len() < 2 {
+    ) -> Option<(Vec2, Vec2)> {
+        if !blend.is_advanced() || boxes.len() < 2 {
             return None;
         }
-        let limit = if self.advanced_blends_in_shader {
-            SHADER_OVERLAP_LAYERS
-        } else {
-            usize::MAX
-        };
-        layers_of(&boxes.collect::<Vec<_>>(), limit)
+        let [left, top, right, bottom] = around_overlapping(&boxes.collect::<Vec<_>>())?;
+        Some(
+            transformed_bounds(
+                self.transform,
+                Vec2::new(left, top),
+                Vec2::new(right, bottom),
+            )
+            .unwrap_or_else(unbounded),
+        )
+    }
+
+    /// Open the layer [`Self::pieces_layer`] asked for, and give the paint
+    /// the call's pieces are drawn with inside it: the caller's but for the
+    /// mode, which is the composite's. Inside the layer there is nothing
+    /// under the pieces for a mode to read.
+    fn begin_pieces_layer(&mut self, paint: &Paint, (min, max): (Vec2, Vec2)) -> Paint {
+        self.save_layer_device_bounds(Layer::opacity(1.0).with_blend(paint.blend), min, max);
+        paint.clone().with_blend(BlendMode::SrcOver)
+    }
+
+    /// Composite the layer [`Self::begin_pieces_layer`] opened.
+    fn end_pieces_layer(&mut self) {
+        // Nothing to put back for the pass the layer goes into: points,
+        // sprites and glyphs do not ask a pass to be multisampled.
+        self.restore();
     }
 
     /// Sample count to use when anything is antialiased.
@@ -4790,14 +4810,14 @@ impl Canvas {
             let ([x, w], [y, h]) = ([x.min(x + w), w.abs()], [y.min(y + h), h.abs()]);
             [x, y, x + w, y + h]
         });
-        if let Some(layers) = self.overlap_layers(paint.blend, boxes) {
-            self.in_layers = true;
-            let drawn = layers.iter().try_for_each(|layer| {
-                let part: Vec<PositionedGlyph> = layer.iter().map(|&i| glyphs[i]).collect();
-                self.draw_glyphs(&part, atlas, atlas_slot, paint).map(drop)
-            });
-            self.in_layers = false;
-            return drawn.map(|()| self);
+        if let Some(bounds) = self.pieces_layer(paint.blend, boxes) {
+            let inner = self.begin_pieces_layer(paint, bounds);
+            let failure = self.draw_glyphs(glyphs, atlas, atlas_slot, &inner).err();
+            self.end_pieces_layer();
+            return match failure {
+                Some(e) => Err(e),
+                None => Ok(self),
+            };
         }
 
         let color = match &*paint.effective_shader() {
@@ -5049,8 +5069,8 @@ impl Canvas {
     /// One draw for the whole batch: a hundred sprites from one sheet differ
     /// only in their vertices, so they have no reason to be a hundred draws.
     /// Sprites that overlap under an advanced blend mode are the exception,
-    /// drawn a layer of them at a time so that each blends with the earlier
-    /// (`Canvas::overlap_layers`).
+    /// drawn into a layer that is blended by the mode once
+    /// (`Canvas::pieces_layer`).
     /// Anything that would split them -- a different sheet, a different paint
     /// -- is a second call.
     ///
@@ -5107,18 +5127,18 @@ impl Canvas {
         // together: `draw_vertices` below puts them in one layer, and the
         // mode is the composite's.
         let together = !paint.image_filter.is_identity() || paint.mask_blur > 0.0;
-        let layers = match together {
+        let layer = match together {
             true => None,
-            false => self.overlap_layers(paint.blend, boxes),
+            false => self.pieces_layer(paint.blend, boxes),
         };
-        if let Some(layers) = layers {
-            self.in_layers = true;
-            let drawn = layers.iter().try_for_each(|layer| {
-                let part: Vec<Sprite> = layer.iter().map(|&i| sprites[i]).collect();
-                self.draw_atlas(&part, sheet, paint).map(drop)
-            });
-            self.in_layers = false;
-            return drawn.map(|()| self);
+        if let Some(bounds) = layer {
+            let inner = self.begin_pieces_layer(paint, bounds);
+            let failure = self.draw_atlas(sprites, sheet, &inner).err();
+            self.end_pieces_layer();
+            return match failure {
+                Some(e) => Err(e),
+                None => Ok(self),
+            };
         }
 
         let texels = Vec2::new(sheet.width as f32, sheet.height as f32);
@@ -5280,6 +5300,27 @@ impl Canvas {
                 // as a square". A butt cap used to draw nothing here, on the
                 // reading that a segment of no length has no cap (#507).
                 let round = matches!(stroke.cap, LineCap::Round);
+                // Before the routes part below, so that points drawn one at a
+                // time for a mask blur or a shader are blended with what is
+                // under the call once too, as the field is. A round point
+                // reaches a pixel past its radius for its edge, and a blurred
+                // one as far again as the blur does: four sigma, past which
+                // it adds less than a level of eight bits.
+                let reach = radius
+                    + if round { 1.0 } else { 0.0 }
+                    + (4.0 * paint.mask_blur.max(0.0)).max(blur_reach(paint.mask_blur));
+                let boxes = points
+                    .iter()
+                    .map(|p| [p.x - reach, p.y - reach, p.x + reach, p.y + reach]);
+                if let Some(bounds) = self.pieces_layer(paint.blend, boxes) {
+                    let inner = self.begin_pieces_layer(paint, bounds);
+                    let failure = self.draw_points(mode, points, &inner).err();
+                    self.end_pieces_layer();
+                    return match failure {
+                        Some(e) => Err(e),
+                        None => Ok(self),
+                    };
+                }
                 // A mask blur wants a layer around the draw, which is
                 // machinery the per-point route already reaches through
                 // `draw_circle` and this one skips entirely. A test that walks
@@ -5314,18 +5355,6 @@ impl Canvas {
                 } else {
                     (radius, 0.0)
                 };
-                let boxes = points
-                    .iter()
-                    .map(|p| [p.x - extent, p.y - extent, p.x + extent, p.y + extent]);
-                if let Some(layers) = self.overlap_layers(paint.blend, boxes) {
-                    self.in_layers = true;
-                    let drawn = layers.iter().try_for_each(|layer| {
-                        let part: Vec<Vec2> = layer.iter().map(|&i| points[i]).collect();
-                        self.draw_points(mode, &part, paint).map(drop)
-                    });
-                    self.in_layers = false;
-                    return drawn.map(|()| self);
-                }
                 let to_clip = self.target.projection() * self.transform;
                 let mut vertices: Vec<Vertex> = Vec::with_capacity(points.len() * 4);
                 let mut indices: Vec<u32> = Vec::with_capacity(points.len() * 6);
@@ -6984,50 +7013,29 @@ fn thin_stroke(transform: Transform2D, width: f32, zero: Zero) -> (f32, f32) {
     (MIN_STROKE_PIXELS / basis, coverage)
 }
 
-/// How many times one call of points, sprites or glyphs cuts its pass for
-/// pieces that overlap, where the advanced modes are blended in the shader
-/// ([`Canvas::with_advanced_blends_in_shader`]).
-///
-/// Each layer of pieces reads a copy of the target made after the layers
-/// before it, and a copy is a pass and a target of the frame's size. A run
-/// of glyphs each reaching over the next is as many layers as glyphs, and
-/// no frame can pay for a copy of itself for every letter of a line. Past
-/// this many the rest of the call's pieces are drawn with the last layer:
-/// each still blends with everything in the layers before, and two of them
-/// that cover one pixel blend there as they did before layers, each against
-/// what was under that layer. A blend unit needs no copy and has no limit.
-pub const SHADER_OVERLAP_LAYERS: usize = 8;
-
-/// How many pairs of pieces one call compares to find its layers, before it
-/// stops comparing and takes the layer after the latest nearby.
+/// How many pairs of pieces one call compares to find two that overlap,
+/// before it stops comparing and takes it that two do.
 const OVERLAP_COMPARISONS: usize = 1 << 21;
 
 /// A piece reaching over more cells of the grid than this is not filed in
 /// them, so that filing it and looking it up do not cost a cell each.
 const WIDE_PIECE_CELLS: usize = 16;
 
-/// The pieces whose `boxes` these are, by layer: within a layer none
-/// overlaps another, and a piece is in a later layer than every earlier
-/// piece it overlaps, so drawing the layers in turn keeps the order of any
-/// two that share a pixel. `None` where one layer holds them all.
-///
-/// At most `limit` layers. The last then takes whatever is left, and pieces
-/// in it may overlap.
+/// The box around the pieces whose `boxes` these are, where any two of them
+/// overlap; `None` where none do.
 ///
 /// Boxes are `[left, top, right, bottom]`, and two that only touch do not
 /// overlap. One with no area, or with a coordinate that is not a number,
-/// covers nothing and goes in the first layer.
+/// covers nothing, overlaps nothing and is not in the box around the rest.
 ///
 /// A piece is compared with those sharing a cell of a grid laid over all of
 /// them and not with every earlier piece, so a field of ten thousand points
-/// is not fifty million comparisons. One reaching over many cells is kept
-/// off the grid and compared with directly. Past [`OVERLAP_COMPARISONS`] of
-/// them a piece is no longer compared at all: it goes in the layer after the
-/// latest in the cells it reaches, overlapped or not, which keeps the order
-/// and may make more layers than are needed. A caller decides how many
-/// pieces a call has and how they lie, and this is what keeps a burst of
-/// thousands on one spot from holding a frame for seconds.
-fn layers_of(boxes: &[[f32; 4]], limit: usize) -> Option<Vec<Vec<usize>>> {
+/// that are apart is not fifty million comparisons. One reaching over many
+/// cells is kept off the grid and compared with directly. Past
+/// [`OVERLAP_COMPARISONS`] of them the answer is that two overlap, found or
+/// not: a layer the call did not need draws the same picture, and a caller
+/// decides how many pieces a call has and how they lie.
+fn around_overlapping(boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
     let covers = |b: &[f32; 4]| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3];
     let meet =
         |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
@@ -7041,21 +7049,13 @@ fn layers_of(boxes: &[[f32; 4]], limit: usize) -> Option<Vec<Vec<usize>>> {
     let height = ((around[3] - around[1]) / side as f32).max(f32::MIN_POSITIVE);
     let column = |x: f32| (((x - around[0]) / width) as usize).min(side - 1);
     let row = |y: f32| (((y - around[1]) / height) as usize).min(side - 1);
-    let last = limit.max(1) - 1;
 
-    // The pieces of each cell, the latest layer among them, and the same two
-    // for the pieces too wide to file by cell.
+    // The pieces of each cell, those too wide to file by cell, and every
+    // piece so far for a wide one to be compared with.
     let mut cells: Vec<Vec<u32>> = vec![Vec::new(); side * side];
-    let mut cell_layer: Vec<Option<usize>> = vec![None; side * side];
     let mut wide: Vec<u32> = Vec::new();
-    let mut wide_layer: Option<usize> = None;
-    // Every piece filed so far, for a wide one to be compared with.
     let mut filed: Vec<u32> = Vec::new();
-    let mut latest: Option<usize> = None;
-
     let mut budget = OVERLAP_COMPARISONS;
-    let mut layer_of = vec![0usize; boxes.len()];
-    let mut layers = 1;
     for (index, piece) in boxes.iter().enumerate() {
         if !covers(piece) {
             continue;
@@ -7065,69 +7065,39 @@ fn layers_of(boxes: &[[f32; 4]], limit: usize) -> Option<Vec<Vec<usize>>> {
             row(piece[1])..=row(piece[3]),
         );
         let is_wide = columns.clone().count() * rows.clone().count() > WIDE_PIECE_CELLS;
-        // The layer after the latest earlier piece this one overlaps. Latest
-        // first, so the search stops at the first found in a list, and
-        // everywhere once the last layer is reached.
-        let mut layer = 0;
-        let compare = |earlier: &[u32], layer: &mut usize, budget: &mut usize| {
-            for &earlier in earlier.iter().rev() {
-                if *layer >= last || *budget == 0 {
-                    return;
+        let mut meets = |earlier: &[u32]| {
+            earlier.iter().any(|&earlier| {
+                if budget == 0 {
+                    return true;
                 }
-                *budget -= 1;
-                let earlier = earlier as usize;
-                if layer_of[earlier] >= *layer && meet(&boxes[earlier], piece) {
-                    *layer = layer_of[earlier] + 1;
-                }
+                budget -= 1;
+                meet(&boxes[earlier as usize], piece)
+            })
+        };
+        let found = match is_wide {
+            true => meets(&filed),
+            false => {
+                meets(&wide)
+                    || rows
+                        .clone()
+                        .any(|y| columns.clone().any(|x| meets(&cells[y * side + x])))
             }
         };
-        if is_wide {
-            compare(&filed, &mut layer, &mut budget);
-        } else {
-            compare(&wide, &mut layer, &mut budget);
-            for y in rows.clone() {
-                for x in columns.clone() {
-                    compare(&cells[y * side + x], &mut layer, &mut budget);
-                }
-            }
+        if found {
+            return Some(around);
         }
-        if budget == 0 && layer < last {
-            // Not every comparison was made, so after all it may overlap.
-            let after = |layer: Option<usize>| layer.map_or(0, |layer| layer + 1);
-            layer = layer.max(match is_wide {
-                true => after(latest),
-                false => rows
-                    .clone()
-                    .flat_map(|y| columns.clone().map(move |x| y * side + x))
-                    .map(|cell| after(cell_layer[cell]))
-                    .fold(after(wide_layer), usize::max),
-            });
-        }
-        let layer = layer.min(last);
-        layer_of[index] = layer;
-        layers = layers.max(layer + 1);
-        latest = latest.max(Some(layer));
         filed.push(index as u32);
         if is_wide {
             wide.push(index as u32);
-            wide_layer = wide_layer.max(Some(layer));
         } else {
             for y in rows {
                 for x in columns.clone() {
                     cells[y * side + x].push(index as u32);
-                    cell_layer[y * side + x] = cell_layer[y * side + x].max(Some(layer));
                 }
             }
         }
     }
-    if layers == 1 {
-        return None;
-    }
-    let mut by_layer = vec![Vec::new(); layers];
-    for (index, layer) in layer_of.into_iter().enumerate() {
-        by_layer[layer].push(index);
-    }
-    Some(by_layer)
+    None
 }
 
 /// The radius a point is drawn at, which for a small one is wider than asked.
@@ -7849,63 +7819,35 @@ fn premultiplied(color: Color) -> [f32; 4] {
 mod tests {
     use super::*;
 
-    /// Pieces that overlap are in different layers, in the order they came,
-    /// and pieces that do not share one.
+    /// Two pieces that overlap are found wherever they come in the call, and
+    /// the box is around every piece that covers anything.
     #[test]
-    fn overlapping_pieces_are_layered_in_their_order() {
+    fn overlapping_pieces_are_found_and_the_box_is_around_them_all() {
         let at = |x: f32| [x, 0.0, x + 10.0, 10.0];
-        // Apart, and two that only touch.
-        assert_eq!(layers_of(&[at(0.0), at(20.0)], 8), None);
-        assert_eq!(layers_of(&[at(0.0), at(10.0)], 8), None);
-        assert_eq!(layers_of(&[at(0.0)], 8), None);
-        assert_eq!(layers_of(&[], 8), None);
-        // A pair, and one apart from both that joins the first layer.
+        // Apart, two that only touch, one piece and none.
+        assert_eq!(around_overlapping(&[at(0.0), at(20.0)]), None);
+        assert_eq!(around_overlapping(&[at(0.0), at(10.0)]), None);
+        assert_eq!(around_overlapping(&[at(0.0)]), None);
+        assert_eq!(around_overlapping(&[]), None);
         assert_eq!(
-            layers_of(&[at(0.0), at(5.0), at(40.0)], 8),
-            Some(vec![vec![0, 2], vec![1]])
-        );
-        // Each reaching over the next: a layer each, since each has to
-        // follow the one before it.
-        assert_eq!(
-            layers_of(&[at(0.0), at(8.0), at(16.0), at(24.0)], 8),
-            Some(vec![vec![0], vec![1], vec![2], vec![3]])
-        );
-        // The third overlaps the first alone, and need not wait for the
-        // second.
-        assert_eq!(
-            layers_of(&[at(0.0), at(30.0), at(5.0), at(35.0)], 8),
-            Some(vec![vec![0, 1], vec![2, 3]])
-        );
-        // One over everything, drawn first and drawn last.
-        let over = [-5.0, -5.0, 100.0, 15.0];
-        assert_eq!(
-            layers_of(&[over, at(0.0), at(20.0)], 8),
-            Some(vec![vec![0], vec![1, 2]])
+            around_overlapping(&[at(0.0), at(5.0), at(40.0)]),
+            Some([0.0, 0.0, 50.0, 10.0])
         );
         assert_eq!(
-            layers_of(&[at(0.0), at(20.0), over], 8),
-            Some(vec![vec![0, 1], vec![2]])
+            around_overlapping(&[at(-30.0), at(40.0), at(0.0), at(45.0)]),
+            Some([-30.0, 0.0, 55.0, 10.0])
         );
+        // One over the others, first and last.
+        let over = [-5.0, -5.0, 35.0, 15.0];
+        for boxes in [[over, at(0.0), at(20.0)], [at(0.0), at(20.0), over]] {
+            assert_eq!(around_overlapping(&boxes), Some(over));
+        }
     }
 
-    /// Past the limit the last layer takes the rest, in their order.
+    /// A piece that covers nothing overlaps nothing, whatever its numbers,
+    /// and does not widen the box.
     #[test]
-    fn the_last_layer_takes_what_is_over_the_limit() {
-        let chain: Vec<[f32; 4]> = (0..6)
-            .map(|i| [i as f32 * 8.0, 0.0, i as f32 * 8.0 + 10.0, 10.0])
-            .collect();
-        assert_eq!(
-            layers_of(&chain, 3),
-            Some(vec![vec![0], vec![1], vec![2, 3, 4, 5]])
-        );
-        assert_eq!(layers_of(&chain, 1), None);
-        assert_eq!(layers_of(&chain, 0), None);
-        assert_eq!(layers_of(&chain, usize::MAX).map(|l| l.len()), Some(6));
-    }
-
-    /// A piece that covers nothing overlaps nothing, whatever its numbers.
-    #[test]
-    fn a_piece_of_no_area_is_in_the_first_layer() {
+    fn a_piece_of_no_area_overlaps_nothing() {
         let piece = [0.0, 0.0, 10.0, 10.0];
         for empty in [
             [5.0, 5.0, 5.0, 9.0],
@@ -7913,93 +7855,46 @@ mod tests {
             [f32::NAN, 0.0, 10.0, 10.0],
             [0.0, 0.0, f32::INFINITY, 10.0],
         ] {
-            assert_eq!(layers_of(&[piece, empty], 8), None, "{empty:?}");
-            assert_eq!(layers_of(&[empty, piece], 8), None, "{empty:?}");
-            assert_eq!(layers_of(&[empty, empty], 8), None, "{empty:?}");
+            assert_eq!(around_overlapping(&[piece, empty]), None, "{empty:?}");
+            assert_eq!(around_overlapping(&[empty, piece]), None, "{empty:?}");
+            assert_eq!(around_overlapping(&[empty, empty]), None, "{empty:?}");
             assert_eq!(
-                layers_of(&[piece, empty, piece], 8),
-                Some(vec![vec![0, 1], vec![2]]),
+                around_overlapping(&[piece, empty, piece]),
+                Some(piece),
                 "{empty:?}"
             );
         }
     }
 
-    /// The grid finds what comparing every pair finds, for many pieces of
-    /// many sizes.
-    /// What the layers have to be whichever way they were found: no two
-    /// pieces of a layer before the last overlap, and of two that overlap
-    /// the later is in the later layer, or both are in the last.
-    fn assert_layers_keep_the_order(boxes: &[[f32; 4]], limit: usize) {
-        let Some(layers) = layers_of(boxes, limit) else {
-            return;
-        };
-        let mut layer_of = vec![0; boxes.len()];
-        for (layer, pieces) in layers.iter().enumerate() {
-            for &piece in pieces {
-                layer_of[piece] = layer;
-            }
-        }
-        let last = limit - 1;
-        for (later, b) in boxes.iter().enumerate() {
-            for (earlier, a) in boxes.iter().enumerate().take(later) {
-                let meet = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
-                let ordered = layer_of[earlier] < layer_of[later] || layer_of[later] == last;
-                assert!(!meet || ordered, "{earlier} and {later} of {}", boxes.len());
-            }
-        }
-    }
-
-    /// Thousands of pieces on one spot, which is every pair overlapping, and
-    /// the same spread so that each is wide: found in the time of a frame and
-    /// not of a comparison for each pair, and still in order past the budget.
+    /// Thousands of pieces that are apart, small ones and ones wide enough
+    /// to be kept off the grid, in the time of a frame and not of a
+    /// comparison for each pair; and past the budget the answer is that two
+    /// overlap, which costs a layer and no picture.
     #[test]
-    fn pieces_on_one_spot_are_layered_without_comparing_every_pair() {
-        let on_one_spot = vec![[0.0, 0.0, 32.0, 32.0]; 6_000];
-        let spread: Vec<[f32; 4]> = (0..6_000)
+    fn pieces_that_are_apart_are_not_compared_pair_by_pair() {
+        let apart: Vec<[f32; 4]> = (0..40_000)
             .map(|i| {
-                let at = (i % 97) as f32 * 0.25;
-                [at, at, at + 300.0, at + 300.0]
+                let (x, y) = ((i % 200) as f32 * 10.0, (i / 200) as f32 * 10.0);
+                [x, y, x + 8.0, y + 8.0]
             })
             .collect();
         let started = std::time::Instant::now();
-        for boxes in [&on_one_spot, &spread] {
-            for limit in [SHADER_OVERLAP_LAYERS, usize::MAX] {
-                let layers = layers_of(boxes, limit).expect("layers");
-                assert_eq!(layers.len(), limit.min(boxes.len()));
-                assert_eq!(layers.iter().map(Vec::len).sum::<usize>(), boxes.len());
-            }
-        }
-        // Seconds to minutes when every pair was compared in every cell.
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        assert_layers_keep_the_order(&on_one_spot[..1_500], usize::MAX);
-        assert_layers_keep_the_order(&spread[..1_500], SHADER_OVERLAP_LAYERS);
-    }
-
-    /// Past the budget of comparisons the layers are taken from the cells,
-    /// and still keep the order: small pieces crowded enough to spend it.
-    #[test]
-    fn the_order_is_kept_past_the_budget_of_comparisons() {
-        let mut state = 0x2545_f491_u32;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state % 1_000) as f32 / 1_000.0
-        };
-        let boxes: Vec<[f32; 4]> = (0..4_000)
-            .map(|i| {
-                // A crowd, a few wide pieces through it and one far away.
-                let (x, y) = (next() * 40.0, next() * 40.0);
-                match i % 500 {
-                    0 => [x, y, x + 30.0, y + 30.0],
-                    1 => [5_000.0, 5_000.0, 5_001.0, 5_001.0],
-                    _ => [x, y, x + 6.0, y + 6.0],
-                }
-            })
+        assert_eq!(around_overlapping(&apart), None);
+        // Rows the width of the field: every one is wide.
+        let rows: Vec<[f32; 4]> = (0..1_000)
+            .map(|i| [0.0, i as f32 * 10.0, 4_000.0, i as f32 * 10.0 + 8.0])
             .collect();
-        for limit in [3, SHADER_OVERLAP_LAYERS, usize::MAX] {
-            assert_layers_keep_the_order(&boxes, limit);
-        }
+        assert_eq!(around_overlapping(&rows), None);
+        let spent = started.elapsed();
+        assert!(
+            spent < std::time::Duration::from_secs(2),
+            "took {spent:?}: this is a comparison for each pair"
+        );
+        // More wide rows than the budget has pairs for.
+        let many: Vec<[f32; 4]> = (0..3_000)
+            .map(|i| [0.0, i as f32 * 10.0, 4_000.0, i as f32 * 10.0 + 8.0])
+            .collect();
+        assert!(around_overlapping(&many).is_some());
     }
 
     #[test]
@@ -8011,36 +7906,31 @@ mod tests {
             state ^= state << 5;
             (state % 1000) as f32
         };
-        for count in [2, 7, 50, 400] {
-            let boxes: Vec<[f32; 4]> = (0..count)
-                .map(|i| {
-                    let (x, y) = (next(), next());
-                    let size = if i % 17 == 0 {
-                        600.0
-                    } else {
-                        1.0 + next() / 20.0
-                    };
-                    [x, y, x + size, y + size]
-                })
-                .collect();
-            let mut expected = vec![0usize; count];
-            for i in 0..count {
-                for j in 0..i {
-                    let (a, b) = (boxes[j], boxes[i]);
-                    if a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] {
-                        expected[i] = expected[i].max(expected[j] + 1);
-                    }
-                }
+        for spacing in [1.0, 40.0, 400.0] {
+            for count in [2, 7, 50, 400] {
+                let boxes: Vec<[f32; 4]> = (0..count)
+                    .map(|i| {
+                        let (x, y) = (next() * spacing, next() * spacing);
+                        let size = if i % 17 == 16 {
+                            600.0
+                        } else {
+                            1.0 + next() / 20.0
+                        };
+                        [x, y, x + size, y + size]
+                    })
+                    .collect();
+                let expected = (0..count).any(|i| {
+                    (0..i).any(|j| {
+                        let (a, b) = (boxes[j], boxes[i]);
+                        a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+                    })
+                });
+                assert_eq!(
+                    around_overlapping(&boxes).is_some(),
+                    expected,
+                    "{count} pieces, spaced {spacing}"
+                );
             }
-            let layers =
-                layers_of(&boxes, usize::MAX).unwrap_or_else(|| vec![(0..count).collect()]);
-            let mut found = vec![usize::MAX; count];
-            for (layer, pieces) in layers.iter().enumerate() {
-                for &piece in pieces {
-                    found[piece] = layer;
-                }
-            }
-            assert_eq!(found, expected, "{count} pieces");
         }
     }
 
