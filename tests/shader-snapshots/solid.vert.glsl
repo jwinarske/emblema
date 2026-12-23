@@ -120,6 +120,18 @@ float rounded_rect_distance(vec2 point, vec2 half_size, float radius) {
     return ((min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0)))) - radius);
 }
 
+vec2 rounded_rect_normal(vec2 point_1, vec2 half_size_1, float radius_1) {
+    float r_1 = 0.0;
+    r_1 = radius_1;
+    float _e6 = r_1;
+    vec2 q_1 = ((abs(point_1) - half_size_1) + vec2(_e6));
+    vec2 outside_1 = max(q_1, vec2(0.0));
+    float reach = length(outside_1);
+    vec2 nearer = ((q_1.x > q_1.y) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+    vec2 folded = ((reach > 1e-6) ? (outside_1 / vec2(max(reach, 1e-6))) : nearer);
+    return (folded * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(point_1, vec2(0.0))));
+}
+
 float erf7_(float value) {
     float x_1 = (value * 1.1283792);
     float xx = (x_1 * x_1);
@@ -127,9 +139,9 @@ float erf7_(float value) {
     return (series / sqrt((1.0 + (series * series))));
 }
 
-float power_distance(vec2 point_1, float exponent, float exponent_inv) {
-    float xp = pow(point_1.x, exponent);
-    float yp = pow(point_1.y, exponent);
+float power_distance(vec2 point_2, float exponent, float exponent_inv) {
+    float xp = pow(point_2.x, exponent);
+    float yp = pow(point_2.y, exponent);
     return pow((xp + yp), exponent_inv);
 }
 

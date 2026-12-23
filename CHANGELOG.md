@@ -163,6 +163,28 @@ pass a wide blur ends on, is filtered as before. Every backend and every mode
 takes the change; in the pictures compared, nothing but those cases moved by
 more than a level.
 
+**A circle about a pixel across no longer flickers or disappears.** A circle
+or rounded rectangle drawn by the shader took the width of its edge by
+differencing its distance between neighboring pixels, which around a shape
+smaller than they are apart is no slope at all. A circle of radius 0.3 was a
+whole pixel at some places on the pixel grid and nothing at 5 places in 64;
+one of radius 0.5 was nothing at 1 in 64. The width now comes from how fast
+the position changes across a pixel and which way the distance grows, as the
+points of `draw_points` have had it since #547, and such a circle is drawn at
+every place: with 1.3 to 2.8 times its area of ink at radius 0.3, and up to
+1.5 times at radius 0.5. Smaller ones can still miss: radius 0.2 at 1 place
+in 256.
+
+Larger shapes change too. Round ones of about 100 pixels and up are the same
+to within three levels. Corner pixels of square-cornered fills and strokes,
+where the old difference was zero across the corner's diagonal and the edge
+hard, change by up to 127 levels, and circles under a scale that differs
+between the axes by up to 64. Against an eight-by-eight supersampled
+reference the mean error is the same or lower under every transform tried,
+and two devices that disagreed in 4,829 of 5,058 scenes now do in 66. A
+rectangle with square corners a pixel across is drawn as triangles and is as
+it was: nothing where it covers no pixel's center.
+
 **GLES on Mesa's radeonsi does without the driver's advanced blend modes.**
 `avoid-advanced-blend` is now on there. A draw blended by one of the driver's
 modes in a multisampled pass was not the same picture from one frame to the

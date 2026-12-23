@@ -710,6 +710,27 @@ fn rounded_rect_distance(point: vec2<f32>, half_size: vec2<f32>, radius: f32) ->
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - radius;
 }
 
+/// The way `rounded_rect_distance` grows fastest at a point, a unit long.
+///
+/// Outside the inset box that is straight away from it: along an axis beside
+/// a straight side, and out from the corner's center around a corner. Inside
+/// it is toward the nearer side. On the lines between those, and at the
+/// center, it is one side's or the other's. Under a transform that scales
+/// the two axes differently the sides' edges are different widths in pixels,
+/// so a pixel whose center is on such a line takes whichever width rounding
+/// gives it.
+fn rounded_rect_normal(point: vec2<f32>, half_size: vec2<f32>, radius: f32) -> vec2<f32> {
+    // See the note in `gradient_space`: a load, not the parameter.
+    var r = radius;
+    let q = abs(point) - half_size + vec2<f32>(r);
+    let outside = max(q, vec2<f32>(0.0));
+    let reach = length(outside);
+    let nearer = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    let folded = select(nearer, outside / max(reach, 1e-6), reach > 1e-6);
+    // Unfolded into the quadrant the point is in.
+    return folded * select(vec2<f32>(-1.0), vec2<f32>(1.0), point >= vec2<f32>(0.0));
+}
+
 /// The error function, to about seven digits, as Raph Levien's method uses it.
 ///
 /// `erf` is not in WGSL and the exact function has no elementary form, so this
@@ -869,7 +890,20 @@ fn rounded_rect_coverage(clip: vec3<f32>) -> f32 {
     // scales the axes differently, where it adds a large derivative to a small
     // one. The result is an edge softer than a pixel, which reads as a blurry
     // shape rather than an antialiased one.
-    let gradient = vec2<f32>(dpdx(outer), dpdy(outer));
+    //
+    // By the chain rule, from how fast `point` changes across a pixel and
+    // which way the distance grows, and not by differencing the distance.
+    // A derivative differences the fragments of one 2x2 quad, and the
+    // distance is not a plane: around a shape smaller than the quad it is a
+    // cone, and a circle centered on the corner the four fragments share is
+    // as far from each of them. The difference was then zero, the edge had no
+    // width, and each fragment was all in or all out: a circle a pixel across
+    // was drawn whole at some places on the pixel grid and not at all at
+    // others (#555). `disc_coverage` was the same until #547. The distance
+    // grows by one for each unit along its normal, so its change across a
+    // pixel is how far `point` moves along the normal there.
+    let normal = rounded_rect_normal(point, half_size + half, grown);
+    let gradient = vec2<f32>(dot(normal, dpdx(point)), dot(normal, dpdy(point)));
     let per_pixel = max(length(gradient), 1e-6);
     // Half a pixel each way. A pixel whose center sits on the edge is half
     // covered, which is what the linear ramp says at distance zero.
