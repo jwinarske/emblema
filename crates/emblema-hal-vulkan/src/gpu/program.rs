@@ -288,6 +288,12 @@ pub struct Program {
     /// What its pipelines are built from.
     pub(crate) parts: Arc<Parts>,
     pub(crate) bindings: Vec<Binding>,
+    /// Whether its uniform bindings take their offsets when the set is
+    /// bound: so on every device but one that allows fewer such bindings
+    /// in a set than the program has. A set is then the same for every
+    /// draw that reads the same buffers and textures, wherever in the
+    /// buffers each reads.
+    pub(crate) dynamic_uniforms: bool,
     /// The shape each stage's combined samplers sample, by binding, from
     /// the shaders' modules.
     pub(crate) samplers: Vec<(u32, super::shader::SampledShape)>,
@@ -676,6 +682,15 @@ pub(crate) struct State {
     /// test has asked for fewer.
     most_pipelines: Option<usize>,
     samplers: HashMap<SamplerDescriptor, vk::Sampler>,
+    /// Descriptor pools of recordings that are over, reset and waiting
+    /// for the next: see `super::pass::SetPool`.
+    pub(crate) spare_pools: Vec<super::pass::SetPool>,
+    /// What each format was found to support. A draw asks for every
+    /// texture it filters, and the answer is the driver's to work out.
+    pub(crate) format_support: Mutex<HashMap<super::PixelFormat, super::FormatSupport>>,
+    /// How many descriptor sets have been allocated and written for draws
+    /// since the context was: what a test counts to see that draws shared.
+    pub(crate) sets_made: u64,
     /// The last serial given to a recording.
     last_serial: u64,
     /// The recording begun and not yet submitted or given up. One at a
@@ -1007,6 +1022,9 @@ impl State {
             for (_, sampler) in self.samplers.drain() {
                 device.destroy_sampler(sampler, None);
             }
+            for spare in self.spare_pools.drain(..) {
+                device.destroy_descriptor_pool(spare.pool, None);
+            }
         }
         // Destroyed here, but for what a job on another thread still uses.
         self.render_passes.clear();
@@ -1094,6 +1112,12 @@ impl VulkanContext {
             }
         }
 
+        let uniforms = bindings
+            .iter()
+            .filter(|b| b.kind == BindingKind::UniformBuffer)
+            .count();
+        let dynamic_uniforms =
+            uniforms as u64 <= u64::from(self.limits().max_descriptor_set_uniform_buffers_dynamic);
         let vk_bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = bindings
             .iter()
             .map(|b| {
@@ -1117,7 +1141,7 @@ impl VulkanContext {
                 }
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b.binding)
-                    .descriptor_type(descriptor_type(b.kind))
+                    .descriptor_type(descriptor_type(b.kind, dynamic_uniforms))
                     .descriptor_count(1)
                     .stage_flags(stages)
             })
@@ -1155,6 +1179,7 @@ impl VulkanContext {
             users: Users::default(),
             parts,
             bindings,
+            dynamic_uniforms,
             samplers,
             vertex_reads: vertex.samplers.read.clone(),
         })
@@ -1339,6 +1364,21 @@ impl VulkanContext {
         }
     }
 
+    /// How many descriptor sets have been made for draws since the context
+    /// was. Draws of one submission that read the same buffers and textures
+    /// through the same program share one, wherever in the buffers each
+    /// reads; see [`VulkanContext::gpu_draw`].
+    pub fn gpu_descriptor_sets_made(&self) -> u64 {
+        self.gpu.sets_made
+    }
+
+    /// Whether draws with `program` share descriptor sets across the ranges
+    /// of the uniform buffers they read: so unless the program has more
+    /// uniform bindings than the device lets a set bind by offset.
+    pub fn gpu_shares_descriptor_sets(&self, program: &Program) -> bool {
+        program.dynamic_uniforms
+    }
+
     /// How many pipelines have been built for programs still alive: one per
     /// program, state and kind of pass that a draw has asked for or a job was
     /// given back for. The stencil
@@ -1421,8 +1461,9 @@ impl VulkanContext {
     }
 }
 
-pub(crate) const fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
+pub(crate) const fn descriptor_type(kind: BindingKind, dynamic: bool) -> vk::DescriptorType {
     match kind {
+        BindingKind::UniformBuffer if dynamic => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
         BindingKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
         BindingKind::SampledTexture => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
     }

@@ -264,6 +264,29 @@ impl VulkanContext {
         if !format.exists_at(self.api_version()) {
             return FormatSupport::default();
         }
+        // Asked of the device once: a physical device's answer does not
+        // change.
+        let known = |state: &super::program::State| {
+            state
+                .format_support
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&format)
+                .copied()
+        };
+        if let Some(support) = known(&self.gpu) {
+            return support;
+        }
+        let support = self.ask_format_support(format);
+        self.gpu
+            .format_support
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format, support);
+        support
+    }
+
+    fn ask_format_support(&self, format: PixelFormat) -> FormatSupport {
         let features = unsafe {
             self.raw_instance()
                 .get_physical_device_format_properties(self.raw_physical_device(), format.vk())

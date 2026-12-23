@@ -34,6 +34,25 @@ modules no test had compared. Neither profile carries them now, which is what
 release builds have always had; a capture in a tool such as RenderDoc shows
 ids where a debug build showed names.
 
+**Flutter GPU draws that bind the same share a descriptor set.** `gpu_draw`
+allocated a descriptor set and wrote every uniform and texture into it for
+each draw. A scene's draws mostly read the same textures and the same uniform
+buffer, each at a range of its own, so the sets differed only in offsets.
+A uniform's offset is now given when the set is bound, and a submission makes
+one set for each program, set of buffers and set of textures and samplers it
+draws with: two for the forty-six draws of flutter_scene's car, where it made
+forty-six of seventeen descriptors each.
+
+- Descriptor pools are reset and kept for the next submission, up to eight,
+  where each submission used to create and destroy its own.
+- A program with more uniform bindings than the device binds by offset
+  (`maxDescriptorSetUniformBuffersDynamic`, at least eight) keeps a set for
+  each set of ranges, as before. `gpu_shares_descriptor_sets` says which, and
+  `gpu_descriptor_sets_made` counts sets.
+- What a format supports is asked of the driver once, not for every filtered
+  texture of every draw.
+- Nothing changes in what a draw is given or draws.
+
 **A frame can be asked for without waiting.** `PresentTarget::try_acquire`
 is `acquire` that answers `None` where `acquire` would wait: for the frame
 that last used a slot to finish, or for the display to give an image back or

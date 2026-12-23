@@ -1,6 +1,7 @@
 //! Passes and draws: an application's attachments, bindings and counts
 //! turned into commands, each checked against what it names first.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
@@ -219,10 +220,20 @@ pub(crate) struct Work {
     /// Which recording this is, for what it uses to remember.
     pub(crate) serial: u64,
     cmd: vk::CommandBuffer,
-    /// Made for this submission and destroyed after it. The views and
-    /// framebuffers it draws through are not: they are kept with their
-    /// textures, for the next submission that draws to the same.
-    pools: Vec<vk::DescriptorPool>,
+    /// The pools its descriptor sets come from: reset after it and kept for
+    /// a later one, where they are of the usual size.
+    pools: Vec<SetPool>,
+    /// The sets made for it, by what each holds: a draw that binds what an
+    /// earlier one did binds its set. Nothing in a key can be destroyed or
+    /// its handle given to another while this is not over: a draw marks
+    /// what it uses, and a program's id is never given twice.
+    sets: HashMap<Box<[u64]>, vk::DescriptorSet>,
+    /// Kept between draws so that a draw allocates nothing: the key of the
+    /// draw's set, its uniform offsets by binding, and those offsets in
+    /// the order they are bound.
+    key: Vec<u64>,
+    offsets: Vec<(u32, u32)>,
+    dynamic: Vec<u32>,
     /// What each texture was tracked as before this recording first moved
     /// it: its layout and what of it had been written. A recording that
     /// never reaches the queue puts them back: what it recorded did not
@@ -287,6 +298,10 @@ impl Work {
             serial,
             cmd,
             pools: Vec::new(),
+            sets: HashMap::new(),
+            key: Vec::new(),
+            offsets: Vec::new(),
+            dynamic: Vec::new(),
             layouts: Vec::new(),
             fence: Some(fence),
             pass_open: false,
@@ -428,6 +443,23 @@ pub(crate) fn blends_alike(blend: &[super::state::ColorBlend], colors: usize) ->
     (1..colors).all(|index| entry(index) == entry(0))
 }
 
+/// A pool descriptor sets are allocated from, and how many descriptors of
+/// each kind it has room for in each of its sets.
+pub(crate) struct SetPool {
+    pub(crate) pool: vk::DescriptorPool,
+    per_set: u32,
+}
+
+/// How many pools of finished submissions are kept for later ones. Each is
+/// a few kilobytes of the driver's; a submission of more sets than these
+/// hold makes the rest and they are destroyed after it.
+const SPARE_POOLS: usize = 8;
+
+/// How many uniforms and textures of a draw are gathered without
+/// allocating. A draw may have more.
+const INLINE_UNIFORMS: usize = 8;
+const INLINE_TEXTURES: usize = 16;
+
 /// Sets a pool is made to hold. A pool that runs out is followed by another.
 const SETS_PER_POOL: u32 = 64;
 /// Descriptors of each kind per set a pool is sized for; a program with more
@@ -487,6 +519,10 @@ impl VulkanContext {
                 serial,
                 cmd,
                 pools: Vec::new(),
+                sets: HashMap::new(),
+                key: Vec::new(),
+                offsets: Vec::new(),
+                dynamic: Vec::new(),
                 layouts: Vec::new(),
                 fence: None,
                 pass_open: false,
@@ -1419,6 +1455,7 @@ impl VulkanContext {
         // Borrowed, not cloned: nothing below changes the context.
         let device = self.raw_device();
         let cmd = encoder.work().cmd;
+        let dynamic = encoder.work().dynamic.as_slice();
         let viewport = draw.viewport.unwrap_or(Viewport {
             x: 0.0,
             y: 0.0,
@@ -1494,7 +1531,7 @@ impl VulkanContext {
                     draw.program.parts.pipeline_layout,
                     0,
                     &[set],
-                    &[],
+                    dynamic,
                 );
             }
             match &draw.indices {
@@ -1514,16 +1551,119 @@ impl VulkanContext {
     }
 
     /// A descriptor set holding the draw's uniforms and textures, or `None`
-    /// for a program that reads neither.
+    /// for a program that reads neither. The offsets to bind it with are
+    /// left in the encoder's work.
+    ///
+    /// One set serves every draw of the recording that reads the same
+    /// buffers and textures through the same program. A uniform's offset is
+    /// given when the set is bound, so where in a buffer a draw reads is not
+    /// part of what a set is: a scene whose draws each read their own range
+    /// of one buffer makes one set, not one a draw.
     fn gpu_descriptor_set(
         &mut self,
         encoder: &mut Encoder,
         draw: &Draw<'_>,
     ) -> Result<Option<vk::DescriptorSet>> {
+        use vk::Handle;
         let program = draw.program;
-        if program.bindings.is_empty() {
-            return Ok(None);
+        let dynamic = program.dynamic_uniforms;
+        // An offset bound with the set is 32 bits. What is above them
+        // stays in the set, and is a multiple of every alignment.
+        let base = move |offset: u64| {
+            if dynamic {
+                offset & !u64::from(u32::MAX)
+            } else {
+                offset
+            }
+        };
+
+        // What the set holds, as words: the key it is kept under.
+        let mut key = std::mem::take(&mut encoder.work_mut().key);
+        let mut offsets = std::mem::take(&mut encoder.work_mut().offsets);
+        key.clear();
+        offsets.clear();
+        key.push(program.id);
+        for uniform in draw.uniforms {
+            key.extend([
+                u64::from(uniform.binding),
+                uniform.buffer.buffer.as_raw(),
+                base(uniform.offset),
+                uniform.length,
+            ]);
+            if dynamic {
+                offsets.push((uniform.binding, uniform.offset as u32));
+            }
         }
+        // Bound in the order of their bindings, which is how Vulkan takes
+        // them, whatever order the draw lists them in.
+        offsets.sort_unstable_by_key(|(binding, _)| *binding);
+        let mut inline = [vk::DescriptorImageInfo::default(); INLINE_TEXTURES];
+        let mut more = Vec::new();
+        if draw.textures.len() > INLINE_TEXTURES {
+            more.resize(draw.textures.len(), vk::DescriptorImageInfo::default());
+        }
+        let mut gathered = Ok(());
+        for (index, bound) in draw.textures.iter().enumerate() {
+            let info = match (
+                self.gpu_sampler(bound.sampler),
+                self.gpu_sampled_view(bound.texture),
+            ) {
+                (Ok(sampler), Ok(image_view)) => vk::DescriptorImageInfo {
+                    sampler,
+                    image_view,
+                    image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                },
+                (Err(e), _) | (_, Err(e)) => {
+                    gathered = Err(e);
+                    break;
+                }
+            };
+            key.extend([
+                u64::from(bound.binding),
+                info.image_view.as_raw(),
+                info.sampler.as_raw(),
+            ]);
+            match more.get_mut(index) {
+                Some(slot) => *slot = info,
+                None => inline[index] = info,
+            }
+        }
+        let images: &[vk::DescriptorImageInfo] = if more.is_empty() {
+            &inline[..draw.textures.len()]
+        } else {
+            &more
+        };
+
+        let work = encoder.work_mut();
+        work.dynamic.clear();
+        work.dynamic
+            .extend(offsets.iter().map(|(_, offset)| *offset));
+        work.offsets = offsets;
+        let kept = work.sets.get(key.as_slice()).copied();
+        let found = match (gathered, kept) {
+            (Err(e), _) => Err(e),
+            (Ok(()), _) if program.bindings.is_empty() => Ok(None),
+            (Ok(()), Some(set)) => Ok(Some(set)),
+            (Ok(()), None) => self
+                .gpu_write_descriptor_set(encoder, draw, images, base)
+                .map(|set| {
+                    encoder.work_mut().sets.insert(key.as_slice().into(), set);
+                    Some(set)
+                }),
+        };
+        encoder.work_mut().key = key;
+        found
+    }
+
+    /// Allocate a set for `draw` and write what it reads into it.
+    fn gpu_write_descriptor_set(
+        &mut self,
+        encoder: &mut Encoder,
+        draw: &Draw<'_>,
+        images: &[vk::DescriptorImageInfo],
+        base: impl Fn(u64) -> u64,
+    ) -> Result<vk::DescriptorSet> {
+        let program = draw.program;
         let device = self.raw_device().clone();
         let layouts = [program.parts.set_layout];
         let allocate = |pool: vk::DescriptorPool| {
@@ -1534,71 +1674,97 @@ impl VulkanContext {
             unsafe { device.allocate_descriptor_sets(&info) }.map(|sets| sets[0])
         };
         // The last pool first; one that is full, or too small for this
-        // program, is followed by a new one sized for it.
-        let set = match encoder.work_mut().pools.last().map(|pool| allocate(*pool)) {
+        // program, is followed by one a finished recording left, or by a
+        // new one sized for the program.
+        let per_set = DESCRIPTORS_PER_SET.max(program.bindings.len() as u32);
+        let last = encoder
+            .work_mut()
+            .pools
+            .last()
+            .map(|kept| allocate(kept.pool));
+        let set = match last {
             Some(Ok(set)) => set,
             _ => {
-                let per_set = DESCRIPTORS_PER_SET.max(program.bindings.len() as u32);
-                let sizes = [
-                    vk::DescriptorPoolSize {
-                        ty: vk::DescriptorType::UNIFORM_BUFFER,
-                        descriptor_count: SETS_PER_POOL * per_set,
-                    },
-                    vk::DescriptorPoolSize {
-                        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                        descriptor_count: SETS_PER_POOL * per_set,
-                    },
-                ];
-                let info = vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(SETS_PER_POOL)
-                    .pool_sizes(&sizes);
-                let pool = unsafe { device.create_descriptor_pool(&info, None) }
-                    .map_err(|e| backend_err("create_descriptor_pool", e))?;
-                encoder.work_mut().pools.push(pool);
+                let spare = if per_set == DESCRIPTORS_PER_SET {
+                    self.gpu.spare_pools.pop()
+                } else {
+                    None
+                };
+                let kept = match spare {
+                    Some(kept) => kept,
+                    None => {
+                        let sizes = [
+                            vk::DescriptorType::UNIFORM_BUFFER,
+                            vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                            vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                        ]
+                        .map(|ty| vk::DescriptorPoolSize {
+                            ty,
+                            descriptor_count: SETS_PER_POOL * per_set,
+                        });
+                        let info = vk::DescriptorPoolCreateInfo::default()
+                            .max_sets(SETS_PER_POOL)
+                            .pool_sizes(&sizes);
+                        // SAFETY: the device is alive.
+                        let pool = unsafe { device.create_descriptor_pool(&info, None) }
+                            .map_err(|e| backend_err("create_descriptor_pool", e))?;
+                        SetPool { pool, per_set }
+                    }
+                };
+                let pool = kept.pool;
+                // The recording's from here, whatever comes of it.
+                encoder.work_mut().pools.push(kept);
                 allocate(pool).map_err(|e| backend_err("allocate_descriptor_sets", e))?
             }
         };
+        self.gpu.sets_made += 1;
 
-        let buffer_infos: Vec<vk::DescriptorBufferInfo> = draw
+        let mut inline = [vk::DescriptorBufferInfo::default(); INLINE_UNIFORMS];
+        let mut more = Vec::new();
+        if draw.uniforms.len() > INLINE_UNIFORMS {
+            more.resize(draw.uniforms.len(), vk::DescriptorBufferInfo::default());
+        }
+        for (index, uniform) in draw.uniforms.iter().enumerate() {
+            let info = vk::DescriptorBufferInfo {
+                buffer: uniform.buffer.buffer,
+                offset: base(uniform.offset),
+                range: uniform.length,
+            };
+            match more.get_mut(index) {
+                Some(slot) => *slot = info,
+                None => inline[index] = info,
+            }
+        }
+        let buffers: &[vk::DescriptorBufferInfo] = if more.is_empty() {
+            &inline[..draw.uniforms.len()]
+        } else {
+            &more
+        };
+        let uniform = descriptor_type(BindingKind::UniformBuffer, program.dynamic_uniforms);
+        let sampled = descriptor_type(BindingKind::SampledTexture, false);
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = draw
             .uniforms
             .iter()
-            .map(|u| vk::DescriptorBufferInfo {
-                buffer: u.buffer.buffer,
-                offset: u.offset,
-                range: u.length,
-            })
-            .collect();
-        let mut image_infos = Vec::with_capacity(draw.textures.len());
-        for bound in draw.textures {
-            image_infos.push(vk::DescriptorImageInfo {
-                sampler: self.gpu_sampler(bound.sampler)?,
-                image_view: self.gpu_sampled_view(bound.texture)?,
-                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            });
-        }
-        let mut writes = Vec::with_capacity(buffer_infos.len() + image_infos.len());
-        for (uniform, info) in draw.uniforms.iter().zip(&buffer_infos) {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(uniform.binding)
-                    .descriptor_type(descriptor_type(BindingKind::UniformBuffer))
-                    .buffer_info(std::slice::from_ref(info)),
-            );
-        }
-        for (bound, info) in draw.textures.iter().zip(&image_infos) {
-            writes.push(
+            .zip(buffers)
+            .map(|(bound, info)| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(bound.binding)
-                    .descriptor_type(descriptor_type(BindingKind::SampledTexture))
-                    .image_info(std::slice::from_ref(info)),
-            );
-        }
+                    .descriptor_type(uniform)
+                    .buffer_info(std::slice::from_ref(info))
+            })
+            .chain(draw.textures.iter().zip(images).map(|(bound, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(bound.binding)
+                    .descriptor_type(sampled)
+                    .image_info(std::slice::from_ref(info))
+            }))
+            .collect();
         // SAFETY: every binding the layout has is written, with a buffer
         // range checked against its buffer or a view of a readable image.
         unsafe { device.update_descriptor_sets(&writes, &[]) };
-        Ok(Some(set))
+        Ok(set)
     }
 
     /// The view one level and slice of a texture is attached through, made
@@ -1861,8 +2027,20 @@ impl VulkanContext {
         self.free_one_shot(work.cmd);
         // SAFETY: see above.
         unsafe {
-            for pool in work.pools.drain(..) {
-                device.destroy_descriptor_pool(pool, None);
+            for kept in work.pools.drain(..) {
+                // Reset and kept for the next recording, if it is of the
+                // size any program can use and the reset succeeds. The
+                // device has finished with its sets, or never had them.
+                let spare = kept.per_set == DESCRIPTORS_PER_SET
+                    && self.gpu.spare_pools.len() < SPARE_POOLS
+                    && device
+                        .reset_descriptor_pool(kept.pool, vk::DescriptorPoolResetFlags::empty())
+                        .is_ok();
+                if spare {
+                    self.gpu.spare_pools.push(kept);
+                } else {
+                    device.destroy_descriptor_pool(kept.pool, None);
+                }
             }
         }
         self.gpu_finish(work.serial);
