@@ -2091,7 +2091,11 @@ and freed inside every submission until that was measured on a PowerVR
 BXE-4-32, where at 1280x720 and four samples it was 3.5 ms of a frame's 12:
 2.3 ms to make the two, 1.2 to free them. The pass still clears both and
 stores neither, so nothing carries over in a buffer that is used again, and
-`a_pass_s_buffers_are_kept_and_carry_nothing_over` holds that.
+`a_pass_s_buffers_are_kept_and_carry_nothing_over` holds that. Both are
+transient attachments, and where the device lists lazily allocated memory
+they are given it: an allocation of their own, outside the blocks and the
+context's memory figures, which a tiling GPU that never writes them out of
+the tile does not back.
 
 A pass's descriptor pools are kept as well, with their sets, as many as were
 lately in use at once: making one takes Qualcomm's driver on a Snapdragon X 125

@@ -6,8 +6,8 @@
 //!
 //! # Why not a `VulkanTexture`
 //!
-//! Every other image in this backend goes through `create_texture`, which is
-//! keyed by [`emblema_hal::PixelFormat`]. A stencil format is not one of
+//! Nearly every other image in this backend goes through `create_texture`,
+//! which is keyed by [`emblema_hal::PixelFormat`]. A stencil format is not one of
 //! those and should not become one: `PixelFormat` describes what a caller can
 //! render into and read back, and nothing above the HAL can do either with a
 //! stencil buffer. Widening it to carry a format only this file allocates would
@@ -26,9 +26,17 @@ pub struct StencilBuffer {
     pub image: vk::Image,
     pub view: vk::ImageView,
     allocation: Option<Allocation>,
+    /// Its memory where that is lazily allocated and not from the blocks,
+    /// and the size it would be if backed.
+    lazy: Option<(vk::DeviceMemory, u64)>,
 }
 
 impl StencilBuffer {
+    /// Its memory, where that is lazily allocated.
+    pub(crate) fn lazy_memory(&self) -> Option<vk::DeviceMemory> {
+        self.lazy.map(|(memory, _)| memory)
+    }
+
     /// Release the image, its view, and its memory.
     ///
     /// Explicit rather than a `Drop` implementation because freeing needs the
@@ -44,6 +52,11 @@ impl StencilBuffer {
         }
         if let Some(allocation) = self.allocation.take() {
             let _ = ctx.free(allocation, MemoryLocation::GpuOnly);
+        }
+        if let Some((memory, size)) = self.lazy.take() {
+            // SAFETY: the image it was bound to is destroyed.
+            unsafe { device.free_memory(memory, None) };
+            ctx.lazy_pass_bytes -= size;
         }
     }
 }
@@ -116,24 +129,47 @@ pub fn create(
         unsafe { device.create_image(&info, None) }.map_err(|e| backend_err("create_image", e))?;
 
     let requirements = unsafe { device.get_image_memory_requirements(image) };
-    let allocation = match ctx.allocate_image("stencil", image, requirements) {
-        Ok(allocation) => allocation,
+    // Cleared when its pass begins and discarded when it ends, so on a
+    // tiling GPU it never leaves the tile: memory that is committed only
+    // if it does costs nothing there. From the blocks where there is none.
+    let lazy = match ctx.bind_lazily_allocated(image, requirements) {
+        Ok(lazy) => lazy,
         Err(e) => {
             unsafe { device.destroy_image(image, None) };
-            return Err(Error::OutOfMemory {
-                what: "stencil memory",
-            }
-            .with_detail(e));
+            return Err(e);
         }
     };
-
-    if let Err(e) =
-        unsafe { device.bind_image_memory(image, allocation.memory(), allocation.offset()) }
-    {
-        let _ = ctx.free(allocation, MemoryLocation::GpuOnly);
-        unsafe { device.destroy_image(image, None) };
-        return Err(backend_err("bind_image_memory", e));
-    }
+    let allocation = if lazy.is_some() {
+        None
+    } else {
+        let allocation = match ctx.allocate_image("stencil", image, requirements) {
+            Ok(allocation) => allocation,
+            Err(e) => {
+                unsafe { device.destroy_image(image, None) };
+                return Err(Error::OutOfMemory {
+                    what: "stencil memory",
+                }
+                .with_detail(e));
+            }
+        };
+        if let Err(e) =
+            unsafe { device.bind_image_memory(image, allocation.memory(), allocation.offset()) }
+        {
+            let _ = ctx.free(allocation, MemoryLocation::GpuOnly);
+            unsafe { device.destroy_image(image, None) };
+            return Err(backend_err("bind_image_memory", e));
+        }
+        Some(allocation)
+    };
+    let release = |ctx: &mut VulkanContext, allocation: Option<Allocation>| {
+        if let Some(allocation) = allocation {
+            let _ = ctx.free(allocation, MemoryLocation::GpuOnly);
+        }
+        if let Some(memory) = lazy {
+            // SAFETY: the caller destroys the image it was bound to first.
+            unsafe { ctx.raw_device().free_memory(memory, None) };
+        }
+    };
 
     // The view names only the stencil aspect even where the format carries a
     // depth component too, since nothing here reads or writes depth.
@@ -148,14 +184,19 @@ pub fn create(
                 .layer_count(1),
         );
     match unsafe { device.create_image_view(&view_info, None) } {
-        Ok(view) => Ok(StencilBuffer {
-            image,
-            view,
-            allocation: Some(allocation),
-        }),
+        Ok(view) => {
+            let lazy = lazy.map(|memory| (memory, requirements.size));
+            ctx.lazy_pass_bytes += lazy.map_or(0, |(_, size)| size);
+            Ok(StencilBuffer {
+                image,
+                view,
+                allocation,
+                lazy,
+            })
+        }
         Err(e) => {
-            let _ = ctx.free(allocation, MemoryLocation::GpuOnly);
             unsafe { device.destroy_image(image, None) };
+            release(ctx, allocation);
             Err(backend_err("create_image_view", e))
         }
     }

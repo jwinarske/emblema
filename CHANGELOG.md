@@ -37,6 +37,18 @@ needs `Gradient` with the same fields as well. So does one that prepares plain
 `Core` itself and never calls `prepare_pipelines`. A variant left out changes no
 picture: it compiles in the frame that first needs it.
 
+**A pass's multisample and stencil buffers take lazily allocated memory.**
+Both are cleared when their pass begins and discarded when it ends, so a
+tiling GPU never has to write them out of the tile. On Vulkan they are now
+transient attachments with lazily allocated memory, where the driver lists
+it: memory the driver commits only if it is needed. They were ordinary
+allocations from the context's blocks, and at 2000x1200 and four samples the
+color buffer alone is 36.6 MiB. A device without such memory, as a desktop GPU
+is, places them in the blocks as before. `lazily_allocated_pass_buffer_bytes`
+on the Vulkan context says how much is held this way, and
+`lazily_allocated_pass_buffer_commitment` how much of it the driver says it
+has backed; neither is in `memory_used` or `memory_reserved`.
+
 **A frame with layers is one submission on Vulkan.** Each layer used to be
 submitted and waited for before the next was recorded, with the GPU idle in
 between (#490). `execute`, `execute_deferred` and `SwapchainTarget` now record

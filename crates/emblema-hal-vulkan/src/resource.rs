@@ -60,6 +60,10 @@ pub struct VulkanTexture {
 pub(crate) enum TextureMemory {
     /// Suballocated from a pool. The common case, and not exportable.
     Pooled(Allocation),
+    /// Its own, lazily allocated, and the size it would be if backed: a
+    /// pass's multisample buffer, which a tiling GPU never backs. See
+    /// `VulkanContext::bind_lazily_allocated`.
+    Lazy(vk::DeviceMemory, u64),
     /// A whole allocation of its own, which is what export requires. Only the
     /// dma-buf path makes one, so the variant exists only where that does.
     #[cfg(feature = "dma-buf")]
@@ -282,6 +286,115 @@ impl VulkanContext {
         })
     }
 
+    /// A pass's multisample buffer: a color attachment that is cleared when
+    /// its pass begins, resolved when it ends, and never read otherwise.
+    ///
+    /// Transient, which is what says so to the device, and so with no
+    /// transfer usage: nothing copies into or out of one. Its memory is
+    /// lazily allocated where the device has that, and from the blocks
+    /// where it does not.
+    pub(crate) fn create_multisample_attachment(
+        &mut self,
+        extent: Extent2D,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<VulkanTexture> {
+        self.alive()?;
+        // Asked of the device as any other render target of the kind is.
+        let desc = TextureDescriptor {
+            extent,
+            format,
+            usage: TextureUsage {
+                render_target: true,
+                ..TextureUsage::default()
+            },
+            sample_count: samples,
+            mip_levels: 1,
+            #[cfg(feature = "dma-buf")]
+            external: None,
+        };
+        self.capabilities().check_texture(&desc)?;
+        if !self.capabilities().can_allocate(extent) {
+            return Err(Error::LimitExceeded {
+                what: "texture dimension",
+                requested: extent.width.max(extent.height) as u64,
+                limit: self.capabilities().max_texture_size as u64,
+            });
+        }
+        if extent.is_empty() {
+            return Err(Error::Unsupported("zero-sized texture"));
+        }
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format(format))
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(sample_count_flags(samples))
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let device = self.raw_device().clone();
+        // SAFETY: a description the device accepts for a format it draws to.
+        let image = unsafe { device.create_image(&info, None) }
+            .map_err(|e| backend_err("create_image", e))?;
+        // SAFETY: the image was just made.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory = match self.bind_lazily_allocated(image, requirements) {
+            Ok(Some(memory)) => {
+                self.lazy_pass_bytes += requirements.size;
+                TextureMemory::Lazy(memory, requirements.size)
+            }
+            Ok(None) => {
+                let allocation = match self.allocate_image("multisample", image, requirements) {
+                    Ok(allocation) => allocation,
+                    Err(e) => {
+                        // SAFETY: bound to nothing and used by nothing.
+                        unsafe { device.destroy_image(image, None) };
+                        return Err(Error::OutOfMemory {
+                            what: "multisample memory",
+                        }
+                        .with_detail(e));
+                    }
+                };
+                // SAFETY: the allocation was made for this image.
+                if let Err(e) = unsafe {
+                    device.bind_image_memory(image, allocation.memory(), allocation.offset())
+                } {
+                    let _ = self.free(allocation, MemoryLocation::GpuOnly);
+                    // SAFETY: as above.
+                    unsafe { device.destroy_image(image, None) };
+                    return Err(backend_err("bind_image_memory", e));
+                }
+                TextureMemory::Pooled(allocation)
+            }
+            Err(e) => {
+                // SAFETY: as above.
+                unsafe { device.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        Ok(VulkanTexture {
+            generation: Some(self.generation.clone()),
+            image,
+            memory,
+            extent,
+            format,
+            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
+            acquire: std::cell::Cell::new(None),
+            usage: desc.usage,
+            mip_levels: 1,
+            views: Default::default(),
+        })
+    }
+
     /// Release a texture and its memory.
     ///
     /// Any submission that uses it has finished, which is the caller's to
@@ -332,6 +445,13 @@ impl VulkanContext {
         match texture.memory {
             TextureMemory::Pooled(allocation) => {
                 let _ = self.free(allocation, MemoryLocation::GpuOnly);
+            }
+            TextureMemory::Lazy(memory, size) => {
+                // SAFETY: nothing else holds this allocation, and every
+                // submission using the image has finished. Freed before
+                // the image is destroyed, as the other kinds are here.
+                unsafe { self.raw_device().free_memory(memory, None) };
+                self.lazy_pass_bytes -= size;
             }
             #[cfg(feature = "dma-buf")]
             TextureMemory::Dedicated(memory) => {

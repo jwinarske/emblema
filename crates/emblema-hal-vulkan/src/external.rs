@@ -789,6 +789,11 @@ impl VulkanContext {
                     "a suballocated image cannot be exported on its own",
                 ))
             }
+            TextureMemory::Lazy(..) => {
+                return Err(Error::Unsupported(
+                    "a transient attachment has nothing to export",
+                ))
+            }
             // A swapchain image's memory belongs to the presentation engine,
             // which never offered a handle to it.
             TextureMemory::Borrowed => {

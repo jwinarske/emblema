@@ -786,36 +786,7 @@ impl VulkanContext {
     ) -> Result<Memory> {
         let device = self.raw_device().clone();
         if transient {
-            let types = unsafe {
-                self.raw_instance()
-                    .get_physical_device_memory_properties(self.raw_physical_device())
-            };
-            let lazy = types
-                .memory_types_as_slice()
-                .iter()
-                .enumerate()
-                .find(|(index, ty)| {
-                    requirements.memory_type_bits & (1 << index) != 0
-                        && ty
-                            .property_flags
-                            .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
-                })
-                .map(|(index, _)| index as u32);
-            if let Some(index) = lazy {
-                let info = vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirements.size)
-                    .memory_type_index(index);
-                let memory = unsafe { device.allocate_memory(&info, None) }.map_err(|e| {
-                    Error::OutOfMemory {
-                        what: "transient texture memory",
-                    }
-                    .with_detail(e)
-                })?;
-                if let Err(e) = unsafe { device.bind_image_memory(image, memory, 0) } {
-                    // SAFETY: bound to nothing.
-                    unsafe { device.free_memory(memory, None) };
-                    return Err(backend_err("bind_image_memory", e));
-                }
+            if let Some(memory) = self.bind_lazily_allocated(image, requirements)? {
                 return Ok(Memory::Lazy(memory));
             }
         }

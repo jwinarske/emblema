@@ -25,6 +25,11 @@
 //!
 //! A buffer counts the submissions using it, and is freed only once none is.
 //!
+//! Where the device has lazily allocated memory the buffers are given it
+//! (`VulkanContext::bind_lazily_allocated`), and a tiling GPU then backs
+//! none of what is counted here. Making and freeing them still costs what
+//! it did, which is what keeping them is for.
+//!
 //! # Why so few
 //!
 //! [`CAPACITY`] of each that nothing is using. A buffer here is the size of
@@ -158,6 +163,11 @@ impl<K: PartialEq, T> Kept<K, T> {
     /// Buffers kept, in use or not.
     pub(crate) fn len(&self) -> usize {
         self.buffers.len()
+    }
+
+    /// Each buffer kept, in use or not.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.buffers.iter().map(|entry| &entry.buffer)
     }
 }
 
