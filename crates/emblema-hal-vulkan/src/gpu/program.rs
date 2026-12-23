@@ -1414,7 +1414,8 @@ impl VulkanContext {
     ) -> Result<vk::Pipeline> {
         let (render_pass, samples, has_depth_stencil) = passed;
         let recipe = self.gpu_recipe(program, key, samples, has_depth_stencil)?;
-        let pipeline = recipe.build(self.raw_device(), render_pass)?;
+        let cache = self.driver_cache()?;
+        let pipeline = recipe.build(self.raw_device(), render_pass, cache.cache)?;
         self.gpu.keep_pipeline(recipe.key, pipeline);
         Ok(pipeline)
     }

@@ -67,6 +67,17 @@ For a caller of the HAL:
   waiting one does.
 - `VulkanContext::submissions` counts them.
 
+**Flutter GPU pipelines are built through the saved pipeline cache.** The
+`gpu` module's pipelines, those a `PipelineJob` builds on another thread and
+those a draw builds for itself, were compiled with no cache, so
+`pipeline_cache_data` held only the 2D renderer's and a driver with no disk
+cache of its own compiled every one of them again on each run. They are built
+through the context's cache now, and `load_pipeline_cache` gives a later run
+what they compiled. A cache loaded while a job made earlier is still building
+does not wait for it: what was loaded becomes the context's cache, the job
+keeps the one it was made with, and the two are merged once the job is done,
+when what it built is kept.
+
 **A texture with mip levels can be drawn into between samplings.** A pass that
 clears its target moved the level it renders into to the attachment layout and
 left the other levels where they were, while the backend tracks one layout for

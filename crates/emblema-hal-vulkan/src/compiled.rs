@@ -15,12 +15,40 @@
 //! header check less than it should is not something to find out from a
 //! crash inside it.
 
+use std::sync::Arc;
+
 use ash::vk;
 
 use emblema_hal::Result;
 
 use crate::device::VulkanContext;
+use crate::owner::DeviceOwner;
 use crate::resource::backend_err;
+
+/// The driver's cache, shared by the context and by every pipeline being
+/// built on another thread (`gpu::PipelineJob`), and destroyed when the
+/// last of them lets go.
+///
+/// Vulkan lets any number of threads build through one cache at once. What
+/// it wants one thread at a time for is merging into a cache and destroying
+/// it, and a driver may ask the same of a cache being merged from: V3DV
+/// reads its source without the lock its builds take. So a cache is merged,
+/// either way, only while nothing but the context holds it. Destroying is
+/// this type's, once nothing holds it; for merging see
+/// [`VulkanContext::load_pipeline_cache`].
+pub(crate) struct DriverCache {
+    pub(crate) cache: vk::PipelineCache,
+    /// The device the cache is of, which outlives it.
+    owner: Arc<DeviceOwner>,
+}
+
+impl Drop for DriverCache {
+    fn drop(&mut self) {
+        // SAFETY: the last holder is gone, so nothing is building through
+        // it, and the device is alive, `owner` being one of its owners.
+        unsafe { self.owner.device.destroy_pipeline_cache(self.cache, None) };
+    }
+}
 
 /// The header every pipeline cache begins with (version one, the only one).
 const HEADER_LEN: usize = 32;
@@ -44,18 +72,49 @@ fn is_of(data: &[u8], properties: &vk::PhysicalDeviceProperties) -> bool {
 
 impl VulkanContext {
     /// The cache every pipeline is built through, made empty at its first use.
-    pub(crate) fn driver_cache(&mut self) -> Result<vk::PipelineCache> {
-        let held = self.pipeline_cache().driver;
-        if held != vk::PipelineCache::null() {
-            return Ok(held);
+    pub(crate) fn driver_cache(&mut self) -> Result<Arc<DriverCache>> {
+        self.settle_pipeline_caches();
+        if let Some(held) = &self.pipeline_cache().driver {
+            return Ok(held.clone());
         }
         let info = vk::PipelineCacheCreateInfo::default();
-        // SAFETY: the device is live, and the cache is destroyed with the
-        // context's pipelines.
+        // SAFETY: the device is live, and the cache is destroyed by what
+        // wraps it here.
         let made = unsafe { self.raw_device().create_pipeline_cache(&info, None) }
             .map_err(|e| backend_err("create_pipeline_cache", e))?;
-        self.pipeline_cache_mut().driver = made;
+        let made = Arc::new(DriverCache {
+            cache: made,
+            owner: self.owner.clone(),
+        });
+        self.pipeline_cache_mut().driver = Some(made.clone());
         Ok(made)
+    }
+
+    /// Merge into the context's cache each one a load replaced, once no job
+    /// is building through either.
+    ///
+    /// `Arc::get_mut` is the test: it answers only when this is the one
+    /// holder, and jobs, the other holders, are made only by the context,
+    /// so none appears between the answer and the merge.
+    pub(crate) fn settle_pipeline_caches(&mut self) {
+        if self.pipeline_cache().superseded.is_empty() {
+            return;
+        }
+        let device = self.raw_device().clone();
+        let caches = self.pipeline_cache_mut();
+        let Some(into) = caches.driver.as_mut().and_then(Arc::get_mut) else {
+            return;
+        };
+        caches.superseded.retain_mut(|old| {
+            let Some(from) = Arc::get_mut(old) else {
+                return true;
+            };
+            // SAFETY: both are this device's, and no other thread has
+            // either. A merge that fails loses what a finished job
+            // compiled, which the next run compiles again.
+            let _ = unsafe { device.merge_pipeline_caches(into.cache, &[from.cache]) };
+            false
+        });
     }
 
     /// Hand back what [`Self::pipeline_cache_data`] gave an earlier run, so
@@ -66,16 +125,20 @@ impl VulkanContext {
     /// [`PIPELINE_CACHE_LIMIT`], or with another header) are left alone and
     /// `false` returned: a driver update makes every older cache one of
     /// those, and the caller's next save replaces it. A driver that refuses
-    /// bytes whose header it wrote is `false` as well, and so is what a
-    /// driver that keeps nothing gives for its data: lavapipe's is 20 bytes,
-    /// short of a header.
+    /// bytes whose header it wrote is `false` as well.
     ///
     /// Call it before the first pipeline is built for it to matter; after,
-    /// it adds to what the context has.
+    /// it adds to what the context has. While a `gpu::PipelineJob` made
+    /// earlier has yet to finish, what was loaded becomes the context's
+    /// cache by itself, that job goes on with the one it was made with, and
+    /// the two are merged once the job is done, when what it built is kept
+    /// or at the context's next pipeline or load: until then
+    /// [`Self::pipeline_cache_data`] has what was loaded and what has been
+    /// built since, and not what came before.
     ///
     /// # Errors
     ///
-    /// Whatever making the context's own cache reports, which is not about
+    /// [`emblema_hal::Error::DeviceLost`] on a lost device; nothing about
     /// the bytes.
     pub fn load_pipeline_cache(&mut self, data: &[u8]) -> Result<bool> {
         self.alive()?;
@@ -87,21 +150,38 @@ impl VulkanContext {
         if !is_of(data, &properties) {
             return Ok(false);
         }
-        let own = self.driver_cache()?;
         let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
         // SAFETY: the device is live; `data` outlives the call, which copies
         // what it keeps.
         let Ok(loaded) = (unsafe { self.raw_device().create_pipeline_cache(&info, None) }) else {
             return Ok(false);
         };
-        // SAFETY: both caches are this device's, neither is in use by another
-        // thread (the context is not shared), and `loaded` is used nowhere
-        // after it is merged.
-        let merged = unsafe {
-            let merged = self.raw_device().merge_pipeline_caches(own, &[loaded]);
-            self.raw_device().destroy_pipeline_cache(loaded, None);
-            merged
+        // Wrapped at once, so that every way out below destroys it.
+        let loaded = Arc::new(DriverCache {
+            cache: loaded,
+            owner: self.owner.clone(),
+        });
+        self.settle_pipeline_caches();
+        let device = self.raw_device().clone();
+        let caches = self.pipeline_cache_mut();
+        let Some(own) = caches.driver.as_mut() else {
+            // Nothing built or loaded yet: what was loaded is the cache.
+            caches.driver = Some(loaded);
+            return Ok(true);
         };
+        let Some(alone) = Arc::get_mut(own) else {
+            // A job on another thread may be building through the
+            // context's cache, and a cache is merged neither into nor from
+            // while one is. The loaded cache takes its place, and it is
+            // merged in when its jobs are done.
+            let old = std::mem::replace(own, loaded);
+            caches.superseded.push(old);
+            return Ok(true);
+        };
+        // SAFETY: both caches are this device's, and nothing else holds
+        // either: `loaded` was made above, and `alone` is the only
+        // reference to the context's.
+        let merged = unsafe { device.merge_pipeline_caches(alone.cache, &[loaded.cache]) };
         Ok(merged.is_ok())
     }
 
@@ -117,12 +197,13 @@ impl VulkanContext {
     ///
     /// Whatever the driver reports reading its cache out.
     pub fn pipeline_cache_data(&self) -> Result<Vec<u8>> {
-        let held = self.pipeline_cache().driver;
-        if held == vk::PipelineCache::null() {
+        let Some(held) = &self.pipeline_cache().driver else {
             return Ok(Vec::new());
-        }
+        };
         // SAFETY: the cache is the context's own and the device is live.
-        unsafe { self.raw_device().get_pipeline_cache_data(held) }
+        // Reading it out needs no synchronization with what builds through
+        // it.
+        unsafe { self.raw_device().get_pipeline_cache_data(held.cache) }
             .map_err(|e| backend_err("get_pipeline_cache_data", e))
     }
 }

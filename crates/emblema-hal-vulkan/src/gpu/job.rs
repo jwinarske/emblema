@@ -132,6 +132,7 @@ impl Recipe {
         &self,
         device: &ash::Device,
         render_pass: vk::RenderPass,
+        cache: vk::PipelineCache,
     ) -> Result<vk::Pipeline> {
         let parts = &*self.parts;
         let state = &self.key.state;
@@ -251,9 +252,9 @@ impl Recipe {
         }
 
         // SAFETY: every struct above outlives the call, the modules and the
-        // layout are held by `parts`, and the caller holds the render pass.
-        let built =
-            unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
+        // layout are held by `parts`, and the caller holds the render pass
+        // and the cache, which any number of threads may build through.
+        let built = unsafe { device.create_graphics_pipelines(cache, &[info], None) };
         match built {
             Ok(pipelines) => Ok(pipelines[0]),
             Err((_, e)) => Err(backend_err("create_graphics_pipelines", e)),
@@ -310,6 +311,10 @@ pub struct PipelineJob {
     place: Place,
     recipe: Recipe,
     pass: Arc<RenderPass>,
+    /// The context's cache when the job was made, so that what a run saved
+    /// is not compiled again and what this compiles is saved; see
+    /// `crate::compiled`.
+    cache: Arc<crate::compiled::DriverCache>,
     owner: Arc<DeviceOwner>,
 }
 
@@ -323,9 +328,14 @@ impl PipelineJob {
             place,
             recipe,
             pass,
+            cache,
             owner,
         } = self;
-        let pipeline = recipe.build(&owner.device, pass.pass).map(Some);
+        let pipeline = recipe
+            .build(&owner.device, pass.pass, cache.cache)
+            .map(Some);
+        // Before the device, and not kept by what was built.
+        drop(cache);
         BuiltPipeline {
             pipeline,
             key: recipe.key,
@@ -433,10 +443,12 @@ impl VulkanContext {
             pass.depth_stencil.is_some(),
         )?;
         let pass = self.gpu_render_pass(&pass_key)?;
+        let cache = self.driver_cache()?;
         Ok(PipelineJob {
             place: Place::take(&recipe.parts),
             recipe,
             pass,
+            cache,
             owner: self.owner.clone(),
         })
     }
@@ -456,6 +468,8 @@ impl VulkanContext {
             return Err(Error::DeviceLost);
         }
         self.alive()?;
+        // The job is done with its cache, which may be one a load replaced.
+        self.settle_pipeline_caches();
         let Some(pipeline) = std::mem::replace(&mut built.pipeline, Ok(None))? else {
             return Ok(false);
         };
