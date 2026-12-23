@@ -114,6 +114,18 @@ the levels it does not draw keep their contents. The pass still draws the
 first level only: the smaller levels are not made again from it. A pass that
 presents is refused for such a texture, with `Error::Unsupported`.
 
+**A texture that cannot be a pass's target is refused as one on Vulkan.** An
+image of a `gpu` texture (`gpu_texture_image`), lent to be sampled, was taken
+as the target of a 2D pass and by `clear_texture`, which changed its layout
+behind the module that tracks it; and a texture made without
+`usage.render_target` was taken too, for a framebuffer over an image never
+made to be drawn into. Each is `Error::Unsupported` now, before anything is
+recorded, as the GLES backend already answered for the second. That includes
+a pass that draws nothing and only clears, which the waiting form took for a
+texture made only to be sampled; `clear_texture` still clears one. An image
+of a `gpu` texture is refused by `transition_for_present` as well. On GLES a
+multisampled pass refused this way no longer leaks its multisample buffer.
+
 **`draw_points` draws what Impeller does.** Four things change, each checked
 against Impeller's source at Flutter 3.50.2. `PointMode::Polygon` is a line from
 each point to the next, each with its own caps and no join; it was one path

@@ -535,6 +535,111 @@ fn a_texture_the_renderer_cannot_sample_is_refused() {
     );
 }
 
+/// An image of a `gpu` texture is not a pass's target and is not cleared,
+/// and neither is a texture made only to be sampled a target: each is
+/// refused before anything is recorded, and the texture is as it was
+/// (#543).
+#[test]
+fn a_lent_image_or_a_texture_not_made_a_target_is_not_drawn_into() {
+    use emblema::vulkan::{ContextConfig, ValidationSeverity};
+    use emblema_hal::{
+        Batch, BlendMode, Error, Material, PassDescriptor, TextureDescriptor as HalDescriptor,
+    };
+    let config = ContextConfig {
+        validation: true,
+        ..Default::default()
+    };
+    let Ok(mut ctx) = VulkanContext::with_config(config) else {
+        eprintln!("skipping: no Vulkan context");
+        return;
+    };
+    let format = GpuFormat::R8G8B8A8Unorm;
+    let size = Extent2D::new(SIDE, SIDE);
+    let texture = ctx.gpu_create_texture(&sampled(format)).expect("a texture");
+    ctx.gpu_write_texture(&texture, 0, 0, &quadrants(format))
+        .expect("written");
+    let mut image = ctx.gpu_texture_image(&texture).expect("an image");
+    let mut only_sampled = ctx
+        .create_texture(&HalDescriptor::sampled(size, PixelFormat::Rgba8Unorm))
+        .expect("a sampled texture");
+    ctx.write_texture(&mut only_sampled, &quadrants(format))
+        .expect("written");
+
+    let clear = PassDescriptor::clear([1.0; 4]);
+    let mut drawn = Batch::new();
+    drawn
+        .push(
+            &[[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
+            &[0, 1, 2],
+            Material::Solid([1.0; 4]),
+            BlendMode::SrcOver,
+        )
+        .expect("a triangle");
+    // Each for its own reason, which the message says.
+    let refused = |result: emblema_hal::Result<()>, why: &str, what: &str| {
+        assert!(
+            matches!(result, Err(Error::Unsupported(said)) if said.contains(why)),
+            "{what}: {result:?}"
+        );
+    };
+    for (target, why) in [
+        (&mut image, "lent"),
+        (&mut only_sampled, "not created as a render target"),
+    ] {
+        for batch in [&Batch::new(), &drawn] {
+            refused(ctx.submit_batch(target, batch, clear), why, "a pass");
+            refused(
+                ctx.record_batch_textured(target, batch, clear, &[]),
+                why,
+                "a recorded pass",
+            );
+            refused(
+                ctx.submit_batch_deferred(target, batch, clear)
+                    .map(|fence| ctx.retire_fence(fence)),
+                why,
+                "a deferred pass",
+            );
+        }
+    }
+    refused(
+        ctx.clear_texture(&mut image, [1.0; 4]),
+        "lent",
+        "clearing an image",
+    );
+    refused(
+        ctx.transition_for_present(&image),
+        "lent",
+        "presenting an image",
+    );
+
+    // Neither was touched.
+    assert_eq!(
+        ctx.gpu_read_texture(&texture, 0, 0).expect("read"),
+        quadrants(format)
+    );
+    assert_eq!(
+        ctx.read_texture(&mut only_sampled).expect("read"),
+        quadrants(format)
+    );
+    // A texture made only to be sampled is still cleared by name.
+    ctx.clear_texture(&mut only_sampled, [1.0; 4])
+        .expect("cleared");
+    assert!(ctx
+        .read_texture(&mut only_sampled)
+        .expect("read")
+        .iter()
+        .all(|byte| *byte == 255));
+    ctx.destroy_texture(image);
+    ctx.destroy_texture(only_sampled);
+    ctx.gpu_destroy_texture(texture);
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == ValidationSeverity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 /// Letting go of the image waits for nothing, recorded or not; destroying the
 /// texture itself waits where what is recorded draws it.
 #[test]
