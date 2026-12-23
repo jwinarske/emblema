@@ -19972,3 +19972,58 @@ fn points_drawn_one_at_a_time_cut_the_pass_once_in_the_shader() {
         "one call of blurred points is {worst} from a call for each point"
     );
 }
+
+/// Gradient points drawn through a layer, for an advanced mode in the shader,
+/// are dithered as they would be on the target: by where a pixel is there and
+/// not by where the layer happens to start. Two points, and the same two
+/// with a third that moves the layer's corner by a part of the dither's
+/// tile: the first two are the same picture.
+#[test]
+fn a_gradient_through_the_points_layer_is_dithered_by_the_targets_pixels() {
+    let Some(mut ctx) = context() else { return };
+    let mut stroke = emblema::StrokeStyle::default();
+    (stroke.width, stroke.cap) = (20.0, emblema::LineCap::Round);
+    for mode in [emblema::BlendMode::Multiply, emblema::BlendMode::Hue] {
+        let mut draw = |points: &[Vec2]| {
+            let stops = vec![
+                emblema::GradientStop::new(Color::srgb(0.35, 0.5, 0.8, 1.0), 0.0),
+                emblema::GradientStop::new(Color::srgb(0.8, 0.5, 0.35, 1.0), 1.0),
+            ];
+            let paint = Paint::linear_gradient(Vec2::ZERO, Vec2::new(128.0, 0.0), stops)
+                .with_style(emblema::Style::Stroke(stroke))
+                .with_blend(mode);
+            let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(true);
+            canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
+            canvas
+                .draw_points(emblema::PointMode::Points, points, &paint)
+                .expect("points");
+            render(&mut ctx, canvas)
+        };
+        let (a, b) = (Vec2::new(70.0, 80.0), Vec2::new(104.0, 104.0));
+        let two = draw(&[a, b]);
+        for corner in [
+            Vec2::new(19.0, 14.0),
+            Vec2::new(33.0, 21.0),
+            Vec2::new(58.0, 15.0),
+        ] {
+            let three = draw(&[corner, a, b]);
+            let mut worst = 0;
+            // Around the two, clear of the third.
+            for y in 66..128 {
+                for x in 56..128 {
+                    for (p, q) in pixel(&two, x, y).iter().zip(pixel(&three, x, y)) {
+                        worst = worst.max(p.abs_diff(q));
+                    }
+                }
+            }
+            // A level and not none: the layer is another size with the
+            // third point in it, and a device may place a gradient across a
+            // pass of another size a bit otherwise (SwiftShader, under
+            // `Hue`). A dither that moved is four levels and more.
+            assert!(
+                worst <= 1,
+                "{mode:?}: a third point at {corner} moved the dither of the other two by {worst}"
+            );
+        }
+    }
+}

@@ -542,6 +542,10 @@ struct LayerFrame {
     /// not *extend* the list it found.
     clips: Vec<StencilClip>,
     paint: Layer,
+    /// Whether the layer stands in for draws into its parent, and so keeps
+    /// its corner a whole number of the dither's tiles from the parent's
+    /// when it is narrowed to its content. See `on_dither_tile`.
+    on_dither_tile: bool,
     /// An image filter to run over the finished layer, if one was asked for.
     ///
     /// Beside the layer rather than inside it, because [`Layer`] is `Copy` and
@@ -1390,7 +1394,18 @@ impl Canvas {
     /// mode, which is the composite's. Inside the layer there is nothing
     /// under the pieces for a mode to read.
     fn begin_pieces_layer(&mut self, paint: &Paint, (min, max): (Vec2, Vec2)) -> Paint {
+        // On the dither's tile from where the pass it is in starts, opened
+        // and narrowed: see `on_dither_tile`. Before the layer's own reach
+        // is taken off the corner, which for this layer is none.
+        let origin = self.target.origin;
+        let min = Vec2::new(
+            on_dither_tile(origin.x, min.x.floor()),
+            on_dither_tile(origin.y, min.y.floor()),
+        );
         self.save_layer_device_bounds(Layer::opacity(1.0).with_blend(paint.blend), min, max);
+        if let Some(frame) = self.stack.last_mut().and_then(|s| s.layer.as_mut()) {
+            frame.on_dither_tile = true;
+        }
         paint.clone().with_blend(BlendMode::SrcOver)
     }
 
@@ -2223,6 +2238,7 @@ impl Canvas {
                 anti_alias: std::mem::take(&mut self.anti_alias),
                 seeded_by_redraw: std::mem::take(&mut self.seeded_by_redraw),
                 blur_basis: BlurBasis::of(self.transform),
+                on_dither_tile: false,
             }),
         });
         self.clip = None;
@@ -6093,6 +6109,7 @@ impl Canvas {
         paint: Layer,
         basis: BlurBasis,
         layer: Target,
+        on_tile: bool,
     ) -> Option<Target> {
         // A layer composited with a mode that changes the destination where the
         // source drew nothing has to cover everything it might affect, not just
@@ -6128,8 +6145,16 @@ impl Canvas {
             Some(filter) => filter.covering(min, max, &|sigma| basis.reach(sigma)),
             None => (min, max),
         };
-        let left = min.x.floor().max(layer.origin.x);
-        let top = min.y.floor().max(layer.origin.y);
+        let (left, top) = match on_tile {
+            // A whole number of the dither's tiles from where the layer was
+            // opened, so that narrowing moves no pixel's place on the tile.
+            true => (
+                on_dither_tile(layer.origin.x, min.x.floor()),
+                on_dither_tile(layer.origin.y, min.y.floor()),
+            ),
+            false => (min.x.floor(), min.y.floor()),
+        };
+        let (left, top) = (left.max(layer.origin.x), top.max(layer.origin.y));
         let right = max.x.ceil().min(layer.origin.x + layer.extent.width as f32);
         let bottom = max
             .y
@@ -6187,7 +6212,15 @@ impl Canvas {
         if !self.keep_hidden_draws {
             batch.cull_occluded(opened.extent);
         }
-        let layer = match self.narrowed(&batch, filter.as_ref(), paint, frame.blur_basis, opened) {
+        let narrowed = self.narrowed(
+            &batch,
+            filter.as_ref(),
+            paint,
+            frame.blur_basis,
+            opened,
+            frame.on_dither_tile,
+        );
+        let layer = match narrowed {
             Some(narrowed) => {
                 let (dx, dy) = (
                     (narrowed.origin.x - opened.origin.x) as u32,
@@ -7033,6 +7066,38 @@ fn thin_stroke(transform: Transform2D, width: f32, zero: Zero) -> (f32, f32) {
     (MIN_STROKE_PIXELS / basis, coverage)
 }
 
+/// The side of the tile a gradient's dither repeats on, in pixels: the
+/// built-in shader's `ordered_dither`.
+const DITHER_TILE: f32 = 8.0;
+
+/// The edge at or before `edge` that is a whole number of the dither's tiles
+/// from `start`, for the left or top of a layer whose parent starts there.
+///
+/// A gradient is dithered by where a pixel is in its pass. A layer smaller
+/// than its parent is a pass that starts at the layer's corner, and a layer
+/// is narrowed to its content, so the dither of a gradient in one follows
+/// the content about the target: the same gradient a few pixels along is a
+/// different pattern. For a layer a caller asked for that is upstream's
+/// behavior too, whose subpass is sized to its content, and an image filter
+/// is handed exactly the content. The layer one call's pieces are drawn in
+/// (`Canvas::pieces_layer`) is this renderer's own, in place of draws into
+/// the parent, and an advanced mode makes several levels of the difference.
+/// On the tile its pattern stays where it is on the target, wherever the
+/// layer starts: the pattern of a draw into the pass the parent was opened
+/// as. That is the pattern and not the pixels, a draw being dithered after
+/// it is blended and a layer before; and where the parent is a layer that
+/// is narrowed in its turn, a draw into it moves with that corner and this
+/// does not. It costs up to seven pixels on the left and on the top.
+fn on_dither_tile(start: f32, edge: f32) -> f32 {
+    let on = start + ((edge - start) / DITHER_TILE).floor() * DITHER_TILE;
+    // An edge with no number, or as far off as numbers go, stays what it was.
+    if on.is_finite() {
+        on
+    } else {
+        edge
+    }
+}
+
 /// How many pairs of pieces one call compares to find two that overlap,
 /// before it stops comparing and takes it that two do.
 const OVERLAP_COMPARISONS: usize = 1 << 21;
@@ -7849,6 +7914,28 @@ fn premultiplied(color: Color) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The edge before, a whole number of tiles from the start, and an edge
+    /// with no number left alone.
+    #[test]
+    fn an_edge_is_moved_back_to_the_dithers_tile() {
+        for (start, edge, on) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 7.0, 0.0),
+            (0.0, 8.0, 8.0),
+            (0.0, 59.0, 56.0),
+            (5.0, 5.0, 5.0),
+            (5.0, 12.0, 5.0),
+            (5.0, 13.0, 13.0),
+            (5.0, 3.0, -3.0),
+            (0.0, -1.0, -8.0),
+        ] {
+            assert_eq!(on_dither_tile(start, edge), on, "from {start}, {edge}");
+        }
+        assert_eq!(on_dither_tile(0.0, f32::NEG_INFINITY), f32::NEG_INFINITY);
+        assert_eq!(on_dither_tile(0.0, f32::INFINITY), f32::INFINITY);
+        assert!(on_dither_tile(0.0, f32::NAN).is_nan());
+    }
 
     /// Two pieces that overlap are found wherever they come in the call, and
     /// the box is around every piece that covers anything.

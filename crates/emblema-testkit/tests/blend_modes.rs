@@ -1269,7 +1269,11 @@ fn points_one_at_a_time(
         // dither's period: a layer around either starts on the same phase
         // of it. And a fourth that is nowhere, for a call of two points that
         // draws one.
-        .map(|&i| glam::Vec2::new([7.0, 23.0, 11.0, f32::NAN][i], 16.0))
+        // And placed so that the first point's box starts on the tile, six
+        // pixels up and left of it: the layer of one call starts on the
+        // tile wherever its points are, and a layer a caller opens starts
+        // where its content does, so only there do the two dither alike.
+        .map(|&i| glam::Vec2::new([6.0, 22.0, 10.0, f32::NAN][i], 14.0))
         .collect();
     canvas
         .draw_points(PointMode::Points, &points, &paint)
