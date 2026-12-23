@@ -1243,13 +1243,50 @@ fn an_advanced_fill_has_no_seam_between_its_triangles() {
     eprintln!("looked for a seam in {checked} advanced fills");
 }
 
+/// Round points in a gradient, blurred by `sigma` where that is above zero.
+fn points_one_at_a_time(
+    canvas: &mut emblema_core::Canvas,
+    which: &[usize],
+    mode: BlendMode,
+    sigma: f32,
+) {
+    use emblema_core::{Color, GradientStop, LineCap, Paint, PointMode, StrokeStyle, Style};
+    let stops = vec![
+        GradientStop::new(Color::srgb(0.35, 0.5, 0.8, 1.0), 0.0),
+        GradientStop::new(Color::srgb(0.8, 0.5, 0.35, 1.0), 1.0),
+    ];
+    let mut stroke = StrokeStyle::default();
+    (stroke.width, stroke.cap) = (12.0, LineCap::Round);
+    let mut paint = Paint::linear_gradient(glam::Vec2::ZERO, glam::Vec2::new(32.0, 0.0), stops)
+        .with_style(Style::Stroke(stroke))
+        .with_blend(mode);
+    if sigma > 0.0 {
+        paint = paint.with_mask_blur(sigma);
+    }
+    let points: Vec<_> = which
+        .iter()
+        .map(|&i| glam::Vec2::new([7.0, 22.0, 11.0][i], 16.0))
+        .collect();
+    canvas
+        .draw_points(PointMode::Points, &points, &paint)
+        .expect("points");
+}
+
 /// Draws pieces of one kind: those named, in one call.
 type Pieces = fn(&mut emblema_core::Canvas, &[usize], BlendMode);
 
 /// Two that overlap, where the second covers little or nothing of what it
 /// overlaps: round points, sprites and glyphs whose left half is empty. And
 /// a third, which covers part of what the first does.
-const PIECES: [(&str, Pieces); 3] = [
+const PIECES: [(&str, Pieces); 5] = [
+    // Not the one draw a field of one color is: each point is drawn on its
+    // own, for a paint that is not one color and for a mask blur.
+    ("points in a gradient", |canvas, which, mode| {
+        points_one_at_a_time(canvas, which, mode, 0.0);
+    }),
+    ("blurred points", |canvas, which, mode| {
+        points_one_at_a_time(canvas, which, mode, 1.5);
+    }),
     ("points", |canvas, which, mode| {
         use emblema_core::{Color, LineCap, Paint, PointMode, Style};
         let mut paint = Paint::stroke(Color::srgb(0.35, 0.5, 0.8, 1.0), 12.0).with_blend(mode);
@@ -1363,6 +1400,10 @@ where
         return 0;
     }
     let [sheet, letters] = piece_textures::<H>(ctx);
+    let backend = match in_shader {
+        true => format!("{backend}, in the shader"),
+        false => format!("{backend}, in the blend unit"),
+    };
 
     let mut checked = 0;
     for &mode in BlendMode::ADVANCED {
@@ -1434,9 +1475,12 @@ fn the_pieces_of_one_call_do_not_erase_each_other() {
     eprintln!("checked {checked} overlapping pairs of one call");
 }
 
-/// Two pieces of one call, the second covering part of the first, against
-/// the same two in a call each: the same picture, so the second blended with
-/// the first where both draw and not with what was under the call.
+/// Two pieces of one call, the second covering part of the first: drawn
+/// over each other first and blended with what is under the call once, as
+/// upstream blends an entity. So the call is the picture of the same pieces
+/// in a layer composited by the mode, and where two pieces of one opaque
+/// color both cover a pixel whole it is what one of them alone gives there,
+/// and not that blended a second time.
 fn check_pieces_that_share_pixels<H: Hal>(
     ctx: &mut H::Context,
     backend: &str,
@@ -1445,22 +1489,33 @@ fn check_pieces_that_share_pixels<H: Hal>(
 where
     H::Context: HalContext<Hal = H>,
 {
-    use emblema_core::{Canvas, Color};
+    use emblema_core::{Canvas, Color, Layer};
 
     if !in_shader && !ctx.capabilities().advanced_blend {
         return 0;
     }
     let [sheet, letters] = piece_textures::<H>(ctx);
+    let backend = match in_shader {
+        true => format!("{backend}, in the shader"),
+        false => format!("{backend}, in the blend unit"),
+    };
 
     let mut checked = 0;
     for &mode in BlendMode::ADVANCED {
         for (kind, pieces) in PIECES {
-            let mut draw = |calls: &[&[usize]]| {
+            let mut draw = |calls: &[&[usize]], in_a_layer: bool| {
                 let mut canvas =
                     Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
                 canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
                 for which in calls {
-                    pieces(&mut canvas, which, mode);
+                    match in_a_layer {
+                        true => {
+                            canvas.save_layer(Layer::opacity(1.0).with_blend(mode));
+                            pieces(&mut canvas, which, BlendMode::SrcOver);
+                            canvas.restore();
+                        }
+                        false => pieces(&mut canvas, which, mode),
+                    }
                 }
                 let recording = canvas.finish();
                 let images = [&sheet, &letters];
@@ -1468,22 +1523,41 @@ where
                 emblema_core::render_offscreen_into::<H>(ctx, &recording, &images, format)
                     .expect("drawn")
             };
-            let none = draw(&[]);
-            let (first, third) = (draw(&[&[0]]), draw(&[&[2]]));
-            let (one_call, two_calls) = (draw(&[&[0, 2]]), draw(&[&[0], &[2]]));
-            let mut shared = 0;
-            let mut worst = 0;
+            let none = draw(&[], false);
+            let (first, third) = (draw(&[&[0]], false), draw(&[&[2]], false));
+            let (one_call, layer) = (draw(&[&[0, 2]], false), draw(&[&[0, 2]], true));
+            let (mut shared, mut whole) = (0, 0);
+            let (mut worst, mut worst_whole) = (0, 0);
             for i in (0..none.len()).step_by(4) {
                 let at = |pixels: &Vec<u8>| [0, 1, 2, 3].map(|c| pixels[i + c]);
-                shared += usize::from(at(&first) != at(&none) && at(&third) != at(&none));
-                for (a, b) in at(&one_call).iter().zip(at(&two_calls)) {
+                let both = at(&first) != at(&none) && at(&third) != at(&none);
+                shared += usize::from(both);
+                for (a, b) in at(&one_call).iter().zip(at(&layer)) {
                     worst = worst.max(a.abs_diff(b));
+                }
+                // Points are one opaque color: where each alone gives what
+                // the middle of the first gives, both cover the pixel whole.
+                let middle = [0, 1, 2, 3].map(|c| first[(16 * 32 + 7) * 4 + c]);
+                if kind == "points" && at(&first) == middle && at(&third) == middle {
+                    whole += 1;
+                    for (a, b) in at(&one_call).iter().zip(middle) {
+                        worst_whole = worst_whole.max(a.abs_diff(b));
+                    }
                 }
             }
             expect_true!(shared > 0, "{backend} {mode}: the {kind} share no pixel");
             expect_true!(
                 worst <= 1,
-                "{backend} {mode}: {kind} of one call are {worst} from the same in a call each"
+                "{backend} {mode}: {kind} of one call are {worst} from the same in a layer"
+            );
+            expect_true!(
+                kind != "points" || whole > 0,
+                "{backend} {mode}: no pixel is whole in both points"
+            );
+            expect_true!(
+                worst_whole <= 1,
+                "{backend} {mode}: where two points cover a pixel it is {worst_whole} from one \
+                 point's, so they were blended there more than once"
             );
             checked += 1;
         }
@@ -1493,11 +1567,10 @@ where
     checked
 }
 
-/// Pieces of one call that cover the same pixels blend with each other there,
-/// as they do drawn in a call each. Each used to blend with what was under
-/// the call, so the later one showed as if the earlier were not there (#504).
+/// Pieces of one call that cover the same pixels are composed there and
+/// blended with what is under the call once (#504).
 #[gtest]
-fn the_pieces_of_one_call_blend_with_each_other() {
+fn the_pieces_of_one_call_are_blended_with_what_is_under_it_once() {
     let mut checked = 0;
     for in_shader in [true, false] {
         for (preference, label) in [
