@@ -185,6 +185,18 @@ and two devices that disagreed in 4,829 of 5,058 scenes now do in 66. A
 rectangle with square corners a pixel across is drawn as triangles and is as
 it was: nothing where it covers no pixel's center.
 
+**GLES on Mesa's radeonsi does without the driver's advanced blend modes.**
+`avoid-advanced-blend` is now on there. A draw blended by one of the driver's
+modes in a multisampled pass was not the same picture from one frame to the
+next: its own edge 15 levels from Vulkan's and llvmpipe's on the first frame a
+context drew and 48 on a frame after one with such a draw, where the
+antialiased edge of whatever was under it was lost as well, by 65. Measured on
+Mesa 26.3.2. A canvas made `with_advanced_blends_in_shader` blends them in the
+shader there now, at the cost of a copy of the target for each such draw, and
+is the same picture on every frame; any other canvas is refused them, as on a
+device without the extension. Set `avoid-advanced-blend=off` to have the
+driver's modes back.
+
 **Memory blocks can be held from the start.** `VulkanContext::hold_memory_blocks`
 takes a `HeldBlocks` of how many device and host blocks to hold: the missing
 ones are made in that call and kept when nothing is in them, so a later frame
