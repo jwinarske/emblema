@@ -725,11 +725,19 @@ pub(crate) struct Users(RefCell<Vec<u64>>);
 
 impl Users {
     /// `serial` uses this.
-    pub(crate) fn mark(&self, serial: u64) {
+    ///
+    /// Most often the user marked last: a recording marks what it draws
+    /// with at every draw. A user met for the first time is where the
+    /// ones that are over are forgotten, so that what is used by every
+    /// frame holds the frames in flight and not every frame there has
+    /// been.
+    pub(crate) fn mark(&self, state: &State, serial: u64) {
         let mut users = self.0.borrow_mut();
-        if !users.contains(&serial) {
-            users.push(serial);
+        if users.last() == Some(&serial) || users.contains(&serial) {
+            return;
         }
+        users.retain(|user| state.is_live(*user));
+        users.push(serial);
     }
 
     /// The users that are not over, forgetting the ones that are.
@@ -761,15 +769,23 @@ impl Users {
 pub(crate) struct Ranges(RefCell<Vec<(u64, u64, u64)>>);
 
 impl Ranges {
-    /// `serial` reads `[start, end)`.
-    pub(crate) fn mark(&self, serial: u64, start: u64, end: u64) {
+    /// `serial` reads `[start, end)`. As [`Users::mark`]: the last user
+    /// first, and the ones that are over forgotten when a new one comes.
+    pub(crate) fn mark(&self, state: &State, serial: u64, start: u64, end: u64) {
         let mut ranges = self.0.borrow_mut();
-        match ranges.iter_mut().find(|(user, _, _)| *user == serial) {
+        let known = match ranges.last() {
+            Some((user, _, _)) if *user == serial => ranges.last_mut(),
+            _ => ranges.iter_mut().find(|(user, _, _)| *user == serial),
+        };
+        match known {
             Some((_, low, high)) => {
                 *low = (*low).min(start);
                 *high = (*high).max(end);
             }
-            None => ranges.push((serial, start, end)),
+            None => {
+                ranges.retain(|(user, _, _)| state.is_live(*user));
+                ranges.push((serial, start, end));
+            }
         }
     }
 
@@ -1432,6 +1448,38 @@ pub(crate) const fn descriptor_type(kind: BindingKind) -> vk::DescriptorType {
 mod tests {
     use super::super::state::PolygonMode;
     use super::*;
+
+    /// What every frame draws with remembers the frames in flight and not
+    /// every frame there has been: a mark that scanned them all was half of
+    /// what a draw cost after a minute, and more after two.
+    #[test]
+    fn a_resource_used_by_every_frame_forgets_the_frames_that_are_over() {
+        let mut state = State::default();
+        let (users, ranges) = (Users::default(), Ranges::default());
+        // One that stays in flight the whole time, and is not forgotten.
+        let held = state.begin_submitted();
+        users.mark(&state, held);
+        ranges.mark(&state, held, 100, 200);
+        for _ in 0..1000 {
+            let serial = state.begin_submitted();
+            for draw in 0..3 {
+                users.mark(&state, serial);
+                ranges.mark(&state, serial, draw * 8, draw * 8 + 8);
+            }
+            // The older one again, behind the newest: found, not added.
+            users.mark(&state, held);
+            ranges.mark(&state, held, 90, 110);
+            assert!(ranges.overlaps(&state, 16, 24));
+            drop(state.finish(serial));
+            assert!(users.0.borrow().len() <= 2);
+            assert!(ranges.0.borrow().len() <= 2);
+        }
+        assert_eq!(users.live(&state), vec![held]);
+        assert!(!ranges.overlaps(&state, 0, 24), "the frames are over");
+        assert_eq!(*ranges.0.borrow(), vec![(held, 90, 200)]);
+        drop(state.finish(held));
+        assert!(users.live(&state).is_empty());
+    }
 
     /// A stride or an offset is refused past the device's limit and taken
     /// at it. An offset past its limit is inside the vertex only on a

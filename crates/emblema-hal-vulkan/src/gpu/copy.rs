@@ -197,8 +197,10 @@ impl VulkanContext {
             ));
         }
         self.check_copy_buffer(encoder, buffer, offset, size, texture)?;
-        encoder.touch(texture);
-        buffer.uses.mark(encoder.serial(), offset, offset + size);
+        encoder.touch(&self.gpu, texture);
+        buffer
+            .uses
+            .mark(&self.gpu, encoder.serial(), offset, offset + size);
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         let copy = vk::BufferImageCopy::default()
@@ -252,15 +254,21 @@ impl VulkanContext {
                 "copying from a level or slice nothing has written; its contents are undefined",
             ));
         }
-        encoder.touch(texture);
-        buffer.uses.mark(encoder.serial(), offset, offset + size);
+        encoder.touch(&self.gpu, texture);
+        buffer
+            .uses
+            .mark(&self.gpu, encoder.serial(), offset, offset + size);
         // And the device's to write, until this is over.
-        buffer.written.mark(encoder.serial(), offset, offset + size);
+        buffer
+            .written
+            .mark(&self.gpu, encoder.serial(), offset, offset + size);
         if self.loses_pending_barriers {
             // Only there is it read, and only reading it forgets the ones
             // that are over.
             let _ = self.gpu.buffers_copied_into.live(&self.gpu);
-            self.gpu.buffers_copied_into.mark(encoder.serial());
+            self.gpu
+                .buffers_copied_into
+                .mark(&self.gpu, encoder.serial());
         }
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
@@ -363,8 +371,8 @@ impl VulkanContext {
                 "copying from a level or slice nothing has written; its contents are undefined",
             ));
         }
-        encoder.touch(source);
-        encoder.touch(destination);
+        encoder.touch(&self.gpu, source);
+        encoder.touch(&self.gpu, destination);
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.gpu_transition(cmd, destination, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
