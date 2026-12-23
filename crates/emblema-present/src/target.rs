@@ -29,6 +29,35 @@ pub trait PresentTarget<H: Hal> {
     /// Submit the acquired frame for display.
     fn present(&mut self, ctx: &mut H::Context) -> Result<()>;
 
+    /// Retire the frames the device has finished, without waiting for any
+    /// and without acquiring one, and release what they held of the
+    /// context's.
+    ///
+    /// A target retires a frame on its way to another, which is where it
+    /// has to know. An application that has stopped drawing does not come
+    /// that way, and its last frames keep what their submissions used:
+    /// command buffers, layer targets, and the upload buffers a context
+    /// would otherwise have kept and could give back. Call this once idle,
+    /// after the device has had time to finish, and before asking the
+    /// context to release what it keeps.
+    ///
+    /// A frame not yet finished is left as it was, for the next call or
+    /// the next acquire, and how many were is what is returned: nothing
+    /// more is to be had by calling again once it is zero. A frame just
+    /// presented is usually not finished yet.
+    ///
+    /// Nothing is retired on a lost device or by a target from before a
+    /// recovery, whose frames go when the target is recovered or destroyed,
+    /// and zero is returned. A loss found in asking is the context's from
+    /// then, as one found in drawing is.
+    ///
+    /// The default does nothing: a target that holds nothing of a frame
+    /// after it is presented has nothing to retire.
+    fn retire_finished_frames(&mut self, ctx: &mut H::Context) -> usize {
+        let _ = ctx;
+        0
+    }
+
     /// Rebuild for new output geometry.
     fn reconfigure(&mut self, ctx: &mut H::Context, extent: Extent2D) -> Result<()>;
 

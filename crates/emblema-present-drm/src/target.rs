@@ -682,6 +682,26 @@ where
         self.format
     }
 
+    fn retire_finished_frames(&mut self, ctx: &mut H::Context) -> usize {
+        // On the screen or off it, a slot's finished drawings are finished:
+        // the display reads the buffer, not what drew it.
+        for index in 0..self.slots.len() {
+            // Each time, since asking after a frame is what may find the
+            // device lost.
+            if self.usable(ctx).is_err() {
+                return 0;
+            }
+            self.settle(ctx, index);
+        }
+        if self.usable(ctx).is_err() {
+            return 0;
+        }
+        self.slots
+            .iter()
+            .map(|slot| slot.submissions.fences().count())
+            .sum()
+    }
+
     fn acquire(&mut self, ctx: &mut H::Context) -> Result<&mut H::Texture> {
         // Nothing drawn on a lost device reaches the display, so the frame is
         // refused before a slot is taken, and the display keeps the last one
