@@ -335,8 +335,8 @@ impl Encoder {
     /// `texture` is used by this recording, which is about to move its
     /// layout: keep what it was, in case the recording never reaches the
     /// queue.
-    pub(super) fn touch(&mut self, texture: &Texture) {
-        texture.users.mark(self.work().serial);
+    pub(super) fn touch(&mut self, state: &super::program::State, texture: &Texture) {
+        texture.users.mark(state, self.work().serial);
         if !self
             .work()
             .layouts
@@ -854,7 +854,7 @@ impl VulkanContext {
 
         let mut views = Vec::with_capacity(attached.len());
         for (texture, level, slice) in &attached {
-            encoder.touch(texture);
+            encoder.touch(&self.gpu, texture);
             self.gpu_transition(encoder.work().cmd, texture, rest_layout(texture));
             // One made by an earlier pass that failed after it is kept
             // like any other, and goes with its texture.
@@ -1418,7 +1418,7 @@ impl VulkanContext {
         // of each buffer, the bytes it reads.
         let serial = encoder.work().serial;
         let end = u64::from(draw.first) + u64::from(draw.count);
-        draw.program.users.mark(serial);
+        draw.program.users.mark(&self.gpu, serial);
         for bound in draw.vertex_buffers {
             let layout = draw.program.parts.layout.buffer(bound.binding);
             let stride = u64::from(layout.map_or(0, |b| b.stride));
@@ -1437,24 +1437,27 @@ impl VulkanContext {
                     bound.offset + end * stride,
                 ),
             };
-            bound.buffer.uses.mark(serial, start, end);
+            bound.buffer.uses.mark(&self.gpu, serial, start, end);
         }
         if let Some(indices) = &draw.indices {
             let size = indices.ty.size();
             indices.buffer.uses.mark(
+                &self.gpu,
                 serial,
                 indices.offset + u64::from(draw.first) * size,
                 indices.offset + end * size,
             );
         }
         for uniform in draw.uniforms {
-            uniform
-                .buffer
-                .uses
-                .mark(serial, uniform.offset, uniform.offset + uniform.length);
+            uniform.buffer.uses.mark(
+                &self.gpu,
+                serial,
+                uniform.offset,
+                uniform.offset + uniform.length,
+            );
         }
         for bound in draw.textures {
-            bound.texture.users.mark(serial);
+            bound.texture.users.mark(&self.gpu, serial);
         }
 
         // The pipeline of the draw before, where this one asks for the

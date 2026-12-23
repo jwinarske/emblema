@@ -239,6 +239,13 @@ impl Renderer {
         Self::to_clip_space(&mut self.clip_space, buffers, transform, projection)
     }
 
+    /// Keep fills in `cache` and answer from it those it holds, or with
+    /// `None` tessellate every one. See
+    /// [`emblema_geometry::TessellationCache`].
+    pub fn set_tessellation_cache(&mut self, cache: Option<emblema_geometry::TessellationCache>) {
+        self.tessellator.set_cache(cache);
+    }
+
     /// Tessellate a filled path and append it to a batch.
     ///
     /// The batch is what a backend is handed, so this is the path a real frame

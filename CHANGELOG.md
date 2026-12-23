@@ -25,6 +25,59 @@ the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
 
+**Filled paths can be kept from frame to frame.** A canvas lasts one frame and
+tessellates everything drawn into it, so a path that never changes was
+flattened and triangulated again every frame. `TessellationCache` keeps the
+triangles: make one, keep it, and give each frame's canvas a clone with
+`Canvas::with_tessellation_cache`. The recording is the same with or without.
+A hundred and sixty concave stars of seventy-two points record in 0.58 ms
+where they took 4.13 on a Raspberry Pi 5, against 1.6 ms to draw them; of
+twelve points, in 0.14 ms where 0.46; a hundred and sixty rounded rectangles
+as paths in 0.22 ms where 0.28 to 0.35. A frame of rectangles, gradients and
+shapes drawn from a distance field gains nothing, having next to nothing to
+tessellate: 0.03 ms either way.
+
+- The key is the path, point for point, its fill rule, and for a path with
+  curves the flattening tolerance, which follows the scale it is drawn at; a
+  path of straight lines is kept once for every scale. Where it is drawn is
+  not part of it.
+- It holds 4 MiB unless made with `TessellationCache::with_budget`, and past
+  that discards what was used longest ago. The budget counts triangles and
+  keys, not the table that finds them. `stats` reports entries, bytes,
+  hits, misses and evictions.
+- A fill is kept the second time it is asked for, so a path that changes
+  every frame costs a hash and pushes nothing out.
+- Not kept: paths of fewer than seven verbs, which are quicker to make than
+  to find; strokes; and one fill of more than a quarter of the budget.
+
+Without a cache nothing changes.
+
+**A new glyph is uploaded as its own rectangle, and an atlas can give memory
+back.** `Atlas` said only that something had changed, and the one texture
+write took every pixel, so one new glyph sent the whole atlas to the device
+again: 1 to 16 MiB for a few hundred bytes.
+
+- `Atlas::dirty_rect` is one rectangle around everything changed since
+  `mark_clean`, and `Atlas::dirty_texels` that rectangle with its texels,
+  tightly packed. After a repack or a change of size it is the whole atlas.
+  A texture is written whole once, and by rectangle after that.
+- `Context::write_image_region` writes a rectangle of an image, as does
+  `write_texture_region` on the HAL (a new required method of `HalContext`),
+  on `VulkanContext`, with `record_write_texture_region` beside it, and on
+  `GlesContext`. A rectangle outside the texture is refused, one with no area
+  writes nothing, and mip levels are made again.
+- `Atlas::trim` discards what the frame has not asked for and halves the
+  atlas while what is left would fill at most half of the smaller one, never
+  to below the size it was made with; `shrinks` counts the halvings. The
+  atlas discards for itself only when full and never halves for itself, so
+  one that doubled for text long gone kept its size for good. **After a
+  `trim`, `Atlas::size` can be smaller**, and every glyph kept has moved.
+- An insertion that a compaction did not make room for now grows the atlas,
+  where it was refused as full with room left to grow into.
+
+Not measured on a device. The atlas still keeps its texels on the heap, which
+is what it repacks from.
+
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release
 one, because the translator adds them by default only when it is
@@ -81,6 +134,26 @@ filter, a tint blend or an advanced blend mode done in the shader
 needs `Gradient` with the same fields as well. So does one that prepares plain
 `Core` itself and never calls `prepare_pipelines`. A variant left out changes no
 picture: it compiles in the frame that first needs it.
+
+**A Flutter GPU draw no longer costs more the longer an application runs.**
+Every buffer, texture and program remembers the submissions using it, so
+that one destroyed or written under a submission is kept or copied. The ones
+that had finished were forgotten only when something asked who was using the
+resource: a destroy, and for a buffer a write, a read or a copy. So what a
+scene draws with every frame remembered every frame there had been, and each
+draw looked through all of them for its own: for the program and for every
+vertex buffer, index buffer, uniform range and texture. On a Fire Max 11
+running flutter_scene's car, the part of forty-six draws that holds those
+lookups took 0.5 ms at the start of a ninety-five second run and 2.3 ms at
+its end with the thread held on a fast core, and 2.1 ms growing to 10.3
+where the scheduler put it; everything else a draw does stayed as it was.
+The finished ones are now forgotten whenever a new submission first uses the
+resource, and a draw finds its own submission first. The same run's
+forty-six draws then take 2.7 ms from start to end where they took 4.7 ms
+growing to 13.7, and 0.59 ms on a fast core where 1.1 growing to 2.9; the
+scene holds about 20 frames a second to the end of the run where it fell
+from 16 to under 14. The memory they took,
+eight to twenty-four bytes a resource a submission, no longer grows either.
 
 **A pass's multisample and stencil buffers take lazily allocated memory.**
 Both are cleared when their pass begins and discarded when it ends, so a

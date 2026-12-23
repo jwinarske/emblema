@@ -128,11 +128,21 @@ pub struct Tessellator {
     buffers: VertexBuffers,
     fill: lyon_tessellation::FillTessellator,
     stroke: lyon_tessellation::StrokeTessellator,
+    /// Fills kept across frames, where the caller gave somewhere to keep
+    /// them.
+    cache: Option<crate::cache::TessellationCache>,
 }
 
 impl Tessellator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep fills in `cache`, and answer from it a fill it holds: the
+    /// same triangles as tessellating would give, without doing it. `None`
+    /// goes back to tessellating every time.
+    pub fn set_cache(&mut self, cache: Option<crate::cache::TessellationCache>) {
+        self.cache = cache;
     }
 
     /// Tessellate a filled path, returning triangles in path space.
@@ -151,11 +161,32 @@ impl Tessellator {
             return &self.buffers;
         }
         let tolerance = usable_tolerance(tolerance);
+        let cache = self.cache.as_ref().filter(|cache| cache.serves(path));
+        let Some(cache) = cache else {
+            self.fill_uncached(path, tolerance);
+            return &self.buffers;
+        };
+        match cache.get(path, tolerance, &mut self.buffers) {
+            crate::cache::Lookup::Hit => {}
+            crate::cache::Lookup::Miss(token) => {
+                let cache = cache.clone();
+                self.fill_uncached(path, tolerance);
+                if let Some(token) = token {
+                    cache.put(path, token, &self.buffers);
+                }
+            }
+        }
+        &self.buffers
+    }
+
+    /// [`Self::fill`] of a path already found fit to tessellate, at a
+    /// tolerance already made usable, into `self.buffers`.
+    fn fill_uncached(&mut self, path: &Path, tolerance: f32) {
         self.buffers.clear();
 
         let polylines = flatten(path, tolerance);
         if polylines.is_empty() {
-            return &self.buffers;
+            return;
         }
 
         // A single convex subpath is the common UI case and needs no sweep.
@@ -163,7 +194,7 @@ impl Tessellator {
             && polygon_convexity(strip_closing_duplicate(&polylines[0])) == Convexity::Convex
         {
             fan_fill(strip_closing_duplicate(&polylines[0]), &mut self.buffers);
-            return &self.buffers;
+            return;
         }
 
         // A single concave contour is what ear clipping serves and lyon
@@ -172,7 +203,7 @@ impl Tessellator {
         if polylines.len() == 1
             && ear_fill(strip_closing_duplicate(&polylines[0]), &mut self.buffers)
         {
-            return &self.buffers;
+            return;
         }
         self.buffers.clear();
 
@@ -182,7 +213,6 @@ impl Tessellator {
             &mut self.fill,
             &mut self.buffers,
         );
-        &self.buffers
     }
 
     /// Fill through the general route, skipping both fast paths.

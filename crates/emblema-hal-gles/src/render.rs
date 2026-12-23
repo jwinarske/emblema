@@ -716,7 +716,64 @@ impl GlesContext {
                 detail: format!("texture wants {size} bytes, {} supplied", pixels.len()),
             });
         }
+        self.write_texels(texture, [0, 0], extent, pixels)
+    }
 
+    /// [`Self::write_texture`] for a rectangle of the texture: `extent`
+    /// texels with their top left at `origin`. The rest is left as it was.
+    ///
+    /// A rectangle with no area writes nothing, and one that reaches
+    /// outside the texture is refused. Mip levels, where the texture has
+    /// them, are all made again from the first.
+    pub fn write_texture_region(
+        &mut self,
+        texture: &mut GlesTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
+        let inside = origin[0]
+            .checked_add(extent.width)
+            .is_some_and(|right| right <= texture.extent.width)
+            && origin[1]
+                .checked_add(extent.height)
+                .is_some_and(|bottom| bottom <= texture.extent.height);
+        if !inside {
+            return Err(Error::Backend {
+                backend: "gles",
+                detail: format!(
+                    "a {}x{} write at ({}, {}) reaches outside a {}x{} texture",
+                    extent.width,
+                    extent.height,
+                    origin[0],
+                    origin[1],
+                    texture.extent.width,
+                    texture.extent.height
+                ),
+            });
+        }
+        let size = extent.area() * texture.format.bytes_per_pixel() as u64;
+        if pixels.len() as u64 != size {
+            return Err(Error::Backend {
+                backend: "gles",
+                detail: format!("the region wants {size} bytes, {} supplied", pixels.len()),
+            });
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        self.write_texels(texture, origin, extent, pixels)
+    }
+
+    /// Write `pixels` into a rectangle of `texture` that the caller has
+    /// checked lies inside it and matches them in size.
+    fn write_texels(
+        &mut self,
+        texture: &mut GlesTexture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()> {
         let gl = self.raw_gl();
         // SAFETY: a context is current and the source is sized for the region
         // being written.
@@ -726,8 +783,8 @@ impl GlesContext {
             gl.tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                0,
-                0,
+                origin[0] as i32,
+                origin[1] as i32,
                 extent.width as i32,
                 extent.height as i32,
                 transfer_format(texture.format),

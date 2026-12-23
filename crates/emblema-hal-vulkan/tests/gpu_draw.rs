@@ -3859,6 +3859,49 @@ fn giving_up_a_recording_frees_nothing_an_earlier_submission_reads() {
     }
 }
 
+/// The same of a texture and a program, which remember their users as a
+/// buffer remembers its readers: destroyed under a submission and a
+/// recording, they are kept when the recording is given up, until the
+/// submission is over. A second recording's first use of them is where
+/// the users that are over are forgotten, and the submission is not one.
+#[test]
+fn giving_up_a_recording_frees_no_texture_or_program_of_an_earlier_submission() {
+    for mut ctx in contexts() {
+        let made = flat(&mut ctx);
+        let first = target(&mut ctx, SIZE, SIZE);
+        let vertices = buffer_of(&mut ctx, &full(0.5, RED));
+        // Used and finished with, twice, so that there is something to
+        // forget.
+        for _ in 0..2 {
+            let mut encoder = ctx.gpu_begin().unwrap();
+            record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &first);
+            ctx.gpu_submit(encoder).unwrap();
+        }
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &first);
+        let pending = ctx.gpu_submit_deferred(encoder).unwrap();
+        let mut encoder = ctx.gpu_begin().unwrap();
+        record_flat(&mut ctx, &mut encoder, &made.program, &vertices, &first);
+
+        ctx.gpu_destroy_texture(first);
+        let Made { program, shaders } = made;
+        ctx.gpu_destroy_program(program);
+        assert_eq!(ctx.gpu_kept_count(), 2);
+        ctx.gpu_discard(encoder);
+        assert_eq!(
+            ctx.gpu_kept_count(),
+            2,
+            "given up by the recording, and still used by the submission"
+        );
+        ctx.gpu_retire(pending).unwrap();
+        assert_eq!(ctx.gpu_kept_count(), 0);
+        ctx.gpu_destroy_buffer(vertices);
+        for shader in shaders {
+            ctx.gpu_destroy_shader(shader);
+        }
+    }
+}
+
 /// A recording that is given up did nothing, and that includes moving a
 /// texture's layout: a texture whose only pass was given up is still one
 /// nothing has drawn, and one that held something still holds it.
