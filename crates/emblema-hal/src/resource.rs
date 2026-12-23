@@ -221,7 +221,8 @@ pub struct BufferDescriptor {
 /// large block is a driver that backs it with pages when it is made: on a
 /// VisionFive 2 a 256 MiB block took 100 ms at the first texture. The cost of
 /// a small one is a block made more often, in whatever frame first needs it,
-/// once or a few times while an application loads: the longest draw of that
+/// once or a few times while an application loads, unless the blocks are
+/// held from the start ([`HeldBlocks`]): the longest draw of that
 /// application went from 5 ms to 13 to 20 ms on the Mali with 16 MiB blocks,
 /// and from 15 ms to 57 to 59 ms on a Raspberry Pi 4 with 32 MiB ones. On a
 /// device with one kind of memory, an upload over 32 MiB or a readback near
@@ -247,6 +248,18 @@ impl Default for MemoryBlocks {
             host: 32 << 20,
         }
     }
+}
+
+/// How many blocks of each of [`MemoryBlocks`]' two kinds a backend is asked
+/// to hold, or holds: made at once and not given back when nothing is in
+/// them, so that no frame is the one that has to make them.
+///
+/// A held block is taken from the driver whether anything uses it or not,
+/// and counts in what the backend reports as reserved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeldBlocks {
+    pub device: u32,
+    pub host: u32,
 }
 
 /// Memory allocated from a backend's blocks, in bytes, by the two kinds

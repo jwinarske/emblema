@@ -197,6 +197,24 @@ is the same picture on every frame; any other canvas is refused them, as on a
 device without the extension. Set `avoid-advanced-blend=off` to have the
 driver's modes back.
 
+**Memory blocks can be held from the start.** `VulkanContext::hold_memory_blocks`
+takes a `HeldBlocks` of how many device and host blocks to hold: the missing
+ones are made in that call and kept when nothing is in them, so a later frame
+places its textures, uploads and buffers into blocks already made. With
+small blocks that making was the longest draw as an application loaded (19 to
+21 ms where 3 to 7 was, on a Raspberry Pi 5 with 16 MiB blocks, as fl-engine
+measured). Blocks beyond the count are made and given back as before, asking
+for fewer lets the rest go, and a recovered context holds what the lost one
+did. A held block counts in `memory_reserved`; each has 64 KiB nothing else
+can use. `held_memory_blocks` says how many are held, `Context::hold_memory_blocks`
+is the same for an application that does not name its backend, and `MOST_HELD`
+(64) bounds a count. Some things still take memory from the driver in a frame:
+an image over half a block, which has memory of its own; an upload within
+64 KiB of a block's size; a readback on a device that keeps what the host
+reads in another memory type, as RADV does; and whatever is beyond the count.
+Whether it removes those milliseconds on a board is not measured here yet
+(#554).
+
 **A gradient in one call's layer keeps its dither as the call moves.** The
 layer that points, sprites and glyphs of one call are drawn in under an
 advanced mode started at the corner of its content, and a gradient's dither

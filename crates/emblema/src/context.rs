@@ -4,8 +4,8 @@ use crate::backend::{no_backend, Backend, BackendPreference};
 use emblema_core::Recording;
 use emblema_hal::workarounds::{Decision, Workarounds};
 use emblema_hal::{
-    Capabilities, Error, Extent2D, HalContext, MemoryBlocks, MemoryUse, PixelFormat, Result,
-    RuntimeProgram,
+    Capabilities, Error, Extent2D, HalContext, HeldBlocks, MemoryBlocks, MemoryUse, PixelFormat,
+    Result, RuntimeProgram,
 };
 
 /// A device to render with.
@@ -122,6 +122,28 @@ impl Context {
             Self::Vulkan(ctx) => Some(ctx.memory_peak()),
             #[cfg(feature = "gles")]
             Self::Gles(_) => None,
+        }
+    }
+
+    /// Hold this many memory blocks of each kind, made now and kept while
+    /// nothing is in them, so that no frame is the one that makes them;
+    /// returns what is held after. For once the context is made, with the
+    /// blocks an earlier run ended with. `None` on a backend whose driver
+    /// places memory itself, where there is nothing to hold.
+    ///
+    /// `emblema_hal_vulkan::VulkanContext::hold_memory_blocks` has the rest:
+    /// what still takes memory in a frame, that fewer are held where the
+    /// driver has no memory for more, that a count is held to 64, and that a
+    /// held block counts as reserved.
+    pub fn hold_memory_blocks(&mut self, blocks: HeldBlocks) -> Result<Option<HeldBlocks>> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.hold_memory_blocks(blocks).map(Some),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => {
+                let _ = blocks;
+                Ok(None)
+            }
         }
     }
 

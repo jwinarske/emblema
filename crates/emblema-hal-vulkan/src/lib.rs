@@ -21,6 +21,7 @@ pub(crate) mod generation;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hal;
+mod held;
 pub(crate) mod kept;
 pub(crate) mod materials;
 mod owner;
@@ -41,6 +42,7 @@ pub use device::{
 };
 pub use fence::VulkanFence;
 pub use hal::VulkanHal;
+pub use held::MOST_HELD;
 pub use resource::VulkanTexture;
 pub use validation::{Validated, ValidationLog, ValidationMessage, ValidationSeverity};
 
