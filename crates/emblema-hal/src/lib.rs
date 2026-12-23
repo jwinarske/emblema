@@ -292,6 +292,23 @@ pub trait HalContext {
         pixels: &[u8],
     ) -> Result<()>;
 
+    /// [`Self::write_texture`] for a rectangle of the texture: `extent`
+    /// texels with their top left at `origin`, tightly packed and top row
+    /// first. The rest of the texture is left as it was.
+    ///
+    /// For a texture that changes a little at a time, a glyph atlas above
+    /// all, where a new glyph is a few hundred bytes and the atlas around
+    /// it megabytes. A rectangle with no area writes nothing; one that
+    /// reaches outside the texture is refused. Where the texture has mip
+    /// levels they are all made again from the first.
+    fn write_texture_region(
+        &mut self,
+        texture: &mut <Self::Hal as Hal>::Texture,
+        origin: [u32; 2],
+        extent: Extent2D,
+        pixels: &[u8],
+    ) -> Result<()>;
+
     /// Allocate a target that can be shared with a display controller.
     ///
     /// `modifiers` are the layouts the other side accepts, in preference order.
