@@ -471,3 +471,206 @@ fn blocks_are_held_on_a_context_already_in_use() {
     ctx.destroy_texture(again);
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
+
+/// A context says how many blocks of each kind it has and the most it has
+/// had, which is what a later run holds for no frame of it to make one
+/// (#562).
+#[test]
+fn the_blocks_a_context_has_are_counted_and_a_later_run_holds_them() {
+    use emblema_hal::HeldBlocks;
+
+    let blocks = MemoryBlocks {
+        device: 8 * MIB,
+        host: 8 * MIB,
+    };
+    // Ten textures of 1 MiB and their uploads: more than one block.
+    let desc = TextureDescriptor::offscreen(Extent2D::new(1024, 256), PixelFormat::Rgba8Unorm);
+    let pixels = vec![0x40; 1024 * 256 * 4];
+    let load = |ctx: &mut VulkanContext| {
+        (0..10)
+            .map(|_| {
+                let mut texture = ctx.create_texture(&desc).expect("texture");
+                ctx.write_texture(&mut texture, &pixels).expect("write");
+                texture
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let Some(mut ctx) = context(Some(blocks)) else {
+        return;
+    };
+    assert_eq!(ctx.memory_blocks(), HeldBlocks::default());
+    assert_eq!(ctx.memory_blocks_peak(), HeldBlocks::default());
+    let textures = load(&mut ctx);
+    let had = ctx.memory_blocks();
+    assert!(had.device >= 1 && had.device + had.host >= 2, "{had:?}");
+    // Every block has something in it, and each is counted once, also where
+    // textures and uploads share them.
+    assert_eq!(
+        u64::from(had.device + had.host) * 8 * MIB,
+        ctx.memory_reserved()
+    );
+    assert_eq!(ctx.memory_blocks_peak(), had);
+
+    // An image with memory of its own is not a block.
+    let large = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(2048, 1024),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a texture over half a block");
+    assert_eq!(ctx.memory_blocks(), had);
+    ctx.destroy_texture(large);
+
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    ctx.release_upload_buffers();
+    // The block the allocator keeps empty is not one the context has need
+    // of, and the most there were is still known.
+    assert_eq!(ctx.memory_blocks(), HeldBlocks::default());
+    assert_eq!(ctx.memory_blocks_peak(), had);
+    drop(ctx);
+
+    // A later run that holds them makes no block under the same load.
+    let Some(mut ctx) = context(Some(blocks)) else {
+        return;
+    };
+    assert_eq!(ctx.hold_memory_blocks(had).expect("held"), had);
+    assert_eq!(ctx.memory_blocks(), had, "held blocks are counted");
+    assert_eq!(ctx.memory_blocks_peak(), had);
+    let reserved = ctx.memory_reserved();
+    let textures = load(&mut ctx);
+    assert_eq!(ctx.memory_reserved_peak(), reserved, "no block was made");
+    assert_eq!(ctx.memory_blocks(), had, "a held block in use is one block");
+    assert_eq!(ctx.memory_blocks_peak(), had);
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    // Fewer held, and the count follows; the most does not.
+    let fewer = HeldBlocks { device: 1, host: 0 };
+    ctx.release_upload_buffers();
+    assert_eq!(ctx.hold_memory_blocks(fewer).expect("held"), fewer);
+    assert_eq!(ctx.memory_blocks(), fewer);
+    assert_eq!(ctx.memory_blocks_peak(), had);
+}
+
+/// The kept upload buffers can be given back on their own, by a caller that
+/// has stopped drawing and wants its other kept buffers left (#563).
+#[test]
+fn the_kept_upload_buffers_are_given_back_on_their_own() {
+    let Some(mut ctx) = context(None) else {
+        return;
+    };
+    let before = ctx.memory_used();
+    let mut texture = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(256, 256),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    let pixels = vec![0x7f; 256 * 256 * 4];
+    ctx.write_texture(&mut texture, &pixels).expect("write");
+    assert_eq!(ctx.kept_upload_bytes(), 256 * 256 * 4);
+    let written = ctx.memory_used();
+    assert!(written.host >= before.host + 256 * 256 * 4);
+
+    ctx.release_upload_buffers();
+    assert_eq!(ctx.kept_upload_bytes(), 0);
+    assert_eq!(ctx.memory_used().host, before.host);
+    assert_eq!(ctx.memory_used().device, written.device);
+    // Called with nothing kept, it does nothing.
+    ctx.release_upload_buffers();
+    assert_eq!(ctx.memory_used().host, before.host);
+
+    // The next upload allocates its own again and is kept as before.
+    ctx.write_texture(&mut texture, &pixels)
+        .expect("a second write");
+    assert_eq!(ctx.kept_upload_bytes(), 256 * 256 * 4);
+    assert_eq!(
+        ctx.read_texture(&mut texture).expect("read")[..4],
+        [0x7f; 4]
+    );
+    ctx.destroy_texture(texture);
+}
+
+/// What a held block could not stand in for is not counted, or a run that
+/// holds what the last said would hold one more every time: a readback's
+/// block where the host reads through other memory than it writes, and an
+/// upload too large for a block (#562).
+#[test]
+fn holding_what_the_last_run_had_does_not_grow_run_over_run() {
+    use emblema_hal::HeldBlocks;
+
+    let blocks = MemoryBlocks {
+        device: 8 * MIB,
+        host: 8 * MIB,
+    };
+    // A small texture written and read back, and one whose upload is over a
+    // host block.
+    let load = |ctx: &mut VulkanContext| {
+        let mut small = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(64, 64),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.write_texture(&mut small, &vec![0x20; 64 * 64 * 4])
+            .expect("write");
+        ctx.read_texture(&mut small).expect("read");
+        let mut large = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(2048, 1100),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.write_texture(&mut large, &vec![0x20; 2048 * 1100 * 4])
+            .expect("a write over a block");
+        ctx.destroy_texture(small);
+        ctx.destroy_texture(large);
+    };
+    let mut last = HeldBlocks::default();
+    for run in 0..4 {
+        let Some(mut ctx) = context(Some(blocks)) else {
+            return;
+        };
+        ctx.hold_memory_blocks(last).expect("held");
+        load(&mut ctx);
+        let most = ctx.memory_blocks_peak();
+        if run == 0 {
+            assert!(most.device + most.host >= 1, "{most:?}");
+        } else {
+            assert_eq!(most, last, "run {run}");
+        }
+        last = most;
+    }
+}
+
+/// A block let go of while something is in it is still a block, of the kind
+/// of what is in it, and the most there have been is never under what there
+/// are.
+#[test]
+fn the_most_blocks_is_never_fewer_than_there_are() {
+    use emblema_hal::HeldBlocks;
+
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 8 * MIB,
+        host: 8 * MIB,
+    })) else {
+        return;
+    };
+    let host = HeldBlocks { device: 0, host: 1 };
+    assert_eq!(ctx.hold_memory_blocks(host).expect("held"), host);
+    // On a device with one kind of memory this lands in the held block.
+    let texture = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(256, 256),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    ctx.hold_memory_blocks(HeldBlocks::default()).expect("held");
+    let (now, most) = (ctx.memory_blocks(), ctx.memory_blocks_peak());
+    assert_eq!(now.device, 1, "{now:?}");
+    assert!(most.device >= now.device && most.host >= 1, "{most:?}");
+    ctx.destroy_texture(texture);
+}
