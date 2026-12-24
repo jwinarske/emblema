@@ -11461,6 +11461,41 @@ fn mipmapped_sampling_reads_the_level_built_for_the_size_it_is_drawn_at() {
     }
 }
 
+/// #583. An image is made to be kept, and on Vulkan has memory of its own
+/// above a quarter of a block; a surface of the same size is a target and is
+/// placed in a block.
+#[test]
+fn an_image_over_a_quarter_of_a_block_is_not_placed_in_one() {
+    const MIB: u64 = 1 << 20;
+    let blocks = emblema::MemoryBlocks {
+        device: 16 * MIB,
+        host: 16 * MIB,
+    };
+    let Ok(mut ctx) = Context::with_memory(BackendPreference::Vulkan, blocks) else {
+        return;
+    };
+    // 6.2 MiB of texels, and a chain on the second.
+    let extent = Extent2D::new(1280, 1270);
+    let image = ctx
+        .create_image(extent, PixelFormat::Rgba8Unorm)
+        .expect("image");
+    let chained = ctx
+        .create_mipmapped_image(extent, PixelFormat::Rgba8Unorm)
+        .expect("image");
+    let none = emblema::HeldBlocks { device: 0, host: 0 };
+    assert_eq!(ctx.memory_blocks(), Some(none));
+    let surface = ctx
+        .create_surface(extent, PixelFormat::Rgba8Unorm)
+        .expect("surface");
+    assert_eq!(
+        ctx.memory_blocks(),
+        Some(emblema::HeldBlocks { device: 1, host: 0 })
+    );
+    ctx.destroy_surface(surface);
+    ctx.destroy_image(image);
+    ctx.destroy_image(chained);
+}
+
 /// #580. An image written without a chain and copied on the device into one
 /// that has a chain is, drawn at any size, the image written with a chain:
 /// the same level 0 and the same levels made from it.

@@ -791,7 +791,7 @@ impl VulkanContext {
             }
         }
         let allocation = self
-            .allocate_image("gpu texture", image, requirements)
+            .allocate_image("gpu texture", image, requirements, false)
             .map_err(|e| {
                 Error::OutOfMemory {
                     what: "gpu texture memory",

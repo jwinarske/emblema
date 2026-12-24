@@ -493,7 +493,12 @@ impl Context {
     /// stated here. Both produce an image; only one produces the right
     /// picture.
     pub fn create_image(&mut self, extent: Extent2D, format: PixelFormat) -> Result<Image> {
-        let descriptor = emblema_hal::TextureDescriptor::offscreen(extent, format);
+        // An image is made to be kept and drawn, where a target is made for
+        // a frame: see `TextureDescriptor::lasting`.
+        let descriptor = emblema_hal::TextureDescriptor {
+            lasting: true,
+            ..emblema_hal::TextureDescriptor::offscreen(extent, format)
+        };
         match self {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(ctx) => HalContext::create_texture(ctx, &descriptor).map(Image::Vulkan),
@@ -830,6 +835,11 @@ impl Surface {
     /// what it draws in order, so a draw sampling the image sees everything
     /// drawn into the surface before this was called, on either backend.
     /// Released with [`Context::destroy_image`].
+    ///
+    /// Its memory is the surface's, placed as a target's is and not as an
+    /// image made by [`Context::create_image`] is: many snapshots of one
+    /// size between a quarter and a half of a memory block, all kept, fit
+    /// two to a block on Vulkan (#583).
     pub fn into_image(self) -> Image {
         match self {
             #[cfg(feature = "vulkan")]

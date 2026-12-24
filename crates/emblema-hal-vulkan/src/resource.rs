@@ -265,7 +265,7 @@ impl VulkanContext {
 
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let allocation = self
-            .allocate_image("texture", image, requirements)
+            .allocate_image("texture", image, requirements, desc.lasting)
             .map_err(|e| {
                 unsafe { device.destroy_image(image, None) };
                 Error::OutOfMemory {
@@ -316,6 +316,7 @@ impl VulkanContext {
             },
             sample_count: samples,
             mip_levels: 1,
+            lasting: false,
             #[cfg(feature = "dma-buf")]
             external: None,
         };
@@ -359,17 +360,18 @@ impl VulkanContext {
                 TextureMemory::Lazy(memory, requirements.size)
             }
             Ok(None) => {
-                let allocation = match self.allocate_image("multisample", image, requirements) {
-                    Ok(allocation) => allocation,
-                    Err(e) => {
-                        // SAFETY: bound to nothing and used by nothing.
-                        unsafe { device.destroy_image(image, None) };
-                        return Err(Error::OutOfMemory {
-                            what: "multisample memory",
+                let allocation =
+                    match self.allocate_image("multisample", image, requirements, false) {
+                        Ok(allocation) => allocation,
+                        Err(e) => {
+                            // SAFETY: bound to nothing and used by nothing.
+                            unsafe { device.destroy_image(image, None) };
+                            return Err(Error::OutOfMemory {
+                                what: "multisample memory",
+                            }
+                            .with_detail(e));
                         }
-                        .with_detail(e));
-                    }
-                };
+                    };
                 // SAFETY: the allocation was made for this image.
                 if let Err(e) = unsafe {
                     device.bind_image_memory(image, allocation.memory(), allocation.offset())

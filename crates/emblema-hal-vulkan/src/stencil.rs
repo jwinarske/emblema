@@ -142,7 +142,7 @@ pub fn create(
     let allocation = if lazy.is_some() {
         None
     } else {
-        let allocation = match ctx.allocate_image("stencil", image, requirements) {
+        let allocation = match ctx.allocate_image("stencil", image, requirements, false) {
             Ok(allocation) => allocation,
             Err(e) => {
                 unsafe { device.destroy_image(image, None) };
