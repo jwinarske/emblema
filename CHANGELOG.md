@@ -52,6 +52,42 @@ tessellate: 0.03 ms either way.
 
 Without a cache nothing changes.
 
+**A backdrop filter or an advanced blend mode reads the last copy of the
+target where it still can.** Both read what is under them from a copy, which
+the canvas makes by ending its pass and drawing the whole target again into a
+new one: 5.6 ms of a frame at 1920x1080 on a Raspberry Pi 5, each time. The
+copy still holds what is under a later read wherever nothing has been drawn
+since, so a batch now notes where its draws land after a copy, and a panel of
+frosted glass or a shape in an advanced mode that lies clear of all of them
+reads the earlier copy. On that board, drawing sixteen shapes in `Multiply`
+that are apart went from 130 ms to 9.4 ms and four from 24.7 ms to 8.1 ms,
+and three panels of blurred backdrop from 29.0 ms to 17.8 ms. One of either
+costs what it did, and so does one drawn over something newer than the last
+copy.
+
+It applies to a rectangle, a rounded one, an oval, a circle, a line, a path,
+a nine-patch and a layer's composite, filled or stroked under an affine
+transform, and to a backdrop filter that reads its own region. A draw in
+perspective, a paint that blurs or filters, glyphs, points, sprites and a
+mesh cut as before unless nothing at all has been drawn since the last copy,
+and so do a shared backdrop (`Layer::with_backdrop_id`) and a filter that is
+sized by its input.
+
+The picture can differ along an antialiased edge that a later draw crosses.
+What is drawn after a cut blends with the resolved pixel, and with fewer
+cuts more of it blends sample by sample, as it always has in a frame with no
+cut. Where the later draw's own edge lies along the earlier one the
+difference is large, fifty levels of 255 in a pixel of a scene made to show
+it, and elsewhere it is a level or two.
+
+For a recorder using `Batch` itself: `Batch::note_copy` says when a copy was
+made and `Batch::copy_serving` whether it still holds what is under a box.
+A draw in an advanced mode is now given the slot named by
+`Batch::read_destination_from` only where nothing had been drawn under it
+between the copy and the naming, and is refused like one with no slot
+otherwise; name the slot again for each call that reads it. A recorder that
+never calls `note_copy` is treated as before: each naming is of a new copy.
+
 **A new glyph is uploaded as its own rectangle, and an atlas can give memory
 back.** `Atlas` said only that something had changed, and the one texture
 write took every pixel, so one new glyph sent the whole atlas to the device

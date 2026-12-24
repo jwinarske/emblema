@@ -473,9 +473,11 @@ alike, and a call whose pieces are apart stays the draw it was, unless it has
 more of them than are compared. Points drawn one at a time, for a paint that is
 not one color or for a mask blur, take the layer apart or not where the mode is in the shader: a
 draw each would be a cut each. The cost of
-the shader's route is the cut, one
-full-target redraw per such draw, which is why a canvas does it only when asked:
-whoever makes the canvas knows the device, and a recording does not. Held to the
+the shader's route is the cut, a
+full-target redraw, which is why a canvas does it only when asked:
+whoever makes the canvas knows the device, and a recording does not. A draw
+that lies clear of everything drawn since the last cut reads the copy that cut
+made and does not cut again (below, under the backdrop filter). Held to the
 same equations and the same one-unit allowance as the blend unit
 (`every_advanced_mode_blends_in_the_shader_where_the_device_cannot`), a draw and
 a group alike (`a_canvas_blends_advanced_modes_in_the_shader_when_asked`). A
@@ -1346,6 +1348,36 @@ pass back in, and the layer is seeded with a filtered copy of it. Three extra
 passes and one full-target copy per filter, which is the honest price of not
 having the machinery to sample an attachment being written — and it is paid only
 by a layer that asks.
+
+**A cut is not made where the last one's copy still serves** (#516). The copy
+holds what is under a later read wherever nothing has been drawn since it was
+made, so the batch notes where its draws land after a cut
+(`Batch::note_copy`), by the cell of a 64 by 64 grid over the target, and a
+backdrop filter or a draw blended in the shader whose region has no cell
+drawn in reads the earlier copy (`Canvas::copy_under`). Three panels of frosted
+glass side by side are one cut, and so are sixteen shapes in an advanced
+mode that are apart. A cut measured 5.6 ms of a Raspberry Pi 5's frame at
+1920x1080, one over the whole target and into a multisampled pass, so the
+second and third are most of what such a frame cost. A read is cut for where
+its box is not known: a draw through a perspective transform, a paint that
+blurs or filters, a call of glyphs or points. A shared backdrop
+(`Layer::with_backdrop_id`) and a filter sized by its input read the whole
+target, and are served only by a copy nothing has been drawn over. The batch
+judges each advanced draw's own vertices against what had been drawn when the
+copy was named, and gives it no destination where they lie over any of it, so
+a box the canvas got wrong is a refused recording and not a picture blended
+with a stale one.
+
+Copying only the region read, into a pass that goes on in the same target,
+was the other proposal and is not available: a pass is multisampled wherever
+a draw asks for antialiasing, its samples are resolved at the end and not
+kept, and a pass that keeps its target cannot be multisampled on either
+backend. Recordings that cut in different places differ along antialiased
+edges, since what is drawn over an edge after a cut blends with the resolved
+pixel and not sample by sample: by a level or two, and by as much as fifty
+of 255 where a later draw's own edge lies along the earlier one.
+`copy_reuse.rs` compares the two ways without antialiasing, where they are
+the same arithmetic.
 
 That price is why the bounds of such a layer stop being an optimization. For
 every other layer they say only where the content is and the picture is the same

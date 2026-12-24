@@ -16455,11 +16455,22 @@ fn a_shared_backdrop_id_captures_once_and_filters_once() {
     // the capture removes a pass cut and the full-target redraw that follows
     // it; sharing the filtered result removes the filter itself, which for a
     // blur is where nearly all of the cost is.
-    let passes = |id: Option<i64>, rows: usize| {
+    //
+    // `drawn_over` draws across the whole target before each row, so that
+    // what is behind the row is no longer what any earlier capture holds.
+    let recorded = |id: Option<i64>, rows: usize, drawn_over: bool| {
         let mut canvas = Canvas::new(SIZE);
         canvas.clear(Color::WHITE);
         for row in 0..rows {
             let top = 8.0 + 24.0 * row as f32;
+            if drawn_over {
+                canvas
+                    .draw_rect(
+                        Rect::new(0.0, 0.0, SIZE.width as f32, SIZE.height as f32),
+                        &Paint::fill(Color::srgb(0.9, 0.9, 0.9, 0.5)),
+                    )
+                    .expect("a wash");
+            }
             let layer = match id {
                 Some(id) => Layer::opacity(1.0).with_backdrop_id(id),
                 None => Layer::opacity(1.0),
@@ -16475,6 +16486,7 @@ fn a_shared_backdrop_id_captures_once_and_filters_once() {
         }
         canvas.finish().passes.len()
     };
+    let passes = |id: Option<i64>, rows: usize| recorded(id, rows, false);
 
     // One row costs the same either way but for the crop -- the first use of
     // an id is a capture and a filter like any other. Without an id the
@@ -16495,10 +16507,20 @@ fn a_shared_backdrop_id_captures_once_and_filters_once() {
     let apart = passes(None, 4) - passes(None, 1);
     let shared = passes(Some(3), 4) - passes(Some(3), 1);
     assert_eq!(
-        apart, 12,
-        "three more rows without an id should each cost four passes -- the cut \
-         that captures the backdrop, the crop of the row's region out of it, \
-         the filter over that, and the row's own layer"
+        apart, 9,
+        "three more rows without an id should each cost three passes -- the \
+         crop of the row's region out of the capture, the filter over that, \
+         and the row's own layer -- and no cut: the rows are apart, so the \
+         first row's capture still holds what is behind each (#516)"
+    );
+    // A row with something drawn behind it since the capture cuts for a new
+    // one, which is the fourth pass.
+    let drawn_over = recorded(None, 4, true) - recorded(None, 1, true);
+    assert_eq!(
+        drawn_over, 12,
+        "three more rows, each with the target drawn over before it, should \
+         each cost four passes: the three above and the cut that captures \
+         the backdrop again"
     );
     assert_eq!(
         shared, 3,
