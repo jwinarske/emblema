@@ -14,7 +14,10 @@ use emblema_hal::{Extent2D, Hal, HalContext, PixelFormat, Result, TextureDescrip
 /// The methods take a context because every backend's resources belong to one,
 /// and a target holds images the backend allocated.
 pub trait PresentTarget<H: Hal> {
-    /// Current output geometry, which changes on resize or hotplug.
+    /// Current output geometry, which changes on resize or hotplug: the size
+    /// of the image a frame is drawn into. A target may be asked to hand
+    /// out images turned from the way the surface is seen, and then says so
+    /// and gives the surface's own size besides.
     fn extent(&self) -> Extent2D;
 
     fn format(&self) -> PixelFormat;
@@ -84,7 +87,7 @@ pub trait PresentTarget<H: Hal> {
         0
     }
 
-    /// Rebuild for new output geometry.
+    /// Rebuild for new output geometry: the surface's size as it is seen.
     fn reconfigure(&mut self, ctx: &mut H::Context, extent: Extent2D) -> Result<()>;
 
     /// Release everything the target holds.

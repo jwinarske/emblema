@@ -22,7 +22,9 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use emblema::present::PresentTarget;
 use emblema::vulkan::{DevicePreference, VulkanContext};
 use emblema::wsi::{PresentMode, SwapchainTarget};
-use emblema::{Canvas, Color, Extent2D, GradientStop, Layer, Paint, Recording, Rect, Vec2};
+use emblema::{
+    Canvas, Color, Extent2D, GradientStop, Layer, Paint, Recording, Rect, Transform2D, Vec2,
+};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
 
@@ -53,7 +55,17 @@ impl Stage {
             )
         }?;
         let extent = window_extent(&window);
-        match SwapchainTarget::new(ctx, surface, extent, PresentMode::Fifo) {
+        let made =
+            SwapchainTarget::new(ctx, surface, extent, PresentMode::Fifo).and_then(|mut target| {
+                match target.set_pre_rotation(ctx, true) {
+                    Ok(()) => Ok(target),
+                    Err(e) => {
+                        target.destroy(ctx);
+                        Err(e)
+                    }
+                }
+            });
+        match made {
             Ok(target) => Ok(Self {
                 target,
                 surface,
@@ -85,13 +97,20 @@ impl Stage {
         // the window itself is what keeps a missed one from leaving the
         // swapchain the old size.
         let wanted = window_extent(&self.window);
-        if wanted != self.target.extent() {
+        if wanted != self.target.surface_extent() {
             self.target.reconfigure(ctx, wanted)?;
         }
-        // Recorded before acquiring, so a recording that fails leaves no
-        // image acquired.
-        let recording = compose(self.target.extent())?;
+        // Acquired before the frame is recorded: an acquisition rebuilds
+        // the swapchain when the display has turned, and the image's size
+        // and the turn the frame is drawn with are the rebuilt one's. A
+        // recording that fails then leaves an image acquired, which the
+        // caller answers as it does any failed frame, with a new stage.
         self.target.acquire(ctx)?;
+        let recording = compose(
+            self.target.extent(),
+            self.target.surface_extent(),
+            self.target.pre_rotation(),
+        )?;
         self.target.submit_recording(ctx, &recording, &[])?;
         self.target.present(ctx)
     }
@@ -106,7 +125,9 @@ fn make_stage(app: &AndroidApp, ctx: &mut VulkanContext) -> Option<Stage> {
     match Stage::new(ctx, window) {
         Ok(made) => {
             log::info!(
-                "window {}x{}, {:?}",
+                "window {}x{}, drawn into {}x{}, {:?}",
+                made.target.surface_extent().width,
+                made.target.surface_extent().height,
                 made.target.extent().width,
                 made.target.extent().height,
                 made.target.format()
@@ -226,17 +247,26 @@ fn android_main(app: AndroidApp) {
     log::info!("activity destroyed after {frames} frames");
 }
 
-/// The frame: an interface laid out in the window's own coordinates.
-fn compose(extent: Extent2D) -> emblema::Result<Recording> {
-    let (w, h) = (extent.width as f32, extent.height as f32);
+/// The frame: an interface laid out in the window's own coordinates, `window`,
+/// and drawn into an image of `image` through `turn`.
+///
+/// On a display turned from the way its panel lies, the image is the
+/// panel's way round and the frame is drawn turned to match, so the
+/// compositor shows it as it is and does not turn each frame itself
+/// (`SwapchainTarget::set_pre_rotation`). Upright, the two sizes are one
+/// and the turn is the identity.
+fn compose(image: Extent2D, window: Extent2D, turn: Transform2D) -> emblema::Result<Recording> {
+    let (w, h) = (window.width as f32, window.height as f32);
     // Laid out on a 512 x 556 design -- the header and three cards -- scaled
     // to fit the window in both directions, so the whole picture is on screen
     // in either orientation. The header spans the window; the cards stand in a
     // column centered across it.
     let s = (w / 512.0).min(h / 556.0);
     let column = (w - 512.0 * s) / 2.0;
-    let mut canvas = Canvas::new(extent);
+    let mut canvas = Canvas::new(image);
     canvas.clear(Color::srgb(0.93, 0.94, 0.96, 1.0));
+    // Ahead of everything drawn.
+    canvas.concat(turn);
 
     let header = Rect::new(0.0, 0.0, w, 140.0 * s);
     canvas.draw_rect(

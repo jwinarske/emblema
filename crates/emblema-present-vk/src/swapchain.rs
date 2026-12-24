@@ -134,7 +134,7 @@ pub struct SwapchainTarget {
     device: DeviceToken,
     slot: usize,
     acquired: Option<Acquired>,
-    extent: Extent2D,
+    shown: Extent2D,
     format: PixelFormat,
     vk_format: vk::Format,
     color_space: vk::ColorSpaceKHR,
@@ -152,6 +152,12 @@ pub struct SwapchainTarget {
     /// display differs from the surface's on purpose (see
     /// [`choose_transform`]).
     transform: vk::SurfaceTransformFlagsKHR,
+    /// Whether a rotated surface is given frames drawn rotated; see
+    /// [`Self::set_pre_rotation`].
+    pre_rotate: bool,
+    /// The size of the swapchain's images: `shown` with its sides exchanged
+    /// where the frame is drawn a quarter turn round, and `shown` otherwise.
+    image_extent: Extent2D,
 }
 
 impl SwapchainTarget {
@@ -237,7 +243,7 @@ impl SwapchainTarget {
             device: ctx.device_token(),
             slot: 0,
             acquired: None,
-            extent: Extent2D::new(0, 0),
+            shown: Extent2D::new(0, 0),
             format: PixelFormat::Bgra8Unorm,
             vk_format: vk::Format::B8G8R8A8_UNORM,
             color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
@@ -248,6 +254,8 @@ impl SwapchainTarget {
             engine_rebuilds: 0,
             stale: false,
             transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            pre_rotate: false,
+            image_extent: Extent2D::new(0, 0),
         };
         if let Err(e) = target.rebuild(ctx, Some(extent)) {
             // All of it, not only the slots: a rebuild can fail after making
@@ -398,6 +406,81 @@ impl SwapchainTarget {
         self.mode
     }
 
+    /// Whether a frame for a rotated surface is drawn rotated, and so shown
+    /// by the engine as it is: off by default.
+    ///
+    /// An Android surface says which way its display is turned
+    /// (`currentTransform`). Off, the swapchain asks for upright images and
+    /// the compositor turns each frame, which is right with no help from the
+    /// caller and costs the compositor a pass: on a Fire Max 11 (Mali-G57)
+    /// turned to landscape a light frame was presented every 21 to 24 ms,
+    /// where the same frame drawn already turned was every 16.7 (#524).
+    ///
+    /// On, the swapchain's images are made the way the display's panel lies
+    /// and take the surface's transform, and the caller draws the frame
+    /// turned to match, which a [`emblema_core::Canvas`] does given one
+    /// transform ahead of everything else:
+    ///
+    /// ```ignore
+    /// target.acquire(ctx)?;
+    /// let mut canvas = Canvas::new(target.extent());
+    /// canvas.concat(target.pre_rotation());
+    /// let size = target.surface_extent(); // lay the frame out in this
+    /// ```
+    ///
+    /// [`PresentTarget::extent`] is then the image's size, the surface's
+    /// with its sides exchanged for a quarter turn, and
+    /// [`Self::surface_extent`] the surface's. Both and the transform can
+    /// change whenever the swapchain is rebuilt, which an acquisition does
+    /// when the display has turned, so they are read after acquiring. What
+    /// [`Self::acquired_image`] reads back is the turned frame. A surface
+    /// that is not turned, and every surface off Android, is unaffected:
+    /// the transform is the identity and the two sizes are one.
+    ///
+    /// [`PresentTarget::reconfigure`] goes on taking the surface's size as
+    /// it is seen, so a caller that follows its window compares the window
+    /// with [`Self::surface_extent`], not with `extent()`.
+    ///
+    /// The swapchain is rebuilt here whenever the setting changes, turned
+    /// display or not, so it is set once, after making the target and
+    /// before the first frame. Refused while a frame is acquired: a rebuild
+    /// would drop an image whose acquisition nothing has waited for. If the
+    /// rebuild fails the setting is as it was.
+    pub fn set_pre_rotation(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
+        if self.pre_rotate == on {
+            return Ok(());
+        }
+        self.usable(ctx)?;
+        if self.acquired.is_some() {
+            return Err(Error::Unsupported(
+                "pre-rotation is set between frames; present the acquired one first",
+            ));
+        }
+        self.pre_rotate = on;
+        let rebuilt = self.rebuild(ctx, None);
+        if rebuilt.is_err() {
+            self.pre_rotate = !on;
+            // What there is may have been made for the other setting.
+            self.stale = true;
+        }
+        rebuilt
+    }
+
+    /// The surface's size as the user sees it, which is what a frame is laid
+    /// out in. [`PresentTarget::extent`] unless [`Self::set_pre_rotation`]
+    /// is on and the display is turned a quarter round.
+    pub fn surface_extent(&self) -> Extent2D {
+        self.shown
+    }
+
+    /// The transform that takes a point of the surface as the user sees it
+    /// ([`Self::surface_extent`]) to the image a frame is drawn into: the
+    /// identity unless [`Self::set_pre_rotation`] is on and the display is
+    /// turned. Exact quarter turns, so pixels land on pixels.
+    pub fn pre_rotation(&self) -> emblema_core::Transform2D {
+        pre_rotation(self.transform, self.image_extent)
+    }
+
     /// The image acquired for this frame, for reading back what was drawn.
     ///
     /// A presented frame is not observable without a display, so this is how a
@@ -448,8 +531,11 @@ impl SwapchainTarget {
             vk::PresentModeKHR::FIFO
         };
 
-        let extent = resolve_extent(&capabilities, requested.unwrap_or(self.extent));
-        let transform = choose_transform(&capabilities);
+        let (extent, image_extent, transform) = geometry(
+            &capabilities,
+            requested.unwrap_or(self.shown),
+            self.pre_rotate,
+        );
         if extent.width == 0 || extent.height == 0 {
             // A minimized window reports a zero extent, and a swapchain of that
             // size is invalid. Reporting rather than creating one lets a frame
@@ -473,8 +559,8 @@ impl SwapchainTarget {
             .image_format(vk_format)
             .image_color_space(color_space)
             .image_extent(vk::Extent2D {
-                width: extent.width,
-                height: extent.height,
+                width: image_extent.width,
+                height: image_extent.height,
             })
             .image_array_layers(1)
             // Transfer destination as well as attachment, because reading a
@@ -519,7 +605,7 @@ impl SwapchainTarget {
             // or transitions from whatever it left behind.
             // Wrapped as the context's device's, so that after a recovery
             // they are refused like anything else that device made.
-            .map(|image| ctx.wrap_image(image, extent, format, vk::ImageLayout::UNDEFINED))
+            .map(|image| ctx.wrap_image(image, image_extent, format, vk::ImageLayout::UNDEFINED))
             .collect();
 
         self.rendered.clear();
@@ -530,7 +616,8 @@ impl SwapchainTarget {
             self.rendered.push(semaphore);
         }
 
-        self.extent = extent;
+        self.shown = extent;
+        self.image_extent = image_extent;
         self.format = format;
         self.vk_format = vk_format;
         self.color_space = color_space;
@@ -557,9 +644,12 @@ impl SwapchainTarget {
                 .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
         };
         match capabilities {
-            Ok(capabilities) => {
-                !only_the_chosen_transform_differs(&capabilities, self.extent, self.transform)
-            }
+            Ok(capabilities) => !only_the_chosen_transform_differs(
+                &capabilities,
+                self.shown,
+                self.transform,
+                self.pre_rotate,
+            ),
             Err(_) => true,
         }
     }
@@ -777,8 +867,12 @@ impl SwapchainTarget {
 }
 
 impl PresentTarget<VulkanHal> for SwapchainTarget {
+    /// The size of the image a frame is drawn into. With
+    /// [`SwapchainTarget::set_pre_rotation`] on a display turned a quarter
+    /// round, that is the surface's size with its sides exchanged;
+    /// [`SwapchainTarget::surface_extent`] is the surface's own.
     fn extent(&self) -> Extent2D {
-        self.extent
+        self.image_extent
     }
 
     fn format(&self) -> PixelFormat {
@@ -1159,12 +1253,25 @@ fn choose_composite_alpha(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::Comp
 /// upright: on a rotated Android display the compositor then rotated the
 /// frame a second time and stretched it to fit (#423). Asking for identity
 /// leaves the rotation to the compositor, which costs it a pass on a rotated
-/// display and is right on every one. Drawing rotated to save that pass would
-/// need the renderer and every caller to apply the transform, and is not done.
+/// display and is right on every one. Drawing rotated to save that pass needs
+/// the caller to draw the frame turned, and is what `pre_rotate` asks for.
 ///
 /// The surface's own transform where identity is not offered, since nothing
 /// else is valid there.
-fn choose_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTransformFlagsKHR {
+///
+/// With `pre_rotate` the caller has taken the turning on
+/// ([`SwapchainTarget::set_pre_rotation`]): a surface turned by a quarter or
+/// a half is given its own transform, and the compositor shows the frame as
+/// it is. A mirrored one is not something a rotation answers, and is left to
+/// the compositor as before.
+fn choose_transform(
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+    pre_rotate: bool,
+) -> vk::SurfaceTransformFlagsKHR {
+    let current = capabilities.current_transform;
+    if pre_rotate && is_turn(current) && capabilities.supported_transforms.contains(current) {
+        return current;
+    }
     if capabilities
         .supported_transforms
         .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
@@ -1173,6 +1280,82 @@ fn choose_transform(capabilities: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTra
     } else {
         capabilities.current_transform
     }
+}
+
+/// What a swapchain for this surface is made with: the surface's size as it
+/// is seen, the size of the images, and their transform.
+///
+/// The two sizes differ only where the caller draws turned frames and the
+/// surface is a quarter turn round. Should the surface not allow images of
+/// the exchanged size, the frame is left to the compositor as it is with
+/// `pre_rotate` off, and not asked for at a size the surface refuses.
+fn geometry(
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+    requested: Extent2D,
+    pre_rotate: bool,
+) -> (Extent2D, Extent2D, vk::SurfaceTransformFlagsKHR) {
+    let shown = resolve_extent(capabilities, requested);
+    let transform = choose_transform(capabilities, pre_rotate);
+    let image = rotated_extent(shown, transform);
+    let (min, max) = (capabilities.min_image_extent, capabilities.max_image_extent);
+    let fits = (min.width..=max.width).contains(&image.width)
+        && (min.height..=max.height).contains(&image.height);
+    if image != shown && !fits {
+        return (shown, shown, choose_transform(capabilities, false));
+    }
+    (shown, image, transform)
+}
+
+/// Whether `transform` is a quarter, a half or three quarters of a turn and
+/// nothing else.
+fn is_turn(transform: vk::SurfaceTransformFlagsKHR) -> bool {
+    transform == vk::SurfaceTransformFlagsKHR::ROTATE_90
+        || transform == vk::SurfaceTransformFlagsKHR::ROTATE_180
+        || transform == vk::SurfaceTransformFlagsKHR::ROTATE_270
+}
+
+/// The size of an image presented with `transform` to a surface of `extent`:
+/// the sides exchanged for a quarter turn either way.
+fn rotated_extent(extent: Extent2D, transform: vk::SurfaceTransformFlagsKHR) -> Extent2D {
+    if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90
+        || transform == vk::SurfaceTransformFlagsKHR::ROTATE_270
+    {
+        Extent2D::new(extent.height, extent.width)
+    } else {
+        extent
+    }
+}
+
+/// From the surface as the user sees it to an image of `image` presented
+/// with `transform`.
+///
+/// `ROTATE_90` says the image's content is turned a quarter clockwise from
+/// how it is to be seen, so the surface's (x, y) is the image's
+/// (width - y, x); the others follow. Written as whole numbers and not from
+/// a sine and a cosine, so that a pixel lands on a pixel.
+fn pre_rotation(
+    transform: vk::SurfaceTransformFlagsKHR,
+    image: Extent2D,
+) -> emblema_core::Transform2D {
+    let (w, h) = (image.width as f32, image.height as f32);
+    // The x axis, the y axis and the origin of the surface, in the image.
+    let (x, y, origin) = if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90 {
+        ([0.0, 1.0], [-1.0, 0.0], [w, 0.0])
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_180 {
+        ([-1.0, 0.0], [0.0, -1.0], [w, h])
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_270 {
+        ([0.0, -1.0], [1.0, 0.0], [0.0, h])
+    } else {
+        return emblema_core::Transform2D::IDENTITY;
+    };
+    #[rustfmt::skip]
+    let columns = [
+        x[0], x[1], 0.0, 0.0,
+        y[0], y[1], 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        origin[0], origin[1], 0.0, 1.0,
+    ];
+    emblema_core::Transform2D::from_column_major_4x4(&columns)
 }
 
 /// Whether a suboptimal report is only the transform this swapchain chose.
@@ -1186,9 +1369,10 @@ fn only_the_chosen_transform_differs(
     capabilities: &vk::SurfaceCapabilitiesKHR,
     extent: Extent2D,
     transform: vk::SurfaceTransformFlagsKHR,
+    pre_rotate: bool,
 ) -> bool {
     transform != capabilities.current_transform
-        && choose_transform(capabilities) == transform
+        && choose_transform(capabilities, pre_rotate) == transform
         && resolve_extent(capabilities, extent) == extent
 }
 
@@ -1367,13 +1551,15 @@ mod tests {
         assert!(only_the_chosen_transform_differs(
             &rotated(2272, 1080),
             landscape,
-            identity
+            identity,
+            false
         ));
         // Resized while rotated: a real change, and rebuilt.
         assert!(!only_the_chosen_transform_differs(
             &rotated(1800, 1080),
             landscape,
-            identity
+            identity,
+            false
         ));
         // A surface whose transform matches has no such explanation, so a
         // suboptimal report from it is rebuilt as before -- Wayland's among
@@ -1396,7 +1582,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!only_the_chosen_transform_differs(
-            &upright, landscape, identity
+            &upright, landscape, identity, false
         ));
     }
 
@@ -1410,19 +1596,26 @@ mod tests {
         // An Android display turned to landscape: the surface reports the
         // rotation, and the frame is still drawn upright.
         assert_eq!(
-            choose_transform(&with(
-                vk::SurfaceTransformFlagsKHR::IDENTITY | vk::SurfaceTransformFlagsKHR::ROTATE_90,
-                vk::SurfaceTransformFlagsKHR::ROTATE_90,
-            )),
+            choose_transform(
+                &with(
+                    vk::SurfaceTransformFlagsKHR::IDENTITY
+                        | vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                    vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                ),
+                false
+            ),
             vk::SurfaceTransformFlagsKHR::IDENTITY
         );
         // A surface that cannot take identity gets its own transform, the
         // only one it allows.
         assert_eq!(
-            choose_transform(&with(
-                vk::SurfaceTransformFlagsKHR::ROTATE_180,
-                vk::SurfaceTransformFlagsKHR::ROTATE_180,
-            )),
+            choose_transform(
+                &with(
+                    vk::SurfaceTransformFlagsKHR::ROTATE_180,
+                    vk::SurfaceTransformFlagsKHR::ROTATE_180,
+                ),
+                false
+            ),
             vk::SurfaceTransformFlagsKHR::ROTATE_180
         );
     }
@@ -1534,5 +1727,285 @@ mod tests {
             .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
             .collect();
         assert!(errors.is_empty(), "validation errors: {errors:?}");
+    }
+}
+
+#[cfg(test)]
+mod pre_rotation_tests {
+    use super::*;
+    use emblema_core::{Canvas, Color, GradientStop, Layer, Paint, Recording, Rect, Vec2};
+
+    const TURNS: [vk::SurfaceTransformFlagsKHR; 3] = [
+        vk::SurfaceTransformFlagsKHR::ROTATE_90,
+        vk::SurfaceTransformFlagsKHR::ROTATE_180,
+        vk::SurfaceTransformFlagsKHR::ROTATE_270,
+    ];
+
+    #[test]
+    fn a_turned_surface_is_given_its_transform_only_when_asked() {
+        let identity = vk::SurfaceTransformFlagsKHR::IDENTITY;
+        for turn in TURNS {
+            let capabilities = vk::SurfaceCapabilitiesKHR {
+                supported_transforms: identity | turn,
+                current_transform: turn,
+                current_extent: vk::Extent2D {
+                    width: 2000,
+                    height: 1200,
+                },
+                ..Default::default()
+            };
+            assert_eq!(choose_transform(&capabilities, false), identity);
+            assert_eq!(choose_transform(&capabilities, true), turn);
+            // Made with the surface's transform, a suboptimal report has no
+            // deliberate difference to explain it, and rebuilds: the display
+            // has turned again, or been resized.
+            let surface = Extent2D::new(2000, 1200);
+            assert!(!only_the_chosen_transform_differs(
+                &capabilities,
+                surface,
+                turn,
+                true
+            ));
+            // And one made upright before the caller asked is rebuilt too.
+            assert!(!only_the_chosen_transform_differs(
+                &capabilities,
+                surface,
+                identity,
+                true
+            ));
+        }
+        // Not turned: nothing changes for asking.
+        let upright = vk::SurfaceCapabilitiesKHR {
+            supported_transforms: identity,
+            current_transform: identity,
+            ..Default::default()
+        };
+        assert_eq!(choose_transform(&upright, true), identity);
+        // Mirrored is not a turn, and a turn the surface does not offer
+        // cannot be asked for.
+        let mirrored = vk::SurfaceCapabilitiesKHR {
+            supported_transforms: identity | vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            current_transform: vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            ..Default::default()
+        };
+        assert_eq!(choose_transform(&mirrored, true), identity);
+        let unoffered = vk::SurfaceCapabilitiesKHR {
+            supported_transforms: identity,
+            current_transform: vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ..Default::default()
+        };
+        assert_eq!(choose_transform(&unoffered, true), identity);
+    }
+
+    #[test]
+    fn a_quarter_turn_exchanges_the_sides_and_maps_corner_to_corner() {
+        let surface = Extent2D::new(2000, 1200);
+        let across = Extent2D::new(1200, 2000);
+        let quarter = vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        let half = vk::SurfaceTransformFlagsKHR::ROTATE_180;
+        let three = vk::SurfaceTransformFlagsKHR::ROTATE_270;
+        assert_eq!(rotated_extent(surface, quarter), across);
+        assert_eq!(rotated_extent(surface, three), across);
+        assert_eq!(rotated_extent(surface, half), surface);
+        assert_eq!(
+            rotated_extent(surface, vk::SurfaceTransformFlagsKHR::IDENTITY),
+            surface
+        );
+
+        let at = |turn, image, x: f32, y: f32| {
+            let p = pre_rotation(turn, image).project_point2(Vec2::new(x, y));
+            (p.x, p.y)
+        };
+        // The surface's top left, top right and bottom left, in the image.
+        assert_eq!(at(quarter, across, 0.0, 0.0), (1200.0, 0.0));
+        assert_eq!(at(quarter, across, 2000.0, 0.0), (1200.0, 2000.0));
+        assert_eq!(at(quarter, across, 0.0, 1200.0), (0.0, 0.0));
+        assert_eq!(at(three, across, 0.0, 0.0), (0.0, 2000.0));
+        assert_eq!(at(three, across, 2000.0, 0.0), (0.0, 0.0));
+        assert_eq!(at(three, across, 0.0, 1200.0), (1200.0, 2000.0));
+        assert_eq!(at(half, surface, 0.0, 0.0), (2000.0, 1200.0));
+        assert_eq!(at(half, surface, 2000.0, 1200.0), (0.0, 0.0));
+        assert_eq!(
+            pre_rotation(vk::SurfaceTransformFlagsKHR::IDENTITY, surface),
+            emblema_core::Transform2D::IDENTITY
+        );
+    }
+
+    #[test]
+    fn a_swapchain_for_a_turned_surface_has_the_panels_size() {
+        let quarter = vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        let identity = vk::SurfaceTransformFlagsKHR::IDENTITY;
+        let turned = |max: (u32, u32)| vk::SurfaceCapabilitiesKHR {
+            supported_transforms: identity | quarter,
+            current_transform: quarter,
+            current_extent: vk::Extent2D {
+                width: 2000,
+                height: 1200,
+            },
+            min_image_extent: vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: vk::Extent2D {
+                width: max.0,
+                height: max.1,
+            },
+            ..Default::default()
+        };
+        let seen = Extent2D::new(2000, 1200);
+        let asked = Extent2D::new(640, 480);
+        let roomy = turned((4096, 4096));
+        assert_eq!(geometry(&roomy, asked, false), (seen, seen, identity));
+        assert_eq!(
+            geometry(&roomy, asked, true),
+            (seen, Extent2D::new(1200, 2000), quarter)
+        );
+        // A surface that takes images of its own size and no other is left
+        // to the compositor, not asked for a size it refuses.
+        assert_eq!(
+            geometry(&turned((2000, 1200)), asked, true),
+            (seen, seen, identity)
+        );
+    }
+
+    /// A frame of the kinds of thing an interface has, laid out in `surface`
+    /// and drawn through `first`.
+    fn frame(image: Extent2D, surface: Extent2D, first: emblema_core::Transform2D) -> Recording {
+        let (w, h) = (surface.width as f32, surface.height as f32);
+        let mut canvas = Canvas::new(image);
+        canvas.clear(Color::srgb(0.93, 0.94, 0.96, 1.0));
+        canvas.concat(first);
+        canvas
+            .draw_rect(
+                Rect::new(0.0, 0.0, w, 40.0),
+                &Paint::linear_gradient(
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(w, 40.0),
+                    vec![
+                        GradientStop::new(Color::srgb(0.1, 0.2, 0.6, 1.0), 0.0),
+                        GradientStop::new(Color::srgb(0.6, 0.2, 0.5, 1.0), 1.0),
+                    ],
+                ),
+            )
+            .expect("a header");
+        canvas.save();
+        canvas
+            .clip_rect(Rect::new(12.0, 52.0, w - 12.0, h - 12.0))
+            .expect("a clip");
+        canvas.save_layer_bounds(
+            Layer::opacity(0.4).with_blur(5.0),
+            Rect::new(20.0, 60.0, w - 20.0, 130.0),
+        );
+        canvas
+            .draw_rrect(
+                Rect::new(30.0, 70.0, w - 30.0, 120.0),
+                10.0,
+                &Paint::fill(Color::srgb(0.0, 0.0, 0.0, 1.0)),
+            )
+            .expect("a shadow");
+        canvas.restore();
+        canvas
+            .draw_rrect(
+                Rect::new(30.0, 66.0, w - 30.0, 116.0),
+                10.0,
+                &Paint::fill(Color::srgb(1.0, 1.0, 1.0, 1.0)),
+            )
+            .expect("a card");
+        canvas
+            .draw_circle(
+                Vec2::new(56.0, 91.0),
+                16.0,
+                &Paint::fill(Color::srgb(0.95, 0.55, 0.2, 1.0)),
+            )
+            .expect("a badge");
+        canvas
+            .draw_rect(
+                Rect::new(84.0, 85.0, w - 44.0, 97.0),
+                &Paint::fill(Color::srgb(0.3, 0.6, 0.95, 0.8)).with_anti_alias(false),
+            )
+            .expect("a bar");
+        canvas.restore();
+        canvas.finish()
+    }
+
+    /// The frame drawn turned is the upright frame turned: the route
+    /// [`SwapchainTarget::set_pre_rotation`] asks of a caller draws the
+    /// picture the compositor would otherwise have turned.
+    ///
+    /// The gradient is compared by the means of 8x8 blocks: its dither is
+    /// laid by the image's pixels, which a turn moves, so single pixels
+    /// differ by up to four levels while a block's mean holds to a fifth of
+    /// one, and a gradient displaced by a pixel would move it by more than
+    /// a half. Everything else, the blurred layer and the antialiased edges
+    /// included, came out the same to the bit on RADV and on lavapipe, and
+    /// is held to one level for a driver that rounds otherwise.
+    ///
+    /// The turn that draws the frame is the one that finds its pixels here,
+    /// so this does not tell a quarter turn from three: the corners above
+    /// do.
+    #[test]
+    fn a_frame_drawn_turned_is_the_upright_frame_turned() {
+        use emblema_hal::PixelFormat;
+        use emblema_hal_vulkan::{DevicePreference, VulkanHal};
+        let Ok(mut ctx) = VulkanContext::new(DevicePreference::Auto) else {
+            eprintln!("no Vulkan device; not run");
+            return;
+        };
+        let surface = Extent2D::new(200, 144);
+        let upright = emblema_core::render_offscreen_into::<VulkanHal>(
+            &mut ctx,
+            &frame(surface, surface, emblema_core::Transform2D::IDENTITY),
+            &[],
+            PixelFormat::Rgba8Unorm,
+        )
+        .expect("the upright frame");
+        for turn in TURNS {
+            let image = rotated_extent(surface, turn);
+            let first = pre_rotation(turn, image);
+            let turned = emblema_core::render_offscreen_into::<VulkanHal>(
+                &mut ctx,
+                &frame(image, surface, first),
+                &[],
+                PixelFormat::Rgba8Unorm,
+            )
+            .expect("the turned frame");
+            let mut worst = 0u8;
+            let mut differing = 0usize;
+            // Sums over the header's 8x8 blocks, a channel each, both ways.
+            let blocks = (surface.width as usize / 8) * 5;
+            let mut sums = vec![[0i32; 2]; blocks * 4];
+            for y in 0..surface.height {
+                for x in 0..surface.width {
+                    // The center of the surface's pixel, in the image.
+                    let p = first.project_point2(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
+                    let (ix, iy) = (p.x.floor() as u32, p.y.floor() as u32);
+                    let a = (y * surface.width + x) as usize * 4;
+                    let b = (iy * image.width + ix) as usize * 4;
+                    for c in 0..4 {
+                        let d = upright[a + c].abs_diff(turned[b + c]);
+                        // The header is the gradient, to row 40.
+                        if y < 40 {
+                            let block =
+                                (y as usize / 8) * (surface.width as usize / 8) + x as usize / 8;
+                            sums[block * 4 + c][0] += i32::from(upright[a + c]);
+                            sums[block * 4 + c][1] += i32::from(turned[b + c]);
+                        } else {
+                            worst = worst.max(d);
+                        }
+                        differing += usize::from(d > 0);
+                    }
+                }
+            }
+            let dithered = sums
+                .iter()
+                .map(|s| (s[0] - s[1]).abs() as f32 / 64.0)
+                .fold(0.0f32, f32::max);
+            eprintln!("{turn:?}: worst {worst}, gradient blocks {dithered:.2}, {differing} differ");
+            assert!(worst <= 1, "{turn:?}: a channel differs by {worst}");
+            assert!(
+                dithered <= 0.5,
+                "{turn:?}: a gradient block is {dithered} off"
+            );
+        }
     }
 }

@@ -2697,10 +2697,11 @@ independently; cloned versus extended policy belongs to the application.
 plane rotation property where the hardware supports the needed rotation for the
 chosen format and modifier, and to pre-rotate via a transform on the root
 canvas otherwise, choosing on capability. None of it is written: there is no
-KMS rotation in the presentation crates and no pre-rotation path either. A
-panel mounted rotated comes out rotated. (A window is another matter. The
-Vulkan swapchain asks for the identity transform, so a rotated Android
-display is rotated by its compositor (#423).)
+KMS rotation in the presentation crates and no pre-rotation path for a panel
+either. A panel mounted rotated comes out rotated. (A window is another
+matter. The Vulkan swapchain asks for the identity transform, so a rotated
+Android display is rotated by its compositor (#423), unless the caller asks
+to draw its frames turned, `SwapchainTarget::set_pre_rotation` (#524).)
 
 Hotplug and modeset, in the paragraph above, *are* built — `OutputEvent::Reconfigured`
 and `DrmScanoutTarget::reconfigure` are real — which is why this one is worth
