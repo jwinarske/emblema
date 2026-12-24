@@ -52,6 +52,22 @@ frame out in `SwapchainTarget::surface_extent()`. The same frame is then
 presented every 16.7 ms in every orientation. Off by default, and nothing
 changes for a surface that is not turned. The Android example uses it (#524).
 
+**A layer with nothing on its target is not rendered.** A layer is narrowed
+to what was drawn in it, and one that was empty, or held only what lay
+outside its target, kept the whole size it was opened with: a target cleared
+and composited to no effect. Four such in a 1920x1080 frame made it 10.8 ms
+on RADV; it now takes what the frame does without them, under 1 ms. Left out
+only where an empty layer is nothing: not under a destructive blend mode, a
+filter over the layer or a color filter on the layer, nor where its geometry
+cannot be bounded (#526).
+
+**A layer under a perspective that crosses the vanishing line keeps its
+content.** The bound a layer is narrowed to took a vertex behind the viewer
+for one in front, and came out somewhere nothing is drawn: a rectangle from
+x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
+pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
+keeps the size it was opened with (#526).
+
 **A blur wider than a deviation of eight is run on a smaller copy.** A blur
 pass reads a tap for every texel of its radius, and until now the image was
 only made smaller once the radius outgrew the thirty-two taps a pass may

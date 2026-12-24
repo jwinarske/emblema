@@ -207,7 +207,11 @@ fn a_dilation_walks_the_callers_axes_after_a_quarter_turn() {
     canvas.save_layer(layer);
     canvas
         .draw_rect(
-            Rect::new(-60.0, 20.0, -20.0, 60.0),
+            // On the target once turned: the quarter turn takes (x, y) to
+            // (-y, x). It was at (-60..-20, 20..60), which the turn puts off
+            // the target, and a layer with nothing on its target is no
+            // longer rendered (#526).
+            Rect::new(20.0, -60.0, 60.0, -20.0),
             &Paint::fill(Color::WHITE),
         )
         .expect("a rect inside the turned space");
