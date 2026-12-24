@@ -253,6 +253,21 @@ pub struct BufferDescriptor {
 /// a block's size also takes memory from the driver each time. An embedder
 /// that knows its targets picks its own.
 ///
+/// On a device with one kind of memory (V3D, lavapipe) an upload's staging
+/// is placed in the blocks textures are in, and freed a submission later it
+/// leaves a hole between textures that last. How many blocks a set of
+/// images ends up spread over then depends on how much staging was live at
+/// once, which is how many uploads the caller recorded before submitting:
+/// 120 mipmapped images of 1080x1920 on lavapipe reserved 1312 MiB uploaded
+/// one to a submission, 1664 MiB at eight and 1824 MiB at sixteen, for
+/// 1277 MiB of images (#510). A caller that records uploads bounds them by
+/// bytes: up to the 32 MiB of upload buffers a context keeps, little is
+/// lost. Giving such staging memory of its own instead was measured and
+/// not taken: each burst past the kept buffers then takes fresh memory from
+/// the driver, 0.4 ms a MiB on a Raspberry Pi 5 on the thread that draws,
+/// and a run that held the blocks an earlier run counted would no longer be
+/// holding what its uploads use.
+///
 /// A device with one kind of memory, every type of it mapped by the host, has
 /// no block of the first kind: there the larger of the two is the size of
 /// every block, so a texture is placed in a block of `device` at least.

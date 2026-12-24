@@ -249,6 +249,12 @@ pub trait HalContext {
 
     /// [`Self::write_texture`], on the terms of [`Self::record_batch_textured`].
     /// The pixels are the caller's again once it returns.
+    ///
+    /// The copy made of them lives until the submission has finished, so
+    /// what is recorded before one is memory held at once. A caller loading
+    /// many images bounds it by bytes and submits: see
+    /// [`MemoryBlocks`] for what an unbounded burst
+    /// costs on a device with one kind of memory.
     fn record_write_texture(
         &mut self,
         texture: &mut <Self::Hal as Hal>::Texture,
