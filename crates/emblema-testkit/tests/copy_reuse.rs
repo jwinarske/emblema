@@ -200,8 +200,11 @@ fn panels(every_read_cuts: bool, in_shader: bool) -> Recording {
     for row in 0..4 {
         for column in 0..4 {
             let at = Vec2::new(10.0 + 62.0 * column as f32, 8.0 + 60.0 * row as f32);
-            // Before the panel, somewhere about it: a blur of this size
-            // reads eight pixels past the panel's own edge.
+            // Before the panel, somewhere about it. The blur's taps reach
+            // twelve pixels past the panel's own edge at the wider of the
+            // two deviations, where a draw may lie without lying under the
+            // panel: what they read there is the panel's edge and not the
+            // draw, so a copy made before the draw still serves.
             let away = offsets[which % offsets.len()];
             let scaled = Vec2::new(away.x * 2.0, away.y * 2.5);
             plain(&mut canvas, at, scaled, which);
@@ -209,7 +212,8 @@ fn panels(every_read_cuts: bool, in_shader: bool) -> Recording {
             canvas
                 .clip_rect(Rect::new(at.x, at.y, at.x + 34.0, at.y + 28.0))
                 .expect("a clip");
-            let mut layer = Layer::opacity(1.0).with_backdrop_blur(2.5);
+            let sigma = if column % 2 == 0 { 2.5 } else { 7.0 };
+            let mut layer = Layer::opacity(1.0).with_backdrop_blur(sigma);
             if row == 2 {
                 // One capture for the row, filtered whole.
                 layer = layer.with_backdrop_id(5);
