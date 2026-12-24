@@ -1457,9 +1457,10 @@ Dilation and erosion are separable in the same way a Gaussian is -- a
 rectangular structuring element is the product of two intervals, so one pass
 per axis gives the square of taps -- and the two filters share the machinery
 that makes a pass over a finished layer. They part company at the tap budget.
-A shader loop has to be bounded, and the blur handles a sigma past that budget
-by spreading its taps further apart: a missed sample costs a little smoothness,
-and the result is still a blur.
+A shader loop has to be bounded, and the blur stays inside the bound by
+running on a smaller copy of the image, or where a layer is too small to
+halve again by spreading its taps further apart: a missed sample costs a little
+smoothness, and the result is still a blur.
 
 That trade does not exist here. The output is a maximum, so a sample the loop
 skips is not a small error in a weighting, it is a scallop in the edge, and the
@@ -3221,11 +3222,15 @@ did; it is 743 instructions and 110 uniforms against 3,376 and 527. See
   point, and covering the curve better made every blur here about seventeen
   percent wider than the same request gives it.
 
-  A shader loop is bounded, so past a sigma of about nineteen the radius no
-  longer fits in the taps. The image is halved until it does, each halving a
-  pass of its own, and the deviation shrinks with it — a linear sample at the
-  center of a two-by-two block averages exactly those four texels, so the
-  sampler is the box filter and the chain needs no kernel. The composite that
+  A pass reads a tap for every texel of its radius, so a wide blur at full
+  size is the most expensive kind, and past a sigma of about nineteen the
+  radius no longer fits in the taps a bounded shader loop may take. So above a
+  sigma of eight the image is halved until eight or less is left, each halving
+  a pass of its own, and the deviation shrinks with it — a linear sample at
+  the center of a two-by-two block averages exactly those four texels, so the
+  sampler is the box filter and the chain needs no kernel. A halving takes
+  four such samples, half a texel apart, because a layer of an odd size puts
+  one sample off the center of its block. The composite that
   puts the layer back maps clip space to a normalized coordinate, so it does not
   care what resolution answers. Upstream does the same thing in one resample
   through a shader written for it; the chain is the same reduction reached by a

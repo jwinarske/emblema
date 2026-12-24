@@ -87,7 +87,7 @@ fn radii(build: impl FnOnce(&mut Canvas)) -> Vec<f32> {
     found
 }
 
-const SIGMA: f32 = 8.0;
+const SIGMA: f32 = 4.0;
 
 fn blur() -> ImageFilter {
     ImageFilter::Blur {
@@ -99,8 +99,9 @@ fn blur() -> ImageFilter {
 /// A layer's own blur and the same blur handed over as a filter agree.
 ///
 /// The two spellings `save_layer_filtered`'s own documentation calls the same
-/// operation. Under a scale of two an eight-pixel sigma is sixteen device pixels,
-/// and both must say so.
+/// operation. Under a scale of two a four-pixel sigma is eight device pixels,
+/// and both must say so. Four, because past eight device pixels a blur is run
+/// on a smaller copy and the sigma recorded is what that left.
 #[test]
 fn a_layers_blur_and_a_filters_blur_are_the_same_length() {
     let own = sigmas(|canvas| {

@@ -435,14 +435,17 @@ fn a_shadows_offset_is_fixed_in_device_pixels() {
     }
 }
 
-/// A blur too wide for its tap budget shrinks the image instead of spreading.
+/// A blur wider than a deviation of eight shrinks the image it blurs.
 ///
-/// The taps are one per texel while the kernel's radius fits in the budget.
-/// Past that this used to hold the count and spread them apart, which keeps the
+/// A pass reads a tap for every texel of its radius. Long ago a radius past
+/// the thirty-two a pass may take had its taps spread apart, which keeps the
 /// blur the right width but samples it more and more coarsely — the gaps show
 /// as steps in a smooth ramp. Upstream blurs a smaller copy instead, so the
 /// taps stay one per texel and it is the image that loses detail rather than
-/// the kernel; for a blur this wide that detail was leaving anyway.
+/// the kernel; for a blur this wide that detail was leaving anyway. That
+/// started where the radius outgrew the taps, at about nineteen, and since
+/// #515 starts above eight, because the blurs just under nineteen cost the
+/// most of all.
 ///
 /// Counted in passes because that is what the reduction is: each halving is a
 /// pass of its own. A full-frame blurred layer is four — the layer, two blur
@@ -451,7 +454,7 @@ fn a_shadows_offset_is_fixed_in_device_pixels() {
 /// That the reduction loses no light is checked next door, by the energy test,
 /// which runs at a deviation of twenty-four and so takes this path.
 #[test]
-fn a_blur_past_the_tap_budget_shrinks_what_it_blurs() {
+fn a_blur_wider_than_eight_shrinks_what_it_blurs() {
     let extent = Extent2D::new(256, 256);
     let passes_for = |sigma: f32| -> usize {
         let mut canvas = Canvas::new(extent);
@@ -467,28 +470,27 @@ fn a_blur_past_the_tap_budget_shrinks_what_it_blurs() {
         canvas.finish().passes.len()
     };
 
-    // Under the budget nothing is added. The radius is `(sigma - 0.5) * sqrt(3)`
-    // against a budget of thirty-two, so it fits up to a deviation of about
-    // nineteen.
-    assert_eq!(passes_for(8.0), 4, "a narrow blur should not be reduced");
-    assert_eq!(
-        passes_for(18.0),
-        4,
-        "a blur inside the budget should not be reduced"
-    );
+    // At a deviation of eight or less nothing is added.
+    assert_eq!(passes_for(4.0), 4, "a narrow blur should not be reduced");
+    assert_eq!(passes_for(8.0), 4, "a blur of eight should not be reduced");
 
-    // Past it, one halving, then another each time the radius doubles again.
+    // Past it, one halving, then another each time the deviation doubles
+    // again. Twelve and eighteen were not reduced until #515, and cost more
+    // than twenty did.
     assert_eq!(
-        passes_for(20.0),
+        passes_for(8.5),
         5,
-        "a blur past the budget should be halved once"
+        "a blur past eight should be halved once"
     );
+    assert_eq!(passes_for(12.0), 5, "and one of twelve");
     assert_eq!(
-        passes_for(40.0),
-        6,
-        "twice the deviation should halve once more"
+        passes_for(16.0),
+        5,
+        "sixteen halves to eight, which needs no more"
     );
-    assert_eq!(passes_for(80.0), 7, "and again");
+    assert_eq!(passes_for(18.0), 6, "past sixteen should halve once more");
+    assert_eq!(passes_for(40.0), 7, "and again");
+    assert_eq!(passes_for(80.0), 8, "and again");
 
     // The reduction is bounded by the deviation, which is bounded too, so a
     // request no image could satisfy does not spawn passes without end.
@@ -501,7 +503,7 @@ fn a_blur_past_the_tap_budget_shrinks_what_it_blurs() {
 
 /// A blur far wider than what it is blurring still draws, and draws nothing odd.
 ///
-/// The reduction halves a target until the kernel's radius fits the tap budget,
+/// The reduction halves a target until the deviation left is eight or less,
 /// and a large enough deviation asks for more halvings than a small target has
 /// pixels to give. The extent is floored at one texel so a pass never asks a
 /// device for a texture of no width; what the loop's own guard adds is stopping
@@ -704,7 +706,7 @@ fn a_blur_preserves_the_total_light_in_the_frame() {
     let (unblurred, _) = total(&mut ctx, 0.0);
     assert!(unblurred > 0.0, "the unblurred square drew nothing");
 
-    // Past the tap budget as well as under it, since that is where normalizing
+    // Reduced blurs as well as those that are not, since that is where normalizing
     // by the analytic integral would start to show.
     for sigma in [2.0f32, 8.0, 24.0] {
         let (blurred, lit_edge) = total(&mut ctx, sigma);
@@ -4783,6 +4785,66 @@ fn a_tint_recolors_an_image_and_keeps_it_premultiplied() {
     ctx.destroy_image(image);
 }
 
+/// A sprite drawn smaller with [`Sampling::Halving`] reads nothing outside its
+/// selection.
+///
+/// The quality takes four reads around the coordinate, up to half a texel
+/// out, and a selection's edge is a texel boundary: a read half a texel past
+/// the last center is half the neighbor. The left half of the sheet is black
+/// and the right half white, the left is what is selected, and so any light at
+/// all is the neighbor. Drawn straight at several sizes, and turned, where a
+/// pixel covers more of the sheet along each of its axes than the scale says.
+#[test]
+fn a_halved_sprite_reads_nothing_outside_its_selection() {
+    let Some(mut ctx) = context() else { return };
+    let size = Extent2D::new(16, 16);
+    let mut sheet = vec![0u8; 16 * 16 * 4];
+    for (i, texel) in sheet.chunks_mut(4).enumerate() {
+        let lit = if i % 16 >= 8 { 255 } else { 0 };
+        texel.copy_from_slice(&[lit, lit, lit, 255]);
+    }
+    let mut image = ctx
+        .create_image(size, PixelFormat::Rgba8Unorm)
+        .expect("image");
+    ctx.write_image(&mut image, &sheet).expect("upload");
+
+    let draw = |ctx: &mut Context, image: &_, width: f32, turned: f32| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::BLACK);
+        canvas.translate(64.0, 64.0).rotate(turned);
+        let onto = Rect::new(0.0, 0.0, width, width * 2.0);
+        canvas
+            .draw_rect(
+                onto,
+                &Paint::image(0, onto)
+                    .with_source_pixels(Rect::new(0.0, 0.0, 8.0, 16.0), size)
+                    .with_sampling(Sampling::Halving)
+                    .with_anti_alias(false),
+            )
+            .expect("sprite");
+        let mut surface = ctx
+            .create_surface(SIZE, PixelFormat::Rgba8Unorm)
+            .expect("surface");
+        ctx.draw_with_images(&mut surface, &canvas.finish(), &[image])
+            .expect("draw");
+        let pixels = ctx.read(&mut surface).expect("read");
+        ctx.destroy_surface(surface);
+        pixels
+    };
+    for width in [8.0f32, 6.0, 4.0, 3.0, 2.0] {
+        for turned in [0.0f32, 0.3, std::f32::consts::FRAC_PI_4, 1.2] {
+            let pixels = draw(&mut ctx, &image, width, turned);
+            let brightest = pixels.chunks(4).map(|p| p[0]).max().expect("pixels");
+            assert_eq!(
+                brightest, 0,
+                "a black selection {width} wide, turned {turned}, came out with \
+                 {brightest} of its white neighbor in it"
+            );
+        }
+    }
+    ctx.destroy_image(image);
+}
+
 #[test]
 fn a_sprite_can_be_drawn_from_a_sheet_by_naming_its_texels() {
     let Some(mut ctx) = context() else { return };
@@ -7098,8 +7160,8 @@ fn a_blur_keeps_softening_past_the_tap_budget() {
     };
     let at = |pixels: &[u8], x: u32, y: u32| pixels[((y * 256 + x) * 4) as usize] as i32;
 
-    // Well past where the radius stops fitting in the tap budget, which is a
-    // little under eleven at thirty-two taps each way.
+    // All of them wide enough to be run on a smaller copy, which is anything
+    // over a deviation of eight.
     let sigmas = [16.0f32, 32.0, 60.0];
     let rendered: Vec<Vec<u8>> = sigmas.iter().map(|s| render(&mut ctx, *s)).collect();
 

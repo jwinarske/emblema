@@ -3700,11 +3700,11 @@ pub fn corpus() -> Vec<Scene> {
         // A blur under an *anisotropic* scale, which is the case one conversion
         // factor cannot carry. `non-parity.md` 20 is the entry: upstream's
         // `ExtractScale` takes the length of each transformed basis vector, so
-        // `scale(2, 3)` on deviations of six and two reaches twelve and six. Here
-        // `Layer::scaled_by` multiplies both by `max_scale_of`, the larger of the
-        // two, so x reaches eighteen -- and `scale(3, 2)` reaches eighteen and six
-        // as well, which is the sharp end of it: two transforms that transpose
-        // each other produce one picture.
+        // `scale(2, 3)` on deviations of two and one reaches four and three. Here
+        // `Layer::scaled_by` multiplied both by `max_scale_of`, the larger of the
+        // two, so x reached six -- and `scale(3, 2)` reached six and three as
+        // well, which is the sharp end of it: two transforms that transpose each
+        // other produced one picture.
         //
         // Stated through `filter` rather than `blur`, because `LayerSpec::blur` is
         // one number and cannot say a deviation per axis at all. That also puts
@@ -3712,12 +3712,12 @@ pub fn corpus() -> Vec<Scene> {
         // lives in.
         //
         // **The deviations are small on purpose.** A sigma drives the reduction of
-        // entry 6 as well as the blur itself: past a kernel radius of
-        // `BLUR_MAX_TAPS` the pass halves its target and divides the deviation,
-        // which moves the pass count. Six and two under a factor of three reach
-        // eighteen, and eighteen is under the threshold of about nineteen -- so
-        // neither the inflated pair nor the corrected one reduces, and the pass
-        // count is the same either way. A scene whose deviations crossed that
+        // entry 6 as well as the blur itself: above a deviation of eight the
+        // pass halves its target and divides the deviation, which moves the pass
+        // count. Two and one under a factor of three reach six, and six is under
+        // eight -- so neither the inflated pair nor the corrected one reduces,
+        // and the pass count is the same either way. They were six and two while
+        // the threshold was about nineteen. A scene whose deviations crossed that
         // threshold would move its cost row for a second reason and leave a reader
         // unable to tell which one did it.
         //
@@ -3730,8 +3730,8 @@ pub fn corpus() -> Vec<Scene> {
             vec![Node::Layer {
                 layer: Box::new(LayerSpec {
                     filter: ImageFilter::Blur {
-                        sigma_x: 6.0,
-                        sigma_y: 2.0,
+                        sigma_x: 2.0,
+                        sigma_y: 1.0,
                     },
                     ..LayerSpec::default()
                 }),

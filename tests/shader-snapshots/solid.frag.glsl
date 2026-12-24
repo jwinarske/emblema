@@ -226,19 +226,35 @@ float level_of(vec2 texels) {
 
 vec4 sampled(vec2 coord_2, vec2 texels_1, vec2 low_1, vec2 high_1) {
     float _e7 = _group_1_binding_0_fs.params.z;
-    if ((_e7 > 2.5)) {
-        float _e12 = level_of(texels_1);
-        vec4 _e13 = textureLod(_group_0_binding_0_fs, vec2(coord_2), _e12);
-        return _e13;
+    if ((_e7 > 3.5)) {
+        vec2 _e10 = dFdx(texels_1);
+        vec2 _e12 = dFdy(texels_1);
+        vec2 per_pixel_2 = (abs(_e10) + abs(_e12));
+        vec2 apart = clamp(((per_pixel_2 - vec2(1.0)) * 0.5), vec2(0.0), vec2(0.5));
+        vec2 _e31 = texture_size();
+        vec2 half_ = (mix(vec2(0.0), apart, greaterThan(per_pixel_2, vec2(1.0625))) / _e31);
+        vec2 a = clamp((coord_2 - half_), low_1, high_1);
+        vec2 b = clamp((coord_2 + half_), low_1, high_1);
+        vec4 _e40 = textureLod(_group_0_binding_0_fs, vec2(a), 0.0);
+        vec4 _e47 = textureLod(_group_0_binding_0_fs, vec2(vec2(b.x, a.y)), 0.0);
+        vec4 _e55 = textureLod(_group_0_binding_0_fs, vec2(vec2(a.x, b.y)), 0.0);
+        vec4 _e60 = textureLod(_group_0_binding_0_fs, vec2(b), 0.0);
+        return (0.25 * (((_e40 + _e47) + _e55) + _e60));
     }
-    float _e17 = _group_1_binding_0_fs.params.z;
-    if ((_e17 > 1.5)) {
-        vec4 _e20 = cubic(coord_2, low_1, high_1);
-        return _e20;
+    float _e67 = _group_1_binding_0_fs.params.z;
+    if ((_e67 > 2.5)) {
+        float _e72 = level_of(texels_1);
+        vec4 _e73 = textureLod(_group_0_binding_0_fs, vec2(coord_2), _e72);
+        return _e73;
     }
-    vec2 _e23 = snapped(coord_2);
-    vec4 _e25 = textureLod(_group_0_binding_0_fs, vec2(_e23), 0.0);
-    return _e25;
+    float _e77 = _group_1_binding_0_fs.params.z;
+    if ((_e77 > 1.5)) {
+        vec4 _e80 = cubic(coord_2, low_1, high_1);
+        return _e80;
+    }
+    vec2 _e83 = snapped(coord_2);
+    vec4 _e85 = textureLod(_group_0_binding_0_fs, vec2(_e83), 0.0);
+    return _e85;
 }
 
 float tile_axis(float t_3, float tile_1) {
@@ -392,21 +408,21 @@ float rounded_rect_coverage(vec3 clip_4) {
     float radius_2 = clamp(_e9, 0.0, min(half_size_2.x, half_size_2.y));
     float _e18 = _group_1_binding_0_fs.params.w;
     float stroke_1 = max(_e18, 0.0);
-    float half_ = (stroke_1 * 0.5);
+    float half_1 = (stroke_1 * 0.5);
     float _e26 = _group_1_binding_0_fs.geometry.y;
     float grown = ((stroke_1 > 0.0) ? _e26 : radius_2);
-    float _e32 = rounded_rect_distance(_e1, (half_size_2 + vec2(half_)), grown);
-    vec2 _e35 = rounded_rect_normal(_e1, (half_size_2 + vec2(half_)), grown);
+    float _e32 = rounded_rect_distance(_e1, (half_size_2 + vec2(half_1)), grown);
+    vec2 _e35 = rounded_rect_normal(_e1, (half_size_2 + vec2(half_1)), grown);
     vec2 _e36 = dFdx(_e1);
     vec2 _e38 = dFdy(_e1);
     vec2 gradient = vec2(dot(_e35, _e36), dot(_e35, _e38));
-    float per_pixel_2 = max(length(gradient), 1e-6);
-    coverage = clamp((0.5 - (_e32 / per_pixel_2)), 0.0, 1.0);
-    vec2 shrunk = (half_size_2 - vec2(half_));
+    float per_pixel_3 = max(length(gradient), 1e-6);
+    coverage = clamp((0.5 - (_e32 / per_pixel_3)), 0.0, 1.0);
+    vec2 shrunk = (half_size_2 - vec2(half_1));
     if (((stroke_1 > 0.0) && (min(shrunk.x, shrunk.y) > 0.0))) {
-        float _e64 = rounded_rect_distance(_e1, shrunk, max((radius_2 - half_), 0.0));
+        float _e64 = rounded_rect_distance(_e1, shrunk, max((radius_2 - half_1), 0.0));
         float _e71 = coverage;
-        coverage = (_e71 - clamp((0.5 - (_e64 / per_pixel_2)), 0.0, 1.0));
+        coverage = (_e71 - clamp((0.5 - (_e64 / per_pixel_3)), 0.0, 1.0));
     }
     float _e73 = coverage;
     return _e73;
@@ -420,7 +436,7 @@ float disc_coverage(vec2 point_3, vec2 axes) {
     vec2 _e12 = dFdx(point_3);
     vec2 _e14 = dFdy(point_3);
     vec2 gradient_1 = vec2(dot(along, _e12), dot(along, _e14));
-    float per_pixel_3 = max(length(gradient_1), 1e-6);
+    float per_pixel_4 = max(length(gradient_1), 1e-6);
     float _e23 = _group_1_binding_0_fs.params.w;
     stroke = _e23;
     float _e25 = stroke;
@@ -431,7 +447,7 @@ float disc_coverage(vec2 point_3, vec2 axes) {
         stroke = ((_e35 * k2_) / k1_);
     }
     float _e38 = stroke;
-    float _e39 = coverage_of(implicit, per_pixel_3, _e38);
+    float _e39 = coverage_of(implicit, per_pixel_4, _e38);
     return _e39;
 }
 
@@ -449,9 +465,9 @@ float point_field_coverage(vec2 uv_6) {
 
 float shadow_mesh_coverage(vec2 uv_7) {
     float x_2 = ((uv_7.x * 4.0) - 2.0);
-    float a = abs(x_2);
-    float b = (((0.278393 + ((0.230389 + ((0.078108 * a) * a)) * a)) * a) + 1.0);
-    float erf = (sign(x_2) * (1.0 - (1.0 / (((b * b) * b) * b))));
+    float a_1 = abs(x_2);
+    float b_1 = (((0.278393 + ((0.230389 + ((0.078108 * a_1) * a_1)) * a_1)) * a_1) + 1.0);
+    float erf = (sign(x_2) * (1.0 - (1.0 / (((b_1 * b_1) * b_1) * b_1))));
     return ((1.0 + erf) * 0.5);
 }
 
@@ -841,9 +857,9 @@ vec4 filtered(vec4 premultiplied) {
     }
     if (straight) {
         float _e89 = out_2.w;
-        float a_1 = clamp(_e89, 0.0, 1.0);
+        float a_2 = clamp(_e89, 0.0, 1.0);
         vec4 _e93 = out_2;
-        return vec4((_e93.xyz * a_1), a_1);
+        return vec4((_e93.xyz * a_2), a_2);
     }
     float _e98 = out_2.w;
     float alpha_4 = clamp(_e98, 0.0, 1.0);
@@ -975,16 +991,16 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
                     float separation = _group_1_binding_0_fs.params.w;
                     float r0_ = _group_1_binding_0_fs.geometry.z;
                     float dr = _group_1_binding_0_fs.geometry.w;
-                    float a_2 = ((separation * separation) - (dr * dr));
-                    float b_1 = ((_e108.x * separation) + (r0_ * dr));
+                    float a_3 = ((separation * separation) - (dr * dr));
+                    float b_2 = ((_e108.x * separation) + (r0_ * dr));
                     float c_6 = (dot(_e108, _e108) - (r0_ * r0_));
                     float magnitude = max((separation * separation), (dr * dr));
-                    if ((abs(a_2) > (magnitude * 1e-5))) {
-                        float disc = ((b_1 * b_1) - (a_2 * c_6));
+                    if ((abs(a_3) > (magnitude * 1e-5))) {
+                        float disc = ((b_2 * b_2) - (a_3 * c_6));
                         if ((disc >= 0.0)) {
                             float root = sqrt(disc);
-                            float far = max(((b_1 + root) / a_2), ((b_1 - root) / a_2));
-                            float near = min(((b_1 + root) / a_2), ((b_1 - root) / a_2));
+                            float far = max(((b_2 + root) / a_3), ((b_2 - root) / a_3));
+                            float near = min(((b_2 + root) / a_3), ((b_2 - root) / a_3));
                             if (((r0_ + (far * dr)) >= 0.0)) {
                                 t_4 = far;
                                 covered = true;
@@ -996,8 +1012,8 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
                             }
                         }
                     } else {
-                        if ((abs(b_1) > 1e-6)) {
-                            float only = (c_6 / (2.0 * b_1));
+                        if ((abs(b_2) > 1e-6)) {
+                            float only = (c_6 / (2.0 * b_2));
                             if (((r0_ + (only * dr)) >= 0.0)) {
                                 t_4 = only;
                                 covered = true;

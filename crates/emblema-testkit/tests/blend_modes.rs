@@ -1774,7 +1774,7 @@ fn a_layer_blends_the_same_in_a_multisampled_pass() {
     expect_true!(checked > 0, "no device drew a layer in a multisampled pass");
 }
 
-/// A layer blurred past the blur's tap budget ends on a smaller pass, and the
+/// A layer blurred by more than a deviation of eight ends on a smaller pass, and the
 /// composite that scales it up again filters it: read at the nearest texel
 /// it would be blocks as wide as the reduction.
 #[gtest]
