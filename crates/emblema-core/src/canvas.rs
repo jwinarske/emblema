@@ -2135,8 +2135,21 @@ impl Canvas {
             // pixel only when the two are one size, so the region's rectangle
             // of the capture is cropped out first: read whole, a bounded
             // backdrop held the entire capture shrunk into the region rather
-            // than the part of it behind the layer. The region already reaches
-            // as far as the filter does, so the crop cuts nothing it reads.
+            // than the part of it behind the layer.
+            //
+            // The region is the layer's own: it is not widened by how far the
+            // backdrop's filter reaches, so a blur's taps past the region's
+            // edge read that edge repeated and not what is behind the layer's
+            // surroundings. Upstream blurs the whole backdrop and shows it
+            // through the clip, which differs within the blur's reach of the
+            // edge.
+            //
+            // The crop is a pass of its own, 0.36 ms for a region of 400 by
+            // 300 on a Raspberry Pi 5. Reading the region in the blur's first
+            // pass was tried and set aside (#516): its taps then read past
+            // the region, which the copy below is not known to hold, and
+            // holding them to the region is a clamp on every tap of every
+            // blur for the sake of that pass.
             //
             // Except for a filter whose result depends on how large its input
             // is: a caller's program is handed its input's size and reads its
@@ -2159,7 +2172,8 @@ impl Canvas {
             };
             // The pass is not cut where the last cut's copy still holds what
             // is behind the region: the crop below reads the region and no
-            // more. A filter over the whole capture reads all of it.
+            // more, and the filter reads only the crop. A filter over the
+            // whole capture reads all of it.
             let reads = match over == parent {
                 true => None,
                 false => self.reads_within(
