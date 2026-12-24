@@ -106,6 +106,19 @@ fn an_exported_image_carries_a_descriptor_and_a_real_layout() {
         .create_exportable_texture(Extent2D::new(64, 64), format, &set.modifiers)
         .expect("exportable texture");
 
+    // Made with usages chosen for the display, which a copy on the device
+    // (#580) does not assume include being copied: refused either way.
+    let mut texture = texture;
+    let mut ordinary = ctx
+        .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+            Extent2D::new(64, 64),
+            format,
+        ))
+        .expect("an ordinary texture");
+    assert!(ctx.copy_texture(&texture, &mut ordinary).is_err());
+    assert!(ctx.copy_texture(&ordinary, &mut texture).is_err());
+    ctx.destroy_texture(ordinary);
+
     // The driver picks from the candidates, so the result must be one of them
     // rather than something invented.
     let modifier = ctx.texture_modifier(&texture).expect("modifier");

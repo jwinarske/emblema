@@ -765,6 +765,77 @@ impl GlesContext {
         self.write_texels(texture, origin, extent, pixels)
     }
 
+    /// Copy `source`'s pixels into `target`, on the device.
+    ///
+    /// The two are the same size and format. Where `target` has mip levels
+    /// they are all made from what was copied, as [`Self::write_texture`]
+    /// makes them, so an image written without a chain can be given one
+    /// without its pixels coming back to the host (#580). Only `source`'s
+    /// first level is read.
+    pub fn copy_texture(&mut self, source: &GlesTexture, target: &mut GlesTexture) -> Result<()> {
+        if source.extent != target.extent || source.format != target.format {
+            return Err(Error::Backend {
+                backend: "gles",
+                detail: format!(
+                    "a copy from a {}x{} {:?} texture into a {}x{} {:?} one",
+                    source.extent.width,
+                    source.extent.height,
+                    source.format,
+                    target.extent.width,
+                    target.extent.height,
+                    target.format
+                ),
+            });
+        }
+        if source.extent.area() == 0 {
+            return Ok(());
+        }
+        let gl = self.raw_gl();
+        // SAFETY: a context is current, the framebuffer read from is
+        // complete, and the rectangle lies inside both textures.
+        unsafe {
+            // Read through a framebuffer, the source's own or one borrowed
+            // for the copy, as a readback does: copying between two textures
+            // directly is not in ES 3.0.
+            let borrowed = match source.framebuffer {
+                Some(_) => None,
+                None => Some(attach_temporarily(gl, source)?),
+            };
+            let framebuffer = source.framebuffer.or(borrowed).expect("one or the other");
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            gl.bind_texture(glow::TEXTURE_2D, Some(target.texture));
+            gl.copy_tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                0,
+                0,
+                source.extent.width as i32,
+                source.extent.height as i32,
+            );
+            if target.mip_levels > 1 {
+                // The driver's own downsample, as for a write.
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // Before the error check, which returns early.
+            if let Some(borrowed) = borrowed {
+                gl.delete_framebuffer(borrowed);
+            }
+
+            let error = gl.get_error();
+            if error != glow::NO_ERROR {
+                return Err(Error::Backend {
+                    backend: "gles",
+                    detail: format!("a copy between textures produced GL error {error:#x}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Write `pixels` into a rectangle of `texture` that the caller has
     /// checked lies inside it and matches them in size.
     fn write_texels(

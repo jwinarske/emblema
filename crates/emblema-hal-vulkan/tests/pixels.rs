@@ -202,3 +202,147 @@ fn the_software_reference_produces_the_same_pixels_as_the_default_device() {
         "a solid clear must be bit-identical across drivers"
     );
 }
+
+/// Bytes that differ at every texel, so a copy of the wrong rows, or of
+/// none, is seen.
+fn numbered(extent: Extent2D) -> Vec<u8> {
+    (0..extent.area() * 4)
+        .map(|i| (i * 7 + i / 4 / extent.width as u64 * 13) as u8)
+        .collect()
+}
+
+/// #580: a copy made on the device, recorded behind the write that fills
+/// its source, in one submission.
+#[test]
+fn a_recorded_copy_follows_the_recorded_write_of_its_source() {
+    let Some(mut ctx) = context() else { return };
+    let extent = Extent2D::new(37, 21);
+    let pixels = numbered(extent);
+    let mut source = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("the source");
+    let mut plain = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a target without a chain");
+    let mut chained = ctx
+        .create_texture(&TextureDescriptor::mipmapped(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a target with one");
+
+    ctx.record_write_texture(&mut source, &pixels)
+        .expect("the write");
+    ctx.record_copy_texture(&source, &mut plain)
+        .expect("a copy");
+    ctx.record_copy_texture(&source, &mut chained)
+        .expect("a copy into a chain");
+    // The source is done with before any of it has run: kept until it has.
+    ctx.destroy_texture(source);
+
+    assert_eq!(ctx.read_texture(&mut plain).expect("readback"), pixels);
+    assert_eq!(ctx.read_texture(&mut chained).expect("readback"), pixels);
+    ctx.destroy_texture(plain);
+    ctx.destroy_texture(chained);
+}
+
+#[test]
+fn a_copy_leaves_its_source_as_it_was_and_usable() {
+    let Some(mut ctx) = context() else { return };
+    let extent = Extent2D::new(16, 16);
+    let (first, second) = (numbered(extent), vec![0x5a; 16 * 16 * 4]);
+    let desc = TextureDescriptor::mipmapped(extent, PixelFormat::Rgba8Unorm);
+    let mut source = ctx.create_texture(&desc).expect("the source");
+    let mut target = ctx.create_texture(&desc).expect("the target");
+    ctx.write_texture(&mut source, &first).expect("the write");
+
+    ctx.copy_texture(&source, &mut target).expect("a copy");
+    assert_eq!(ctx.read_texture(&mut source).expect("readback"), first);
+    // Written again and copied again, from the layout the last copy left.
+    ctx.write_texture(&mut source, &second).expect("a write");
+    ctx.copy_texture(&source, &mut target).expect("a copy");
+    ctx.copy_texture(&source, &mut target).expect("and again");
+    assert_eq!(ctx.read_texture(&mut target).expect("readback"), second);
+    ctx.destroy_texture(source);
+    ctx.destroy_texture(target);
+}
+
+#[test]
+fn a_copy_between_textures_that_differ_is_refused() {
+    let Some(mut ctx) = context() else { return };
+    let make = |ctx: &mut Validated, width, format| {
+        ctx.create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(width, 8),
+            format,
+        ))
+        .expect("a texture")
+    };
+    let source = make(&mut ctx, 8, PixelFormat::Rgba8Unorm);
+    let mut wider = make(&mut ctx, 9, PixelFormat::Rgba8Unorm);
+    let mut other = make(&mut ctx, 8, PixelFormat::Bgra8Unorm);
+    assert!(ctx.copy_texture(&source, &mut wider).is_err());
+    assert!(ctx.copy_texture(&source, &mut other).is_err());
+    assert!(ctx.record_copy_texture(&source, &mut wider).is_err());
+    for texture in [source, wider, other] {
+        ctx.destroy_texture(texture);
+    }
+}
+
+/// The copy's recording is what keeps its source: nothing else recorded
+/// names it here, the write having been waited for.
+#[test]
+fn a_source_destroyed_behind_its_recorded_copy_is_kept_until_the_copy_has_run() {
+    let Some(mut ctx) = context() else { return };
+    let extent = Extent2D::new(24, 24);
+    let pixels = numbered(extent);
+    let mut source = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("the source");
+    ctx.write_texture(&mut source, &pixels).expect("the write");
+    let mut kept = ctx
+        .create_texture(&TextureDescriptor::mipmapped(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a target");
+    let mut dropped = ctx
+        .create_texture(&TextureDescriptor::mipmapped(
+            extent,
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("a target");
+    ctx.record_copy_texture(&source, &mut kept).expect("a copy");
+    ctx.record_copy_texture(&source, &mut dropped)
+        .expect("a copy");
+    ctx.destroy_texture(source);
+    // And a target, which the recording names too.
+    ctx.destroy_texture(dropped);
+    assert_eq!(ctx.read_texture(&mut kept).expect("readback"), pixels);
+    ctx.destroy_texture(kept);
+}
+
+#[test]
+fn a_copy_of_a_multisampled_texture_is_refused() {
+    let Some(mut ctx) = context() else { return };
+    let extent = Extent2D::new(8, 8);
+    let mut desc = TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm);
+    let mut single = ctx.create_texture(&desc).expect("a texture");
+    desc.sample_count = 4;
+    let Ok(mut multisampled) = ctx.create_texture(&desc) else {
+        ctx.destroy_texture(single);
+        return;
+    };
+    assert!(ctx.copy_texture(&multisampled, &mut single).is_err());
+    assert!(ctx.copy_texture(&single, &mut multisampled).is_err());
+    ctx.destroy_texture(single);
+    ctx.destroy_texture(multisampled);
+}

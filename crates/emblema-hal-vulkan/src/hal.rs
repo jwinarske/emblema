@@ -94,6 +94,18 @@ impl HalContext for VulkanContext {
         VulkanContext::record_write_texture(self, texture, pixels)
     }
 
+    fn copy_texture(&mut self, source: &VulkanTexture, target: &mut VulkanTexture) -> Result<()> {
+        VulkanContext::copy_texture(self, source, target)
+    }
+
+    fn record_copy_texture(
+        &mut self,
+        source: &VulkanTexture,
+        target: &mut VulkanTexture,
+    ) -> Result<()> {
+        VulkanContext::record_copy_texture(self, source, target)
+    }
+
     fn finish_recorded(&mut self) -> Result<()> {
         VulkanContext::finish_recorded(self)
     }

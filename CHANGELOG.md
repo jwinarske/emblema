@@ -146,6 +146,18 @@ modules no test had compared. Neither profile carries them now, which is what
 release builds have always had; a capture in a tool such as RenderDoc shows
 ids where a debug build showed names.
 
+**An image can be copied into another on the device.** `Context::copy_image`
+copies one image's pixels into another of the same size and format without
+bringing them back to the host, and where the target was made with
+`create_mipmapped_image` its mip levels are all made from the copy, as
+`write_image` makes them. So an image can be uploaded without a chain, a quarter
+less memory, and given one when it is first drawn smaller than it is, after
+its decoded pixels have been let go of (#580). On the backends it is
+`copy_texture`, and `record_copy_texture` on Vulkan goes with the next
+submission, behind a write of its source recorded before it;
+`Context::copy_image` submits and waits, as `write_image` does. Breaking for a
+type that implements `HalContext`, which has `copy_texture` to provide.
+
 **A frame can be asked for without waiting.** `PresentTarget::try_acquire`
 is `acquire` that answers `None` where `acquire` would wait: for the frame
 that last used a slot to finish, or for the display to give an image back or

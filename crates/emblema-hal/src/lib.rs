@@ -257,6 +257,35 @@ pub trait HalContext {
         self.write_texture(texture, pixels)
     }
 
+    /// Copy `source`'s pixels into `target` without bringing them to the host.
+    ///
+    /// The two are the same size and format. Where `target` has mip levels
+    /// they are all made from what was copied, by the rule
+    /// [`Self::write_texture`] makes them by, so the copy samples as a
+    /// texture written with those pixels would: what gives an image a mip
+    /// chain after it was uploaded without one (#580). Only `source`'s first
+    /// level is read, and it is left as it was.
+    ///
+    /// A backend may refuse a texture it did not allocate in the ordinary
+    /// way: one wrapped, imported or made to be exported.
+    fn copy_texture(
+        &mut self,
+        source: &<Self::Hal as Hal>::Texture,
+        target: &mut <Self::Hal as Hal>::Texture,
+    ) -> Result<()>;
+
+    /// [`Self::copy_texture`], on the terms of
+    /// [`Self::record_batch_textured`]: it runs after what was recorded
+    /// before it, so `source` may have been written by a recording not yet
+    /// submitted.
+    fn record_copy_texture(
+        &mut self,
+        source: &<Self::Hal as Hal>::Texture,
+        target: &mut <Self::Hal as Hal>::Texture,
+    ) -> Result<()> {
+        self.copy_texture(source, target)
+    }
+
     /// Submit whatever is recorded and wait for it. Needed only where nothing
     /// else will be submitted, since every submission takes it along.
     fn finish_recorded(&mut self) -> Result<()> {

@@ -113,6 +113,7 @@ impl VulkanContext {
             },
             // A level nothing wrote is not the renderer's to minify from.
             mip_levels: if every_level { desc.mip_levels } else { 1 },
+            multisampled: false,
         })
     }
 }
