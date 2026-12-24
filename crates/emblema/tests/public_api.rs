@@ -11461,6 +11461,73 @@ fn mipmapped_sampling_reads_the_level_built_for_the_size_it_is_drawn_at() {
     }
 }
 
+/// #580. An image written without a chain and copied on the device into one
+/// that has a chain is, drawn at any size, the image written with a chain:
+/// the same level 0 and the same levels made from it.
+#[test]
+fn a_copy_into_a_chained_image_samples_as_one_written_with_a_chain() {
+    let Some(mut ctx) = context() else { return };
+    let extent = Extent2D::new(64, 64);
+    let mut plain = ctx
+        .create_image(extent, PixelFormat::Rgba8Unorm)
+        .expect("image");
+    ctx.write_image(&mut plain, &striped_image())
+        .expect("upload");
+    let mut copy = ctx
+        .create_mipmapped_image(extent, PixelFormat::Rgba8Unorm)
+        .expect("image");
+    ctx.copy_image(&plain, &mut copy).expect("the copy");
+    // The source is as it was, and can be let go of.
+    assert_eq!(ctx.read_image(&mut plain).expect("read"), striped_image());
+    ctx.destroy_image(plain);
+    assert_eq!(ctx.read_image(&mut copy).expect("read"), striped_image());
+
+    for side in [64.0, 23.0, 16.0, 8.0, 3.0] {
+        let where_ = Rect::new(32.0, 32.0, 32.0 + side, 32.0 + side);
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(Color::linear(0.0, 0.0, 0.0, 1.0));
+        canvas
+            .draw_rect(
+                where_,
+                &Paint::image(0, where_)
+                    .with_sampling(Sampling::Mipmap)
+                    .with_anti_alias(false),
+            )
+            .expect("image");
+        let mut surface = ctx
+            .create_surface(SIZE, PixelFormat::Rgba8Unorm)
+            .expect("surface");
+        ctx.draw_with_images(&mut surface, &canvas.finish(), &[&copy])
+            .expect("draw");
+        let copied = ctx.read(&mut surface).expect("read");
+        ctx.destroy_surface(surface);
+        let written = striped_at(&mut ctx, side, true, Sampling::Mipmap);
+        assert!(
+            copied == written,
+            "drawn {side} across, the copy is not the image written with a chain"
+        );
+        if side == 8.0 {
+            // And it is the chain that was read, not the first level.
+            assert!((pixel(&copied, 36, 36)[0] as i32 - 32).abs() <= 2);
+        }
+    }
+    ctx.destroy_image(copy);
+}
+
+#[test]
+fn a_copy_between_images_that_differ_is_refused() {
+    let Some(mut ctx) = context() else { return };
+    let source = ctx
+        .create_image(Extent2D::new(8, 8), PixelFormat::Rgba8Unorm)
+        .expect("image");
+    let mut larger = ctx
+        .create_mipmapped_image(Extent2D::new(16, 8), PixelFormat::Rgba8Unorm)
+        .expect("image");
+    assert!(ctx.copy_image(&source, &mut larger).is_err());
+    ctx.destroy_image(source);
+    ctx.destroy_image(larger);
+}
+
 #[test]
 fn mipmapped_sampling_at_full_size_is_the_image_itself() {
     // The level is chosen from how fast the coordinate moves, and is clamped at

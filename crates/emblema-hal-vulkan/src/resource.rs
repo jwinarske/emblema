@@ -44,6 +44,9 @@ pub struct VulkanTexture {
     pub(crate) usage: TextureUsage,
     /// How many mip levels the image was allocated with, the image included.
     pub(crate) mip_levels: u32,
+    /// Whether it holds more than one sample a texel, which a copy to or
+    /// from another image or a buffer cannot be made of.
+    pub(crate) multisampled: bool,
     /// The device that made it, or `None` for an image wrapped with
     /// [`Self::wrap_image`], which no device here made and whose device the
     /// caller answers for.
@@ -100,6 +103,7 @@ impl VulkanTexture {
             // A swapchain image is one level. Nothing here allocated it, so
             // nothing here may claim it holds more than it was handed.
             mip_levels: 1,
+            multisampled: false,
             usage: TextureUsage {
                 render_target: true,
                 sampled: false,
@@ -283,6 +287,7 @@ impl VulkanContext {
             acquire: std::cell::Cell::new(None),
             usage: desc.usage,
             mip_levels: desc.mip_levels.max(1),
+            multisampled: desc.sample_count > 1,
             views: Default::default(),
         })
     }
@@ -392,6 +397,7 @@ impl VulkanContext {
             acquire: std::cell::Cell::new(None),
             usage: desc.usage,
             mip_levels: 1,
+            multisampled: true,
             views: Default::default(),
         })
     }
@@ -699,6 +705,126 @@ impl VulkanContext {
             // In the same submission as the copy that fed it, so the chain is
             // never a submission behind the level it was built from.
             generate_mipmaps(&device, cmd, texture);
+            unsafe { device.end_command_buffer(cmd) }
+                .map_err(|e| backend_err("end_command_buffer", e))
+        })();
+        match outcome {
+            Ok(()) => {
+                self.keep_recorded(recorded);
+                Ok(())
+            }
+            Err(e) => {
+                self.release_recorded(recorded);
+                Err(e)
+            }
+        }
+    }
+
+    /// Copy `source`'s pixels into `target`, on the device, and wait for it.
+    /// See [`Self::record_copy_texture`].
+    pub fn copy_texture(
+        &mut self,
+        source: &VulkanTexture,
+        target: &mut VulkanTexture,
+    ) -> Result<()> {
+        self.record_copy_texture(source, target)?;
+        self.finish_recorded()
+    }
+
+    /// Copy `source`'s pixels into `target`, on the device, to go to the GPU
+    /// with the next submission this context makes.
+    ///
+    /// What [`Self::record_write_texture`] is where the pixels are already on
+    /// the device: the first level is copied, and where `target` has mip
+    /// levels they are all made from it by the same blits a write makes them
+    /// by, in the same submission. So an image written without a chain can be
+    /// given one later without its pixels coming back to the host (#580).
+    ///
+    /// It runs after whatever was recorded before it, so `source` may have
+    /// been written or drawn into by a recording not yet submitted, and it is
+    /// left as it was and usable at once. Only its first level is read.
+    ///
+    /// The two are the same size and format, and both are textures this
+    /// context made with [`Self::create_texture`]: one wrapped, imported or
+    /// exportable was made with usages of somebody else's choosing, which
+    /// need not include being copied, and neither is multisampled.
+    pub fn record_copy_texture(
+        &mut self,
+        source: &VulkanTexture,
+        target: &mut VulkanTexture,
+    ) -> Result<()> {
+        self.alive()?;
+        self.owns(source)?;
+        self.owns(&*target)?;
+        source.check_not_lent()?;
+        target.check_not_lent()?;
+        if source.extent != target.extent || source.format != target.format {
+            return Err(Error::Backend {
+                backend: "vulkan",
+                detail: format!(
+                    "a copy from a {}x{} {:?} texture into a {}x{} {:?} one",
+                    source.extent.width,
+                    source.extent.height,
+                    source.format,
+                    target.extent.width,
+                    target.extent.height,
+                    target.format
+                ),
+            });
+        }
+        if source.multisampled || target.multisampled {
+            return Err(Error::Unsupported(
+                "copying to or from a multisampled texture",
+            ));
+        }
+        let pooled = |texture: &VulkanTexture| matches!(texture.memory, TextureMemory::Pooled(_));
+        if !pooled(source) || !pooled(target) {
+            return Err(Error::Unsupported(
+                "copying to or from a texture that was wrapped, imported or made to be exported",
+            ));
+        }
+        if source.extent.area() == 0 {
+            return Ok(());
+        }
+        let device = self.raw_device().clone();
+        let mut recorded = crate::recorded::Recorded {
+            images: vec![source.image, target.image],
+            ..Default::default()
+        };
+        let outcome = (|| {
+            let cmd = self.begin_one_shot()?;
+            recorded.cmd = cmd;
+            transition_texture(&device, cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            source.layout.set(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            transition_texture(&device, cmd, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let level = vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1);
+            let region = vk::ImageCopy::default()
+                .src_subresource(level)
+                .dst_subresource(level)
+                .extent(vk::Extent3D {
+                    width: source.extent.width,
+                    height: source.extent.height,
+                    depth: 1,
+                });
+            // SAFETY: the command buffer is recording, both images are this
+            // device's and of one size and format, each is in the layout
+            // named here, and they are two images, since one is borrowed
+            // shared and the other uniquely.
+            unsafe {
+                device.cmd_copy_image(
+                    cmd,
+                    source.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    target.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            target.layout.set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            // As a write does: the chain in the submission that fed it.
+            generate_mipmaps(&device, cmd, target);
             unsafe { device.end_command_buffer(cmd) }
                 .map_err(|e| backend_err("end_command_buffer", e))
         })();

@@ -590,6 +590,38 @@ impl Context {
         }
     }
 
+    /// Copy `source`'s pixels into `target` on the device, without bringing
+    /// them back to the host.
+    ///
+    /// The two are the same size and format and were made by this context
+    /// with [`Self::create_image`] or [`Self::create_mipmapped_image`].
+    /// Where `target` has mip levels they are all made from what was copied,
+    /// as [`Self::write_image`] makes them, so the copy samples as an image
+    /// written with those pixels does. That is the use: an image uploaded
+    /// without a chain, whose pixels the caller has let go of, is given one
+    /// when it is first drawn smaller than it is. `source` is left as it
+    /// was, and only its first level is read.
+    ///
+    /// Like [`Self::write_image`], this submits and waits. A caller who
+    /// holds the backend's own context has `record_copy_texture` there,
+    /// which on Vulkan goes with the next submission.
+    pub fn copy_image(&mut self, source: &Image, target: &mut Image) -> Result<()> {
+        match (self, source, target) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Image::Vulkan(source), Image::Vulkan(target)) => {
+                HalContext::copy_texture(ctx, source, target)
+            }
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Image::Gles(source), Image::Gles(target)) => {
+                HalContext::copy_texture(ctx, source, target)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this image was created by a different context",
+            )),
+        }
+    }
+
     /// [`Self::write_image`] for a rectangle of the image: `extent` texels
     /// with their top left at `origin`, tightly packed and top row first.
     /// The rest of the image is left as it was.

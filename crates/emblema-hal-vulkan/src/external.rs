@@ -389,6 +389,7 @@ impl VulkanContext {
             // An exportable image is scanned out, not sampled, and a modifier
             // negotiated with another device says nothing about a chain.
             mip_levels: 1,
+            multisampled: false,
             usage: TextureUsage {
                 render_target: true,
                 transfer: true,
@@ -718,6 +719,7 @@ impl VulkanContext {
                 _ => None,
             }),
             mip_levels: 1,
+            multisampled: false,
             usage: match imported {
                 Imported::RenderTarget => TextureUsage {
                     render_target: true,
