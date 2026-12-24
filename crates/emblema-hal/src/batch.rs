@@ -739,12 +739,103 @@ pub struct Batch {
     /// The slot holding what is under the draws to come, for those of them
     /// that blend by an advanced mode (`BatchDraw::destination`).
     destination: Option<u32>,
-    /// Whether a draw has been given [`Self::destination`] yet.
-    destination_taken: bool,
+    /// Where draws have written since a copy of the target was made, while
+    /// one is being kept track of; see [`Self::note_copy`].
+    since_copy: Option<SinceCopy>,
     /// Where the last draw that reads the target through the device's blend
     /// lies, left, top, right and bottom, where that is known; see
     /// [`Self::push_mesh_tinted`].
     blended: Option<[f32; 4]>,
+}
+
+/// Where a batch's draws have written since a copy of its target was made.
+#[derive(Debug, Clone, PartialEq)]
+struct SinceCopy {
+    /// The recorder's name for the copy, where it gave one.
+    mark: Option<usize>,
+    /// A bit a cell of a grid laid over the target, set where a draw wrote.
+    touched: [u64; TOUCH_CELLS],
+    /// [`Self::touched`] as it was when the copy was last named as the
+    /// destination: what the draws of that call are judged against, so that
+    /// one of them is not taken to lie over another of the same call.
+    at_read: [u64; TOUCH_CELLS],
+}
+
+/// The cells along a side of the grid [`SinceCopy`] keeps, and the words of
+/// its bits, a bit a cell and a word a row.
+///
+/// A grid and not a list of boxes: a frame goes on to draw hundreds of things
+/// after a copy, and a list short enough to search is soon one box around
+/// most of the target. Sixty-four a side is a cell of thirty pixels by
+/// seventeen at 1920x1080, and what is given up is that near: a read within
+/// a cell of something drawn is taken to be under it.
+const TOUCH_CELLS: usize = 64;
+
+impl SinceCopy {
+    fn new(mark: Option<usize>) -> Self {
+        Self {
+            mark,
+            touched: [0; TOUCH_CELLS],
+            at_read: [0; TOUCH_CELLS],
+        }
+    }
+
+    /// The cells from the one holding `low` to the one holding `high`, in
+    /// clip space, both included: two boxes that share an edge share a cell.
+    /// What lies off the target is taken to its edge.
+    fn cells(low: f32, high: f32) -> (usize, usize) {
+        let cell = |at: f32| {
+            let scaled = (at + 1.0) * 0.5 * TOUCH_CELLS as f32;
+            // A float cast saturates, and takes what is not a number to zero.
+            (scaled.floor().max(0.0) as usize).min(TOUCH_CELLS - 1)
+        };
+        (cell(low.min(high)), cell(low.max(high)))
+    }
+
+    /// The bits of a row for the columns `first` to `last`, both included.
+    fn columns(first: usize, last: usize) -> u64 {
+        let through_last = u64::MAX >> (63 - last);
+        through_last & (u64::MAX << first)
+    }
+
+    /// Note a draw over `area`, or over everything where its box is not
+    /// known.
+    fn touch(&mut self, area: Option<[f32; 4]>) {
+        let Some([left, top, right, bottom]) = area else {
+            self.touched = [u64::MAX; TOUCH_CELLS];
+            return;
+        };
+        let (first, last) = Self::cells(left, right);
+        let (from, to) = Self::cells(top, bottom);
+        let bits = Self::columns(first, last);
+        for row in &mut self.touched[from..=to] {
+            *row |= bits;
+        }
+    }
+
+    /// Whether none of `touched` lies in `area`; with no box, or one that
+    /// is not of numbers, whether nothing is touched at all.
+    fn clear_of(touched: &[u64; TOUCH_CELLS], area: Option<[f32; 4]>) -> bool {
+        let known = area.filter(|area| area.iter().all(|at| at.is_finite()));
+        let Some([left, top, right, bottom]) = known else {
+            return touched.iter().all(|row| *row == 0);
+        };
+        let (first, last) = Self::cells(left, right);
+        let (from, to) = Self::cells(top, bottom);
+        let bits = Self::columns(first, last);
+        touched[from..=to].iter().all(|row| row & bits == 0)
+    }
+
+    /// Whether nothing has been drawn in `area` since the copy.
+    fn untouched(&self, area: Option<[f32; 4]>) -> bool {
+        Self::clear_of(&self.touched, area)
+    }
+
+    /// Whether nothing had been drawn in `area` when the copy was last
+    /// named as the destination.
+    fn untouched_at_read(&self, area: Option<[f32; 4]>) -> bool {
+        Self::clear_of(&self.at_read, area)
+    }
 }
 
 /// The box `vertices` lie in, before the viewport. `None` where one is not
@@ -805,16 +896,67 @@ impl Batch {
     /// draws that follow the cut until one has drawn: after that, what is
     /// under the next includes it, and the recorder cuts again. See
     /// [`Self::destination_fresh`].
+    ///
+    /// Without [`Self::note_copy`], the texture is taken to be a copy of the
+    /// target as it is at this call, each time it is called: every draw
+    /// that follows may read it, as before. After `note_copy`, the copy is
+    /// as old as that call, and an advanced draw is given the slot only
+    /// where nothing had been drawn, between the copy and this call, in the
+    /// box the draw lies in: the texture holds what is under a draw clear
+    /// of everything drawn after the copy, and under no other. What the
+    /// draws that follow this call write does not count against one
+    /// another -- the pieces of one call all read what was under the call
+    /// -- so name the slot again for each call that reads it, having asked
+    /// [`Self::copy_serving`] whether it still can.
     pub fn read_destination_from(&mut self, slot: u32) {
         self.destination = Some(slot);
-        self.destination_taken = false;
+        match self.since_copy.as_mut() {
+            // A copy the recorder told of: judged from when it was made.
+            Some(since) if since.mark.is_some() => since.at_read = since.touched,
+            // One it did not: made now, whatever was named before.
+            _ => self.since_copy = Some(SinceCopy::new(None)),
+        }
     }
 
     /// Whether the slot named by [`Self::read_destination_from`] still holds
-    /// what is under the next draw: named, and no draw has read it yet. A
-    /// recorder asked again before anything drew needs no second cut.
+    /// what is under a draw anywhere: named, and nothing drawn since the
+    /// copy. A recorder asked again before anything drew needs no second cut.
     pub fn destination_fresh(&self) -> bool {
-        self.destination.is_some() && !self.destination_taken
+        self.destination.is_some() && self.copy_is_whole()
+    }
+
+    /// Say that a copy of the target was made here, of everything drawn
+    /// into this batch so far, and that the recorder knows it as `mark`.
+    ///
+    /// From here the batch notes where its draws write, coarsely, so that
+    /// [`Self::copy_serving`] can say whether the copy still holds what is
+    /// under a later read. For a recorder that cuts its pass to make the
+    /// copy: the draws it makes to begin the pass again come before this,
+    /// since they put back what the copy holds.
+    pub fn note_copy(&mut self, mark: usize) {
+        self.destination = None;
+        self.since_copy = Some(SinceCopy::new(Some(mark)));
+    }
+
+    /// The mark of the copy [`Self::note_copy`] was told of, where it still
+    /// holds what is under `area`: nothing has been drawn there since.
+    ///
+    /// `area` is left, top, right and bottom in clip space, as vertices are
+    /// given; `None` asks about the whole target. The answer errs toward a
+    /// new copy: what is drawn is noted by the cell of a grid, so a read
+    /// near a draw is taken to be under it, and a draw whose box is not
+    /// known -- one in perspective -- is taken to cover everything.
+    pub fn copy_serving(&self, area: Option<[f32; 4]>) -> Option<usize> {
+        let since = self.since_copy.as_ref()?;
+        since.untouched(area).then_some(since.mark).flatten()
+    }
+
+    /// Whether nothing at all has been drawn since the copy being kept
+    /// track of was made.
+    fn copy_is_whole(&self) -> bool {
+        self.since_copy
+            .as_ref()
+            .is_some_and(|since| since.untouched(None))
     }
 
     /// Append a draw covering the whole target.
@@ -974,20 +1116,35 @@ impl Batch {
         // Adjacent only, never sorted. Reordering to create more of these is a
         // different decision with a different safety argument, and this one
         // needs none: the sequence is untouched.
-        let destination = if blend.is_advanced() {
-            self.destination
-        } else {
-            None
+        //
+        // The copy named as the destination is what is under this draw only
+        // where nothing had been drawn, when it was named, since it was
+        // made. Where something had, the draw carries no slot, which a
+        // device that cannot blend the mode refuses: the recorder was to
+        // make a new copy, and a picture blended with a stale one is the
+        // failure nobody finds.
+        let own = self.since_copy.as_ref().map(|_| bounds(vertices));
+        let destination = match (&self.since_copy, own) {
+            (Some(since), Some(own)) if blend.is_advanced() => {
+                self.destination.filter(|_| since.untouched_at_read(own))
+            }
+            _ if blend.is_advanced() => self.destination,
+            _ => None,
         };
+        // Noted after the draw has been judged against what came before it,
+        // and only for a draw that writes color: one that narrows or widens
+        // a clip leaves the picture as it was.
+        if let (Some(since), Some(own)) = (self.since_copy.as_mut(), own) {
+            if stencil.role.writes_color() {
+                since.touch(own);
+            }
+        }
         // A path's vertices are all white, with no texture coordinates; an
         // analytic circle's or rounded rectangle's have some.
         let pieces = destination.is_some()
             && vertices
                 .iter()
                 .any(|v| v.uv != [0.0; 2] || v.color != [1.0; 4]);
-        if destination.is_some() {
-            self.destination_taken = true;
-        }
         // Where the device's advanced blend reads what is under the draw, only
         // two that can't overlap. A driver without the coherent extension has
         // the second read the first only after a barrier, which a backend can
@@ -1049,6 +1206,7 @@ impl Batch {
         self.draws.clear();
         self.blended = None;
         self.forget_destination();
+        self.since_copy = None;
     }
 
     /// Stop handing out the slot [`Self::read_destination_from`] named: what
@@ -1058,7 +1216,6 @@ impl Batch {
     /// a stale picture.
     pub fn forget_destination(&mut self) {
         self.destination = None;
-        self.destination_taken = false;
     }
 
     pub fn draw_count(&self) -> usize {
@@ -1350,6 +1507,211 @@ mod tests {
     use super::*;
 
     const TRI: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+
+    /// A square of `side` in clip space with its low corner at `at`.
+    fn square(at: [f32; 2], side: f32) -> [[f32; 2]; 3] {
+        [at, [at[0] + side, at[1]], [at[0] + side, at[1] + side]]
+    }
+
+    fn drawn(batch: &mut Batch, at: [f32; 2], side: f32, blend: BlendMode, stencil: ClipState) {
+        batch
+            .push_with(
+                &square(at, side),
+                &[0, 1, 2],
+                Material::Solid([0.5; 4]),
+                ColorFilter::None,
+                blend,
+                None,
+                stencil,
+            )
+            .expect("push");
+    }
+
+    /// The copy serves a read that lies clear of everything drawn since it
+    /// was made, and no read that lies over any of it.
+    #[test]
+    fn a_copy_serves_where_nothing_was_drawn_after_it() {
+        let mut batch = Batch::new();
+        let plain = ClipState::UNCLIPPED;
+        // Before any copy there is none to serve.
+        assert_eq!(batch.copy_serving(None), None);
+        drawn(&mut batch, [-1.0, -1.0], 2.0, BlendMode::Src, plain);
+        batch.note_copy(7);
+        // What was drawn before the copy is in it.
+        assert_eq!(batch.copy_serving(None), Some(7));
+        assert_eq!(batch.copy_serving(Some([-1.0, -1.0, 1.0, 1.0])), Some(7));
+
+        drawn(&mut batch, [0.5, 0.5], 0.25, BlendMode::SrcOver, plain);
+        assert_eq!(batch.copy_serving(None), None, "something was drawn");
+        assert_eq!(batch.copy_serving(Some([-0.9, -0.9, -0.2, -0.2])), Some(7));
+        assert_eq!(batch.copy_serving(Some([0.6, 0.6, 0.7, 0.7])), None);
+        // Over a part of it, and around all of it.
+        assert_eq!(batch.copy_serving(Some([0.7, 0.7, 0.9, 0.9])), None);
+        assert_eq!(batch.copy_serving(Some([0.0, 0.0, 1.0, 1.0])), None);
+        // Sharing an edge is taken to be over it.
+        assert_eq!(batch.copy_serving(Some([0.75, 0.5, 0.9, 0.7])), None);
+        assert_eq!(batch.copy_serving(Some([0.0, 0.5, 0.5, 0.7])), None);
+        // A cell clear of it on each side is clear of it.
+        let cell = 2.0 / TOUCH_CELLS as f32;
+        assert_eq!(
+            batch.copy_serving(Some([0.0, 0.0, 0.5 - 2.0 * cell, 1.0])),
+            Some(7)
+        );
+        assert_eq!(
+            batch.copy_serving(Some([0.75 + 2.0 * cell, 0.0, 1.0, 1.0])),
+            Some(7)
+        );
+        // A read whose box is not of numbers is a read of everything.
+        assert_eq!(batch.copy_serving(Some([f32::NAN, 0.0, 0.1, 0.1])), None);
+        assert_eq!(
+            batch.copy_serving(Some([-0.9, f32::INFINITY, -0.8, -0.8])),
+            None
+        );
+
+        // A new copy starts over, and so does an emptied batch.
+        batch.note_copy(9);
+        assert_eq!(batch.copy_serving(None), Some(9));
+        batch.clear();
+        assert_eq!(batch.copy_serving(None), None);
+    }
+
+    /// What lies off the target is noted at its edge, a draw across all of
+    /// it leaves nothing, and one whose box is not known is taken to.
+    #[test]
+    fn a_draw_is_noted_wherever_it_lies() {
+        let plain = ClipState::UNCLIPPED;
+        let mut batch = Batch::new();
+        batch.note_copy(0);
+        drawn(&mut batch, [-9.0, -9.0], 8.5, BlendMode::SrcOver, plain);
+        assert_eq!(batch.copy_serving(Some([-1.0, -1.0, -0.9, -0.9])), None);
+        assert_eq!(batch.copy_serving(Some([0.0, 0.0, 1.0, 1.0])), Some(0));
+        // A read off the target is of its edge too.
+        assert_eq!(batch.copy_serving(Some([-5.0, -5.0, -4.0, -4.0])), None);
+        assert_eq!(batch.copy_serving(Some([4.0, 4.0, 5.0, 5.0])), Some(0));
+
+        let mut batch = Batch::new();
+        batch.note_copy(0);
+        drawn(&mut batch, [-3.0, -3.0], 6.0, BlendMode::SrcOver, plain);
+        for at in [-1.0, -0.5, 0.0, 0.5, 0.97] {
+            assert_eq!(batch.copy_serving(Some([at, at, at, at])), None, "{at}");
+        }
+
+        let mut batch = Batch::new();
+        batch.note_copy(0);
+        let far = Vertex {
+            position: [0.0, 0.0, 0.5],
+            ..Vertex::at([0.0, 0.0])
+        };
+        batch
+            .push_mesh(
+                &[far, Vertex::at([0.1, 0.0]), Vertex::at([0.0, 0.1])],
+                &[0, 1, 2],
+                Material::Solid([0.5; 4]),
+                ColorFilter::None,
+                BlendMode::SrcOver,
+                None,
+                plain,
+            )
+            .expect("push");
+        assert_eq!(batch.copy_serving(Some([0.8, 0.8, 0.9, 0.9])), None);
+    }
+
+    /// A draw that only narrows or widens a clip writes no color, and the
+    /// copy holds what is under a read as it did before.
+    #[test]
+    fn making_a_clip_is_not_drawing_over_the_copy() {
+        let mut batch = Batch::new();
+        batch.note_copy(3);
+        drawn(
+            &mut batch,
+            [-1.0, -1.0],
+            2.0,
+            BlendMode::Src,
+            ClipState::narrow(0),
+        );
+        assert_eq!(batch.copy_serving(None), Some(3));
+        drawn(
+            &mut batch,
+            [-1.0, -1.0],
+            2.0,
+            BlendMode::Src,
+            ClipState::widen(1),
+        );
+        assert_eq!(batch.copy_serving(None), Some(3));
+        drawn(
+            &mut batch,
+            [-1.0, -1.0],
+            0.5,
+            BlendMode::Src,
+            ClipState::content(1),
+        );
+        assert_eq!(batch.copy_serving(None), None);
+    }
+
+    /// A draw is given the copy where nothing lay under it when the copy
+    /// was named, whatever the same call drew before it, and is given none
+    /// where something did.
+    #[test]
+    fn a_draw_reads_the_copy_only_where_it_was_clear_when_named() {
+        let plain = ClipState::UNCLIPPED;
+        let mode = BlendMode::Multiply;
+        let slots = |batch: &Batch| {
+            batch
+                .draws()
+                .iter()
+                .map(|draw| draw.destination)
+                .collect::<Vec<_>>()
+        };
+
+        let mut batch = Batch::new();
+        batch.note_copy(0);
+        batch.read_destination_from(4);
+        assert!(batch.destination_fresh());
+        // Two of one call, the second over the first: both read the copy.
+        drawn(&mut batch, [0.0, 0.0], 0.5, mode, plain);
+        drawn(&mut batch, [0.25, 0.25], 0.5, BlendMode::Screen, plain);
+        assert_eq!(slots(&batch), [Some(4), Some(4)]);
+        assert!(!batch.destination_fresh());
+
+        // Named again for a call that lies clear of them, and for one that
+        // does not: the recorder was to ask and did not.
+        batch.read_destination_from(4);
+        drawn(&mut batch, [-0.9, -0.9], 0.3, mode, plain);
+        assert_eq!(slots(&batch)[2], Some(4));
+        batch.read_destination_from(4);
+        drawn(&mut batch, [0.5, 0.5], 0.3, mode, plain);
+        assert_eq!(slots(&batch)[3], None);
+
+        // A plain draw is noted and carries no slot.
+        let mut batch = Batch::new();
+        batch.note_copy(0);
+        drawn(&mut batch, [0.0, 0.0], 0.5, BlendMode::SrcOver, plain);
+        batch.read_destination_from(1);
+        drawn(&mut batch, [0.2, 0.2], 0.1, mode, plain);
+        drawn(&mut batch, [-0.8, -0.8], 0.1, mode, plain);
+        assert_eq!(slots(&batch), [None, None, Some(1)]);
+
+        // Without `note_copy`, the copy is taken to be of the target as it
+        // was when the slot was first named.
+        let mut batch = Batch::new();
+        drawn(&mut batch, [-1.0, -1.0], 2.0, BlendMode::Src, plain);
+        batch.read_destination_from(2);
+        assert!(batch.destination_fresh());
+        drawn(&mut batch, [0.0, 0.0], 0.5, mode, plain);
+        assert_eq!(slots(&batch)[1], Some(2));
+        // And is known by no mark.
+        assert_eq!(batch.copy_serving(Some([-0.9, -0.9, -0.8, -0.8])), None);
+        // Forgotten, an advanced draw carries none.
+        batch.forget_destination();
+        drawn(&mut batch, [-0.9, -0.9], 0.2, mode, plain);
+        assert_eq!(slots(&batch)[2], None);
+        // Named again, by a recorder that says nothing of when its copies
+        // were made, the copy is new: a draw over all of the above reads it.
+        batch.read_destination_from(6);
+        assert!(batch.destination_fresh());
+        drawn(&mut batch, [-1.0, -1.0], 2.0, mode, plain);
+        assert_eq!(slots(&batch)[3], Some(6));
+    }
 
     /// A fill blended in the shader replaces what it covers, and a mesh, whose
     /// pieces can differ where they overlap, leaves the rest to the blend unit

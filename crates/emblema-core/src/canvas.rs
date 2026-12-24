@@ -1184,6 +1184,9 @@ pub struct Canvas {
     /// is to render the same scene both ways and compare. Nothing but a test should want
     /// this, which is why it is reachable only through a hidden method.
     keep_hidden_draws: bool,
+    /// Cut the pass for every read of what is under a draw, whether or not
+    /// the last cut's copy would serve; see [`Canvas::cut_for_every_read`].
+    cut_for_every_read: bool,
     samples: u32,
     /// Gradients tabulated because their stops did not fit in a material.
     ///
@@ -1276,6 +1279,7 @@ impl Canvas {
             anti_alias: false,
             seeded_by_redraw: false,
             keep_hidden_draws: false,
+            cut_for_every_read: false,
             samples: 4,
             ramps: Vec::new(),
             backdrops: std::collections::HashMap::new(),
@@ -1293,10 +1297,16 @@ impl Canvas {
     /// that uses one is refused there (`Error::Unsupported`). With this on,
     /// each draw or layer composite blending by one cuts the pass first, as a
     /// backdrop does, and the draw reads the cut back as its destination: the
-    /// shader computes the mode and the draw replaces what it covers. One
-    /// full-target redraw per such draw is the cost, which is why it is off
+    /// shader computes the mode and the draw replaces what it covers. A
+    /// full-target redraw is the cost of a cut, which is why it is off
     /// unless asked for: a device that has the extension does better without
     /// it. Whoever makes the canvas knows the device; a recording does not.
+    ///
+    /// Not every such draw cuts. The copy a cut makes holds what is under a
+    /// later draw wherever nothing has been drawn since, so a draw that lies
+    /// clear of everything drawn after the last cut reads that copy
+    /// (`Canvas::copy_under`): shapes in an advanced mode that are apart,
+    /// with nothing drawn over where the later ones are, cost one cut.
     ///
     /// The picture is the same either way, to the precision of the target:
     /// the copy holds what the target holds.
@@ -1336,7 +1346,17 @@ impl Canvas {
     /// taken: a cut hands the slots taken so far to the pass it finishes. A
     /// copy no draw has read yet is still the destination, so a call that
     /// reaches here twice cuts once.
-    fn prepare_destination(&mut self, blend: BlendMode) {
+    ///
+    /// `reads` says where the call draws, as [`Self::reads_within`] gives
+    /// it, and is asked only where the answer is used. The copy made by the
+    /// last cut is what is under the call wherever nothing has been drawn
+    /// since, so a call that lies clear of all of it reads that copy and
+    /// the pass is not cut again; `None` is a call that may draw anywhere.
+    fn prepare_destination(
+        &mut self,
+        blend: BlendMode,
+        reads: impl FnOnce(&Self) -> Option<[f32; 4]>,
+    ) {
         if !self.advanced_blends_in_shader {
             return;
         }
@@ -1344,12 +1364,104 @@ impl Canvas {
             self.batch.forget_destination();
             return;
         }
-        if self.batch.destination_fresh() {
-            return;
-        }
-        let cut = self.cut_pass();
-        let slot = self.slot_for(TextureSource::Layer(cut));
+        let reads = reads(self);
+        let copy = self.copy_under(reads);
+        let slot = self.slot_for(TextureSource::Layer(copy));
         self.batch.read_destination_from(slot);
+    }
+
+    /// The pass holding what is under `reads` of this target: the one the
+    /// last cut finished, where nothing has been drawn there since, and
+    /// otherwise the one a cut made here finishes.
+    ///
+    /// `reads` is a box in the target's clip space, and `None` is the whole
+    /// target. A cut is a pass over the whole target drawn again, so one not
+    /// made is the saving: several panels of frosted glass, or several draws
+    /// in an advanced mode, that lie apart with nothing drawn over where the
+    /// later ones read, cost the one cut.
+    fn copy_under(&mut self, reads: Option<[f32; 4]>) -> usize {
+        // Asked to cut for every read, one is still not made where nothing
+        // at all has been drawn since the last: a call that reaches here
+        // twice before it draws cuts once.
+        let reads = reads.filter(|_| !self.cut_for_every_read);
+        match self.batch.copy_serving(reads) {
+            Some(copy) => copy,
+            None => self.cut_pass(),
+        }
+    }
+
+    /// The box in this target's clip space that holds everything a draw of
+    /// `min` to `max` in device pixels covers, with a margin of two pixels;
+    /// `None` where a corner is not a number.
+    fn reads_within(&self, min: Vec2, max: Vec2) -> Option<[f32; 4]> {
+        const MARGIN: Vec2 = Vec2::splat(2.0);
+        let projection = self.target.projection().to_affine()?;
+        let a = projection.transform_point2(min - MARGIN);
+        let b = projection.transform_point2(max + MARGIN);
+        let area = [a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)];
+        area.iter().all(|at| at.is_finite()).then_some(area)
+    }
+
+    /// [`Self::reads_of`] for a rectangle, or a shape that fills one.
+    fn reads_of_rect(&self, rect: Rect, paint: &Paint) -> Option<[f32; 4]> {
+        self.reads_of(
+            Vec2::new(rect.left, rect.top),
+            Vec2::new(rect.right, rect.bottom),
+            paint,
+        )
+    }
+
+    /// Where a shape lying between the corners `a` and `b`, in the canvas's
+    /// own units and in either order, draws by `paint`; `None` where that is
+    /// not known to stay near the shape.
+    ///
+    /// Known for a fill or a stroke under an affine transform. A stroke is
+    /// taken to reach twice as far as its miter limit or its square cap
+    /// could carry it, since erring outward costs a cut and erring inward
+    /// would blend with a stale picture. Not known for a paint that blurs or
+    /// filters what it draws, or draws by a caller's program: those go
+    /// through layers of their own sizes.
+    fn reads_of(&self, a: Vec2, b: Vec2, paint: &Paint) -> Option<[f32; 4]> {
+        if paint.mask_blur > 0.0
+            || !matches!(paint.image_filter, ImageFilter::None)
+            || matches!(paint.shader, Shader::RuntimeEffect { .. })
+        {
+            return None;
+        }
+        let affine = self.transform.to_affine()?;
+        // A shape drawn by a distance field is a quad set out from it by
+        // one of the canvas's own units and half the stroke, which under a
+        // scale is that many pixels and not one: so the unit is added here,
+        // before the transform, for every shape.
+        let stroked = match &paint.style {
+            Style::Fill => 0.0,
+            Style::Stroke(stroke) => {
+                let miter = match stroke.join {
+                    LineJoin::Miter => stroke.miter_limit,
+                    _ => 1.0,
+                };
+                let (width, _) = thin_stroke(self.transform, stroke.width, Zero::IsAHairline);
+                miter.max(std::f32::consts::SQRT_2) * width
+            }
+        };
+        let reach = 1.0 + stroked;
+        if !(reach.is_finite() && reach >= 0.0) {
+            return None;
+        }
+        let (low, high) = (a.min(b) - Vec2::splat(reach), a.max(b) + Vec2::splat(reach));
+        let corners = [
+            affine.transform_point2(low),
+            affine.transform_point2(Vec2::new(high.x, low.y)),
+            affine.transform_point2(Vec2::new(low.x, high.y)),
+            affine.transform_point2(high),
+        ];
+        let min = corners
+            .iter()
+            .fold(Vec2::splat(f32::INFINITY), |m, c| m.min(*c));
+        let max = corners
+            .iter()
+            .fold(Vec2::splat(f32::NEG_INFINITY), |m, c| m.max(*c));
+        self.reads_within(min, max)
     }
 
     /// Whether a draw blending by `blend` has the mode computed by the
@@ -2040,12 +2152,23 @@ impl Canvas {
             // the image, so the region fills from wherever the matrix brings
             // it -- from outside the region as readily as inside, which a crop
             // would have left transparent and showing what was there before.
-            let cut = self.cut_pass();
             let over = if filter.is_sized_by_its_input() || moved_by.is_some() {
                 parent
             } else {
                 region
             };
+            // The pass is not cut where the last cut's copy still holds what
+            // is behind the region: the crop below reads the region and no
+            // more. A filter over the whole capture reads all of it.
+            let reads = match over == parent {
+                true => None,
+                false => self.reads_within(
+                    region.origin,
+                    region.origin
+                        + Vec2::new(region.extent.width as f32, region.extent.height as f32),
+                ),
+            };
+            let cut = self.copy_under(reads);
             let input = if over == parent {
                 cut
             } else {
@@ -2086,7 +2209,8 @@ impl Canvas {
             }
             Some((from, captured, None)) => (from, captured),
             None => {
-                let cut = self.cut_pass();
+                // Whole: a later layer naming the id reads it anywhere.
+                let cut = self.copy_under(None);
                 self.backdrops.insert(
                     id,
                     BackdropShare {
@@ -2117,10 +2241,18 @@ impl Canvas {
     /// pass stops: everything drawn into this target so far becomes a pass of
     /// its own, and what follows begins by drawing that pass back in.
     ///
-    /// The redraw is the cost, one full-target copy per backdrop filter, and it
-    /// is not avoidable without the machinery the rule exists for the absence
-    /// of. It is a `Src` blit covering the whole target, so it reproduces what
-    /// was cut exactly rather than compositing with it.
+    /// The redraw is the cost, one full-target copy, and it is not avoidable
+    /// without the machinery the rule exists for the absence of. It is a
+    /// `Src` blit covering the whole target, so it reproduces what was cut
+    /// exactly rather than compositing with it.
+    ///
+    /// Nor by going on in the same target and copying only what is read,
+    /// which the first pass's samples stand in the way of: a pass is
+    /// multisampled wherever a draw asks for antialiasing, which is nearly
+    /// always, its samples are resolved and not kept, and a pass that keeps
+    /// its target's contents cannot be multisampled. So what is saved is the
+    /// cut itself, where the copy from the last one still serves; callers
+    /// ask [`Self::copy_under`] and come here only through it.
     fn cut_pass(&mut self) -> usize {
         let target = self.target;
         let mut batch = std::mem::take(&mut self.batch);
@@ -2163,6 +2295,9 @@ impl Canvas {
         self.draw_whole_pass(index, target, target, BlendMode::Src, None);
         self.seeded_by_redraw = true;
         self.rebuild_stencil_clips();
+        // From here: the redraw and the clips put back what the pass that was
+        // cut holds, so they are not drawn over it.
+        self.batch.note_copy(index);
         index
     }
 
@@ -2767,7 +2902,10 @@ impl Canvas {
     }
 
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| {
+            let bounds = path.bounds();
+            canvas.reads_of(bounds.min, bounds.max, paint)
+        });
         if !paint.is_visible() || path.is_empty() {
             return Ok(self);
         }
@@ -3992,7 +4130,7 @@ impl Canvas {
     /// is careful about a corner the field would otherwise round -- see
     /// `analytic_rrect` -- and nothing here has measured what that costs.
     pub fn draw_rect(&mut self, rect: Rect, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4039,7 +4177,7 @@ impl Canvas {
     /// solid paint that asked for antialiasing -- and anything else goes to
     /// `draw_path`.
     pub fn draw_rrect(&mut self, rect: Rect, radius: f32, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4079,7 +4217,7 @@ impl Canvas {
         radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4112,7 +4250,7 @@ impl Canvas {
         radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4783,7 +4921,10 @@ impl Canvas {
     /// pixel once: stroked as a band, its inner edge would pass the center and
     /// the band would lie over itself.
     pub fn draw_circle(&mut self, center: Vec2, radius: f32, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| {
+            let reach = Vec2::splat(radius.abs());
+            canvas.reads_of(center - reach, center + reach, paint)
+        });
         // NaN named rather than caught by a negated comparison, which reads as
         // a typo and which clippy objects to on exactly those grounds.
         if radius.is_nan() || radius <= 0.0 {
@@ -4835,7 +4976,7 @@ impl Canvas {
     /// as well, the distance field being exact for a circle and not for an
     /// ellipse this far from its outline.
     pub fn draw_oval(&mut self, bounds: Rect, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(bounds, paint));
         if bounds.is_empty() {
             return Ok(self);
         }
@@ -4917,7 +5058,7 @@ impl Canvas {
         atlas_slot: u32,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         if glyphs.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5061,7 +5202,7 @@ impl Canvas {
     /// image paint with no coordinates maps by position, the same as on any
     /// other shape.
     pub fn draw_vertices(&mut self, mesh: &Vertices, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         if mesh.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5247,7 +5388,7 @@ impl Canvas {
         sheet: Extent2D,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         if sprites.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5400,7 +5541,7 @@ impl Canvas {
         points: &[Vec2],
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         let stroke = match &paint.style {
             Style::Stroke(stroke) => *stroke,
             Style::Fill => StrokeStyle::default(),
@@ -5709,7 +5850,7 @@ impl Canvas {
     /// Its layers and its baked gradients are renumbered, since those name
     /// positions in lists this recording is appending to.
     pub fn draw_recording(&mut self, recording: &Recording, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         if recording.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5816,7 +5957,7 @@ impl Canvas {
         inner_radius: f32,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(outer, paint));
         if outer.is_empty() {
             return Ok(self);
         }
@@ -5843,7 +5984,7 @@ impl Canvas {
         inner_radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(outer, paint));
         if outer.is_empty() {
             return Ok(self);
         }
@@ -5867,7 +6008,7 @@ impl Canvas {
     /// admits -- and the clip then removes the excess, which is what makes a
     /// superset the safe direction to be wrong in.
     pub fn draw_paint(&mut self, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |_| None);
         let bounds = self.local_clip_bounds();
         if bounds.is_empty() {
             return Ok(self);
@@ -5881,7 +6022,7 @@ impl Canvas {
     /// replaces the whole target and ignores the clip: this is a draw, so it
     /// blends and it obeys what is in force.
     pub fn draw_color(&mut self, color: Color, blend: BlendMode) -> Result<&mut Self> {
-        self.prepare_destination(blend);
+        self.prepare_destination(blend, |_| None);
         self.draw_paint(&Paint::fill(color).with_blend(blend))
     }
 
@@ -5916,7 +6057,7 @@ impl Canvas {
         into: Rect,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(into, paint));
         if size.width == 0 || size.height == 0 || into.is_empty() {
             return Ok(self);
         }
@@ -6096,7 +6237,7 @@ impl Canvas {
     /// and this draws in device space, so the two would disagree under a scale --
     /// and a snap is worth half a pixel, not a wrong blur.
     pub fn draw_line(&mut self, from: Vec2, to: Vec2, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend);
+        self.prepare_destination(paint.blend, |canvas| canvas.reads_of(from, to, paint));
         if let Some((p0, p1)) = self.hairline_snap(from, to, paint) {
             let mut b = PathBuilder::new();
             b.move_to(p0).line_to(p1);
@@ -6419,7 +6560,16 @@ impl Canvas {
             .is_some_and(|pass| pass.extent == layer.extent);
         // Before the layer's slot is taken in the parent: a cut for an
         // advanced composite moves the parent's slots to the pass it finishes.
-        self.prepare_destination(frame.paint.blend);
+        // The composite is the layer's own rectangle, unless a matrix moves
+        // it.
+        let matrix = frame.paint.matrix;
+        self.prepare_destination(frame.paint.blend, |canvas| {
+            let size = Vec2::new(layer.extent.width as f32, layer.extent.height as f32);
+            match matrix {
+                None => canvas.reads_within(layer.origin, layer.origin + size),
+                Some(_) => None,
+            }
+        });
         let slot = self.slot_for(TextureSource::Layer(index));
 
         // Where the layer sits in the parent's clip space, and how much of that
@@ -7057,6 +7207,20 @@ impl Canvas {
     #[doc(hidden)]
     pub fn keep_hidden_draws(&mut self) -> &mut Self {
         self.keep_hidden_draws = true;
+        self
+    }
+
+    /// Cut the pass for every backdrop filter and every draw blended in the
+    /// shader that has anything drawn since the last cut, wherever it lies,
+    /// and read the copy an earlier cut made only where nothing has.
+    ///
+    /// The copy is read where nothing has been drawn since it was made, which
+    /// is claimed to be the same picture. As with [`Self::keep_hidden_draws`],
+    /// the way to check that is to render with it and without it, which
+    /// needs a way to turn it off; hidden for the same reason.
+    #[doc(hidden)]
+    pub fn cut_for_every_read(&mut self) -> &mut Self {
+        self.cut_for_every_read = true;
         self
     }
 
