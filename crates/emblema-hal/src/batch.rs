@@ -736,6 +736,11 @@ pub struct Batch {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
     draws: Vec<BatchDraw>,
+    /// For each draw, the box its vertices lie in, in clip space, or `None`
+    /// where that is not known; see [`Self::reach_of`]. Taken as the
+    /// vertices are pushed, so that knowing it later is not a walk over
+    /// every index of the draw.
+    reaches: Vec<Option<[f32; 4]>>,
     /// The slot holding what is under the draws to come, for those of them
     /// that blend by an advanced mode (`BatchDraw::destination`).
     destination: Option<u32>,
@@ -1123,7 +1128,8 @@ impl Batch {
         // device that cannot blend the mode refuses: the recorder was to
         // make a new copy, and a picture blended with a stale one is the
         // failure nobody finds.
-        let own = self.since_copy.as_ref().map(|_| bounds(vertices));
+        let reach = bounds(vertices);
+        let own = self.since_copy.as_ref().map(|_| reach);
         let destination = match (&self.since_copy, own) {
             (Some(since), Some(own)) if blend.is_advanced() => {
                 self.destination.filter(|_| since.untouched_at_read(own))
@@ -1178,6 +1184,9 @@ impl Batch {
             {
                 last.index_count += indices.len() as u32;
                 last.pieces |= pieces;
+                if let Some(joined) = self.reaches.last_mut() {
+                    *joined = joined.zip(reach).map(|(a, b)| around(a, b));
+                }
                 return Ok(());
             }
         }
@@ -1196,6 +1205,7 @@ impl Batch {
             destination,
             pieces,
         });
+        self.reaches.push(reach);
         Ok(())
     }
 
@@ -1204,6 +1214,7 @@ impl Batch {
         self.vertices.clear();
         self.indices.clear();
         self.draws.clear();
+        self.reaches.clear();
         self.blended = None;
         self.forget_destination();
         self.since_copy = None;
@@ -1416,6 +1427,43 @@ impl Batch {
     /// [`crate::occlusion::MAX_PIECES`] is how many rectangles a remainder may need before the
     /// draw is left alone. Both failures are safe: drawing more than necessary is slow,
     /// never wrong.
+    /// The pixels a draw's geometry can reach, as a rectangle around them,
+    /// or `None` where that is not known: all of the target, as far as a
+    /// caller can tell.
+    ///
+    /// For [`Self::cull_occluded`], which once took every draw to reach the
+    /// whole target and cut it around occluders nowhere near it (#525: a
+    /// hundred opaque squares apart, each its own color, were 1762 draws).
+    ///
+    /// The pixels its vertices lie in and no wider. A triangle covers no
+    /// sample outside the box of its corners, and a pixel's samples are
+    /// inside the pixel; nothing that is narrowed by culling is moved or
+    /// widened by its shader, since what is has
+    /// [`Material::needs_screen_derivatives`] and is left whole. Two pixels
+    /// of margin were tried and were only slack: they made rectangles that
+    /// share an edge be cut around each other.
+    ///
+    /// Not known with perspective, where a vertex's place on the target is
+    /// not its clip position, or where a position is not a number.
+    pub fn reach_of(&self, draw: usize, extent: Extent2D) -> Option<Scissor> {
+        let [left, low, right, high] = (*self.reaches.get(draw)?)?;
+        // As `BatchDraw::covered` maps them: clip space runs bottom to top
+        // against the target.
+        let (w, h) = (extent.width as f32, extent.height as f32);
+        let across = |v: f32| (v + 1.0) * 0.5 * w;
+        let down = |v: f32| (1.0 - v) * 0.5 * h;
+        let left = across(left).floor().clamp(0.0, w);
+        let right = across(right).ceil().clamp(0.0, w);
+        let top = down(high).floor().clamp(0.0, h);
+        let bottom = down(low).ceil().clamp(0.0, h);
+        Some(Scissor::new(
+            left as u32,
+            top as u32,
+            (right - left) as u32,
+            (bottom - top) as u32,
+        ))
+    }
+
     pub fn cull_occluded(&mut self, extent: Extent2D) -> usize {
         /// Occluders carried while walking back through the draws.
         ///
@@ -1430,9 +1478,12 @@ impl Batch {
         let whole = Scissor::covering(extent);
 
         let mut blockers: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
+        let mut near: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
         let mut rewritten = 0usize;
         // Built back to front and reversed once, rather than inserted into.
         let mut out: Vec<BatchDraw> = Vec::with_capacity(self.draws.len());
+        // The pieces of a draw reach no further than it did.
+        let mut out_reaches: Vec<Option<[f32; 4]>> = Vec::with_capacity(self.draws.len());
 
         for index in (0..self.draws.len()).rev() {
             let draw = self.draws[index].clone();
@@ -1459,7 +1510,26 @@ impl Batch {
                 out.push(draw);
             } else {
                 let own = draw.clip.unwrap_or(whole);
-                match crate::occlusion::remainder(own, &blockers) {
+                // Only the occluders that lie over where the draw's geometry
+                // can reach, and of what is left around them only the pieces
+                // it can reach. A draw was once cut around every occluder on
+                // the target, wherever it was itself.
+                let reach = self.reach_of(index, extent);
+                let touches = |area: &Scissor| reach.is_none_or(|r| !r.intersect(*area).is_empty());
+                near.clear();
+                near.extend(blockers.iter().copied().filter(|b| touches(b)));
+                let pieces = match near.is_empty() {
+                    true => Some(vec![own]),
+                    false => crate::occlusion::remainder(own, &near),
+                };
+                let untouched = matches!(&pieces, Some(p) if p.len() == 1 && p[0] == own);
+                let pieces = pieces.map(|mut pieces| {
+                    if !untouched {
+                        pieces.retain(|piece| touches(piece));
+                    }
+                    pieces
+                });
+                match pieces {
                     // Nothing of this draw survives, so it does not need drawing.
                     Some(pieces) if pieces.is_empty() => rewritten += 1,
                     // One piece covering what it already had: leave the draw exactly as
@@ -1489,6 +1559,9 @@ impl Batch {
                 }
             }
 
+            // One for each draw this one became, none where it went.
+            out_reaches.resize(out.len(), self.reaches.get(index).copied().flatten());
+
             if let Some(area) = covered {
                 if !area.is_empty() && blockers.len() < MAX_BLOCKERS {
                     blockers.push(area);
@@ -1497,7 +1570,10 @@ impl Batch {
         }
 
         out.reverse();
+        out_reaches.reverse();
+        debug_assert_eq!(out.len(), out_reaches.len());
         self.draws = out;
+        self.reaches = out_reaches;
         rewritten
     }
 }
@@ -2313,8 +2389,8 @@ mod occlusion {
     /// not in the material -- so without the vertex test above it this draw
     /// would never be confined by culling, and a wash under an interface would
     /// paint every pixel the panels over it cover. The bench notices:
-    /// `the_stacked_frame_overdraws_by_what_its_prose_claims` reads 131 draws
-    /// with this and 127 without.
+    /// `the_stacked_frame_overdraws_by_what_its_prose_claims` reads fewer
+    /// draws without this, the wash's pieces being one draw.
     #[test]
     fn an_interpolated_gradient_splits_when_its_vertices_are_opaque() {
         let mut batch = Batch::new();
@@ -2503,6 +2579,157 @@ mod occlusion {
             draw.covered(batch.vertices(), batch.indices(), TARGET),
             Some(Scissor::EMPTY)
         );
+    }
+
+    /// Opaque squares apart, each its own color so that none merges with the
+    /// last. Every one of them occludes, and none lies over another: a draw
+    /// used to be cut around each occluder on the target wherever it was
+    /// itself, and a hundred of these were 1762 draws (#525).
+    #[test]
+    fn draws_apart_are_not_cut_around_each_other() {
+        let mut batch = Batch::new();
+        for i in 0..12 {
+            let x = -0.95 + 0.15 * i as f32;
+            let (square, indices) = quad([x, -0.2], [x + 0.08, 0.2]);
+            batch
+                .push(
+                    &square,
+                    &indices,
+                    Material::solid([0.05 * i as f32, 0.5, 0.5, 1.0]),
+                    BlendMode::SrcOver,
+                )
+                .expect("a square");
+        }
+        assert_eq!(batch.cull_occluded(TARGET), 0);
+        assert_eq!(batch.draws().len(), 12);
+        assert!(batch.draws().iter().all(|draw| draw.clip.is_none()));
+    }
+
+    /// A panel half under a bar, with another occluder across the target.
+    /// The panel is cut around the bar and not around the other, and of what
+    /// the bar leaves of the target only the piece the panel reaches is kept.
+    #[test]
+    fn a_draw_is_cut_around_what_lies_over_it_and_kept_where_it_reaches() {
+        let (panel, indices) = quad([-0.8, -0.5], [-0.2, 0.5]);
+        // Over the panel's upper half, and wider than it.
+        let (bar, _) = quad([-0.9, 0.0], [-0.1, 0.6]);
+        let (elsewhere, _) = quad([0.5, -0.9], [0.9, -0.6]);
+
+        let mut batch = Batch::new();
+        for (shape, shade) in [(&panel, 0.2), (&bar, 0.5), (&elsewhere, 0.8)] {
+            batch
+                .push(
+                    shape,
+                    &indices,
+                    Material::solid([shade, shade, shade, 1.0]),
+                    BlendMode::SrcOver,
+                )
+                .expect("a draw");
+        }
+        let reach = batch
+            .reach_of(0, TARGET)
+            .expect("an affine draw's reach is known");
+        // 100 by 80: the panel is x 10..40, y 20..60, or a pixel wider where
+        // a corner fell a hair short of its pixel.
+        assert!((9..=10).contains(&reach.x) && (19..=20).contains(&reach.y));
+        assert!((40..=41).contains(&reach.right()) && (60..=61).contains(&reach.bottom()));
+
+        assert_eq!(batch.cull_occluded(TARGET), 1);
+        let draws = batch.draws();
+        assert_eq!(
+            draws.len(),
+            3,
+            "the panel in one piece, and the two over it"
+        );
+        // Below the bar, the whole width: the band that holds what is left.
+        assert_eq!(draws[0].clip, Some(Scissor::new(0, 40, 100, 40)));
+        assert!(draws[1].clip.is_none() && draws[2].clip.is_none());
+    }
+
+    /// A draw wholly under an occluder still goes, and one in perspective is
+    /// taken to reach everywhere, as every draw was.
+    #[test]
+    fn a_hidden_draw_goes_and_one_in_perspective_reaches_everywhere() {
+        let (small, indices) = quad([-0.2, -0.2], [0.2, 0.2]);
+        let (cover, _) = quad([-0.5, -0.5], [0.5, 0.5]);
+        let mut batch = Batch::new();
+        batch
+            .push(
+                &small,
+                &indices,
+                Material::solid([0.2, 0.2, 0.2, 1.0]),
+                BlendMode::SrcOver,
+            )
+            .expect("the hidden one");
+        batch
+            .push(
+                &cover,
+                &indices,
+                Material::solid([0.9, 0.9, 0.9, 1.0]),
+                BlendMode::SrcOver,
+            )
+            .expect("the cover");
+        assert_eq!(batch.cull_occluded(TARGET), 1);
+        assert_eq!(batch.draws().len(), 1);
+
+        // In perspective under the same cover: its place is not known, so
+        // it is taken to be anywhere, and what covers part of the target is
+        // cut out of it as it was of every draw.
+        let far: Vec<Vertex> = small
+            .iter()
+            .map(|p| Vertex {
+                position: [p[0], p[1], 2.0],
+                color: [1.0; 4],
+                ..Vertex::default()
+            })
+            .collect();
+        let mut batch = Batch::new();
+        batch
+            .push_mesh(
+                &far,
+                &indices,
+                Material::solid([0.2, 0.2, 0.2, 1.0]),
+                ColorFilter::None,
+                BlendMode::SrcOver,
+                None,
+                ClipState::UNCLIPPED,
+            )
+            .expect("the one in perspective");
+        batch
+            .push(
+                &cover,
+                &indices,
+                Material::solid([0.9, 0.9, 0.9, 1.0]),
+                BlendMode::SrcOver,
+            )
+            .expect("the cover");
+        assert_eq!(batch.reach_of(0, TARGET), None);
+        assert_eq!(batch.cull_occluded(TARGET), 1);
+        assert!(batch.draws().len() > 2, "cut around the cover");
+        assert!(batch.reach_of(0, TARGET).is_none());
+    }
+
+    /// Squares that share their edges, as the cells of a table do, are no
+    /// more cut around each other than squares apart are.
+    #[test]
+    fn draws_sharing_an_edge_are_not_cut_around_each_other() {
+        let mut batch = Batch::new();
+        for i in 0..8 {
+            // Eighths of the target's width, which are whole pixels of 100
+            // only at the halves: edges on the grid and off it.
+            let x = -1.0 + 0.25 * i as f32;
+            let (square, indices) = quad([x, -0.25], [x + 0.25, 0.25]);
+            batch
+                .push(
+                    &square,
+                    &indices,
+                    Material::solid([0.1 * i as f32, 0.5, 0.5, 1.0]),
+                    BlendMode::SrcOver,
+                )
+                .expect("a square");
+        }
+        assert_eq!(batch.cull_occluded(Extent2D::new(96, 80)), 0);
+        assert_eq!(batch.draws().len(), 8);
     }
 
     /// A wash under a bar, which is the stacked frame in miniature.

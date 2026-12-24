@@ -49,6 +49,10 @@ use crate::scissor::Scissor;
 /// | 32 | 131 | **0.838** |
 /// | 64 | 131 | 0.853 |
 ///
+/// (Draw counts as they were then; the frame is 40 draws since a draw is cut
+/// only around the occluders over where it reaches, and the gradient's pieces
+/// are as many as they were.)
+///
 /// Below thirty-two the gradient's own remainder is refused and the frame keeps drawing
 /// all of it, which is why twenty-four is no better than sixteen despite forty more
 /// draws. Above thirty-two nothing changes, because nothing in that frame needs more.
