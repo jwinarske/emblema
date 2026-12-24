@@ -549,11 +549,27 @@ jobs:
           for exe in suites/bin/*; do
             name=$(basename "$exe")
             echo "::group::$name"
-            if "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1"; then
-              echo "::endgroup::"
+            # A binary once failed here after every test in it had passed,
+            # and nothing said whether the process had exited non-zero or
+            # `adb shell` had lost its status (#557). So the guest's shell
+            # prints the status it saw as the last line, which is what is
+            # believed; what adb returned is printed beside it, and the
+            # guest's log is cleared before and printed after a failure, for
+            # the signal a process died of.
+            "$adb" logcat -c || true
+            host=0
+            "$adb" shell "cd $dir && $env timeout 900 bin/$name --test-threads=1; echo \"guest status \$?\"" \
+              | tee run.log || host=$?
+            guest=$(tail -n 1 run.log | tr -d '\r' | sed -n 's/^guest status \([0-9][0-9]*\)$/\1/p')
+            echo "::endgroup::"
+            if [ "$guest" = 0 ]; then
+              [ "$host" = 0 ] || echo "::warning::$name: adb returned $host for a guest status of 0"
             else
+              # 124 is the timeout; above 128 is 128 and a signal's number.
+              echo "::error::$name failed: guest status '${guest:-not reported}', adb returned $host"
+              echo "::group::$name: the guest's log"
+              "$adb" logcat -d -b crash,main -t 300 || true
               echo "::endgroup::"
-              echo "::error::$name failed"
               failed+=("$name")
             fi
           done
