@@ -102,6 +102,25 @@ pub struct TextureDescriptor {
     /// chain a caller built by some other rule would sample differently on the
     /// two backends and this renderer's whole test model is that they agree.
     pub mip_levels: u32,
+    /// Whether the texture is made to be kept: an image that is drawn frame
+    /// after frame, and not a target made for one frame and let go of.
+    ///
+    /// A backend that places textures in blocks of memory may give a
+    /// lasting one memory of its own sooner, above a quarter of a block
+    /// where any texture has it above half. Images of one size between a
+    /// third and a half of a block otherwise fit two to a block and leave
+    /// the rest of each unused: 120 mipmapped images of 1080x1920, 12.1 MiB
+    /// each on RADV, reserved 1952 MiB for 1457 MiB of images (#583).
+    /// What is under a quarter is still placed in blocks, where images of
+    /// one size can leave up to a fifth of each. Memory of its own is taken
+    /// from the driver when the texture is made and given back when it is
+    /// destroyed, which is the wrong trade for a target that lives one
+    /// frame: a 1920x1080 layer target made that way cost 3.5 ms a frame on
+    /// a Raspberry Pi 5.
+    ///
+    /// [`Self::sampled`] and [`Self::mipmapped`] say yes, being what an
+    /// uploaded image is made with, and [`Self::offscreen`] says no.
+    pub lasting: bool,
     /// When present, import this existing image instead of allocating.
     #[cfg(feature = "dma-buf")]
     pub external: Option<ExternalImageDesc>,
@@ -130,6 +149,7 @@ impl TextureDescriptor {
             usage: TextureUsage::offscreen(),
             sample_count: 1,
             mip_levels: 1,
+            lasting: false,
             #[cfg(feature = "dma-buf")]
             external: None,
         }
@@ -150,6 +170,7 @@ impl TextureDescriptor {
             usage: TextureUsage::sampled(),
             sample_count: 1,
             mip_levels: 1,
+            lasting: true,
             #[cfg(feature = "dma-buf")]
             external: None,
         }
@@ -164,6 +185,7 @@ impl TextureDescriptor {
     pub fn mipmapped(extent: Extent2D, format: PixelFormat) -> Self {
         Self {
             mip_levels: mip_levels_for(extent),
+            lasting: true,
             ..Self::offscreen(extent, format)
         }
     }
@@ -212,6 +234,8 @@ pub struct BufferDescriptor {
 /// through, an upload's or a frame's vertices. Something larger than a block
 /// has one of its own, and so does an image larger than half of one, where a
 /// backend can say so: two such would leave nearly half of a block each empty.
+/// An image made to be kept ([`TextureDescriptor::lasting`]) has one above a
+/// quarter of a block.
 ///
 /// The default is 32 MiB for both. What a context holds is what it uses
 /// rounded up to whole blocks, and the last block of a memory type is kept

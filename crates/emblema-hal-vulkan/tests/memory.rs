@@ -166,6 +166,56 @@ fn a_texture_over_half_a_block_is_given_memory_of_its_own() {
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
 
+/// Images of one size between a third and a half of a block fit two to a
+/// block and leave the rest of each unused (#583). One made to be kept is
+/// given memory of its own above a quarter of a block; a target made for a
+/// frame is not, and is placed in a block as it was.
+#[test]
+fn a_lasting_texture_over_a_quarter_of_a_block_is_given_memory_of_its_own() {
+    let Some(mut ctx) = context(Some(MemoryBlocks {
+        device: 16 * MIB,
+        host: 16 * MIB,
+    })) else {
+        return;
+    };
+    // 6.2 MiB of texels: over a quarter of 16 MiB and under half, so two
+    // fit a block and a third does not.
+    let extent = Extent2D::new(1280, 1270);
+    let kept = TextureDescriptor::sampled(extent, PixelFormat::Rgba8Unorm);
+    let passing = TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm);
+    assert!(kept.lasting && !passing.lasting);
+    assert!(TextureDescriptor::mipmapped(extent, PixelFormat::Rgba8Unorm).lasting);
+
+    let mut textures = Vec::new();
+    for _ in 0..3 {
+        textures.push(ctx.create_texture(&kept).expect("a kept texture"));
+    }
+    assert_eq!(ctx.dedicated_allocations(), 3);
+    let used = ctx.memory_used().device;
+    // What the three need, where two blocks were 32 MiB.
+    assert_eq!(ctx.memory_reserved(), used);
+
+    for _ in 0..3 {
+        textures.push(ctx.create_texture(&passing).expect("a target"));
+    }
+    assert_eq!(
+        ctx.dedicated_allocations(),
+        3,
+        "a target is placed in a block"
+    );
+    assert_eq!(ctx.memory_reserved(), used + 32 * MIB);
+
+    // Under a quarter, kept or not, shares a block.
+    let small = TextureDescriptor::sampled(Extent2D::new(512, 512), PixelFormat::Rgba8Unorm);
+    textures.push(ctx.create_texture(&small).expect("a small texture"));
+    assert_eq!(ctx.dedicated_allocations(), 3);
+    for texture in textures {
+        ctx.destroy_texture(texture);
+    }
+    assert_eq!(ctx.dedicated_allocations(), 0);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
 /// The most ever reserved outlives what reserved it: a second block made for
 /// a texture and given back when the texture goes.
 #[test]

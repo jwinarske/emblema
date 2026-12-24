@@ -25,6 +25,22 @@ the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
 
+**Images made to be kept no longer leave a quarter of each memory block
+unused.** On Vulkan an image was given memory of its own only above half a
+block, and with the 32 MiB default an image of a third to a half of one fits
+two to a block. 120 mipmapped images of 1080x1920, 12.1 MiB each on RADV,
+reserved 1952 MiB where the images are 1457 MiB; they now reserve 1489 MiB,
+the images and one block of upload staging. `TextureDescriptor` has a new
+field, `lasting`, which says a texture is made to be kept, and such a texture
+has memory of its own above a quarter of a block. `TextureDescriptor::sampled`
+and `mipmapped` set it, and so do `Context::create_image` and
+`create_mipmapped_image`; `TextureDescriptor::offscreen` does not, since a
+target made for one frame is better placed in a block: a 1920x1080 layer
+target given memory of its own each frame cost 3.5 ms on a Raspberry Pi 5.
+A surface turned into an image, and a Flutter GPU texture, are placed as
+before. Breaking for a caller that builds a `TextureDescriptor` field by
+field (#583).
+
 **A blur wider than a deviation of eight is run on a smaller copy.** A blur
 pass reads a tap for every texel of its radius, and until now the image was
 only made smaller once the radius outgrew the thirty-two taps a pass may

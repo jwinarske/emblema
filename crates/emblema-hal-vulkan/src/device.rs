@@ -799,7 +799,8 @@ pub struct VulkanContext {
     /// The most [`Self::memory_reserved`] has been.
     pub(crate) reserved_peak: u64,
     /// The size of the block an image is placed in. An image larger than half
-    /// of it is given memory of its own: see [`Self::allocate_image`].
+    /// of it, or a quarter for one made to be kept, is given memory of its
+    /// own: see [`Self::allocate_image`].
     pub(crate) image_block: u64,
     /// The size of the block an upload's staging is placed in.
     pub(crate) host_block: u64,
@@ -2193,7 +2194,8 @@ impl VulkanContext {
     }
 
     /// [`Self::allocate`], for an image's memory: in a block, or of its own
-    /// where the image is larger than half a block.
+    /// where the image is larger than half a block, or than a quarter of one
+    /// for an image made to be kept (`lasting`).
     ///
     /// In a block, two images just over half of one cannot share it, so each
     /// took a block and left nearly half of it empty. A Flutter homescreen
@@ -2203,6 +2205,15 @@ impl VulkanContext {
     /// Allocator applies, and the block it measures by is the one the image
     /// would be placed in.
     ///
+    /// A quarter for what is kept, since #583: images of one size between a
+    /// third and a half of a block fit two to a block and leave the rest of
+    /// it, 495 MiB of 1952 on RADV for 120 mipmapped images of 1080x1920 in
+    /// 32 MiB blocks. Above a quarter each has what it needs and no more.
+    /// Images of one size under a quarter fit four or more to a block, and
+    /// can still leave up to a fifth of it. Not for a target made
+    /// for a frame: taking its memory from the driver and giving it back
+    /// each frame cost 3.5 ms for one of 1920x1080 on a Raspberry Pi 5.
+    ///
     /// Back in a block once half of `maxMemoryAllocationCount` are allocations
     /// of their own: a driver may allow as few as 4096 in all, and the blocks,
     /// buffers and imports need some.
@@ -2211,9 +2222,12 @@ impl VulkanContext {
         name: &str,
         image: vk::Image,
         requirements: vk::MemoryRequirements,
+        lasting: bool,
     ) -> std::result::Result<gpu_allocator::vulkan::Allocation, gpu_allocator::AllocationError>
     {
-        let own = self.dedicated.takes(requirements.size, self.image_block);
+        let own = self
+            .dedicated
+            .takes(requirements.size, self.image_block, lasting);
         self.allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
             name,
             requirements,
@@ -3374,9 +3388,11 @@ struct Dedicated {
 
 impl Dedicated {
     /// Whether an image of `size` bytes, placed in blocks of `block`, is given
-    /// memory of its own.
-    fn takes(self, size: u64, block: u64) -> bool {
-        size > block / 2 && self.live < self.limit
+    /// memory of its own: over half a block, or over a quarter of one for an
+    /// image made to be kept.
+    fn takes(self, size: u64, block: u64, lasting: bool) -> bool {
+        let over = if lasting { block / 4 } else { block / 2 };
+        size > over && self.live < self.limit
     }
 }
 
@@ -3465,16 +3481,20 @@ mod tests {
             live: 0,
             limit: 2048,
         };
-        assert!(!free.takes(12 * MIB, 24 * MIB));
-        assert!(free.takes(12 * MIB + 1, 24 * MIB));
+        assert!(!free.takes(12 * MIB, 24 * MIB, false));
+        assert!(free.takes(12 * MIB + 1, 24 * MIB, false));
+        // One made to be kept, over a quarter.
+        assert!(!free.takes(6 * MIB, 24 * MIB, true));
+        assert!(free.takes(6 * MIB + 1, 24 * MIB, true));
         let full = Dedicated {
             live: 2048,
             limit: 2048,
         };
-        assert!(!full.takes(20 * MIB, 24 * MIB));
+        assert!(!full.takes(20 * MIB, 24 * MIB, false));
+        assert!(!full.takes(20 * MIB, 24 * MIB, true));
         // A driver that reports no allocations to spare gets none, and so
         // does one before Vulkan 1.1.
-        assert!(!Dedicated { live: 0, limit: 0 }.takes(20 * MIB, 24 * MIB));
+        assert!(!Dedicated { live: 0, limit: 0 }.takes(20 * MIB, 24 * MIB, true));
     }
 
     /// Measured against the block the allocator makes, not the one asked for.

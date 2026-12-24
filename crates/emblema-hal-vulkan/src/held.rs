@@ -78,7 +78,9 @@ impl VulkanContext {
     /// not:
     ///
     /// - an image larger than half a block, which is given memory of its
-    ///   own: a 1920x1080 target with 16 MiB blocks is one;
+    ///   own: a 1920x1080 target with 16 MiB blocks is one. An image made
+    ///   to be kept is given it above a quarter of a block, in whichever
+    ///   frame it is made;
     /// - an upload within 64 KiB of a block's size or over it, and whatever
     ///   fills a block to within 64 KiB, since each held block has 64 KiB
     ///   nothing else can use;
@@ -143,7 +145,8 @@ impl VulkanContext {
     /// counted:
     ///
     /// - memory an image or a buffer has to itself: an image over half a
-    ///   block, and an upload or a buffer over a whole one;
+    ///   block, or over a quarter of one where it was made to be kept, and
+    ///   an upload or a buffer over a whole one;
     /// - a block only readbacks are in, on a device that places what the
     ///   host reads in memory of another kind than what it writes (RADV
     ///   does);
