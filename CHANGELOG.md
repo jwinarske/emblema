@@ -169,6 +169,18 @@ target takes the events that have arrived and waits for none. Other targets
 have the default, which is `acquire`. What a platform's swapchain does with
 a zero timeout is its own, and was not measured on Android.
 
+**Opaque rectangles that do not overlap no longer multiply a frame's draws.**
+The pass that keeps a draw from writing pixels a later opaque draw covers took
+every draw to reach the whole target, and cut it around every opaque rectangle
+drawn after it, wherever the two were. A hundred opaque squares apart, each its
+own color, were 1762 draws. A draw is now cut only around the rectangles lying
+over the pixels its own geometry reaches, and keeps only the pieces it reaches;
+rectangles that share an edge are not cut around each other either. On a
+Raspberry Pi 5 at 1920x1080 those hundred squares went from 6.23 ms to
+1.92 ms, four hundred from 23 ms to 3.2 ms, and the bench's stacked
+interface from 3.22 ms to 2.89 ms (131 draws to 40). No pixel changes
+(#525).
+
 **Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
 gradient of two to four stops, clamped past its ends, now has a shader of its
 own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from

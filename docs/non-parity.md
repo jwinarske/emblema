@@ -1509,6 +1509,13 @@ recording row going 0.016 ms to 0.036. Twenty microseconds for eleven millisecon
 The draw count was expected to be the limit on a tiler and is not: at a cap of sixteen the
 frame keeps 68 draws and is *slower*, 6.975 ms against 5.198.
 
+Most of those hundred and thirty-one were not the wash's. A draw was cut around every
+occluder on the target wherever it was itself, so the eleven rectangles were cut around each
+other. Since #525 a draw is cut only around the occluders lying over where its geometry
+reaches, and keeps only the pieces it reaches: the frame is 40 draws, and 3.22 ms became
+2.89 on a Pi 5. A hundred opaque squares apart, each its own color, were 1762 draws and are
+a hundred: 6.23 ms became 1.92.
+
 So the forty per cent this entry opened with is no longer the number to beat, and `occludes`
 is still unconsumed by any reordering -- which remains unbuilt and now has little left to
 win.

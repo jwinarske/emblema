@@ -1219,9 +1219,12 @@ mod tests {
 
     /// **Most of the stacked frame's draws occlude; none of the mixed frame's do.**
     ///
-    /// A hundred and twenty-six of a hundred and thirty-one, which is eleven opaque
-    /// rectangles and a gradient after `Batch::cull_occluded` has split each into the
-    /// pieces a later draw does not cover. Before culling it was eleven of twelve.
+    /// Thirty-five of forty, which is eleven opaque rectangles and a gradient
+    /// after `Batch::cull_occluded` has split each that lies under a later draw
+    /// into the pieces that draw does not cover. Before culling it was eleven of
+    /// twelve, and it was a hundred and twenty-six of a hundred and thirty-one
+    /// while a draw was cut around every occluder on the target, wherever it was
+    /// itself (#525).
     ///
     /// This test used to assert zero on both and say why: every rectangle recorded
     /// as `Material::RoundedRect` with a radius of zero, and an analytic shape
@@ -1264,10 +1267,10 @@ mod tests {
 
         assert_eq!(
             occluding(&frames::stacked(frames::Stacked::All)),
-            (126, 131),
-            "the eleven tessellated rectangles, split into pieces by culling, against \
-             the gradient wash's own five; if the first number falls to zero the \
-             rectangle fill left the tessellated route"
+            (35, 40),
+            "the eleven tessellated rectangles, the ones under another split into \
+             pieces by culling, against the gradient wash's own five; if the first \
+             number falls to zero the rectangle fill left the tessellated route"
         );
         assert_eq!(
             occluding(&frames::frame(frames::Frame::All)),
@@ -1379,11 +1382,14 @@ mod tests {
         // merge into one draw, and `BatchDraw::splits_safely` admits that draw
         // because the vertex alphas it carries are opaque -- so culling confines
         // it exactly as it confined the per-fragment wash. Were it refused, this
-        // would read 127 and the wash would paint every pixel the panels cover.
+        // would read four fewer and the wash would paint every pixel the panels cover.
         let draws = |stage| frames::stacked(stage).draw_count();
         assert_eq!(draws(frames::Stacked::Wash), 1, "nothing to cull against");
-        assert_eq!(draws(frames::Stacked::Panels), 15);
-        assert_eq!(draws(frames::Stacked::All), 131);
+        // Fifteen and a hundred and thirty-one until a draw was cut only
+        // around the occluders lying over where its geometry reaches (#525):
+        // the rows used to be cut around each other, apart as they are.
+        assert_eq!(draws(frames::Stacked::Panels), 8);
+        assert_eq!(draws(frames::Stacked::All), 40);
 
         // No layer anywhere in it, which is what keeps the frame a fill
         // measurement. A blur or a group would make the deltas answer a different

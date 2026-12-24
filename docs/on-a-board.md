@@ -1966,7 +1966,9 @@ moved only what it was meant to.
 at 9.81 ms, from culling the wash alone. This takes 10.88, because the panel under the rows
 is hidden too and a scissor does not care how many layers deep the covering goes.
 
-**The draw count was the worry and the board says it is not one.** Twelve draws become a
+**The draw count was the worry and the board says it is not one.** (For the wash's own
+pieces. The rest of that count was draws cut around occluders nowhere near them, which
+did cost, and went with #525: the frame is 40 draws now.) Twelve draws become a
 hundred and thirty-one, and a tiler charges binning per draw that an immediate-mode renderer
 does not -- so the expectation going in was that `MAX_PIECES` would want lowering here. The
 opposite: at a cap of sixteen the frame keeps 68 draws and reads **6.975 ms**, against 5.198
