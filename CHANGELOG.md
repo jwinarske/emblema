@@ -75,6 +75,15 @@ wide and on single points.
   drawn at about half its size without a mip chain. Along an axis that is
   not being made smaller it is one read, as `Sampling::Linear` is.
 
+**Leaving a path clip costs the clip's size, not the target's.** A path clip
+is a draw into the stencil, and `restore` undid it with a draw over the whole
+target for each level left. It is now a draw over the box of what the clip
+drew, and none where the clip lay off the target. A hundred draws each under
+its own path clip in a 1920x1080 frame: 25.8 to 2.1 ms on RADV, and 73.5 to
+2.4 ms with three clips each. `clip_out_rect` gains nothing, its shape
+being the target with a hole, and a clip under a perspective that reaches
+the vanishing line is undone over the whole target as before (#526).
+
 **Filled paths can be kept from frame to frame.** A canvas lasts one frame and
 tessellates everything drawn into it, so a path that never changes was
 flattened and triangulated again every frame. `TessellationCache` keeps the

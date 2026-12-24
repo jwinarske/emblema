@@ -486,6 +486,11 @@ impl Target {
     }
 }
 
+/// How far past the box of a clip's narrowing draw the draw undoing it
+/// reaches, in pixels: room for what reading a vertex back from clip space
+/// loses.
+const CLIP_BOX_MARGIN: f32 = 2.0;
+
 /// One stencil clip in force, kept so it can be made again.
 ///
 /// A stencil clip is a *draw*: it steps the stencil forward where the shape
@@ -506,6 +511,16 @@ struct StencilClip {
     transform: Transform2D,
     /// The scissor in force when it was made, which narrows the narrowing.
     scissor: Option<Scissor>,
+    /// The box of what the narrowing draw recorded, in device pixels, which
+    /// the draw undoing it has to cover. `None` where that is not known,
+    /// and the undo covers the whole target.
+    ///
+    /// Read back from the draw's own vertices, and not worked out again
+    /// from the shape and its transform: the two round differently, and
+    /// under a transform that cancels an offset of ten million pixels they
+    /// came out more than the margin apart, which left pixels at the level
+    /// the clip was left from.
+    drawn: Option<(Vec2, Vec2)>,
 }
 
 /// Transform and clip, saved together.
@@ -1835,6 +1850,7 @@ impl Canvas {
             stencil: ClipState::narrow(self.depth),
         };
         let path = builder.build();
+        let before = self.batch.vertices().len();
         self.renderer
             .fill_into(&mut self.batch, &path, Affine2::IDENTITY, &paint)?;
         self.depth += 1;
@@ -1842,6 +1858,7 @@ impl Canvas {
             path,
             transform: Transform2D::IDENTITY,
             scissor: paint.clip,
+            drawn: self.drawn_since(before),
         });
         // The tracked bounds are left alone, and that is not an oversight.
         // Removing a rectangle from the middle of a region leaves its bounding
@@ -1879,6 +1896,7 @@ impl Canvas {
             clip: self.clip,
             stencil: ClipState::narrow(self.depth),
         };
+        let before = self.batch.vertices().len();
         self.renderer
             .fill_into(&mut self.batch, path, self.transform, &paint)?;
         self.depth += 1;
@@ -1886,6 +1904,7 @@ impl Canvas {
             path: path.clone(),
             transform: self.transform,
             scissor: paint.clip,
+            drawn: self.drawn_since(before),
         });
         // A path clip narrows what may be drawn without touching the scissor,
         // so the tracked rectangle is the only place it is accounted for. Its
@@ -2832,11 +2851,6 @@ impl Canvas {
             return self;
         }
 
-        // Everything this save added to the list goes with it. The widening
-        // draws below undo the same clips on the device; this is the record of
-        // them a later pass cut would rebuild from.
-        self.clips.truncate(previous.clips);
-
         // A scissor is state the recorder holds, so restoring it is an
         // assignment. A stencil clip lives in a buffer on the device, so
         // restoring it is a draw: one covering the whole target per level being
@@ -2847,11 +2861,23 @@ impl Canvas {
         // the value being tested for -- so it needs no help from a scissor, and
         // asking it to agree with one that has already been restored to
         // something else would be a way to get it wrong.
+        //
+        // Over the clip's own box where it has one, and not the whole target:
+        // the narrowing landed inside its shape, so nothing outside the
+        // shape's box is at the level being left. A hundred clipped draws in
+        // a 1920x1080 frame were a hundred fills of the whole stencil, 25.8
+        // ms of the frame on RADV (#526).
         if self.depth > previous.depth {
-            // Stated in device pixels, so it goes through the identity rather
-            // than whatever transform happens to be in force.
-            let whole = self.target.path();
+            // Whether the list is as deep as the stencil, which is what lets
+            // a depth name its clip. Asked once, before either is stepped.
+            let listed = self.clips.len() == self.depth as usize;
             while self.depth > previous.depth {
+                // Stated in device pixels, so it goes through the identity
+                // rather than whatever transform happens to be in force.
+                let Some(over) = self.stepped_back_over(listed) else {
+                    self.depth -= 1;
+                    continue;
+                };
                 let paint = RenderPaint {
                     material: Material::solid([1.0, 1.0, 1.0, 1.0]),
                     filter: ColorFilter::None,
@@ -2861,11 +2887,71 @@ impl Canvas {
                 };
                 let _ = self
                     .renderer
-                    .fill_into(&mut self.batch, &whole, Affine2::IDENTITY, &paint);
+                    .fill_into(&mut self.batch, &over, Affine2::IDENTITY, &paint);
                 self.depth -= 1;
             }
         }
+        // Everything this save added to the list goes with it. The widening
+        // draws above undo the same clips on the device, and read their
+        // shapes from the list first; this is the record of them a later
+        // pass cut would rebuild from.
+        self.clips.truncate(previous.clips);
         self
+    }
+
+    /// The box of the vertices recorded from `before` on, in device pixels,
+    /// for a clip's narrowing draw just made.
+    ///
+    /// `None` where there is no box to trust: nothing was recorded, or a
+    /// vertex is at or past the vanishing line, where it has no place.
+    fn drawn_since(&self, before: usize) -> Option<(Vec2, Vec2)> {
+        let target = self.target;
+        let (w, h) = (target.extent.width as f32, target.extent.height as f32);
+        let recorded = self.batch.vertices().get(before..)?;
+        let (mut min, mut max) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+        for vertex in recorded {
+            let [x, y, w_clip] = vertex.position;
+            if !w_clip.is_finite() || w_clip <= 1e-6 {
+                return None;
+            }
+            // The inverse of the projection the vertex went through, as
+            // `covered` has it.
+            let at = Vec2::new(
+                target.origin.x + (x / w_clip + 1.0) * 0.5 * w,
+                target.origin.y + (1.0 - y / w_clip) * 0.5 * h,
+            );
+            min = min.min(at);
+            max = max.max(at);
+        }
+        (min.is_finite() && max.is_finite()).then_some((min, max))
+    }
+
+    /// What the draw stepping the stencil back from the current depth has
+    /// to cover: the box of the draw that stepped it forward, or the whole
+    /// target where that is not known. `None` where that draw lay wholly
+    /// off the target and stepped nothing.
+    ///
+    /// The clip is the one the list holds at this depth, `listed` saying
+    /// the list was as deep as the stencil before any step back. A pass
+    /// cut makes the narrowing draws again from the same shapes under the
+    /// same transforms onto the same target, so the box holds for those
+    /// too. It is widened by [`CLIP_BOX_MARGIN`] and taken out to whole
+    /// pixels.
+    fn stepped_back_over(&self, listed: bool) -> Option<Path> {
+        let whole = self.target;
+        let clip = listed
+            .then(|| self.clips.get((self.depth as usize).checked_sub(1)?))
+            .flatten();
+        let Some((min, max)) = clip.and_then(|clip| clip.drawn) else {
+            return Some(whole.path());
+        };
+        let left = (min.x.floor() - CLIP_BOX_MARGIN).max(whole.origin.x);
+        let top = (min.y.floor() - CLIP_BOX_MARGIN).max(whole.origin.y);
+        let right =
+            (max.x.ceil() + CLIP_BOX_MARGIN).min(whole.origin.x + whole.extent.width as f32);
+        let bottom =
+            (max.y.ceil() + CLIP_BOX_MARGIN).min(whole.origin.y + whole.extent.height as f32);
+        (right > left && bottom > top).then(|| Rect::new(left, top, right, bottom).to_path())
     }
 
     /// How many saves are outstanding, for a caller checking its own balance.
