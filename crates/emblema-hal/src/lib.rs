@@ -253,7 +253,7 @@ pub trait HalContext {
     /// The copy made of them lives until the submission has finished, so
     /// what is recorded before one is memory held at once. A caller loading
     /// many images bounds it by bytes and submits: see
-    /// [`MemoryBlocks`](crate::MemoryBlocks) for what an unbounded burst
+    /// [`MemoryBlocks`] for what an unbounded burst
     /// costs on a device with one kind of memory.
     fn record_write_texture(
         &mut self,
