@@ -644,12 +644,63 @@ jobs:
           if (-not ($names | Where-Object { $_ -match 'khronos_validation' })) {
             throw 'validation layer not registered; eighty tests would validate nothing'
           }
+      # A test process of emblema-testkit aborts here now and then with
+      # 0xc0000409 and nothing in the log (#551). That code is a fast fail,
+      # which is how Rust's own abort ends a process on Windows as well as how
+      # the C runtime does, and the harness holds what the process wrote. So:
+      # a minidump of any process that ends that way is kept, the generated
+      # cases are seeded from the run so that a failing one can be drawn
+      # again, and the testkit's tests write straight to the log.
+      - name: Keep a dump of a process that aborts
+        shell: pwsh
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'dumps'
+          New-Item -ItemType Directory -Force $dumps | Out-Null
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dumps -Force | Out-Null
+          # 1 is a minidump: the threads' stacks and the loaded modules.
+          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 4 -Force | Out-Null
+          # One seed for the run and its attempt, printed, and the same for
+          # every generated test: PROPTEST_RNG_SEED is read by each.
+          $seed = [uint64]$env:GITHUB_RUN_ID * 16 + [uint64]$env:GITHUB_RUN_ATTEMPT
+          "PROPTEST_RNG_SEED=$seed" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "generated tests are seeded with PROPTEST_RNG_SEED=$seed"
       - name: Test on lavapipe
-        run: cargo test --workspace --exclude emblema-present-drm --locked
+        run: cargo test --workspace --exclude emblema-present-drm --exclude emblema-testkit --locked
         # The per-test census the Linux job prints through `cargo xtask verify`
         # is not reachable here while that pulls in the Linux-only DRM crate; the
         # device and validation-layer guards above are what keep a run from
         # skipping its way to green.
+      # Uncaptured, so that what a process writes before it aborts is here.
+      - name: Test the testkit on lavapipe
+        run: cargo test -p emblema-testkit --locked -- --nocapture
+      # The dump names the executable and its process; the executable and its
+      # symbols are what a debugger needs beside it.
+      - name: Keep the dumps
+        if: failure()
+        shell: pwsh
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'dumps'
+          $keep = Join-Path $env:RUNNER_TEMP 'abort'
+          New-Item -ItemType Directory -Force $keep | Out-Null
+          Get-ChildItem $dumps -Filter *.dmp -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName $keep
+            # `name.exe.1234.dmp`: the executable, and the symbols beside it.
+            $stem = $_.Name -replace '\.exe\.\d+\.dmp$', ''
+            Get-ChildItem 'target\debug\deps' -Filter "$stem.*" | Where-Object { $_.Extension -in '.exe', '.pdb' } |
+              ForEach-Object { Copy-Item $_.FullName $keep }
+          }
+          "PROPTEST_RNG_SEED=$env:PROPTEST_RNG_SEED" | Out-File (Join-Path $keep 'seed.txt')
+          Get-ChildItem $keep | Format-Table Name, Length
+      - name: Upload the dumps
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-abort
+          path: ${{ runner.temp }}/abort
+          if-no-files-found: warn
 
   macos:
     name: macos on apple silicon (KosmicKrisp)
