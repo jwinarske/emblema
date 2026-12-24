@@ -248,8 +248,8 @@ const _: () = assert!(
 /// center before the read, which is one multiply-floor-divide and no bindings
 /// at all.
 ///
-/// `dart:ui` offers four qualities. These are its first two; the other two are
-/// mipmapped and bicubic, and neither exists here to select.
+/// `dart:ui` offers four qualities, and the first four here are those.
+/// [`Sampling::Halving`] is this renderer's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sampling {
     /// Blend the texels around the coordinate. The right default: an image
@@ -288,6 +288,30 @@ pub enum Sampling {
     /// merely worse rather than wrong, and is what a sampler does with a level
     /// it does not have.
     Mipmap,
+    /// Four linear reads, half a texel of the image either side of the
+    /// coordinate along each axis, averaged.
+    ///
+    /// For drawing an image at about half its size without a chain. One
+    /// linear read at half size is the mean of a two-by-two block only where
+    /// it lands exactly between four texels, which it does all the way across
+    /// only when the image is exactly twice the size it is drawn at; by one
+    /// texel more than that the reads slide off their blocks across the
+    /// picture until each is of a single texel, and a pattern of fine lines
+    /// comes out as bands. Two reads a texel apart along an axis weigh the
+    /// texels either side of any point equally, wherever the point is, so
+    /// what alternates from texel to texel averages out everywhere. Where
+    /// the reads do land between texels it is the same two-by-two mean.
+    ///
+    /// Each axis is taken by itself. Along one where a pixel covers a single
+    /// texel the two reads are one, so an image drawn at its own size comes
+    /// out as [`Sampling::Linear`] draws it, and one made smaller along one
+    /// axis only is not softened along the other. Between one texel a pixel
+    /// and two the reads move apart in proportion. Past two texels a pixel
+    /// they stay half a texel out, and a chain or more than one step is what
+    /// that needs.
+    ///
+    /// In a caller's program ([`Material::Runtime`]) it is a linear read.
+    Halving,
 }
 
 /// The number the shader reads for a sampling mode.
@@ -297,6 +321,7 @@ fn sampling_code(sampling: Sampling) -> f32 {
         Sampling::Nearest => sampling::NEAREST,
         Sampling::Cubic => sampling::CUBIC,
         Sampling::Mipmap => sampling::MIPMAP,
+        Sampling::Halving => sampling::HALVING,
     }
 }
 
@@ -306,6 +331,7 @@ pub mod sampling {
     pub const NEAREST: f32 = 1.0;
     pub const CUBIC: f32 = 2.0;
     pub const MIPMAP: f32 = 3.0;
+    pub const HALVING: f32 = 4.0;
 }
 
 /// Tile mode selector shared with the shader.
@@ -1211,8 +1237,19 @@ impl Material {
     /// why it is a separate question from [`Self::sampling`], and why a layer
     /// dilated by a morphology is one of the scenes that put two devices three
     /// levels apart.
+    ///
+    /// And for an image read with [`Sampling::Halving`], whose four taps sit
+    /// half a texel from the coordinate whatever the coordinate is.
     pub fn reads_at_computed_offsets(&self) -> bool {
-        matches!(self, Self::Blur { .. } | Self::Morphology { .. })
+        matches!(
+            self,
+            Self::Blur { .. }
+                | Self::Morphology { .. }
+                | Self::Image {
+                    sampling: Sampling::Halving,
+                    ..
+                }
+        )
     }
 
     /// The same material at `factor` of its opacity.
@@ -2036,6 +2073,9 @@ mod tests {
                 "an image is read where it is drawn, not at an offset of its own"
             );
         }
+        // But for the one quality that is four reads around where it is drawn.
+        assert_eq!(image(Sampling::Halving).sampling(), Some(Sampling::Halving));
+        assert!(image(Sampling::Halving).reads_at_computed_offsets());
 
         // The one case a material can settle by itself.
         let morphology = Material::Morphology {

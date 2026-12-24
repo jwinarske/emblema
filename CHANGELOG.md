@@ -9,8 +9,8 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
-The next release is 0.10.0: `MaterialVariant` and `SolidKinds` each have a new
-value, which a `match` naming every one has to handle.
+The next release is 0.10.0: `MaterialVariant`, `SolidKinds` and `Sampling`
+each have a new value, which a `match` naming every one has to handle.
 
 **A deferred submission can be waited for from another thread.**
 `Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
@@ -24,6 +24,29 @@ A submission and its waiters share the device until the context has released
 the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
+
+**A blur wider than a deviation of eight is run on a smaller copy.** A blur
+pass reads a tap for every texel of its radius, and until now the image was
+only made smaller once the radius outgrew the thirty-two taps a pass may
+take, at a deviation of about nineteen. The blurs just under that were the
+most expensive there were. Now the image is halved, and halved again, until
+the deviation left is eight or less. A full-screen blurred layer at 1920 by
+1080 on a Raspberry Pi 5, Vulkan, in milliseconds: a deviation of twelve
+takes 17 where it took 85, nineteen 11 where 21, twenty-four 11 where 25,
+forty-eight 11 where 14. Eight and under are as they were, 66 at eight and 34
+at four (#515 has more to do there). The picture stays within six levels of
+255 of the same blur at full size, measured on hard edges, on lines a texel
+wide and on single points.
+
+- A recording of a blur between eight and nineteen has one pass more than it
+  had, or two, and the deviation its blur passes carry is the reduced one.
+- **Fixed with it:** the smaller copy lost detail it should have averaged
+  when the layer was an odd number of texels across, which is as often as
+  not. Lines a pixel wide behind a blur of thirty came out as bands near
+  black where they should have been an even gray. The copy is now made with
+  four reads a texel, `Sampling::Halving`, which is also there for an image
+  drawn at about half its size without a mip chain. Along an axis that is
+  not being made smaller it is one read, as `Sampling::Linear` is.
 
 **Filled paths can be kept from frame to frame.** A canvas lasts one frame and
 tessellates everything drawn into it, so a path that never changes was

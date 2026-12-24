@@ -321,27 +321,41 @@ shadow here about twice as soft as the same elevation gives upstream.
 
 ## 6. A large blur is reduced by halving; upstream reduces in one step
 
-**What differs.** Both shrink the image rather than spreading the taps once the
-kernel outgrows its budget, and both clamp the deviation at five hundred. The
-reduction is reached differently: upstream computes a downsample scalar and
-resamples once through `texture_downsample.frag`, where this halves repeatedly
-until the radius fits.
+**What differs.** Both blur a smaller copy of the image once the deviation is
+wide, and both clamp the deviation at five hundred. The reduction is reached
+differently: upstream computes a downsample scalar and resamples once through
+`texture_downsample.frag`, where this halves repeatedly until the deviation
+left is eight or less. Upstream starts reducing above a deviation of four.
 
 **Why.** A linear sample taken at the center of a two-by-two block averages
-exactly those four texels, so halving *is* a box filter and a chain of halvings
+exactly those four texels, so halving is a box filter and a chain of halvings
 needs no kernel of its own. Reducing by eight in one step with a single
 bilinear tap would read four texels of every sixty-four and call the rest
 absent, which is how a downsample turns a smooth image into a crawling one —
 so a single-step reduction needs the dedicated shader upstream wrote for it,
-and the chain does not.
+and the chain does not. A layer of an odd size does not halve exactly, and one
+read a step drifts off its block across the picture, so a step takes four
+reads, half a texel either side along each axis being halved
+(`Sampling::Halving`): the same mean where the sizes are exact, and no banding
+where they are not.
 
-**Impact.** Passes, and only past the threshold. Under a deviation of about
-nineteen there is no reduction on either side and nothing differs. Above it this
-spends one pass per halving where upstream spends one in total, so a very wide
-blur costs two or three passes more — each on an image already a quarter or a
-sixteenth of the size, which is why it was worth having the reduction at all.
-The pictures agree: the reduction preserves light, checked at a deviation of
-twenty-four by the energy test, which takes this path.
+Eight rather than four because of what was measured: against the same blur at
+full size, hard edges, lines a texel wide and single points come out within
+six levels of 255 for every deviation to thirty when the reduction starts at
+eight, and up to twelve apart when it starts at four.
+
+**Impact.** Passes, and only past the threshold. At a deviation of eight or
+less there is no reduction here; between four and eight upstream reduces and
+this does not, and pays for it in taps. Above eight this spends one pass per
+halving where upstream spends one in total, so a very wide blur costs two or
+three passes more — each on an image already a quarter or a sixteenth of the
+size, which is why it is worth having the reduction at all. The pictures
+agree: the reduction preserves light, checked at a deviation of twenty-four by
+the energy test, which takes this path.
+
+The threshold was a deviation of about nineteen, where the radius outgrew the
+thirty-two taps a pass may take, until #515: a full-screen blur of twelve at
+1080p took 85 ms on a Raspberry Pi 5 where one of nineteen took 21.
 
 ## 7. A blurred path upstream meshes is blurred here in its other styles
 
@@ -1302,17 +1316,19 @@ Three tests hold it, written the way entry 17's were:
 
 - `a_blur_under_an_anisotropic_scale_converts_per_axis` asserted eighteen and six
   until the conversion landed, then failed with twelve and six and named its
-  replacement, over `layer-blurred-under-anisotropic-scale`.
+  replacement, over `layer-blurred-under-anisotropic-scale`. (The scene's
+  deviations are a third of that now; see below.)
 - `transposing_the_scale_transposes_the_deviations` is the property the single factor
   destroyed, and is built from a `Canvas` because the two halves have to be recorded
   in one test to be compared.
 - `a_backdrop_blur_is_converted_per_axis` pins the last of it, and the transposition
-  as well: twelve and eighteen one way, eighteen and twelve the other.
+  as well: four and six one way, six and four the other.
 
 The scene's deviations are small deliberately, and entry 6 is why: a deviation drives
 the reduction as well as the blur, so a scene crossing a halving threshold would move
 its own pass count for a second reason and leave a reader unable to tell which one
-did it. Eighteen was the largest in play against a threshold a little over nineteen.
+did it. Eighteen was the largest in play against a threshold a little over nineteen;
+since #515 the threshold is eight and the largest in play is six.
 `the_scene_does_not_reach_the_reduction_either_way` pins that, on the whole
 recording's pass count rather than on the blur materials -- a halving is a pass of its
 own, so counting blurs would read two either way and prove nothing.

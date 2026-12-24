@@ -535,12 +535,39 @@ fn level_of(texels: vec2<f32>) -> f32 {
 /// already inside by construction and pass their own bounds through unused.
 ///
 /// `texels` is the same place expressed in the texture's own texels and taken
-/// *before* any tiling was applied. Only the mipmapped path reads it, and it
+/// *before* any tiling was applied. The mipmapped and halving paths read it, and it
 /// has to be the untiled one: a repeat wraps with `fract`, whose derivative at
 /// the seam is the width of the whole image, and a level chosen from that is
 /// the smallest one in the chain -- a blurred line down every seam, which is
 /// the classic way this is got wrong.
 fn sampled(coord: vec2<f32>, texels: vec2<f32>, low: vec2<f32>, high: vec2<f32>) -> vec4<f32> {
+    if (paint.params.z > 3.5) {
+        // Halving: four linear reads, half a texel either side along each
+        // axis. Two reads a texel apart weigh the texels either side of any
+        // point equally, so this is a two-by-two mean where the coordinate
+        // falls between four texels and a mean that still loses nothing that
+        // alternates texel to texel where it does not.
+        //
+        // Per axis, and only as far apart as the axis is being reduced: a
+        // pixel that covers one texel along an axis reads once there, since
+        // two reads would soften what is not being made smaller, and a blur
+        // along one axis halves that axis alone. Half a texel at two texels
+        // a pixel and over, nothing at one, and in proportion between.
+        //
+        // Nothing until a sixteenth past one, because a derivative is as
+        // exact as the device makes it and an axis at one texel a pixel has
+        // to be one read, not two a hair apart.
+        let per_pixel = abs(dpdx(texels)) + abs(dpdy(texels));
+        let apart = clamp((per_pixel - vec2<f32>(1.0)) * 0.5, vec2<f32>(0.0), vec2<f32>(0.5));
+        let half = select(vec2<f32>(0.0), apart, per_pixel > vec2<f32>(1.0625))
+            / texture_size();
+        let a = clamp(coord - half, low, high);
+        let b = clamp(coord + half, low, high);
+        return 0.25 * (textureSampleLevel(image_texture, image_sampler, a, 0.0)
+            + textureSampleLevel(image_texture, image_sampler, vec2<f32>(b.x, a.y), 0.0)
+            + textureSampleLevel(image_texture, image_sampler, vec2<f32>(a.x, b.y), 0.0)
+            + textureSampleLevel(image_texture, image_sampler, b, 0.0));
+    }
     if (paint.params.z > 2.5) {
         return textureSampleLevel(image_texture, image_sampler, coord, level_of(texels));
     }

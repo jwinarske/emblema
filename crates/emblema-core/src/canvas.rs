@@ -6411,8 +6411,8 @@ impl Canvas {
             }
         }
         // Whether what is composited is the size it is composited at. A blur
-        // past its tap budget ends on a smaller pass, which the composite
-        // scales up again.
+        // wider than a deviation of eight ends on a smaller pass, which the
+        // composite scales up again.
         let at_size = self
             .finished
             .get(index)
@@ -6826,12 +6826,22 @@ impl Canvas {
     /// Halve a pass into a target of half its size, by sampling it.
     ///
     /// A linear sample taken at the center of a two-by-two block averages
-    /// exactly those four texels, so halving with the sampler *is* a box
-    /// filter and needs no kernel of its own. That is the whole reason the
-    /// reduction below is a chain of halvings rather than one jump to the
-    /// final size: a single bilinear tap spanning an eight-by-eight block
-    /// reads four of its sixty-four texels and calls the rest absent, which is
-    /// how a downsample turns a smooth image into a crawling one.
+    /// exactly those four texels, so halving with the sampler is a box filter
+    /// and needs no kernel of its own. That is the whole reason the reduction
+    /// below is a chain of halvings rather than one jump to the final size: a
+    /// single bilinear tap spanning an eight-by-eight block reads four of its
+    /// sixty-four texels and calls the rest absent, which is how a downsample
+    /// turns a smooth image into a crawling one.
+    ///
+    /// One read lands on the center of a block all the way across only when
+    /// the source is exactly twice the target, and a layer is as often of an
+    /// odd size as an even one: 417 texels halve to 208, each step is 2.005
+    /// texels, and by the far side the read sits on a single texel. Lines a
+    /// texel wide then come out as bands of all and nothing where they should
+    /// be an even gray (#515). So the read is [`Sampling::Halving`], four
+    /// taps that weigh the texels either side of any point equally: the same
+    /// two-by-two mean where the sizes are exact, and no worse than a texel
+    /// of extra softening where they are not.
     fn halve_pass(&mut self, source: usize, into: Target) -> usize {
         // Clip space to the unit square, the same fixed mapping a blur pass
         // uses: a filter covers its whole target and samples the whole of what
@@ -6848,7 +6858,7 @@ impl Canvas {
                 slot: 0,
                 alpha: 1.0,
                 tile: [TileMode::Clamp; 2],
-                sampling: Sampling::Linear,
+                sampling: Sampling::Halving,
                 source: [0.0, 0.0, 1.0, 1.0],
                 tint: [1.0, 1.0, 1.0, 1.0],
             },
@@ -6857,13 +6867,17 @@ impl Canvas {
 
     /// How far to shrink a target before blurring it, as a power of two.
     ///
-    /// The taps are one per texel while the radius fits in the budget and
-    /// spread apart once it does not, which keeps a wide blur wide but samples
-    /// it more and more coarsely -- past a deviation of about nineteen the gaps
-    /// between taps open and a smooth ramp starts to show them. Upstream
-    /// answers this by blurring a smaller copy, so the taps stay one per texel
-    /// and it is the *image* that loses detail rather than the kernel. For a
-    /// blur this wide that detail was leaving anyway.
+    /// A blur pass reads a tap for every texel of its radius, and the radius
+    /// is about 1.7 deviations, so the cost of a pass grows with the deviation
+    /// for as long as the image stays the size it was. Upstream answers this
+    /// by blurring a smaller copy, and so does this: halved, the same blur is
+    /// half the taps over a quarter of the texels, and what the halving loses
+    /// is detail the blur was removing anyway.
+    ///
+    /// It starts above [`BLUR_REDUCE_ABOVE`]. It used to start only where the
+    /// radius outgrew the thirty-two taps a pass may take, at a deviation of
+    /// about nineteen, which left the blurs just under that the most
+    /// expensive there were: twelve cost four times what nineteen did (#515).
     ///
     /// A power of two so that every step is an exact halving, which is what
     /// makes the sampler a box filter above.
@@ -6890,7 +6904,7 @@ impl Canvas {
         // not the worse half: in release the multiply wraps to zero and the
         // division that followed it panicked instead, so both profiles died on the
         // same input. Found by a generated sequence of canvas calls.
-        while blur_radius(sigma / scale as f32) > BLUR_MAX_TAPS && scale <= extent / 2 {
+        while sigma / scale as f32 > BLUR_REDUCE_ABOVE && scale <= extent / 2 {
             scale *= 2;
         }
         scale
@@ -6916,9 +6930,10 @@ impl Canvas {
             Affine2::from_mat2(Mat2::from_diagonal(Vec2::new(0.5, -0.5)))
                 * Affine2::from_translation(Vec2::new(1.0, -1.0)),
         ));
-        // Past the tap budget the image is shrunk rather than the taps spread,
-        // which is upstream's answer and keeps the taps one per texel. Halved
-        // repeatedly, so each step is an exact box filter; the deviation shrinks
+        // A wide blur is run on a smaller image rather than with more taps or
+        // taps spread apart, which is upstream's answer and keeps the taps one
+        // per texel. Halved repeatedly, so each step is a box filter, or near
+        // enough to one where a size is odd; the deviation shrinks
         // with the image, and the composite that puts the layer back scales it
         // up again -- it maps clip space to a normalized coordinate, so it does
         // not care what resolution answers.
@@ -6959,9 +6974,9 @@ impl Canvas {
         let mut step_scale = [1u32; 2];
         while step_scale[0] < scale[0] || step_scale[1] < scale[1] {
             // Each iteration halves whichever axes are still above their own
-            // target, so every step remains at most a halving per axis and
-            // therefore an exact box filter, which is the property the
-            // reduction rests on.
+            // target, so every step remains at most a halving per axis, which
+            // four reads average without loss, and an axis that is not halved
+            // in a step is read once along it and passes through as it was.
             for axis in 0..2 {
                 if step_scale[axis] < scale[axis] {
                     step_scale[axis] *= 2;
@@ -7829,11 +7844,6 @@ fn tonal_shadow_color(color: Color) -> Color {
 /// of texels.
 pub(crate) const MAX_SIGMA: f32 = 500.0;
 
-/// The most taps a blur takes each way from center.
-///
-/// Must match `max_taps` in the blur shader, which is where the budget is
-/// actually spent; this is the copy that decides when to shrink the image
-/// instead of spreading the taps across it.
 /// The largest side a recorded target may have, in texels.
 ///
 /// Not a device limit -- this side of the renderer has no device -- but a
@@ -7849,7 +7859,19 @@ pub(crate) const MAX_SIGMA: f32 = 500.0;
 /// million passes.
 pub(crate) const MAX_TARGET_SIDE: f32 = 32_768.0;
 
-pub(crate) const BLUR_MAX_TAPS: f32 = 32.0;
+/// The deviation above which a blur is run on a half-size copy, and that one
+/// on a half of it, until what is left is at or below this.
+///
+/// Eight, because that is where the reduced picture was measured to stay
+/// within six levels of 255 of the full-size one, on hard edges, on lines a
+/// texel wide and on single points, for every deviation up to thirty. At four,
+/// which is where upstream starts, the same scenes differ by up to twelve.
+///
+/// A deviation of eight is a radius of thirteen texels, well inside the
+/// thirty-two taps each way that `max_taps` in the blur shader allows, so a
+/// pass no longer spreads its taps apart unless the layer is too small to
+/// halve any further.
+pub(crate) const BLUR_REDUCE_ABOVE: f32 = 8.0;
 
 /// The kernel radius a deviation gives, in texels of whatever it is blurring.
 ///
@@ -9214,7 +9236,7 @@ mod tests {
 
     /// A blur's reduction terminates whatever the sigma and the extent.
     ///
-    /// The reduction doubles a divisor until the kernel fits the tap budget or
+    /// The reduction doubles a divisor until the deviation left is eight or
     /// the axis runs out. An infinite sigma never satisfies the first, so the
     /// extent is the only stop -- and against a very large extent the divisor
     /// reached two to the thirty-first, where the old condition's `scale * 2`
@@ -9270,8 +9292,8 @@ mod tests {
         // reduction off for everything.
         assert!(
             Canvas::blur_downsample(500.0, 4096) > 1,
-            "a wide blur on a large target stopped reducing, which is what the tap \
-             budget exists to avoid"
+            "a wide blur on a large target stopped reducing, which is what keeps \
+             its taps one per texel"
         );
     }
 

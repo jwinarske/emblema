@@ -1271,7 +1271,7 @@ mod tests {
         );
         assert_eq!(
             occluding(&frames::frame(frames::Frame::All)),
-            (3, 12),
+            (3, 13),
             "the mixed frame's three opaque cards, which are tessellated over a \
              multisampled ground and so occlude; the rest is a gradient, shadows \
              and a layer. If the first number falls to zero the rounded fill \
@@ -1424,9 +1424,10 @@ mod tests {
             "the blurred layer draws something: {all} against {shadows}"
         );
         assert_eq!(
-            all, 12,
-            "the whole frame is twelve draws, which is what the baselines were \
-             recorded against"
+            all, 13,
+            "the whole frame is thirteen draws. It was twelve when the baselines \
+             were recorded: its blur of twenty-four was halved once, and is \
+             halved twice since a blur is reduced above a deviation of eight"
         );
         assert_eq!(
             frames::Frame::All.name(),
