@@ -5,10 +5,11 @@ Present a frame to an Android window, through the `emblema` facade alone.
 A NativeActivity with no Java: Android loads `libmain.so` and calls
 `android_main`, which makes a Vulkan context, builds a swapchain on the
 activity's `ANativeWindow`, and draws a still interface sized to fit the
-window. Rotating the device resizes the window and the frame is redrawn
-upright. Sending the activity to the background takes the window away; the
-swapchain and surface go with it and are made again on the new window, with
-the same context.
+window. Started in any orientation the frame is upright, drawn turned to the
+way the panel lies so that the compositor shows it as it is
+(`SwapchainTarget::set_pre_rotation`). Sending the activity to
+the background takes the window away; the swapchain and surface go with it
+and are made again on the new window, with the same context.
 
 Outside the workspace, with its own lockfile, for the reason
 `Cargo.toml` gives.

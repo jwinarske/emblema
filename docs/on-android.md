@@ -205,6 +205,31 @@ and rebuilds otherwise, as before. Drawing 120 frames back to back again
 after the change: landscape rebuilds once, at the turn itself, and then not
 at all, and takes 2.2 s; portrait is unchanged.
 
+**Drawing the frame turned.** Leaving the rotation to the compositor costs
+more than a pass on the Fire Max 11 (Mali-G57 MC2, 2000x1200 at 60 Hz). The
+example, drawing its frame over and over, presented one every 16.7 ms in
+portrait, the way the panel lies, and one every 21 to 24 ms in landscape:
+frames missed a refresh. The surface query that a suboptimal report costs,
+twice a frame, took 6 to 7 microseconds and is not the reason.
+
+`SwapchainTarget::set_pre_rotation` hands the turning to the caller. The
+swapchain's images are then made the panel's way round and take the surface's
+transform; the caller makes its canvas at the image's size
+(`PresentTarget::extent`), puts `SwapchainTarget::pre_rotation` ahead of
+everything it draws, and lays the frame out in
+`SwapchainTarget::surface_extent`. Nothing else in the renderer changes: the
+turn is an ordinary transform, exact quarter turns, and a frame drawn through
+it is the upright frame turned, to the bit outside a gradient's dither. With
+it on, the example presents every 16.7 ms in all four orientations, upright
+in each. It is off unless asked for, and the example asks.
+
+Not measured: a frame heavy enough that the two routes could differ in GPU
+time, and any device but this one.
+
+Turning the tablet while the example runs loses the device ("device lost",
+then a black window), with this on or off and before this change as after:
+started in any orientation it is right. Not yet looked into.
+
 ## What is not done
 
 - **GLES.** The backend opens a display through
@@ -213,9 +238,6 @@ at all, and takes 2.2 s; portrait is unchanged.
   and no render node. The GLES backend's `gbm` feature is refused on Android
   for that reason. Offscreen GLES there needs a third display target on the
   default display.
-- **Drawing pre-rotated.** The compositor rotates the frame on a rotated
-  display (see above), which costs it a pass. Drawing rotated to save it is
-  not done.
 - **Other GPUs.** One Mali on Arm's driver is measured. Adreno, PowerVR,
   and Mesa's Turnip and PanVK on Android are not.
 - **`AHardwareBuffer`**, Android's own buffer sharing

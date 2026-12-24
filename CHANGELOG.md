@@ -41,6 +41,17 @@ A surface turned into an image, and a Flutter GPU texture, are placed as
 before. Breaking for a caller that builds a `TextureDescriptor` field by
 field (#583).
 
+**A frame for a turned Android display can be drawn turned.** The swapchain
+asks for upright images and leaves the turning to the compositor, which on a
+Fire Max 11 (Mali-G57) in landscape cost a missed refresh: a light frame was
+presented every 21 to 24 ms, against 16.7 in portrait.
+`SwapchainTarget::set_pre_rotation` makes the images the way the panel lies
+and gives them the surface's transform; the caller makes its canvas at
+`extent()`, concatenates `SwapchainTarget::pre_rotation()` first and lays the
+frame out in `SwapchainTarget::surface_extent()`. The same frame is then
+presented every 16.7 ms in every orientation. Off by default, and nothing
+changes for a surface that is not turned. The Android example uses it (#524).
+
 **A blur wider than a deviation of eight is run on a smaller copy.** A blur
 pass reads a tap for every texel of its radius, and until now the image was
 only made smaller once the radius outgrew the thirty-two taps a pass may

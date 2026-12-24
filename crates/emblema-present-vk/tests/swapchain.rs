@@ -358,6 +358,40 @@ fn a_matching_surface_is_never_rebuilt_by_the_engine() {
     });
 }
 
+/// Drawing turned frames is asked for between frames. On a surface that is
+/// not turned, which a headless one never is, it changes nothing a frame can
+/// see: the two sizes are one and the transform is the identity (#524).
+#[test]
+fn pre_rotation_is_set_between_frames_and_changes_nothing_upright() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        present_one(ctx, target).expect("present");
+        target
+            .set_pre_rotation(ctx, true)
+            .expect("set between frames");
+        assert_eq!(target.extent(), target.surface_extent());
+        assert_eq!(target.pre_rotation(), emblema_core::Transform2D::IDENTITY);
+        present_one(ctx, target).expect("present");
+
+        // With a frame acquired it is refused, and the frame is still the
+        // caller's to draw and present: a rebuild there would drop an image
+        // whose acquisition nothing waited for.
+        target.acquire(ctx).expect("acquire");
+        assert!(matches!(
+            target.set_pre_rotation(ctx, false),
+            Err(emblema_hal::Error::Unsupported(_))
+        ));
+        present_one_acquired(ctx, target).expect("the acquired frame");
+        // Still on: asking for what it is does nothing, and off is taken.
+        target.set_pre_rotation(ctx, true).expect("no change");
+        target
+            .set_pre_rotation(ctx, false)
+            .expect("set between frames");
+        for _ in 0..4 {
+            present_one(ctx, target).expect("present");
+        }
+    });
+}
+
 /// A layer resized under the swapchain, with no `reconfigure`, is found stale
 /// by the engine and rebuilt to follow it, and that rebuild is counted.
 ///
