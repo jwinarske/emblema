@@ -592,6 +592,10 @@ struct LayerFrame {
     /// reaches and which way -- have to be settled together or a target is
     /// sized for one blur and filled by another.
     blur_basis: BlurBasis,
+    /// Whether nothing of the layer is composited: a backdrop filter whose
+    /// region is off the target, in a mode or under a color filter that
+    /// would write past that region.
+    left_out: bool,
 }
 
 /// The two directions a blur runs along, in device pixels.
@@ -2483,6 +2487,7 @@ impl Canvas {
                 seeded_by_redraw: std::mem::take(&mut self.seeded_by_redraw),
                 blur_basis: BlurBasis::of(self.transform),
                 on_dither_tile: false,
+                left_out: false,
             }),
         });
         self.clip = None;
@@ -2513,7 +2518,8 @@ impl Canvas {
     /// A layer that filters its backdrop is the exception to all of this: for
     /// it the bounds are not an optimization but the region filtered, so
     /// omitting them filters the whole target rather than merely allocating
-    /// more of one. See [`Layer::backdrop_blur`].
+    /// more of one, and a region that comes out empty filters nothing. See
+    /// [`Layer::backdrop_blur`].
     ///
     /// Under a rotation the region becomes a quadrilateral, and the target is
     /// the box around it. That covers more than the caller promised, which is
@@ -2705,6 +2711,7 @@ impl Canvas {
         // the composite can touch at all, so there is nothing outside it left
         // to affect.
         let captures_backdrop = backdrop.is_some() || layer.backdrop_blur > 0.0;
+        let stated = (min, max);
         let (min, max) = if captures_backdrop && layer.matrix.is_none() {
             let clip = self.clip_bounds;
             (
@@ -2770,11 +2777,62 @@ impl Canvas {
             origin: Vec2::new(left, top),
             extent: Extent2D::new((right - left) as u32, (bottom - top) as u32),
         });
+        // A backdrop filter whose region leaves nothing on the target has
+        // nothing to filter. The full-size layer below is there so that no
+        // drawing is lost, and seeded it would filter everything: a panel
+        // stated past the edge of the frame blurred all of it (#595).
+        //
+        // Asked of the region the caller stated and not of `narrowed`, which
+        // the clip has cut down too. The composite is confined by the clip
+        // without this, and the tracked clip is the frame's: inside a layer
+        // a matrix moves, what lies outside it can still be shown.
+        let reaches = |low: f32, high: f32, from: f32, side: u32| {
+            low.floor().max(from) < high.ceil().min(from + side as f32)
+        };
+        let spread = reach + filter_reach.unwrap_or(Vec2::ZERO);
+        let filters_nothing = captures_backdrop
+            && !(reaches(
+                stated.0.x - spread.x,
+                stated.1.x + spread.x,
+                parent.origin.x,
+                parent.extent.width,
+            ) && reaches(
+                stated.0.y - spread.y,
+                stated.1.y + spread.y,
+                parent.origin.y,
+                parent.extent.height,
+            ));
+        // Where the layer's composite writes even what the layer left empty,
+        // the whole of it is left out: its region is all it may write, and
+        // none of that is on the target.
+        let left_out = filters_nothing
+            && (layer.blend.is_destructive()
+                || layer.color_filter != ColorFilter::None
+                || filter.is_some());
+        // With an id the capture is still made, and only not drawn: it is
+        // what the later layers of that id have behind them, and made at one
+        // of those it would hold what was drawn in between.
+        let (layer, backdrop) = match filters_nothing && layer.backdrop_id.is_none() {
+            true => (
+                Layer {
+                    backdrop_blur: 0.0,
+                    ..layer
+                },
+                None,
+            ),
+            false => (layer, backdrop),
+        };
         let pending = self.open_layer(layer, filter, backdrop, narrowed)?;
         let Some(target) = narrowed else {
             // Nothing survived the clamp, so the layer keeps the full-size
-            // target it was opened with and the backdrop is seeded across that.
-            self.seed_backdrop(pending);
+            // target it was opened with, and the backdrop is seeded across
+            // that where its region was cut away by the clip alone.
+            if !filters_nothing {
+                self.seed_backdrop(pending);
+            }
+            if let Some(frame) = self.stack.last_mut().and_then(|s| s.layer.as_mut()) {
+                frame.left_out = left_out;
+            }
             return Ok(self);
         };
         self.aim_at(target);
@@ -6625,7 +6683,9 @@ impl Canvas {
         if !self.keep_hidden_draws {
             batch.cull_occluded(opened.extent);
         }
-        if Self::lands_nothing(&batch, filter.as_ref(), paint, frame.blur_basis, opened) {
+        if frame.left_out
+            || Self::lands_nothing(&batch, filter.as_ref(), paint, frame.blur_basis, opened)
+        {
             // No pass and no composite: the layer would be a target of the
             // parent's size cleared to nothing and drawn over the parent to
             // no effect. Four such at 1920x1080 made a frame 10.8 ms on RADV
