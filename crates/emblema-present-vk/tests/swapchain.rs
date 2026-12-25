@@ -1492,3 +1492,142 @@ fn finished_frames_are_retired_without_acquiring_another() {
         ctx.destroy_texture(texture);
     });
 }
+
+/// What a frame loop that repaints only what changed does with one frame:
+/// the whole picture where the image's age is not known, and otherwise one
+/// square, in a layer, over what the image holds.
+///
+/// `shown` is every picture presented so far. The one this frame should
+/// come to is returned: what the image held, by its age, with the square.
+fn repaint(shown: &[Vec<u8>], age: u32, extent: Extent2D) -> (emblema_core::Recording, Vec<u8>) {
+    use emblema_core::{BlendMode, Canvas, Color, Layer, Paint, Rect};
+    let n = shown.len();
+    // Each frame's square is in another place and of another gray, so a
+    // picture is not mistaken for that of a neighboring frame.
+    let level = 40 + 9 * (n % 20) as u8;
+    let (column, row) = (n % 4, n / 4 % 4);
+    let square = Rect::new(
+        (column * 16) as f32,
+        (row * 16) as f32,
+        (column * 16 + 16) as f32,
+        (row * 16 + 16) as f32,
+    );
+    let gray = f32::from(level) / 255.0;
+    let mut canvas = Canvas::new(extent);
+    let mut picture = match age {
+        0 => {
+            canvas.clear(Color::srgb(0.0, 0.0, 0.0, 1.0));
+            [0, 0, 0, 255].repeat((extent.width * extent.height) as usize)
+        }
+        _ => shown[n - age as usize].clone(),
+    };
+    canvas.save_layer_bounds(Layer::opacity(1.0).with_blend(BlendMode::Src), square);
+    canvas
+        .draw_rect(square, &Paint::fill(Color::srgb(gray, gray, gray, 1.0)))
+        .expect("a rect");
+    canvas.restore();
+    for y in row * 16..row * 16 + 16 {
+        for x in column * 16..column * 16 + 16 {
+            let at = (y * extent.width as usize + x) * 4;
+            picture[at..at + 3].fill(level);
+        }
+    }
+    (canvas.finish(), picture)
+}
+
+/// How many pixels of `got` are not `want`'s, give or take rounding.
+fn apart(got: &[u8], want: &[u8]) -> usize {
+    got.chunks_exact(4)
+        .zip(want.chunks_exact(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+        .count()
+}
+
+/// A frame drawn over what its image holds is the frame the image's age says
+/// it holds, with what was drawn. Off, no age is claimed at all.
+#[test]
+fn an_image_holds_the_frame_its_age_names() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        assert_eq!(target.buffer_age(), 0, "no frame is acquired");
+        for _ in 0..6 {
+            target.acquire(ctx).expect("acquire");
+            assert_eq!(target.buffer_age(), 0, "not asked to keep contents");
+            present_one_acquired(ctx, target).expect("present");
+        }
+
+        target
+            .set_keep_contents(ctx, true)
+            .expect("set between frames");
+        // The rebuild made new images, so what was shown before is not in
+        // them.
+        let mut shown = Vec::new();
+        let mut partial = 0;
+        for _ in 0..16 {
+            target.acquire(ctx).expect("acquire");
+            let age = target.buffer_age();
+            assert!(
+                age as usize <= shown.len(),
+                "an age of {age} after {} frames",
+                shown.len()
+            );
+            partial += usize::from(age > 0);
+            let (recording, want) = repaint(&shown, age, target.extent());
+            target
+                .submit_recording(ctx, &recording, &[])
+                .expect("submit");
+            assert_eq!(target.buffer_age(), 0, "drawn and not presented");
+            let image = target.acquired_image().expect("acquired");
+            let got = ctx.read_texture(image).expect("readback");
+            assert_eq!(
+                apart(&got, &want),
+                0,
+                "frame {}, over an image of age {age}",
+                shown.len()
+            );
+            target.present(ctx).expect("present");
+            assert_eq!(target.buffer_age(), 0, "no frame is acquired");
+            shown.push(want);
+        }
+        assert!(partial >= 8, "only {partial} of 16 frames had an age");
+    });
+}
+
+/// Images made again hold nothing, whoever had them made again, and the
+/// setting is refused with a frame acquired and stays on through a rebuild.
+#[test]
+fn no_age_is_claimed_across_a_rebuild() {
+    with_target(PresentMode::Fifo, |ctx, target| {
+        target.set_keep_contents(ctx, true).expect("set");
+        let aged = |ctx: &mut VulkanContext, target: &mut SwapchainTarget| {
+            // Until an image comes round again.
+            for _ in 0..12 {
+                target.acquire(ctx).expect("acquire");
+                let age = target.buffer_age();
+                present_one_acquired(ctx, target).expect("present");
+                if age > 0 {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(aged(ctx, target), "no image came round");
+
+        for rebuild in 0..2 {
+            match rebuild {
+                0 => target.reconfigure(ctx, SIZE).expect("reconfigure"),
+                _ => target.set_pre_rotation(ctx, true).expect("pre-rotation"),
+            }
+            target.acquire(ctx).expect("acquire");
+            assert_eq!(target.buffer_age(), 0, "after rebuild {rebuild}");
+            assert!(matches!(
+                target.set_keep_contents(ctx, false),
+                Err(emblema_hal::Error::Unsupported(_))
+            ));
+            present_one_acquired(ctx, target).expect("the acquired frame");
+            assert!(aged(ctx, target), "no image came round again");
+        }
+
+        target.set_keep_contents(ctx, false).expect("off");
+        assert!(!aged(ctx, target), "an age with the setting off");
+    });
+}

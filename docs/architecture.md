@@ -2605,6 +2605,53 @@ chosen modifier is always logged. A silent linear fallback halves memory
 bandwidth on an embedded panel, so it is a bug rather than a graceful
 degradation.
 
+### Repainting only what changed
+
+`PresentTarget::buffer_age` says how many presents ago the picture in the
+acquired image was presented, and zero where that is not known. A caller that
+keeps what each frame changed can then draw, over what the image holds, only
+what the last `age` frames changed, this one included. At zero it draws
+everything. Only presented frames count, so what changed in a frame that was
+drawn and then not presented is added to the changes of the next one that is.
+On a swapchain the age is zero until `SwapchainTarget::set_keep_contents` is
+on.
+
+The frame is a canvas on which `clear` is not called, so its root pass loads
+the image, and a layer of the rectangle that changed, composited with `Src`:
+
+```rust,ignore
+let mut canvas = Canvas::new(target.extent());
+canvas.save_layer_bounds(Layer::opacity(1.0).with_blend(BlendMode::Src), changed);
+draw_the_scene(&mut canvas); // with its own opaque background
+canvas.restore();
+```
+
+- The layer is what lets the scene be anti-aliased: a multisampled pass has
+  to clear, and the layer's does while the root's does not.
+- Everything is drawn inside the layer. A backdrop filter, or an advanced
+  blend mode done in the shader, drawn on the root instead cuts the root's
+  pass, and what it reads is then not what the image held.
+- **A filter needs its whole region, not its reach.** The layer ends at the
+  rectangle, so a filter near its edge has nothing beyond it to read, and what
+  comes of that is written over pixels that were right. Where the rectangle
+  touches a backdrop filter's region it is grown to hold all of that region;
+  where it touches a blurred layer, all of that layer and as far as the blur
+  carries it; and so on until it touches no more. Widened only by the reach, a
+  backdrop blur with a deviation of six came out with 557 pixels wrong by up
+  to 42 levels of 255.
+- A backdrop filter's region is given as a clip around its layer, not as the
+  layer's bounds. Bounds that lie wholly off the rectangle being repainted are
+  taken for none, and the filter then covers all of it.
+- The rectangle is on whole pixels, its left and top on multiples of eight.
+  The dither of a gradient repeats every eight pixels from the layer's corner,
+  and shows a seam of a level or two anywhere else.
+
+The root pass still loads and stores the whole image. On a Raspberry Pi 5 at
+1280x1440, with two hundred rounded rectangles, a whole frame took 4.7 ms, one
+repainting 5% of the image 2.1, one repainting half of it 5.8, and one that
+touched a single pixel 1.3. So it is for small changes, and past some size the
+whole frame is the cheaper one.
+
 ### DRM/KMS direct scanout (`emblema-present-drm`)
 
 Built on [drm-rs](https://github.com/Smithay/drm-rs), which is Smithay's own
@@ -4029,7 +4076,7 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-seventy-one tests in all: twelve taking DRM master, twenty-seven against the
+seventy-four tests in all: twelve taking DRM master, thirty against the
 stand-in, five over the `IN_FORMATS` parser and twenty-seven unit. That is what
 it has, which is a different claim from what a board ran -- the figures for
 that are dated, in `docs/on-a-board.md`. They skip

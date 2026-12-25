@@ -25,6 +25,18 @@ the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
 
+**A target says how old the picture in an image is.**
+`PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
+how many presents ago the image was last presented, and zero where what it
+holds is not known: a frame drawn and never shown, images made again, a
+recovery. A caller that repaints only what changed draws over the image what
+the last so many frames changed, and the whole frame at zero. On a swapchain
+it is zero until `SwapchainTarget::set_keep_contents` is on, which makes the
+swapchain without leave for the window system to drop covered pixels. The
+DRM target needs no setting. The default is zero, so a target written outside
+this workspace goes on as it was. "Repainting only what changed" in
+`docs/architecture.md` has how such a frame is drawn and what it costs.
+
 **Images made to be kept no longer leave a quarter of each memory block
 unused.** On Vulkan an image was given memory of its own only above half a
 block, and with the 32 MiB default an image of a third to a half of one fits

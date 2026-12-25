@@ -5,7 +5,7 @@ use emblema_hal::{
     Error, Extent2D, Hal, HalContext, HalFence, PixelFormat, Result, FRAME_WAIT_TIMEOUT,
 };
 pub use emblema_present::FrameSerial;
-use emblema_present::{completed_through, negotiate, PresentTarget, PREFERRED_FORMATS};
+use emblema_present::{completed_through, negotiate, BufferAges, PresentTarget, PREFERRED_FORMATS};
 
 /// How many buffers the ring holds by default.
 ///
@@ -186,6 +186,8 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     slots: Vec<Slot<H>>,
     /// Which slot the caller is currently drawing into.
     acquired: Option<usize>,
+    /// What each slot's buffer holds; see [`PresentTarget::buffer_age`].
+    ages: BufferAges,
     format: PixelFormat,
     /// The format code negotiated when the target was built, which each
     /// buffer is given to the display under. The renderer's export names the
@@ -271,6 +273,7 @@ where
             output,
             slots: Vec::with_capacity(depth),
             acquired: None,
+            ages: BufferAges::default(),
             format,
             fourcc: chosen.fourcc,
             modifier: chosen.modifier,
@@ -346,6 +349,7 @@ where
             output,
             slots: Vec::with_capacity(depth),
             acquired: None,
+            ages: BufferAges::default(),
             format,
             fourcc: chosen.fourcc,
             modifier: chosen.modifier,
@@ -707,6 +711,8 @@ where
     fn try_acquire(&mut self, ctx: &mut H::Context) -> Result<Option<&mut H::Texture>> {
         self.usable(ctx)?;
         if let Some(index) = self.acquired {
+            // Given out before, so it may have been drawn into since.
+            self.ages.forget(index);
             self.settle(ctx, index);
             return Ok(Some(&mut self.slots[index].texture));
         }
@@ -729,6 +735,8 @@ where
         // it was given.
         self.usable(ctx)?;
         if let Some(index) = self.acquired {
+            // Given out before, so it may have been drawn into since.
+            self.ages.forget(index);
             self.settle(ctx, index);
             return Ok(&mut self.slots[index].texture);
         }
@@ -785,10 +793,19 @@ where
         }
     }
 
+    /// The kernel and the display only read a buffer, so what a slot holds
+    /// is the frame last drawn into it, whichever slot comes free.
+    fn buffer_age(&self) -> u32 {
+        self.acquired.map_or(0, |index| self.ages.age(index))
+    }
+
     fn present(&mut self, ctx: &mut H::Context) -> Result<()> {
         let Some(index) = self.acquired.take() else {
             return Err(Error::Unsupported("present without a matching acquire"));
         };
+        // Until the display has taken it: a failure below leaves the frame
+        // acquired and drawn, and never shown.
+        self.ages.forget(index);
         // A frame on a device known to be lost is dropped rather than
         // committed, and the display goes on showing the one before. Known:
         // a loss nothing has waited on yet is not, and its frame goes out
@@ -898,6 +915,7 @@ where
         self.mode_set = true;
         self.slots[index].on_screen = true;
         self.slots[index].submissions.restore_latest(fence);
+        self.ages.presented(index);
         Ok(())
     }
 
@@ -983,6 +1001,7 @@ where
             self.output.release_framebuffer(held.fb);
         }
         self.acquired = None;
+        self.ages.reset();
     }
 
     /// Build the ring again on a context's new device, after
@@ -1046,6 +1065,7 @@ where
             }
         }
         self.acquired = None;
+        self.ages.reset();
         // A submission retired unfinished on a device since replaced is not
         // running any more: the device it ran on is gone.
         if replaced {
@@ -1138,6 +1158,7 @@ where
         };
         let serial = self.next_serial();
         self.slots[index].submissions.replace(serial, fence);
+        self.ages.forget(index);
         Ok(())
     }
 
@@ -1166,6 +1187,9 @@ where
             return Err(Error::Unsupported("no frame is currently acquired"));
         };
         self.usable(ctx)?;
+        // Whichever way it goes: a drawing that fails may have been drawn in
+        // part, and the caller is to draw the whole frame then.
+        self.ages.forget(index);
         if recording.root().batch.is_empty() {
             // A frame that draws nothing is a clear, short enough to wait for:
             // the commit carries no fence, as a frame the caller rendered and

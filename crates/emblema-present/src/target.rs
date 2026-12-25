@@ -1,5 +1,6 @@
 //! The presentation trait, and the offscreen target.
 
+use crate::BufferAges;
 use emblema_hal::{Extent2D, Hal, HalContext, PixelFormat, Result, TextureDescriptor};
 
 /// Where finished frames go, and what paces the frame loop.
@@ -53,6 +54,42 @@ pub trait PresentTarget<H: Hal> {
     /// never waits there.
     fn try_acquire(&mut self, ctx: &mut H::Context) -> Result<Option<&mut H::Texture>> {
         self.acquire(ctx).map(Some)
+    }
+
+    /// How many presents ago the picture in the acquired image was
+    /// presented: one where it holds the last frame presented, two the one
+    /// before, and zero where what it holds is not known.
+    ///
+    /// For a caller that repaints only what changed. It draws over the
+    /// acquired image what differs between that older frame and this one:
+    /// what changed in each of the last `age` frames, this one included. At
+    /// zero it draws everything. The number is not the depth of a ring or a
+    /// steady one: which image is given is the target's choice, frame by
+    /// frame.
+    ///
+    /// Only presented frames count. What changed in a frame that was drawn
+    /// and not presented belongs with the changes of the next one that is,
+    /// or the images that missed it never get it.
+    ///
+    /// Read it once, after [`Self::acquire`] and before drawing. It is zero
+    /// for an image drawn into and not presented, as when presenting fails,
+    /// once the target has been told of the drawing or the frame is acquired
+    /// again; and after the images are made again, by
+    /// [`Self::reconfigure`], by a rebuild of the target's own or after a
+    /// lost device. A frame presented was drawn whole, as far as this knows:
+    /// a caller that presents one it did not finish keeps account of that
+    /// itself.
+    ///
+    /// To keep what the image holds, a recording has no background
+    /// (`Canvas::clear` is not called) and what changed goes into a layer of
+    /// that size, composited with `Src`. "Repainting only what changed" in
+    /// `docs/architecture.md` has which rectangle that is, which is more
+    /// than what changed where a filter is near.
+    ///
+    /// Zero with no frame acquired, and always by default, which is right
+    /// for a target that does not keep track.
+    fn buffer_age(&self) -> u32 {
+        0
     }
 
     /// Submit the acquired frame for display.
@@ -109,6 +146,8 @@ pub struct OffscreenTarget<H: Hal> {
     /// Frames presented so far, which is what a pacing-free target can honestly
     /// report about its own progress.
     presented: u64,
+    acquired: bool,
+    ages: BufferAges,
 }
 
 impl<H: Hal> OffscreenTarget<H>
@@ -122,6 +161,8 @@ where
             extent,
             format,
             presented: 0,
+            acquired: false,
+            ages: BufferAges::default(),
         })
     }
 
@@ -154,16 +195,30 @@ where
     fn acquire(&mut self, _ctx: &mut H::Context) -> Result<&mut H::Texture> {
         // Never blocks: there is one image and nothing displaying it, so a
         // frame slot is always free. Targets that pace are the ones that wait.
+        if std::mem::replace(&mut self.acquired, true) {
+            // Asked for again without presenting it, so it may have been
+            // drawn into.
+            self.ages.forget(0);
+        }
         Ok(self
             .texture
             .as_mut()
             .expect("an offscreen target always holds its image"))
     }
 
+    fn buffer_age(&self) -> u32 {
+        match self.acquired {
+            true => self.ages.age(0),
+            false => 0,
+        }
+    }
+
     fn present(&mut self, _ctx: &mut H::Context) -> Result<()> {
         // Nothing to submit. Counting is what makes a frame loop over this
         // target observable, which the corpus runner relies on.
         self.presented += 1;
+        self.acquired = false;
+        self.ages.presented(0);
         Ok(())
     }
 
@@ -179,6 +234,8 @@ where
             ctx.destroy_texture(old);
         }
         self.extent = extent;
+        self.acquired = false;
+        self.ages.reset();
         Ok(())
     }
 

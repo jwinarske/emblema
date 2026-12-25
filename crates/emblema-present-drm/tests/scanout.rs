@@ -1631,3 +1631,330 @@ fn finished_frames_are_retired_without_acquiring_another() {
     target.destroy(&mut ctx);
     assert_validation_clean(&ctx);
 }
+
+/// What a frame loop that repaints only what changed does with one frame:
+/// the whole picture where the image's age is not known, and otherwise one
+/// square, in a layer, over what the image holds.
+///
+/// `shown` is every picture presented so far. The one this frame should
+/// come to is returned: what the image held, by its age, with the square.
+fn repaint(shown: &[Vec<u8>], age: u32, extent: Extent2D) -> (emblema_core::Recording, Vec<u8>) {
+    use emblema_core::{BlendMode, Canvas, Color, Layer, Paint, Rect};
+    let n = shown.len();
+    // Each frame's square is in another place and of another gray, so a
+    // picture is not mistaken for that of a neighboring frame.
+    let level = 40 + 9 * (n % 20) as u8;
+    let (column, row) = (n % 4, n / 4 % 4);
+    let square = Rect::new(
+        (column * 16) as f32,
+        (row * 16) as f32,
+        (column * 16 + 16) as f32,
+        (row * 16 + 16) as f32,
+    );
+    let gray = f32::from(level) / 255.0;
+    let mut canvas = Canvas::new(extent);
+    let mut picture = match age {
+        0 => {
+            canvas.clear(Color::srgb(0.0, 0.0, 0.0, 1.0));
+            [0, 0, 0, 255].repeat((extent.width * extent.height) as usize)
+        }
+        _ => shown[n - age as usize].clone(),
+    };
+    canvas.save_layer_bounds(Layer::opacity(1.0).with_blend(BlendMode::Src), square);
+    canvas
+        .draw_rect(square, &Paint::fill(Color::srgb(gray, gray, gray, 1.0)))
+        .expect("a rect");
+    canvas.restore();
+    for y in row * 16..row * 16 + 16 {
+        for x in column * 16..column * 16 + 16 {
+            let at = (y * extent.width as usize + x) * 4;
+            picture[at..at + 3].fill(level);
+        }
+    }
+    (canvas.finish(), picture)
+}
+
+/// How many pixels of `got` are not `want`'s, give or take rounding.
+fn apart(got: &[u8], want: &[u8]) -> usize {
+    got.chunks_exact(4)
+        .zip(want.chunks_exact(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+        .count()
+}
+
+/// A buffer of the ring holds the frame its age names, through a frame the
+/// display refused, and nothing after a resize or a recovery.
+#[test]
+fn a_buffer_holds_the_frame_its_age_names() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(eight_bit_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+    assert_eq!(target.buffer_age(), 0, "no frame is acquired");
+
+    let mut shown: Vec<Vec<u8>> = Vec::new();
+    let mut partial = 0;
+    for turn in 0..18 {
+        target.acquire(&mut ctx).expect("acquire");
+        let age = target.buffer_age();
+        partial += usize::from(age > 0);
+        let (recording, want) = repaint(&shown, age, target.extent());
+        target
+            .submit_recording(&mut ctx, &recording, &[])
+            .expect("submit");
+        // The same buffer, as it is still acquired.
+        let image = target.acquire(&mut ctx).expect("the acquired frame");
+        let got = ctx.read_texture(image).expect("readback");
+        assert_eq!(
+            apart(&got, &want),
+            0,
+            "turn {turn}, over a buffer of age {age}"
+        );
+        assert_eq!(target.buffer_age(), 0, "drawn and not presented");
+        if turn % 5 == 4 {
+            // Refused, and drawn again: the buffer holds a frame that was
+            // never shown, so the next drawing is of the whole picture.
+            log.lock().unwrap().commits_to_refuse = 1;
+            assert!(target.present(&mut ctx).is_err(), "a refusal");
+            target.acquire(&mut ctx).expect("the same frame");
+            assert_eq!(target.buffer_age(), 0, "a frame never shown");
+            continue;
+        }
+        target.present(&mut ctx).expect("present");
+        shown.push(want);
+    }
+    assert!(partial >= 8, "only {partial} of 18 turns had an age");
+
+    let batch = scene();
+    for made_again in 0..2 {
+        if made_again == 0 {
+            target
+                .reconfigure(&mut ctx, MODES[1].extent)
+                .expect("resize");
+        } else {
+            ctx.mark_lost();
+            ctx.recover().expect("recover the context");
+            target.recover(&mut ctx).expect("recover the target");
+        }
+        let mut ages = Vec::new();
+        for _ in 0..6 {
+            target.acquire(&mut ctx).expect("acquire");
+            ages.push(target.buffer_age());
+            frame(&mut ctx, &mut target, &batch).expect("a frame");
+        }
+        assert_eq!(ages[..2], [0, 0], "made again {made_again}: {ages:?}");
+        assert!(ages.iter().any(|age| *age > 0), "{ages:?}");
+    }
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// The formats of eight bits a channel, for a picture read back and compared.
+fn eight_bit_formats(ctx: &VulkanContext) -> Vec<FormatModifierSet> {
+    let mut formats = display_formats(ctx);
+    formats.retain(|set| {
+        [
+            Fourcc::ARGB8888,
+            Fourcc::XRGB8888,
+            Fourcc::ABGR8888,
+            Fourcc::XBGR8888,
+        ]
+        .contains(&set.fourcc)
+    });
+    formats
+}
+
+/// The loop `docs/architecture.md` describes under "Repainting only what
+/// changed", each frame compared with the whole of it drawn elsewhere.
+///
+/// An anti-aliased circle moves over a gradient and under a panel that blurs
+/// what is behind it, and the display refuses a commit now and then.
+#[test]
+fn repainting_what_changed_comes_to_the_whole_frame() {
+    use emblema_core::{BlendMode, Canvas, Color, GradientStop, Layer, Paint, Rect, Vec2};
+
+    const PANEL: [f32; 4] = [104.0, 40.0, 184.0, 104.0];
+    const RADIUS: f32 = 11.3;
+    let size = Extent2D::new(200, 152);
+    let at = |frame: usize| {
+        let turn = frame as f32 * 0.37;
+        Vec2::new(100.0 + 75.0 * turn.cos(), 76.0 + 55.0 * turn.sin())
+    };
+    let draw = |canvas: &mut Canvas, frame: usize| {
+        let all = Rect::new(0.0, 0.0, size.width as f32, size.height as f32);
+        let ground = Paint::linear_gradient(
+            Vec2::ZERO,
+            Vec2::new(200.0, 152.0),
+            vec![
+                GradientStop::new(Color::srgb(0.20, 0.24, 0.30, 1.0), 0.0),
+                GradientStop::new(Color::srgb(0.32, 0.30, 0.42, 1.0), 1.0),
+            ],
+        );
+        canvas.draw_rect(all, &ground).expect("the ground");
+        canvas
+            .draw_circle(
+                at(frame),
+                RADIUS,
+                &Paint::fill(Color::srgb(0.95, 0.7, 0.2, 1.0)),
+            )
+            .expect("the circle");
+        let [left, top, right, bottom] = PANEL;
+        // The panel as a clip and not as the layer's bounds: bounds that lie
+        // wholly outside the layer being repainted are taken for none, and
+        // the blur is then of everything.
+        canvas.save();
+        canvas
+            .clip_rect(Rect::new(left, top, right, bottom))
+            .expect("the panel");
+        canvas.save_layer(Layer::opacity(1.0).with_backdrop_blur(6.0));
+        canvas
+            .draw_rect(
+                Rect::new(left, top, right, top + 10.0),
+                &Paint::fill(Color::srgb(1.0, 1.0, 1.0, 0.4)),
+            )
+            .expect("the panel's edge");
+        canvas.restore();
+        canvas.restore();
+    };
+    let union = |a: [f32; 4], b: [f32; 4]| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    };
+    let circle = |frame: usize| {
+        let (c, r) = (at(frame), RADIUS + 1.0);
+        [c.x - r, c.y - r, c.x + r, c.y + r]
+    };
+
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut output, log) = FakeOutput::new(eight_bit_formats(&ctx));
+    output.mode.extent = size;
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("scanout target");
+
+    // What each presented frame changed, and what one not presented did.
+    let mut changes: Vec<[f32; 4]> = Vec::new();
+    let mut carried: Option<[f32; 4]> = None;
+    let (mut partial, mut in_the_panel) = (0, 0);
+    for frame in 0..40 {
+        target.acquire(&mut ctx).expect("acquire");
+        let age = target.buffer_age() as usize;
+        let moved = union(circle(frame), circle(frame.saturating_sub(1)));
+        let changed = carried.map_or(moved, |carried| union(moved, carried));
+
+        let mut canvas = Canvas::new(size);
+        if age == 0 {
+            canvas.clear(Color::srgb(0.0, 0.0, 0.0, 1.0));
+            draw(&mut canvas, frame);
+        } else {
+            let missed = &changes[changes.len() - (age - 1)..];
+            let mut over = missed.iter().fold(changed, |a, b| union(a, *b));
+            let touches = over[0] < PANEL[2]
+                && over[2] > PANEL[0]
+                && over[1] < PANEL[3]
+                && over[3] > PANEL[1];
+            if touches {
+                over = union(over, PANEL);
+                in_the_panel += 1;
+            }
+            let layer = Rect::new(
+                ((over[0] / 8.0).floor() * 8.0).max(0.0),
+                ((over[1] / 8.0).floor() * 8.0).max(0.0),
+                over[2].ceil().min(size.width as f32),
+                over[3].ceil().min(size.height as f32),
+            );
+            canvas.save_layer_bounds(Layer::opacity(1.0).with_blend(BlendMode::Src), layer);
+            draw(&mut canvas, frame);
+            canvas.restore();
+            partial += 1;
+        }
+        target
+            .submit_recording(&mut ctx, &canvas.finish(), &[])
+            .expect("submit");
+        let image = target.acquire(&mut ctx).expect("the acquired frame");
+        let got = ctx.read_texture(image).expect("readback");
+
+        let mut whole = Canvas::new(size);
+        whole.clear(Color::srgb(0.0, 0.0, 0.0, 1.0));
+        draw(&mut whole, frame);
+        let want = emblema_core::render_offscreen_into::<VulkanHal>(
+            &mut ctx,
+            &whole.finish(),
+            &[],
+            PresentTarget::<VulkanHal>::format(&target),
+        )
+        .expect("the whole frame");
+        // A smoothed edge resolved in the layer and copied can come out two
+        // levels from one resolved in place: up to 16 pixels a frame of it
+        // on a Raspberry Pi 5, and none on RADV or lavapipe.
+        let far = got.iter().zip(&want).any(|(a, b)| a.abs_diff(*b) > 2);
+        let edges = apart(&got, &want);
+        assert!(
+            !far && edges <= 32,
+            "frame {frame}, over a buffer of age {age}: {edges} pixels apart, far {far}"
+        );
+
+        if frame % 7 == 5 {
+            log.lock().unwrap().commits_to_refuse = 1;
+            assert!(target.present(&mut ctx).is_err(), "a refusal");
+            carried = Some(changed);
+        } else {
+            target.present(&mut ctx).expect("present");
+            changes.push(changed);
+            carried = None;
+        }
+    }
+    assert!(partial >= 20, "only {partial} of 40 frames were partial");
+    assert!(in_the_panel >= 5, "only {in_the_panel} reached the panel");
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// A buffer given out twice for one frame may have been drawn into between,
+/// and so may one whose drawing the target knows only by its fence.
+#[test]
+fn a_buffer_given_out_again_has_no_age() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, _log) = FakeOutput::new(display_formats(&ctx));
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("scanout target");
+    let batch = scene();
+    // Two buffers, so each has been shown whichever came free when.
+    for _ in 0..6 {
+        frame(&mut ctx, &mut target, &batch).expect("a frame");
+    }
+    for tried in [false, true] {
+        target.acquire(&mut ctx).expect("acquire");
+        assert!(target.buffer_age() > 0);
+        if tried {
+            assert!(target.try_acquire(&mut ctx).expect("again").is_some());
+        } else {
+            target.acquire(&mut ctx).expect("again");
+        }
+        assert_eq!(target.buffer_age(), 0, "tried {tried}");
+        frame(&mut ctx, &mut target, &batch).expect("a frame");
+    }
+
+    let image = target.acquire(&mut ctx).expect("acquire");
+    let fence = ctx
+        .submit_batch_deferred(image, &batch, PassDescriptor::clear([0.0; 4]))
+        .expect("a drawing");
+    assert!(target.buffer_age() > 0, "not told of the drawing yet");
+    target.set_frame_fence(fence).expect("the fence");
+    assert_eq!(target.buffer_age(), 0, "told of the drawing");
+    target.present(&mut ctx).expect("present");
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
