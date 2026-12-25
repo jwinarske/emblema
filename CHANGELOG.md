@@ -167,7 +167,7 @@ never calls `note_copy` is treated as before: each naming is of a new copy.
 gradient is tabulated into a ramp, and every draw using it baked the ramp to
 find it was already there. It is now found by its stops. A hundred rectangles
 sharing one gradient of 24 stops: 5.4 to 2.7 ms a frame on a Raspberry Pi 5,
-2.9 to 0.18 ms of it recording. A plain rectangle filled edge to
+2.9 to 0.21 ms of it recording. A plain rectangle filled edge to
 edge along its own axis usually takes no ramp and is as it was (#526).
 
 **A new glyph is uploaded as its own rectangle, and an atlas can give memory
