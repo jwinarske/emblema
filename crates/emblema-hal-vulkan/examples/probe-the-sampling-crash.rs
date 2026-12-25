@@ -453,8 +453,16 @@ fn spirv(source: &str) -> Vec<u32> {
     )
     .validate(&module)
     .unwrap_or_else(|e| panic!("validating: {e}"));
-    naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
-        .expect("translating")
+    // The flags `spirv_for` in `emblema-shaders`' build script names, so that
+    // what a driver is given here is written as the shaders the library ships
+    // are, and is the same from a debug and a release build. naga's default
+    // adds `DEBUG` in one of the two, and names the varyings in both.
+    use naga::back::spv::WriterFlags;
+    let options = naga::back::spv::Options {
+        flags: WriterFlags::ADJUST_COORDINATE_SPACE | WriterFlags::CLAMP_FRAG_DEPTH,
+        ..Default::default()
+    };
+    naga::back::spv::write_vec(&module, &info, &options, None).expect("translating")
 }
 
 /// The graphics half: a 64x64 pass, one triangle, `vkCmdDrawIndexed`.

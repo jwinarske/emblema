@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn the_application_overrides_the_registry_and_the_environment_both() {
+    fn the_application_overrides_the_registry_and_the_environment_overrides_both() {
         let w = Workaround::SampleDestination;
         let old = Some([6, 0, 0]);
         let off = "sample-destination=off";
