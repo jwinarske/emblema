@@ -6356,7 +6356,13 @@ impl Canvas {
             // has no device position at all and one just past it has a position
             // on the wrong side. Neither can be bounded, and the honest answer
             // is to narrow nothing.
-            if !w_clip.is_finite() || w_clip.abs() <= 1e-6 || !x.is_finite() || !y.is_finite() {
+            //
+            // Past it as well as on it: `w` below zero was once divided
+            // through like any other, which put the vertex on the far side
+            // and the bound somewhere the rasterizer never draws. A layer
+            // under a perspective that crosses the line was narrowed to
+            // that, and lost what it showed (#526).
+            if !w_clip.is_finite() || w_clip <= 1e-6 || !x.is_finite() || !y.is_finite() {
                 return None;
             }
             let dx = on_pixel_edge((x / w_clip + 1.0) * 0.5 * w);
@@ -6375,6 +6381,46 @@ impl Canvas {
             target.origin.x + right,
             target.origin.y + bottom,
         ))
+    }
+
+    /// Whether a layer's pass would leave its target as it was cleared, and
+    /// compositing it would leave the parent as it is: nothing was drawn in
+    /// it, or all of it lies outside the target however far the layer's blur
+    /// carries it.
+    ///
+    /// Not where the answer depends on more than where the draws are. A
+    /// destructive mode changes the parent where the layer is empty, a
+    /// filter over the whole layer or a color filter on its way back can
+    /// make something of nothing, and geometry at or past the vanishing
+    /// line has no place to speak of. Nor for geometry with no area on a
+    /// pixel edge's tolerance, which [`Self::covered`] cannot tell from
+    /// none: that keeps its target.
+    fn lands_nothing(
+        batch: &Batch,
+        filter: Option<&ImageFilter>,
+        paint: Layer,
+        basis: BlurBasis,
+        layer: Target,
+    ) -> bool {
+        if paint.blend.is_destructive()
+            || filter.is_some()
+            || paint.color_filter != ColorFilter::None
+        {
+            return false;
+        }
+        if batch.vertices().is_empty() {
+            return true;
+        }
+        let Some(content) = Self::covered(batch, layer) else {
+            return false;
+        };
+        let reach = paint.reach(basis);
+        let (w, h) = (layer.extent.width as f32, layer.extent.height as f32);
+        let left = (content.left - reach.x).floor().max(layer.origin.x);
+        let top = (content.top - reach.y).floor().max(layer.origin.y);
+        let right = (content.right + reach.x).ceil().min(layer.origin.x + w);
+        let bottom = (content.bottom + reach.y).ceil().min(layer.origin.y + h);
+        !(right > left && bottom > top)
     }
 
     /// The target a layer's content would fit in, if it is worth narrowing to.
@@ -6492,6 +6538,18 @@ impl Canvas {
         // narrowing derives is the same either way.
         if !self.keep_hidden_draws {
             batch.cull_occluded(opened.extent);
+        }
+        if Self::lands_nothing(&batch, filter.as_ref(), paint, frame.blur_basis, opened) {
+            // No pass and no composite: the layer would be a target of the
+            // parent's size cleared to nothing and drawn over the parent to
+            // no effect. Four such at 1920x1080 made a frame 10.8 ms on RADV
+            // that is under 1 ms without them (#526). What the layer's own
+            // layers finished
+            // stays recorded and is read by nothing.
+            self.aim_at(frame.parent);
+            self.anti_alias = frame.anti_alias;
+            self.seeded_by_redraw = frame.seeded_by_redraw;
+            return;
         }
         let narrowed = self.narrowed(
             &batch,
