@@ -163,6 +163,13 @@ between the copy and the naming, and is refused like one with no slot
 otherwise; name the slot again for each call that reads it. A recorder that
 never calls `note_copy` is treated as before: each naming is of a new copy.
 
+**A gradient of more than four stops is baked once, not once a draw.** Such a
+gradient is tabulated into a ramp, and every draw using it baked the ramp to
+find it was already there. It is now found by its stops. A hundred rectangles
+sharing one gradient of 24 stops: 5.4 to 2.7 ms a frame on a Raspberry Pi 5,
+2.9 to 0.21 ms of it recording. A plain rectangle filled edge to
+edge along its own axis usually takes no ramp and is as it was (#526).
+
 **A new glyph is uploaded as its own rectangle, and an atlas can give memory
 back.** `Atlas` said only that something had changed, and the one texture
 write took every pixel, so one new glyph sent the whole atlas to the device
