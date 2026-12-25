@@ -196,6 +196,27 @@ fn presenting_advances_the_frame_count() {
     });
 }
 
+/// Frames are drawn into one texture, which holds the last one presented
+/// until the texture is made again.
+#[test]
+fn the_texture_holds_the_last_frame_presented() {
+    with_target(|ctx, target| {
+        assert_eq!(target.buffer_age(), 0, "no frame is acquired");
+        let bigger = Extent2D::new(SIZE.width, SIZE.height * 2);
+        for resized in [false, true] {
+            if resized {
+                target.reconfigure(ctx, bigger).expect("reconfigure");
+            }
+            for want in [0, 1, 1] {
+                target.acquire(ctx).expect("acquire");
+                assert_eq!(target.buffer_age(), want, "resized {resized}");
+                target.present(ctx).expect("present");
+                assert_eq!(target.buffer_age(), 0, "no frame is acquired");
+            }
+        }
+    });
+}
+
 #[test]
 fn an_unbalanced_acquire_or_present_is_refused() {
     with_target(|ctx, target| {

@@ -36,7 +36,7 @@
 use ash::vk;
 use emblema_hal::{Error, Extent2D, HalFence, PixelFormat, Result, FRAME_WAIT_TIMEOUT};
 use emblema_hal_vulkan::{DeviceToken, VulkanContext, VulkanFence, VulkanHal, VulkanTexture};
-use emblema_present::{completed_through, FrameSerial, PresentTarget};
+use emblema_present::{completed_through, BufferAges, FrameSerial, PresentTarget};
 
 /// How the presentation engine should pace frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,6 +155,11 @@ pub struct SwapchainTarget {
     /// Whether a rotated surface is given frames drawn rotated; see
     /// [`Self::set_pre_rotation`].
     pre_rotate: bool,
+    /// Whether what an image holds is kept from one frame to the next; see
+    /// [`Self::set_keep_contents`].
+    keep_contents: bool,
+    /// What each image holds, whether or not it is kept.
+    ages: BufferAges,
     /// The size of the swapchain's images: `shown` with its sides exchanged
     /// where the frame is drawn a quarter turn round, and `shown` otherwise.
     image_extent: Extent2D,
@@ -255,6 +260,8 @@ impl SwapchainTarget {
             stale: false,
             transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
             pre_rotate: false,
+            keep_contents: false,
+            ages: BufferAges::default(),
             image_extent: Extent2D::new(0, 0),
         };
         if let Err(e) = target.rebuild(ctx, Some(extent)) {
@@ -466,6 +473,40 @@ impl SwapchainTarget {
         rebuilt
     }
 
+    /// Whether an image given again still holds the frame it was presented
+    /// with, for a caller that repaints only what changed: off by default.
+    ///
+    /// Off, the window system may leave out the pixels of a presented image
+    /// that something covers, and what they hold afterwards is not defined;
+    /// so [`PresentTarget::buffer_age`] is zero for every frame. On, the
+    /// swapchain is made without that leave (`clipped`), every image keeps
+    /// all its pixels, and the age is that of the frame the image holds.
+    /// It is a setting because a window system may do more work for a
+    /// covered window that way.
+    ///
+    /// The swapchain is rebuilt here when the setting changes, so it is set
+    /// once, before the first frame. Refused while a frame is acquired, and
+    /// as it was if the rebuild fails, as [`Self::set_pre_rotation`] is.
+    pub fn set_keep_contents(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
+        if self.keep_contents == on {
+            return Ok(());
+        }
+        self.usable(ctx)?;
+        if self.acquired.is_some() {
+            return Err(Error::Unsupported(
+                "keeping contents is set between frames; present the acquired one first",
+            ));
+        }
+        self.keep_contents = on;
+        let rebuilt = self.rebuild(ctx, None);
+        if rebuilt.is_err() {
+            self.keep_contents = !on;
+            // What there is may have been made for the other setting.
+            self.stale = true;
+        }
+        rebuilt
+    }
+
     /// The surface's size as the user sees it, which is what a frame is laid
     /// out in. [`PresentTarget::extent`] unless [`Self::set_pre_rotation`]
     /// is on and the display is turned a quarter round.
@@ -579,7 +620,8 @@ impl SwapchainTarget {
             // lets the engine skip rendering them. Nothing here reads a
             // presented image except through an explicit readback in a test,
             // and that reads the image it just drew rather than a displayed one.
-            .clipped(true)
+            // A caller drawing over an older frame does read it, and says so.
+            .clipped(!self.keep_contents)
             .old_swapchain(self.swapchain);
 
         let swapchain = unsafe { self.loader.create_swapchain(&info, None) }
@@ -686,6 +728,7 @@ impl SwapchainTarget {
             // Releases the wrapper and nothing else: the engine owns these.
             ctx.destroy_texture(texture);
         }
+        self.ages.reset();
         // SAFETY: every submission that signaled one of these was waited on
         // by `drain_in_flight` before this runs.
         if let Some((device, _)) = ctx.device_by_token(&self.device) {
@@ -785,8 +828,9 @@ impl SwapchainTarget {
     ///
     /// A recording that draws nothing shows its background: the image is
     /// cleared to the root's color, and presented like any other. Clear the
-    /// canvas of every frame: the image of one with no background starts as
-    /// whatever the engine handed over, an older frame or nothing defined.
+    /// canvas of every frame, unless [`PresentTarget::buffer_age`] says what
+    /// the image holds: that of a frame with no background starts as whatever
+    /// the engine handed over, an older frame or nothing defined.
     pub fn submit_recording(
         &mut self,
         ctx: &mut VulkanContext,
@@ -839,6 +883,9 @@ impl SwapchainTarget {
         textures: &[&emblema_hal_vulkan::VulkanTexture],
     ) -> Result<()> {
         let (index, slot) = self.drawable(ctx)?;
+        // Whichever way it goes: the frame is the caller's to draw whole
+        // once a drawing has failed.
+        self.ages.forget(index);
 
         let wait = [self.slots[slot].acquired];
         let signal = [self.rendered[index]];
@@ -898,6 +945,19 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
             .map(|index| &mut self.images[index]))
     }
 
+    /// Zero for every frame unless [`SwapchainTarget::set_keep_contents`]
+    /// is on, and for one the engine called suboptimal: something may have
+    /// been done to the surface, and the swapchain is about to be made
+    /// again.
+    fn buffer_age(&self) -> u32 {
+        match &self.acquired {
+            Some(acquired) if self.keep_contents && !self.stale => {
+                self.ages.age(acquired.index as usize)
+            }
+            _ => 0,
+        }
+    }
+
     fn present(&mut self, ctx: &mut VulkanContext) -> Result<()> {
         // As in `acquire_within`, first: a frame whose drawing failed with the loss
         // was never submitted, and saying so would hide why.
@@ -949,6 +1009,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
                     self.stale = true;
                 }
                 self.presented += 1;
+                self.ages.presented(index);
                 Ok(())
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {

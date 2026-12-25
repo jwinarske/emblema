@@ -38,7 +38,7 @@
 
 use emblema_hal::{Error, Extent2D, PixelFormat, Result, TextureDescriptor};
 use emblema_hal_gles::{GlesContext, GlesHal, GlesTexture};
-use emblema_present::PresentTarget;
+use emblema_present::{BufferAges, PresentTarget};
 use glow::HasContext;
 
 /// A window surface and the offscreen target frames are drawn into.
@@ -49,6 +49,9 @@ pub struct WindowTarget {
     format: PixelFormat,
     acquired: bool,
     presented: u64,
+    /// Of the one texture frames are drawn into. The window's own buffers
+    /// are written whole at each present, and theirs does not matter.
+    ages: BufferAges,
 }
 
 impl WindowTarget {
@@ -80,6 +83,7 @@ impl WindowTarget {
             format,
             acquired: false,
             presented: 0,
+            ages: BufferAges::default(),
         })
     }
 
@@ -157,11 +161,21 @@ impl PresentTarget<GlesHal> for WindowTarget {
             .ok_or(Error::Unsupported("this target has been destroyed"))
     }
 
+    fn buffer_age(&self) -> u32 {
+        match self.acquired {
+            true => self.ages.age(0),
+            false => 0,
+        }
+    }
+
     fn present(&mut self, ctx: &mut GlesContext) -> Result<()> {
         if !self.acquired {
             return Err(Error::Unsupported("present without a matching acquire"));
         }
         self.acquired = false;
+        // Until it has been presented: a failure below leaves a frame drawn
+        // that was never shown.
+        self.ages.forget(0);
         let texture = self
             .texture
             .as_ref()
@@ -222,6 +236,7 @@ impl PresentTarget<GlesHal> for WindowTarget {
                 detail: format!("swap_buffers: {e:?}"),
             })?;
         self.presented += 1;
+        self.ages.presented(0);
         Ok(())
     }
 
@@ -236,6 +251,7 @@ impl PresentTarget<GlesHal> for WindowTarget {
             ctx.destroy_texture(old);
         }
         self.extent = extent;
+        self.ages.reset();
         self.acquired = false;
         Ok(())
     }

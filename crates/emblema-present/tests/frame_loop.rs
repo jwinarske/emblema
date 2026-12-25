@@ -140,6 +140,33 @@ fn presenting_counts_frames() {
     assert_validation_clean(&ctx);
 }
 
+/// There is one image, so it holds the last frame presented -- unless it was
+/// asked for again without presenting, or made again.
+#[test]
+fn the_image_holds_the_last_frame_presented() {
+    let Some(mut ctx) = context() else { return };
+    let mut target =
+        OffscreenTarget::<VulkanHal>::new(&mut ctx, SIZE, PixelFormat::Rgba8Unorm).expect("target");
+    let mut ages = Vec::new();
+    for step in 0..7 {
+        if step == 5 {
+            target
+                .reconfigure(&mut ctx, Extent2D::new(192, 96))
+                .expect("reconfigure");
+        }
+        assert!(step == 4 || target.buffer_age() == 0, "none is acquired");
+        target.acquire(&mut ctx).expect("acquire");
+        ages.push(target.buffer_age());
+        // The fourth is acquired and never presented.
+        if step != 3 {
+            target.present(&mut ctx).expect("present");
+        }
+    }
+    assert_eq!(ages, [0, 1, 1, 1, 0, 0, 1]);
+    target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
 #[test]
 fn a_target_keeps_its_contents_between_acquisitions() {
     let Some(mut ctx) = context() else { return };
