@@ -69,6 +69,13 @@ pub mod layout {
     /// `GEOMETRY`, which is why the first two floats there are unclaimed for
     /// every kind that carries a mapping. See `invert_to_local`.
     pub const TO_LOCAL: usize = 24;
+    /// For a draw that reads what is under it from a texture smaller than its
+    /// target (`BatchDraw::destination_region`): where in the target that
+    /// texture's corner is, x here and y in the next column, and its size in
+    /// the one after, the width and 4096 times the height. In the padding of
+    /// [`TO_LOCAL`]'s three columns, which nothing else reads. A size of zero
+    /// is a texture of the target's own size and place.
+    pub const DESTINATION_REGION: [usize; 3] = [TO_LOCAL + 3, TO_LOCAL + 7, TO_LOCAL + 11];
     /// Stop count, material kind, and two floats whose meaning the kind
     /// decides -- a corner radius, a stroke width, a blur's deviation, a
     /// gradient's tile mode, a conical gradient's separation.

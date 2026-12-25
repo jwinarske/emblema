@@ -1,0 +1,367 @@
+//! A small draw in an advanced blend mode reads what is under it from a small
+//! pass of its own, and comes out as it did reading a copy of the target.
+//!
+//! The canvas draws again, into a texture the size of what the draw covers,
+//! the draws so far that show there. Whatever that leaves out or puts in
+//! another place would blend with the wrong picture, so scenes of many such
+//! draws among others are compared with the same scenes drawn with a cut of
+//! the pass for each (`Canvas::cut_for_every_read`), on both backends.
+
+use emblema_core::{
+    Affine2, BlendMode, Canvas, Color, Extent2D, GradientStop, Layer, Paint, Path, PathBuilder,
+    Recording, Rect, Transform2D, Vec2,
+};
+use emblema_hal::{Hal, HalContext, PixelFormat};
+use emblema_hal_gles::Validated as GlesValidated;
+use emblema_hal_gles::{DisplayTarget, GlesHal};
+use emblema_hal_vulkan::Validated;
+use emblema_hal_vulkan::{DevicePreference, VulkanHal};
+
+/// Large enough that a part of the smaller size is under a quarter of it.
+const SIZE: Extent2D = Extent2D::new(420, 340);
+
+/// And one of the larger.
+const LARGE: Extent2D = Extent2D::new(1260, 1020);
+
+const MODES: [BlendMode; 15] = [
+    BlendMode::Multiply,
+    BlendMode::Screen,
+    BlendMode::Overlay,
+    BlendMode::Darken,
+    BlendMode::Lighten,
+    BlendMode::ColorDodge,
+    BlendMode::ColorBurn,
+    BlendMode::HardLight,
+    BlendMode::SoftLight,
+    BlendMode::Difference,
+    BlendMode::Exclusion,
+    BlendMode::Hue,
+    BlendMode::Saturation,
+    BlendMode::Color,
+    BlendMode::Luminosity,
+];
+
+/// Numbers that are the same each run.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32) / (1u64 << 24) as f32
+    }
+    fn within(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next()
+    }
+    fn one_in(&mut self, n: u32) -> bool {
+        self.next() * (n as f32) < 1.0
+    }
+}
+
+fn blob(center: Vec2, radius: f32) -> Path {
+    let mut path = PathBuilder::new();
+    path.move_to(center + Vec2::new(radius, 0.0));
+    path.cubic_to(
+        center + Vec2::new(radius, radius * 1.3),
+        center + Vec2::new(-radius, radius * 1.3),
+        center + Vec2::new(-radius, 0.0),
+    );
+    path.quad_to(
+        center + Vec2::new(0.0, -radius * 2.0),
+        center + Vec2::new(radius, 0.0),
+    );
+    path.close();
+    path.build()
+}
+
+fn shapes(canvas: &mut Canvas, dice: &mut Dice, count: usize, depth: usize, smooth: bool) {
+    for _ in 0..count {
+        let size = canvas.extent();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let center = Vec2::new(dice.within(-10.0, w + 10.0), dice.within(-10.0, h + 10.0));
+        let small = dice.one_in(2);
+        let radius = match small {
+            true => dice.within(4.0, 30.0),
+            false => dice.within(20.0, 90.0),
+        } * (w / 420.0);
+        let color = Color::srgb(dice.next(), dice.next(), dice.next(), dice.within(0.4, 1.0));
+        let mut paint = match dice.one_in(4) {
+            true => Paint::linear_gradient(
+                center - Vec2::splat(radius),
+                center + Vec2::splat(radius),
+                vec![
+                    GradientStop::new(color, 0.0),
+                    GradientStop::new(Color::srgb(dice.next(), 0.4, dice.next(), 1.0), 1.0),
+                ],
+            ),
+            false => Paint::fill(color),
+        }
+        .with_anti_alias(smooth);
+        if small {
+            paint = paint.with_blend(MODES[(dice.next() * 15.0) as usize % 15]);
+        }
+        canvas.save();
+        if dice.one_in(3) {
+            let at = center + Vec2::splat(dice.within(-15.0, 15.0));
+            canvas
+                .clip_path(&blob(at, radius * dice.within(0.6, 1.4)))
+                .expect("a clip");
+        }
+        if dice.one_in(5) {
+            let r = radius * 0.8;
+            canvas
+                .clip_rect(Rect::new(
+                    (center.x - r).round(),
+                    (center.y - r).round(),
+                    (center.x + r).round(),
+                    (center.y + r).round(),
+                ))
+                .expect("a clip");
+        }
+        if dice.one_in(3) {
+            canvas.concat(
+                Affine2::from_translation(center)
+                    * Affine2::from_angle(dice.within(0.0, 3.0))
+                    * Affine2::from_translation(-center),
+            );
+        }
+        // Not of a known box, and so taken into every part.
+        if !small && dice.one_in(6) {
+            #[rustfmt::skip]
+            let m = [
+                1.0, 0.0, 0.0, 0.0004,
+                0.0, 1.0, 0.0, 0.0002,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ];
+            canvas.concat(Transform2D::from_column_major_4x4(&m));
+        }
+        let r = radius * 0.7;
+        let rect = Rect::new(center.x - r, center.y - r, center.x + r, center.y + r);
+        match (dice.next() * 5.0) as usize {
+            0 => canvas.draw_rect(rect, &paint),
+            1 => canvas.draw_rrect(rect, r * 0.3, &paint),
+            2 => canvas.draw_circle(center, r, &paint),
+            _ => canvas.draw_path(&blob(center, r), &paint),
+        }
+        .expect("a shape");
+        canvas.restore();
+        if depth > 0 && dice.one_in(9) {
+            let mode = match dice.one_in(2) {
+                true => MODES[(dice.next() * 15.0) as usize % 15],
+                false => BlendMode::SrcOver,
+            };
+            let layer = Layer::opacity(dice.within(0.5, 1.0)).with_blend(mode);
+            match dice.one_in(2) {
+                true => canvas.save_layer(layer),
+                false => canvas.save_layer_bounds(
+                    layer,
+                    Rect::new(
+                        center.x - 40.0,
+                        center.y - 35.0,
+                        center.x + 50.0,
+                        center.y + 45.0,
+                    ),
+                ),
+            };
+            shapes(canvas, dice, 5, depth - 1, smooth);
+            canvas.restore();
+        }
+    }
+}
+
+fn ground(cut: bool) -> Canvas {
+    ground_of(SIZE, cut)
+}
+
+fn ground_of(size: Extent2D, cut: bool) -> Canvas {
+    let mut canvas = Canvas::new(size).with_advanced_blends_in_shader(true);
+    if cut {
+        canvas.cut_for_every_read();
+    }
+    canvas.clear(Color::srgb(0.85, 0.8, 0.7, 1.0));
+    canvas
+}
+
+fn scene(size: Extent2D, seed: u64, smooth: bool, cut: bool) -> Recording {
+    let mut canvas = ground_of(size, cut);
+    shapes(&mut canvas, &mut Dice(seed), 40, 2, smooth);
+    canvas.finish()
+}
+
+/// The passes a recording has that are a part of a target drawn again.
+fn parts(recording: &Recording) -> usize {
+    recording
+        .passes
+        .iter()
+        .filter(|pass| {
+            [128, 512]
+                .map(|side| Extent2D::new(side, side))
+                .contains(&pass.extent)
+        })
+        .count()
+}
+
+fn render<H: Hal>(ctx: &mut H::Context, recording: &Recording) -> Vec<u8>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    emblema_core::render_offscreen_into::<H>(ctx, recording, &[], PixelFormat::Rgba8Unorm)
+        .expect("the recording renders")
+}
+
+/// Whether a cut, which draws the target again from a copy, puts every pixel
+/// back as it was.
+///
+/// It does not on a Raspberry Pi 5, and a scene here makes dozens. There it
+/// is the cut picture that strays: over eight scenes 92 to 631 pixels of it
+/// were more than eight levels from the one RADV draws, and 11 to 89 of the
+/// picture with parts. So the two are held closely to each other only where
+/// this is so.
+fn cuts_are_exact<H: Hal>(ctx: &mut H::Context) -> bool
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let mut colors = |cuts: usize| {
+        let mut canvas = ground(true);
+        let mut dice = Dice(5);
+        for i in 0..300 {
+            let (x, y) = ((i % 20) as f32 * 21.0, (i / 20) as f32 * 22.0);
+            let color = Color::srgb(dice.next(), dice.next(), dice.next(), 1.0);
+            canvas
+                .draw_rect(Rect::new(x, y, x + 21.0, y + 22.0), &Paint::fill(color))
+                .expect("a rect");
+        }
+        for _ in 0..cuts {
+            // Black by its lightness over black is black: the cut alone shows.
+            for mode in [BlendMode::SrcOver, BlendMode::Lighten] {
+                let black = Paint::fill(Color::srgb(0.0, 0.0, 0.0, 1.0)).with_blend(mode);
+                canvas
+                    .draw_rect(Rect::new(0.0, 332.0, 8.0, 340.0), &black)
+                    .expect("a rect");
+            }
+        }
+        render::<H>(ctx, &canvas.finish())
+    };
+    let (none, some) = (colors(0), colors(8));
+    // All but the corner drawn in.
+    none.chunks_exact(4)
+        .zip(some.chunks_exact(4))
+        .enumerate()
+        .all(|(at, (a, b))| a == b || (at / 420 >= 332 && at % 420 < 8))
+}
+
+fn cases<H: Hal>(ctx: &mut H::Context, backend: &str)
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let exact = cuts_are_exact::<H>(ctx);
+    let mut read = 0;
+    for smooth in [false, true] {
+        for seed in 1..=28 {
+            let size = if seed > 24 { LARGE } else { SIZE };
+            let scene = |cut| scene(size, seed, smooth, cut);
+            let (part, cut) = (scene(false), scene(true));
+            read += parts(&part);
+            let (a, b) = (render::<H>(ctx, &part), render::<H>(ctx, &cut));
+            // With hard edges the two are one picture, but for a gradient
+            // in a layer: its dither falls elsewhere, by a level or two that
+            // a mode like the color dodge makes more of. An edge pixel can
+            // be drawn in one and not in the other. A smoothed edge is
+            // blended sample by sample where the pass was not cut, and from
+            // its resolved pixel where it was, and differs there.
+            let far = a
+                .chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 8))
+                .count();
+            let many = 900 * (size.area() / SIZE.area()) as usize;
+            let allowed = if smooth || !exact { many } else { 3 };
+            eprintln!("{backend}: seed {seed}, smooth {smooth}: {far} pixels, exact {exact}");
+            assert!(
+                far <= allowed,
+                "{backend}: seed {seed}, smooth {smooth}: {far} pixels apart"
+            );
+        }
+    }
+    assert!(read > 300, "{backend}: only {read} parts were drawn");
+
+    // One straight after another over the same place, with nothing else
+    // between: each blends with what the one before it left.
+    let stacked = |cut: bool| {
+        let mut canvas = ground(cut);
+        for mode in MODES {
+            let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(mode);
+            let rect = Rect::new(100.0, 90.0, 160.0, 150.0);
+            canvas.draw_rect(rect, &paint).expect("a rect");
+        }
+        canvas.finish()
+    };
+    assert_eq!(parts(&stacked(false)), MODES.len());
+    let (part, cut) = (
+        render::<H>(ctx, &stacked(false)),
+        render::<H>(ctx, &stacked(true)),
+    );
+    let most = if exact { 2 } else { 24 };
+    let apart = part.iter().zip(&cut).any(|(a, b)| a.abs_diff(*b) > most);
+    assert!(!apart, "{backend}: blends one over another");
+}
+
+#[test]
+fn small_blends_on_vulkan() {
+    let Ok(mut ctx) = Validated::new(DevicePreference::Auto) else {
+        eprintln!("no Vulkan device; not run");
+        return;
+    };
+    cases::<VulkanHal>(&mut ctx, "vulkan");
+}
+
+#[test]
+fn small_blends_on_gles() {
+    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+        eprintln!("no GLES device; not run");
+        return;
+    };
+    cases::<GlesHal>(&mut ctx, "gles");
+}
+
+/// What is drawn again is bounded: after so many parts the pass is cut, a
+/// wide read cuts it, and a frame that starts from what its target held,
+/// which is not there to be drawn again, has no parts.
+#[test]
+fn many_blends_come_to_a_cut() {
+    let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(BlendMode::Multiply);
+    let blends = |mut canvas: Canvas, count: usize, side: f32| {
+        for _ in 0..count {
+            canvas
+                .draw_rect(Rect::new(40.0, 40.0, 40.0 + side, 40.0 + side), &paint)
+                .expect("a rect");
+        }
+        let recording = canvas.finish();
+        let parts = parts(&recording);
+        (parts, recording.passes.len() - 1 - parts)
+    };
+    assert_eq!(blends(ground(false), 12, 50.0), (12, 0));
+    // Each part draws all before it again, until that is more than a cut.
+    let (parts_of_many, cuts) = blends(ground(false), 100, 50.0);
+    assert_eq!(parts_of_many + cuts, 100);
+    assert!((2..=20).contains(&cuts), "{cuts} cuts among 100");
+    assert_eq!(blends(ground(false), 3, 200.0), (0, 3));
+    let kept = Canvas::new(SIZE).with_advanced_blends_in_shader(true);
+    assert_eq!(blends(kept, 2, 50.0).0, 1, "after the cut it may have one");
+
+    // A background given after one has been blended with is not taken.
+    let cleared = |again: bool| {
+        let mut canvas = ground(false);
+        canvas
+            .draw_rect(Rect::new(40.0, 40.0, 90.0, 90.0), &paint)
+            .expect("a rect");
+        if again {
+            canvas.clear(Color::srgb(1.0, 0.0, 0.0, 1.0));
+        }
+        canvas.finish().root().descriptor.clear
+    };
+    assert_eq!(cleared(true), cleared(false));
+}

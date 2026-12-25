@@ -139,6 +139,17 @@ tessellate: 0.03 ms either way.
 
 Without a cache nothing changes.
 
+**A small draw in an advanced blend mode no longer costs a pass over the whole
+target.** Where the canvas blends these modes in the shader it cut its pass
+for nearly every such draw among others, to copy what was under it. For one of
+up to 512 pixels a side it now draws again, into a texture that size, the
+draws so far that show there. Forty-seven small overlays in a 1920x1080 frame:
+86 to 3.9 ms on RADV and
+423 to 12 on a Raspberry Pi 5. Where the shapes under one come to about as
+much as the whole target, the pass is cut as before. `BatchDraw` has `destination_region`, which says what
+part of the target the texture under a draw holds, and a backend outside this
+workspace that packs its own uniforms has it to pass on.
+
 **A backdrop filter or an advanced blend mode reads the last copy of the
 target where it still can.** Both read what is under them from a copy, which
 the canvas makes by ending its pass and drawing the whole target again into a

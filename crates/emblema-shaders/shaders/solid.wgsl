@@ -1680,6 +1680,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         //
         // The texture is the target's size and place, so the fragment's own
         // pixel is the one to read.
+        //
+        // Or the texture holds a part of the target, and its first pixel is
+        // the target's at `corner`; zero for one that holds the whole.
+        let corner = vec2<f32>(paint.to_local[0].w, paint.to_local[1].w);
         var under: vec4<f32>;
         if (DST_SAMPLED) {
             // On the GC7000UL's Vulkan driver a fetch of pixels a pass's clear
@@ -1700,15 +1704,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // whole target first, so it is never narrowed to a viewport: the
             // pixel's place in clip space is its place in the texture, y
             // running down the texture and up clip space.
+            //
+            // Where the texture holds a part of the target, its size is in the
+            // block, since the driver would not say, and the place is the
+            // pixel's own from the part's corner.
             let ndc = in.clip.xy / in.clip.z;
-            under = textureSampleLevel(
-                destination_texture,
-                destination_sampler,
-                vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y),
-                0.0,
-            );
+            var place = vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+            let packed_size = paint.to_local[2].w;
+            if (packed_size > 0.0) {
+                let high = floor(packed_size / 4096.0);
+                let size = vec2<f32>(packed_size - 4096.0 * high, high);
+                place = (in.position.xy - corner) / size;
+            }
+            under = textureSampleLevel(destination_texture, destination_sampler, place, 0.0);
         } else {
-            under = textureLoad(destination_texture, vec2<i32>(in.position.xy), 0);
+            under = textureLoad(destination_texture, vec2<i32>(in.position.xy - corner), 0);
         }
         tinted = blend_tint((packed_modes >> 5u) & 31, tinted, under, f32(packed_modes >> 10u));
     }

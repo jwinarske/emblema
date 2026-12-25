@@ -393,6 +393,24 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
         if name == "RUNTIME_TO_LOCAL" {
             continue;
         }
+        // The padding of `to_local`'s three columns, read where a draw blends
+        // with what is under it and asserted to be read from there.
+        if name == "DESTINATION_REGION" {
+            let (_, solid) = crate::sources()
+                .into_iter()
+                .find(|(name, _)| name == "solid.wgsl")
+                .expect("solid.wgsl");
+            for (column, at) in layout::DESTINATION_REGION.into_iter().enumerate() {
+                assert_eq!(at, layout::TO_LOCAL + 4 * column + 3);
+            }
+            for read in [
+                "let corner = vec2<f32>(paint.to_local[0].w, paint.to_local[1].w);",
+                "let packed_size = paint.to_local[2].w;",
+            ] {
+                assert!(solid.contains(read), "solid.wgsl does not say `{read}`");
+            }
+            continue;
+        }
         // Two floats inside `stops`, the last stop's first two, which an image
         // and a mesh have no use for. The shader reads them in one place, and
         // that place is asserted to be where the constant says.

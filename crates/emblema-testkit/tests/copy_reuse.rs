@@ -480,23 +480,25 @@ fn a_copy_read_again_is_the_picture_a_copy_for_each_read_is() {
 /// and one over the second read makes it two.
 #[test]
 fn a_draw_over_the_next_read_is_what_cuts_again() {
+    // Reads too wide for a part of the target drawn again, which a small one
+    // is given in place of a cut.
     let recorded = |between: Rect| {
         let mut canvas = ground(false, true);
         let paint = Paint::fill(hue(1, 1.0)).with_blend(BlendMode::Multiply);
         canvas
-            .draw_rect(Rect::new(20.0, 20.0, 60.0, 60.0), &paint)
+            .draw_rect(Rect::new(10.0, 20.0, 245.0, 60.0), &paint)
             .expect("the first read");
         canvas
             .draw_rect(between, &Paint::fill(hue(2, 1.0)))
             .expect("between");
         canvas
-            .draw_rect(Rect::new(150.0, 150.0, 200.0, 200.0), &paint)
+            .draw_rect(Rect::new(10.0, 150.0, 245.0, 200.0), &paint)
             .expect("the second read");
         canvas.finish().passes.len()
     };
     // Each cut is a pass, and the frame is one more.
     assert_eq!(
-        recorded(Rect::new(100.0, 20.0, 120.0, 40.0)),
+        recorded(Rect::new(100.0, 90.0, 120.0, 110.0)),
         2,
         "clear of both"
     );

@@ -1142,6 +1142,7 @@ void main() {
     vec4 tinted = vec4(0.0);
     vec4 tint_1 = vec4(0.0);
     vec4 under = vec4(0.0);
+    vec2 place = vec2(0.0);
     vec4 position_1 = vec4(0.0);
     if (false) {
         image_clip = in_.clip;
@@ -1190,33 +1191,44 @@ void main() {
     float _e85 = covers;
     tinted = (_e84 * _e85);
     if (DST_READ) {
+        float _e92 = _group_1_binding_0_fs.to_local[0].w;
+        float _e97 = _group_1_binding_0_fs.to_local[1].w;
+        vec2 corner = vec2(_e92, _e97);
         if (DST_SAMPLED) {
             vec2 ndc = (in_.clip.xy / vec2(in_.clip.z));
-            vec4 _e110 = textureLod(_group_0_binding_2_fs, vec2(vec2((0.5 + (0.5 * ndc.x)), (0.5 - (0.5 * ndc.y)))), 0.0);
-            under = _e110;
+            place = vec2((0.5 + (0.5 * ndc.x)), (0.5 - (0.5 * ndc.y)));
+            float packed_size = _group_1_binding_0_fs.to_local[2].w;
+            if ((packed_size > 0.0)) {
+                float high_7 = floor((packed_size / 4096.0));
+                vec2 size = vec2((packed_size - (4096.0 * high_7)), high_7);
+                place = ((in_.position.xy - corner) / size);
+            }
+            vec2 _e139 = place;
+            vec4 _e141 = textureLod(_group_0_binding_2_fs, vec2(_e139), 0.0);
+            under = _e141;
         } else {
-            vec4 _e116 = texelFetch(_group_0_binding_2_fs, ivec2(in_.position.xy), 0);
-            under = _e116;
+            vec4 _e148 = texelFetch(_group_0_binding_2_fs, ivec2((in_.position.xy - corner)), 0);
+            under = _e148;
         }
-        vec4 _e121 = tinted;
-        vec4 _e122 = under;
-        vec4 _e126 = blend_tint(((packed_modes >> 5u) & 31), _e121, _e122, float((packed_modes >> 10u)));
-        tinted = _e126;
+        vec4 _e153 = tinted;
+        vec4 _e154 = under;
+        vec4 _e158 = blend_tint(((packed_modes >> 5u) & 31), _e153, _e154, float((packed_modes >> 10u)));
+        tinted = _e158;
     }
     position_1 = in_.position;
     if (false) {
-        vec4 _e147 = tinted;
-        vec4 _e148 = position_1;
-        vec4 _e150 = dithered_gradient(_e147, _e148.xy);
-        tinted = _e150;
+        vec4 _e179 = tinted;
+        vec4 _e180 = position_1;
+        vec4 _e182 = dithered_gradient(_e179, _e180.xy);
+        tinted = _e182;
     } else {
-        vec4 _e151 = tinted;
-        vec4 _e152 = position_1;
-        vec4 _e154 = dithered(_e151, _e152.xy);
-        tinted = _e154;
+        vec4 _e183 = tinted;
+        vec4 _e184 = position_1;
+        vec4 _e186 = dithered(_e183, _e184.xy);
+        tinted = _e186;
     }
-    vec4 _e155 = tinted;
-    _fs2p_location0 = _e155;
+    vec4 _e187 = tinted;
+    _fs2p_location0 = _e187;
     return;
 }
 
