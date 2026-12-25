@@ -32,6 +32,7 @@ use emblema_hal::{
 use emblema_renderer::{Paint as RenderPaint, Renderer, TOLERANCE};
 use emblema_text::{Atlas, PositionedGlyph};
 use glam::{Affine2, Mat2, Vec2};
+use std::collections::HashMap;
 
 /// A rectangle in user coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -484,6 +485,20 @@ impl Target {
         )
         .to_path()
     }
+}
+
+/// A gradient's stops as the bits of their numbers, to look a ramp up by.
+///
+/// Bits and not the numbers: a list holding a NaN is then equal to itself,
+/// and is found rather than kept again for every draw. Zero and minus zero
+/// come out different, which bakes a ramp more and picks the same one.
+fn stop_bits(stops: &[GradientStop]) -> Vec<u32> {
+    let mut bits = Vec::with_capacity(stops.len() * 6);
+    for GradientStop { color, offset } in stops {
+        bits.extend([color.r, color.g, color.b, color.a, *offset].map(f32::to_bits));
+        bits.push(color.space() as u32);
+    }
+    bits
 }
 
 /// How far past the box of a clip's narrowing draw the draw undoing it
@@ -1208,6 +1223,11 @@ pub struct Canvas {
     /// Across the whole recording rather than per pass, so the same gradient
     /// drawn into a layer and again over it is baked once.
     ramps: Vec<Ramp>,
+    /// The place in `ramps` of each gradient baked here, by its stops as
+    /// [`stop_bits`] writes them, so that one drawn again is found without
+    /// baking it. A recording drawn into this one brings ramps with no
+    /// entry here.
+    baked: HashMap<Vec<u32>, usize>,
     /// Backdrops captured once and filtered by every layer naming the same id.
     ///
     /// A `Canvas` records one frame and `finish` consumes it, so this lives
@@ -1297,6 +1317,7 @@ impl Canvas {
             cut_for_every_read: false,
             samples: 4,
             ramps: Vec::new(),
+            baked: HashMap::new(),
             backdrops: std::collections::HashMap::new(),
             advanced_blends_in_shader: false,
         }
@@ -2808,7 +2829,16 @@ impl Canvas {
     /// ramp is deduplicated across the recording by its contents, because the
     /// same gradient drawn twice is one texture, and a frame that paints a
     /// hundred list rows with one theme gradient should upload it once.
+    ///
+    /// Looked for by its stops first: baking is most of what recording such
+    /// a draw costs, and every row was baking the ramp to find it already
+    /// there (#526). Then by its texels, which other stops, or a recording
+    /// drawn into this one, may have given too.
     fn ramp_slot(&mut self, stops: &[GradientStop]) -> u32 {
+        let key = stop_bits(stops);
+        if let Some(&index) = self.baked.get(&key) {
+            return self.slot_for(TextureSource::Ramp(index));
+        }
         let ramp = Ramp::bake(stops);
         let index = match self.ramps.iter().position(|r| *r == ramp) {
             Some(index) => index,
@@ -2817,6 +2847,7 @@ impl Canvas {
                 self.ramps.len() - 1
             }
         };
+        self.baked.insert(key, index);
         self.slot_for(TextureSource::Ramp(index))
     }
 
@@ -8997,6 +9028,102 @@ mod tests {
                 "the two spellings record the same geometry"
             );
         }
+    }
+
+    /// A gradient drawn again is found by its stops and not baked again, and
+    /// what it is given is still its own ramp: with others baked between,
+    /// inside a layer, and after a recording has brought ramps of its own,
+    /// which moves the places the later ones land at.
+    #[test]
+    fn a_gradient_drawn_again_reads_the_ramp_baked_for_it() {
+        let stops = |hue: f32| -> Vec<GradientStop> {
+            (0..9)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    GradientStop::new(Color::srgb(hue, t, 1.0 - t, 1.0), t)
+                })
+                .collect()
+        };
+        // Across the diagonal: along an edge of the rectangle it would be
+        // drawn from its vertices, with no ramp.
+        let draw = |canvas: &mut Canvas, stops: Vec<GradientStop>| {
+            let paint = Paint::linear_gradient(Vec2::ZERO, Vec2::new(40.0, 20.0), stops);
+            canvas
+                .draw_rect(Rect::new(0.0, 0.0, 40.0, 20.0), &paint)
+                .expect("a rect");
+        };
+        let mut inner = canvas();
+        draw(&mut inner, stops(0.9));
+        draw(&mut inner, stops(0.1));
+        let inner = inner.finish();
+
+        // As `stops(0.5)` but for the last color, and but for one offset.
+        let mut last = stops(0.5);
+        last[8].color = Color::srgb(1.0, 0.0, 0.0, 1.0);
+        let mut moved = stops(0.5);
+        moved[4].offset = 0.45;
+        // A NaN is not equal to itself, and the list is found all the same.
+        let mut unordered = stops(0.3);
+        unordered[8].color = Color::srgb(f32::NAN, 0.0, 0.0, 1.0);
+
+        let mut outer = canvas();
+        for list in [&stops(0.1), &stops(0.5), &stops(0.1)] {
+            draw(&mut outer, list.clone());
+        }
+        assert_eq!(outer.ramps.len(), 2);
+        outer
+            .draw_recording(&inner, &Paint::fill(Color::WHITE))
+            .expect("a recording");
+        assert_eq!(outer.ramps.len(), 4, "the recording brings its own two");
+        // 0.7 is new, and lands past the recording's. 0.9 was baked by the
+        // recording and never by stops seen here, so it is found by its
+        // texels.
+        for list in [&stops(0.7), &stops(0.9), &stops(0.5), &stops(0.7)] {
+            draw(&mut outer, list.clone());
+        }
+        for list in [&last, &moved, &unordered, &unordered, &last, &moved] {
+            draw(&mut outer, list.clone());
+        }
+        outer.save_layer(Layer::opacity(0.5));
+        draw(&mut outer, stops(0.7));
+        outer.restore();
+        assert_eq!(
+            outer.baked.len(),
+            7,
+            "one bake for each gradient drawn here"
+        );
+
+        let recording = outer.finish();
+        let baked = [
+            stops(0.1),
+            stops(0.5),
+            stops(0.9),
+            stops(0.1),
+            stops(0.7),
+            last,
+            moved,
+            unordered,
+        ];
+        assert_eq!(recording.ramps.len(), baked.len());
+        for (index, list) in baked.iter().enumerate() {
+            assert!(
+                recording.ramps[index] == Ramp::bake(list),
+                "the ramp at {index} is not its gradient"
+            );
+        }
+        // Which ramp each pass reads, in the order its draws first asked.
+        let ramps_of = |pass: &Pass| -> Vec<usize> {
+            let ramp = |source: &TextureSource| match source {
+                TextureSource::Ramp(index) => Some(*index),
+                _ => None,
+            };
+            pass.sources.iter().filter_map(ramp).collect()
+        };
+        let [.., layer, root] = &recording.passes[..] else {
+            panic!("a layer and the root");
+        };
+        assert_eq!(ramps_of(layer), [4]);
+        assert_eq!(ramps_of(root), [0, 1, 4, 2, 5, 6, 7]);
     }
 
     /// How far a blur reaches, which four comments in this tree got wrong.
