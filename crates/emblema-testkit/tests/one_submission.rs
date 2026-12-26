@@ -289,7 +289,7 @@ fn layers_of_many_sizes_hold_only_so_many_buffers() {
         canvas.finish()
     };
     let mut target = surface(&mut ctx);
-    for (sizes, submissions) in [(4, 1), (12, 3)] {
+    for (sizes, submissions) in [(4, 1), (6, 1), (12, 2)] {
         let recording = of_sizes(sizes);
         let want = waited_for(&mut ctx, &recording);
         ctx.release_pass_buffers();
@@ -297,7 +297,7 @@ fn layers_of_many_sizes_hold_only_so_many_buffers() {
         let (fence, transient) =
             execute_deferred::<VulkanHal>(&mut ctx, &mut target, &recording, &[]).expect("frame");
         assert_eq!(ctx.submissions() - before, submissions, "{sizes} sizes");
-        assert!(ctx.pass_buffers_kept() <= 7, "{}", ctx.pass_buffers_kept());
+        assert!(ctx.pass_buffers_kept() <= 9, "{}", ctx.pass_buffers_kept());
         ctx.retire_fence(fence);
         transient.destroy(&mut ctx);
         assert_eq!(ctx.read_texture(&mut target).expect("read"), want);

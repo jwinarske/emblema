@@ -1379,6 +1379,24 @@ of 255 where a later draw's own edge lies along the earlier one.
 `copy_reuse.rs` compares the two ways without antialiasing, where they are
 the same arithmetic.
 
+**A small read is not worth a cut at all.** A cut is a pass over the whole
+target, and a picture that draws small shapes in advanced modes among others,
+as a Rive animation does, has something drawn under nearly each of them since
+the last. So where a draw's box fits in a texture of 128 or 512 pixels a side,
+and that is no more than a quarter of the target, the canvas makes what is
+under it instead (`Canvas::read_part_under`): a pass of that size holding the
+draws so far that show there, triangle by triangle (`Batch::within`), clips
+and earlier blends among them. The draw is told where in the target its
+texture lies (`DestinationRegion`), and the target's own pass goes on. The
+pass is cut after all where a part would draw over half as much as the target
+holds, or all the parts since the last cut over six times that (`PART_MOST`,
+`PARTS_MOST`): a cut leaves the target flat, where a part of what lies under
+many large shapes draws them all again for each, and its copy can serve many
+reads. It is cut too where the frame starts from what its target held. `small_blends.rs` compares it with a
+cut for every read. With hard edges the two are one picture. A smoothed edge
+under such a draw is blended sample by sample now that its pass goes on, where
+after a cut it was blended from the resolved pixel.
+
 That price is why the bounds of such a layer stop being an optimization. For
 every other layer they say only where the content is and the picture is the same
 without them; here they are the region filtered, so a frosted panel states its

@@ -289,7 +289,7 @@ where
 /// with the root, ordered before it by the barriers between them, so the one
 /// fence covers the whole frame. It is what a page flip is gated on. Nothing
 /// here waits, but where a backend would hold too much memory by not waiting:
-/// Vulkan's does for multisampled or clipped layers of more than four sizes.
+/// Vulkan's does for multisampled or clipped layers of more than six sizes.
 ///
 /// Both halves of the return travel together until the fence retires: the layer
 /// targets are what the submission is still sampling. Handing them back rather

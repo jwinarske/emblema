@@ -67,7 +67,9 @@ compile_error!(
     "feature \"sync-file\" needs a Linux or Android target: sync_file is a Linux-kernel mechanism"
 );
 
-pub use batch::{Batch, BatchDraw, ClipRole, ClipState, EffectBlock, Vertex};
+pub use batch::{
+    Batch, BatchDraw, ClipRole, ClipState, DestinationRegion, EffectBlock, Replay, Vertex,
+};
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{
     Capabilities, Capability, DmaBufSupport, Float32Support, GpuSupport, SampleCounts, SyncSupport,

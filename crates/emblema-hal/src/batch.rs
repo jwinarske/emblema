@@ -272,6 +272,9 @@ pub struct BatchDraw {
     ///
     /// `None` for every other draw, which blends as it always did.
     pub destination: Option<u32>,
+    /// With [`Self::destination`]: the part of the target the texture holds.
+    /// `None` is a texture of the target's own size and place.
+    pub destination_region: Option<DestinationRegion>,
     /// With [`Self::destination`]: whether the draw's pieces can give one pixel
     /// different colors, its vertices carrying texture coordinates or colors,
     /// as a glyph run's do. Such a draw is composited by the blend unit
@@ -659,6 +662,12 @@ impl BatchDraw {
             // and the `paint_space` comment in the shader.
             out[crate::material::layout::GEOMETRY] = 1.0;
         }
+        if let (Some(_), Some(region)) = (self.destination, self.destination_region) {
+            let [x, y, size] = crate::material::layout::DESTINATION_REGION;
+            out[x] = region.origin[0] as f32;
+            out[y] = region.origin[1] as f32;
+            out[size] = (region.extent.width + 4096 * region.extent.height) as f32;
+        }
         let dither = crate::material::layout::DITHER;
         // Upstream's rate exactly: `kDitherRate` is 1/64 and is added to the
         // premultiplied color whatever the target is. That is a single constant
@@ -724,6 +733,20 @@ impl BatchDraw {
     }
 }
 
+/// Which part of a target a texture named by [`BatchDraw::destination`]
+/// holds, where that is not the whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestinationRegion {
+    /// The target's pixel at the texture's first.
+    pub origin: [i32; 2],
+    pub extent: Extent2D,
+}
+
+impl DestinationRegion {
+    /// The longest side one may have, which is what the shader is told it in.
+    pub const MAX_SIDE: u32 = 4095;
+}
+
 /// Geometry and paint for a sequence of draws sharing one target.
 ///
 /// Draws are kept in submission order rather than sorted by pipeline. Sorting
@@ -744,6 +767,9 @@ pub struct Batch {
     /// The slot holding what is under the draws to come, for those of them
     /// that blend by an advanced mode (`BatchDraw::destination`).
     destination: Option<u32>,
+    /// Where `destination` holds only a part of the target, that part; see
+    /// [`Self::read_destination_region`].
+    part: Option<Part>,
     /// Where draws have written since a copy of the target was made, while
     /// one is being kept track of; see [`Self::note_copy`].
     since_copy: Option<SinceCopy>,
@@ -751,6 +777,26 @@ pub struct Batch {
     /// lies, left, top, right and bottom, where that is known; see
     /// [`Self::push_mesh_tinted`].
     blended: Option<[f32; 4]>,
+}
+
+/// What [`Batch::within`] takes, or may.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Replay {
+    /// The indices of the draws looked through, kept or not.
+    pub indices: usize,
+    /// What the draws cover of the box, one on another, by the boxes they
+    /// lie in: in clip space, where a target is four.
+    pub fill: f32,
+}
+
+/// The part of the target a texture named as the destination holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Part {
+    region: DestinationRegion,
+    /// The box in clip space it was made for.
+    area: [f32; 4],
+    /// Whether nothing has been drawn since it was named.
+    fresh: bool,
 }
 
 /// Where a batch's draws have written since a copy of its target was made.
@@ -873,6 +919,11 @@ fn apart(a: [f32; 4], b: [f32; 4]) -> bool {
     a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
 }
 
+/// Whether the first box lies in the second.
+fn inside(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3]
+}
+
 /// A batch's effect block, from [`Batch::effect_block`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectBlock {
@@ -915,12 +966,107 @@ impl Batch {
     /// [`Self::copy_serving`] whether it still can.
     pub fn read_destination_from(&mut self, slot: u32) {
         self.destination = Some(slot);
+        self.part = None;
         match self.since_copy.as_mut() {
             // A copy the recorder told of: judged from when it was made.
             Some(since) if since.mark.is_some() => since.at_read = since.touched,
             // One it did not: made now, whatever was named before.
             _ => self.since_copy = Some(SinceCopy::new(None)),
         }
+    }
+
+    /// [`Self::read_destination_from`] for a texture that holds what is under
+    /// `area` alone, made now: `region` is where in the target it lies, and
+    /// `area` the box in clip space, inside it, that the draws to come keep
+    /// to. One that does not is given no slot, and is refused as a draw
+    /// under a stale copy is.
+    pub fn read_destination_region(
+        &mut self,
+        slot: u32,
+        region: DestinationRegion,
+        area: [f32; 4],
+    ) {
+        // One too large to tell the shader of is no destination.
+        let side = region.extent.width.max(region.extent.height);
+        self.destination = (side <= DestinationRegion::MAX_SIDE).then_some(slot);
+        self.part = Some(Part {
+            region,
+            area,
+            fresh: true,
+        });
+    }
+
+    /// Whether the slot named by [`Self::read_destination_region`] holds what
+    /// is under `area`: it is inside the box that was made for, and nothing
+    /// has been drawn since.
+    pub fn region_serves(&self, area: [f32; 4]) -> bool {
+        self.part
+            .is_some_and(|part| part.fresh && inside(area, part.area))
+    }
+
+    /// The draws so far as they show in `area`, a box in clip space: a batch
+    /// that drawn over the same clear gives the same pixels there, and
+    /// leaves out every triangle that lies clear of it. With it, what that
+    /// took. `None` where it takes more than `most`.
+    ///
+    /// The draws name the slots they did. A draw that steps the stencil is
+    /// one like any other: where none of it is in `area`, none of what it
+    /// lets through is.
+    pub fn within(&self, area: [f32; 4], most: Replay) -> Option<(Self, Replay)> {
+        let mut out = Self::new();
+        let mut took = Replay::default();
+        let mut moved: Vec<u32> = Vec::new();
+        for (draw, reach) in self.draws.iter().zip(&self.reaches) {
+            if reach.is_some_and(|reach| apart(reach, area)) {
+                continue;
+            }
+            // Before the walk over them, which is what is being bounded.
+            took.indices += draw.index_count as usize;
+            let over = reach.unwrap_or(area);
+            took.fill += (over[2].min(area[2]) - over[0].max(area[0]))
+                * (over[3].min(area[3]) - over[1].max(area[1]));
+            if took.indices > most.indices || took.fill > most.fill {
+                return None;
+            }
+            let first = draw.first_index as usize;
+            let indices = self.indices.get(first..first + draw.index_count as usize)?;
+            let (low, high) = indices
+                .iter()
+                .fold((u32::MAX, 0), |(low, high), i| (low.min(*i), high.max(*i)));
+            if low > high {
+                continue;
+            }
+            let from = out.indices.len();
+            // Where each of the draw's vertices has gone, or `MAX` for one
+            // not taken yet.
+            moved.clear();
+            moved.resize((high - low + 1) as usize, u32::MAX);
+            for triangle in indices.chunks_exact(3) {
+                let corners = [triangle[0], triangle[1], triangle[2]];
+                let at = corners.map(|i| self.vertices[i as usize]);
+                if bounds(&at).is_some_and(|own| apart(own, area)) {
+                    continue;
+                }
+                for (corner, vertex) in corners.into_iter().zip(at) {
+                    let place = &mut moved[(corner - low) as usize];
+                    if *place == u32::MAX {
+                        *place = out.vertices.len() as u32;
+                        out.vertices.push(vertex);
+                    }
+                    out.indices.push(*place);
+                }
+            }
+            if out.indices.len() == from {
+                continue;
+            }
+            out.draws.push(BatchDraw {
+                first_index: from as u32,
+                index_count: (out.indices.len() - from) as u32,
+                ..draw.clone()
+            });
+            out.reaches.push(*reach);
+        }
+        Some((out, took))
     }
 
     /// Whether the slot named by [`Self::read_destination_from`] still holds
@@ -939,7 +1085,7 @@ impl Batch {
     /// copy: the draws it makes to begin the pass again come before this,
     /// since they put back what the copy holds.
     pub fn note_copy(&mut self, mark: usize) {
-        self.destination = None;
+        self.forget_destination();
         self.since_copy = Some(SinceCopy::new(Some(mark)));
     }
 
@@ -1131,6 +1277,12 @@ impl Batch {
         let reach = bounds(vertices);
         let own = self.since_copy.as_ref().map(|_| reach);
         let destination = match (&self.since_copy, own) {
+            _ if self.part.is_some() => self.destination.filter(|_| {
+                blend.is_advanced()
+                    && reach
+                        .zip(self.part)
+                        .is_some_and(|(own, part)| inside(own, part.area))
+            }),
             (Some(since), Some(own)) if blend.is_advanced() => {
                 self.destination.filter(|_| since.untouched_at_read(own))
             }
@@ -1144,6 +1296,10 @@ impl Batch {
             if stencil.role.writes_color() {
                 since.touch(own);
             }
+        }
+        let destination_region = destination.and(self.part).map(|part| part.region);
+        if let Some(part) = self.part.as_mut() {
+            part.fresh &= !stencil.role.writes_color();
         }
         // A path's vertices are all white, with no texture coordinates; an
         // analytic circle's or rounded rectangle's have some.
@@ -1181,6 +1337,7 @@ impl Batch {
                 // The same texture under both, so the two read what was
                 // under them alike, merged or not.
                 && last.destination == destination
+                && last.destination_region == destination_region
             {
                 last.index_count += indices.len() as u32;
                 last.pieces |= pieces;
@@ -1203,6 +1360,7 @@ impl Batch {
             opacity,
             paint_at_texture_coords,
             destination,
+            destination_region,
             pieces,
         });
         self.reaches.push(reach);
@@ -1227,6 +1385,7 @@ impl Batch {
     /// a stale picture.
     pub fn forget_destination(&mut self) {
         self.destination = None;
+        self.part = None;
     }
 
     pub fn draw_count(&self) -> usize {
@@ -1335,6 +1494,18 @@ impl Batch {
         for draw in &mut self.draws {
             if let Some(clip) = draw.clip {
                 draw.clip = Some(clip.shifted(dx, dy, extent));
+            }
+            // So is where a draw's destination lies. One the size and place of
+            // the whole target is told apart by having no size: the shader
+            // finds the pixel in it by its place in clip space, or by the
+            // corner alone.
+            if draw.destination.is_some() {
+                let region = draw.destination_region.get_or_insert(DestinationRegion {
+                    origin: [0, 0],
+                    extent: Extent2D::new(0, 0),
+                });
+                region.origin[0] -= dx as i32;
+                region.origin[1] -= dy as i32;
             }
         }
     }
@@ -1869,6 +2040,7 @@ mod tests {
             opacity: 1.0,
             paint_at_texture_coords: false,
             destination: None,
+            destination_region: None,
             pieces: false,
         }
     }

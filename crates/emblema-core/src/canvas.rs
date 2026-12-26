@@ -26,8 +26,9 @@ use emblema_geometry::transform::{
 };
 use emblema_geometry::{FillRule, Path, PathBuilder, Rect as GeometryRect, TessellationCache};
 use emblema_hal::{
-    Batch, BlendMode, ClipState, ColorFilter, Error, Extent2D, Material, PassDescriptor,
-    PassViewport, Result, Sampling, Scissor, Stop, TileMode, Vertex, MAX_STOPS, MORPHOLOGY_TAPS,
+    Batch, BlendMode, ClipState, ColorFilter, DestinationRegion, Error, Extent2D, Material,
+    PassDescriptor, PassViewport, Replay, Result, Sampling, Scissor, Stop, TileMode, Vertex,
+    MAX_STOPS, MORPHOLOGY_TAPS,
 };
 use emblema_renderer::{Paint as RenderPaint, Renderer, TOLERANCE};
 use emblema_text::{Atlas, PositionedGlyph};
@@ -500,6 +501,30 @@ fn stop_bits(stops: &[GradientStop]) -> Vec<u32> {
     }
     bits
 }
+
+/// The sides of the textures [`Canvas::read_part_under`] draws into.
+const PART_SIDES: [u32; 2] = [128, 512];
+
+/// The most one of them may take, past which the pass is cut instead: half
+/// the target drawn over once, and as many indices as are looked through in
+/// a fraction of a millisecond.
+///
+/// A cut is a pass over the whole target, so a part that fills near as much
+/// saves nothing, and it leaves the target flat, where a part of what lies
+/// under many large shapes draws them all again for each.
+const PART_MOST: Replay = Replay {
+    indices: 24 * 1024,
+    fill: 2.0,
+};
+
+/// The most all of them may since the last cut: the target drawn over some
+/// six times. Forty-seven small shapes over a few others each take half of
+/// that. A cut's copy can serve every later read that nothing is drawn
+/// over, and without a bound the parts would never come to one.
+const PARTS_MOST: Replay = Replay {
+    indices: 512 * 1024,
+    fill: 24.0,
+};
 
 /// How far past the box of a clip's narrowing draw the draw undoing it
 /// reaches, in pixels: room for what reading a vertex back from clip space
@@ -1217,6 +1242,12 @@ pub struct Canvas {
     /// Cut the pass for every read of what is under a draw, whether or not
     /// the last cut's copy would serve; see [`Canvas::cut_for_every_read`].
     cut_for_every_read: bool,
+    /// Whether a draw has been blended with the background as it was, so that
+    /// another set now would be under everything but that.
+    background_drawn_over: bool,
+    /// What the parts of this target drawn again since it was last cut took; see
+    /// [`PARTS_MOST`].
+    parts: Replay,
     samples: u32,
     /// Gradients tabulated because their stops did not fit in a material.
     ///
@@ -1315,6 +1346,8 @@ impl Canvas {
             seeded_by_redraw: false,
             keep_hidden_draws: false,
             cut_for_every_read: false,
+            parts: Replay::default(),
+            background_drawn_over: false,
             samples: 4,
             ramps: Vec::new(),
             baked: HashMap::new(),
@@ -1401,9 +1434,108 @@ impl Canvas {
             return;
         }
         let reads = reads(self);
+        if let Some(area) = reads {
+            // Asked twice before drawing, the second finds the first's.
+            if !self.cut_for_every_read
+                && (self.batch.region_serves(area) || self.read_part_under(area))
+            {
+                return;
+            }
+        }
         let copy = self.copy_under(reads);
         let slot = self.slot_for(TextureSource::Layer(copy));
         self.batch.read_destination_from(slot);
+    }
+
+    /// Give the draws of a call that keeps to `area`, a box in clip space,
+    /// what is under them from a small pass of its own: this target's draws
+    /// so far, those of them that show there, drawn again into a texture
+    /// the size of the box. Whether it could.
+    ///
+    /// A cut costs a pass over the whole target however little is read, and
+    /// a picture of many small shapes in advanced modes among others, as a
+    /// Rive animation is, needs one for nearly each. Forty-seven at
+    /// 1920x1080 were 431 ms a frame on a Raspberry Pi 5, and drawn this
+    /// way a fortieth of it.
+    ///
+    /// Not where the last cut's copy still serves, which costs nothing; nor
+    /// for a box of more than a quarter of the target, or with more under
+    /// it than [`PART_MOST`], where the cut is the cheaper; nor on a
+    /// frame that starts from what its target held, which is not here to be
+    /// drawn again.
+    fn read_part_under(&mut self, area: [f32; 4]) -> bool {
+        if self.batch.copy_serving(Some(area)).is_some() {
+            return false;
+        }
+        let clear = match (self.in_layer() || self.seeded_by_redraw, self.background) {
+            (true, _) => [0.0; 4],
+            (false, Some(background)) => background.to_array(),
+            (false, None) => return false,
+        };
+        let target = self.target.extent;
+        let (w, h) = (target.width as f32, target.height as f32);
+        // The box in the target's pixels, and what of it is on the target:
+        // for one wholly off it, the nearest pixel, which nothing reads.
+        let span = |low: f32, high: f32, side: f32| {
+            let low = ((low + 1.0) * 0.5 * side).floor().clamp(0.0, side - 1.0);
+            let high = ((high + 1.0) * 0.5 * side).ceil().clamp(low + 1.0, side);
+            // From a whole number of the dither's tiles, so that a gradient
+            // drawn again falls on the same ones.
+            ((low / DITHER_TILE).floor() * DITHER_TILE, high)
+        };
+        let (left, right) = span(area[0], area[2], w);
+        let (top, bottom) = span(-area[3], -area[1], h);
+        // One of a few sizes: the multisample buffer a pass needs is kept by
+        // its size, and one more size than are kept waits for the device.
+        let needed = (right - left).max(bottom - top) as u32;
+        let Some(side) = PART_SIDES.into_iter().find(|side| *side >= needed) else {
+            return false;
+        };
+        if 4 * u64::from(side) * u64::from(side) > target.area() {
+            return false;
+        }
+        let extent = Extent2D::new(side, side);
+        // What shows in the texture and not in `area` alone: no more is
+        // read, but the bound is then on whole pixels.
+        let shown = [
+            left / w * 2.0 - 1.0,
+            1.0 - bottom / h * 2.0,
+            right / w * 2.0 - 1.0,
+            1.0 - top / h * 2.0,
+        ];
+        let most = Replay {
+            indices: PART_MOST
+                .indices
+                .min(PARTS_MOST.indices - self.parts.indices),
+            fill: PART_MOST.fill.min(PARTS_MOST.fill - self.parts.fill),
+        };
+        let Some((mut batch, took)) = self.batch.within(shown, most) else {
+            return false;
+        };
+        self.parts.indices += took.indices;
+        self.parts.fill += took.fill;
+        self.background_drawn_over |= !self.in_layer();
+        batch.rebase_scissors(left as u32, top as u32, extent);
+        self.finished.push(Pass {
+            batch,
+            descriptor: PassDescriptor {
+                clear: Some(clear),
+                samples: self.pass_samples(),
+                viewport: Some(PassViewport {
+                    offset: [-left, -top],
+                    extent: target,
+                }),
+            },
+            sources: self.sources.clone(),
+            extent,
+        });
+        let slot = self.slot_for(TextureSource::Layer(self.finished.len() - 1));
+        let region = DestinationRegion {
+            origin: [left as i32, top as i32],
+            extent,
+        };
+        self.batch.read_destination_region(slot, region, area);
+        true
     }
 
     /// The pass holding what is under `reads` of this target: the one the
@@ -1609,7 +1741,14 @@ impl Canvas {
     /// underneath, needs no background at all.
     ///
     /// [`Paint::with_anti_alias`] is the other end of the choice.
+    ///
+    /// Before anything is drawn. A color given once a draw has blended with
+    /// the one before it, by a mode this canvas blends in the shader, comes
+    /// too late and is not taken.
     pub fn clear(&mut self, color: Color) -> &mut Self {
+        if self.background_drawn_over {
+            return self;
+        }
         self.background = Some(color);
         self
     }
@@ -2308,6 +2447,7 @@ impl Canvas {
     /// cut itself, where the copy from the last one still serves; callers
     /// ask [`Self::copy_under`] and come here only through it.
     fn cut_pass(&mut self) -> usize {
+        self.parts = Replay::default();
         let target = self.target;
         let mut batch = std::mem::take(&mut self.batch);
         let sources = std::mem::take(&mut self.sources);
@@ -6188,7 +6328,9 @@ impl Canvas {
         into: Rect,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(into, paint));
+        // Anywhere, which is what the mesh it comes down to says of itself: a
+        // box given here would have a part made that the mesh does not read.
+        self.prepare_destination(paint.blend, |_| None);
         if size.width == 0 || size.height == 0 || into.is_empty() {
             return Ok(self);
         }
