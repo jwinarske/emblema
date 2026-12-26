@@ -5,7 +5,8 @@
 
 /// Which material arms of the built-in shader a variant carries, beyond the
 /// core: a solid color, the gradients, and glyphs. Every variant has the core
-/// but [`SolidKinds::Images`], which draws images and nothing else, and
+/// but [`SolidKinds::Images`], which draws images and nothing else,
+/// [`SolidKinds::PlainImages`], which draws the commonest of them, and
 /// [`SolidKinds::Gradients`], which draws the commonest gradients.
 ///
 /// One at most, because a draw has one material.
@@ -25,17 +26,21 @@ pub enum SolidKinds {
     /// Linear and radial gradients of two to four stops, clamped past their
     /// ends. The core draws every other gradient, and these too.
     Gradients,
+    /// An image or a layer clamped at its edges and read once, linearly or at
+    /// the nearest texel. [`SolidKinds::Images`] draws every other image, and these too.
+    PlainImages,
 }
 
 impl SolidKinds {
     /// Every value, in the order the variants are laid out.
-    pub const ALL: [SolidKinds; 6] = [
+    pub const ALL: [SolidKinds; 7] = [
         SolidKinds::Core,
         SolidKinds::Images,
         SolidKinds::Meshes,
         SolidKinds::Shapes,
         SolidKinds::Passes,
         SolidKinds::Gradients,
+        SolidKinds::PlainImages,
     ];
 }
 
@@ -115,6 +120,7 @@ impl SolidVariant {
             SolidKinds::Shapes => 3,
             SolidKinds::Passes => 4,
             SolidKinds::Gradients => 5,
+            SolidKinds::PlainImages => 6,
         };
         let destination = match self.destination {
             Destination::None => 0,
@@ -144,13 +150,14 @@ impl SolidVariant {
     }
 
     /// The value of each of `solid.wgsl`'s overrides for this variant.
-    pub fn overrides(self) -> [(&'static str, bool); 9] {
+    pub fn overrides(self) -> [(&'static str, bool); 10] {
         [
             ("IMAGES", self.kinds == SolidKinds::Images),
             ("MESHES", self.kinds == SolidKinds::Meshes),
             ("SHAPES", self.kinds == SolidKinds::Shapes),
             ("PASSES", self.kinds == SolidKinds::Passes),
             ("GRADIENTS", self.kinds == SolidKinds::Gradients),
+            ("PLAIN_IMAGES", self.kinds == SolidKinds::PlainImages),
             ("FILTERS", self.filters),
             ("TINT_BLENDS", self.tint_blends),
             ("DST_READ", self.destination.reads()),

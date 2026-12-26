@@ -126,6 +126,9 @@ override PASSES: bool = true;
 // The commonest gradients, on their own (`simple_gradient`). It guards no arm
 // of `shade`, whose core draws every gradient.
 override GRADIENTS: bool = true;
+// The commonest images, on their own (`plain_image`), and nothing else: off in
+// the whole shader, whose `shade` draws every image.
+override PLAIN_IMAGES: bool = false;
 // A color filter, any but none.
 override FILTERS: bool = true;
 // A tint blend other than `Modulate`.
@@ -1644,8 +1647,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     //
     // A pipeline built for gradients alone leaves `shade` out the same way;
     // see `simple_gradient`.
+    // And one built for plain images alone; see `plain_image`.
     var shaded: vec4<f32>;
-    if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {
+    if (PLAIN_IMAGES) {
+        var plain_clip = in.clip;
+        shaded = plain_image(plain_clip);
+    } else if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {
         var image_clip = in.clip;
         shaded = sample_image(image_clip);
     } else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
@@ -1755,10 +1762,42 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     var position = in.position;
     if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
         tinted = dithered_gradient(tinted, position.xy);
-    } else {
+    } else if (!PLAIN_IMAGES) {
+        // An image is never dithered (`Material::dithers`).
         tinted = dithered(tinted, position.xy);
     }
     return tinted;
+}
+
+/// An image clamped at its edges and read once, linearly or at the nearest
+/// texel: all a pipeline built for plain images draws, and what most images
+/// and every composited layer are (`Material::variant`). `sample_image` draws
+/// the others: tiled, decaled, or read by any other quality.
+///
+/// The same read as `sample_image` makes of one. That folds the coordinate by
+/// each axis's tile mode, clamps it into the image, and then into the piece of
+/// the texture the paint selects, half a texel in; here the last clamp does
+/// for them all, its bounds worked out once for the draw
+/// (`layout::IMAGE_BOUNDS`).
+///
+/// V3D runs both sides of nearly every branch, so each tile mode and the
+/// sixteen reads of a bicubic were paid for whether an image used them or not.
+/// On a Raspberry Pi 5 the pass after a cut, which begins by drawing one over
+/// its whole target, took 6.8 ms so at 1280x1440, and takes 4.6 here.
+fn plain_image(clip: vec3<f32>) -> vec4<f32> {
+    let uv = to_gradient_space(clip);
+    let source = paint.stops[0];
+    let bounds = paint.offsets;
+    var coord = clamp(source.xy + uv * (source.zw - source.xy), bounds.xy, bounds.zw);
+    // Nearest: the texel's center, as `snapped` has it. A layer at its own
+    // size is read so.
+    if (paint.params.z > 0.5) {
+        let size = texture_size();
+        coord = (floor(coord * size) + vec2<f32>(0.5)) / size;
+    }
+    let texel = textureSampleLevel(image_texture, image_sampler, coord, 0.0);
+    let tint = paint.stops[1];
+    return texel * vec4<f32>(tint.rgb * tint.a, tint.a) * paint.geometry.z;
 }
 
 /// A linear or a radial gradient of two to four stops, clamped past its ends:

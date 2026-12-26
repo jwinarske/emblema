@@ -128,6 +128,18 @@ pub mod layout {
     /// put every sample at the image's center (#433).
     pub const TEXTURE_SIZE: usize = STOPS + 12;
 
+    /// For an image only: the least and the greatest coordinate it may be read
+    /// at, across and down and then across and down, which is half a texel
+    /// inside the piece of the texture the paint selects, or that piece whole
+    /// where it is flipped or under a texel. No image has stop positions.
+    ///
+    /// Written by the backend at submission, as [`TEXTURE_SIZE`] is and from
+    /// the same size. Read where the image is [`MaterialVariant::PlainImage`]'s
+    /// (`plain_image` in solid.wgsl); the others work it out by the fragment.
+    ///
+    /// [`MaterialVariant::PlainImage`]: super::MaterialVariant::PlainImage
+    pub const IMAGE_BOUNDS: usize = OFFSETS;
+
     /// For a blur only: one where two neighboring taps may be read as one,
     /// from between them, and zero where each needs a read of its own.
     ///
@@ -1895,6 +1907,12 @@ impl Material {
             | Self::SweepGradient { .. }
             | Self::ConicalGradient { .. }
             | Self::Glyph { .. } => MaterialVariant::Core,
+            // What `plain_image` in solid.wgsl draws.
+            Self::Image {
+                tile: [TileMode::Clamp, TileMode::Clamp],
+                sampling: Sampling::Linear | Sampling::Nearest,
+                ..
+            } => MaterialVariant::PlainImage,
             Self::Image { .. } => MaterialVariant::Image,
             Self::Mesh { .. } => MaterialVariant::Mesh,
             Self::RoundedRect { .. }
@@ -1914,6 +1932,9 @@ pub enum MaterialVariant {
     /// A solid color, a gradient or a glyph: what every variant carries but
     /// the image and gradient ones, which draw those alone.
     Core,
+    /// An image drawn any other way than [`MaterialVariant::PlainImage`]'s:
+    /// repeated, mirrored or decaled past its edges, or read by another
+    /// [`Sampling`] than `Linear` and `Nearest`.
     Image,
     Mesh,
     /// Rounded rectangles, ellipses, a rounded rectangle's blur, point fields
@@ -1926,6 +1947,10 @@ pub enum MaterialVariant {
     /// much a pixel on a Raspberry Pi 5. Every other gradient is
     /// [`MaterialVariant::Core`]'s.
     Gradient,
+    /// An image clamped at its edges and read by [`Sampling::Linear`] or
+    /// [`Sampling::Nearest`], as a composited layer is: the commonest, in a
+    /// shader of its own that costs less a pixel.
+    PlainImage,
     /// A caller's program, which replaces the built-in fragment stage.
     Runtime,
 }

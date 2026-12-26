@@ -91,6 +91,7 @@ pub(crate) fn solid_variant(
         MaterialVariant::Shape => SolidKinds::Shapes,
         MaterialVariant::Pass => SolidKinds::Passes,
         MaterialVariant::Gradient => SolidKinds::Gradients,
+        MaterialVariant::PlainImage => SolidKinds::PlainImages,
     };
     emblema_shaders::SolidVariant {
         kinds,
@@ -210,8 +211,10 @@ impl VulkanContext {
     /// [`VulkanContext::prepare_pipelines`] builds the core and gradient
     /// variants alone, which are what nearly every frame needs. What else an
     /// application draws is its own to know: one whose first screen has rounded rectangles and shadows
-    /// names [`MaterialVariant::Shape`], one that draws images or composites
-    /// layers [`MaterialVariant::Image`]. Each is a compile of its own, most
+    /// names [`MaterialVariant::Shape`], one that composites layers or draws
+    /// images [`MaterialVariant::PlainImage`], and one whose images are tiled,
+    /// or read by another quality than linear and nearest,
+    /// [`MaterialVariant::Image`]. Each is a compile of its own, most
     /// of a second on some drivers, so this belongs with a step that prepares
     /// once and keeps the result ([`VulkanContext::pipeline_cache_data`]),
     /// not with every start.

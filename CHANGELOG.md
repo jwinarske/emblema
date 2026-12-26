@@ -10,7 +10,7 @@ Dates are the day a version reached crates.io.
 ## Unreleased
 
 The next release is 0.10.0: `MaterialVariant`, `SolidKinds` and `Sampling`
-each have a new value, which a `match` naming every one has to handle.
+each have new values, which a `match` naming every one has to handle.
 
 **A deferred submission can be waited for from another thread.**
 `Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
@@ -274,6 +274,22 @@ idle ones are also given back when the context's memory blocks cannot grow.
 
 Textures destroyed while recorded work still uses them are held up to a
 thirty-second of the device's memory, and at most the 64 MiB it was.
+
+**A layer, and an image drawn plainly, costs less a pixel to draw.** One
+clamped at its edges and read linearly or at the nearest texel, as every
+composited layer is, has a shader of its own, `MaterialVariant::PlainImage`.
+The shader for images holds every tile mode and quality, and V3D runs both
+sides of nearly every branch, so a layer paid for a bicubic it did not use. A
+pass that is cut, for a backdrop filter or for a large draw in an advanced
+blend mode, begins by drawing a layer over its whole target. At 1280x1440 on a
+Raspberry Pi 5 a cut costs 4.6 ms where it cost 6.8, and a frame of eight
+layers of that size takes 55 ms where it took 68; on an i.MX 8M Plus, 29 where
+it was 79, and 475 where it was 866. The pictures are the same to a rounding
+step.
+
+An application that builds its pipelines ahead with `prepare_variant` asks for
+`PlainImage` where it asked for `Image`, and for both if it also draws images
+tiled or read by another quality.
 
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release

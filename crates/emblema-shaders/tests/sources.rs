@@ -431,6 +431,26 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
             );
             continue;
         }
+        // The four floats of the stop positions, in the shader for plain
+        // images; no image has stops.
+        if name == "IMAGE_BOUNDS" {
+            assert_eq!(layout::IMAGE_BOUNDS, layout::OFFSETS);
+            let (_, solid) = crate::sources()
+                .into_iter()
+                .find(|(name, _)| name == "solid.wgsl")
+                .expect("solid.wgsl");
+            let plain = solid
+                .split_once("fn plain_image(")
+                .and_then(|(_, rest)| rest.split_once("\n}"))
+                .expect("solid.wgsl has a `plain_image`")
+                .0;
+            assert!(
+                plain.contains("let bounds = paint.offsets;"),
+                "a plain image is not held to `paint.offsets`, where \
+                 `layout::IMAGE_BOUNDS` is"
+            );
+            continue;
+        }
         if name == "TEXTURE_SIZE" {
             let (_, solid) = crate::sources()
                 .into_iter()
@@ -654,6 +674,15 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
             source: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0; 4],
         },
+        Material::Image {
+            to_local,
+            slot: 0,
+            alpha: 1.0,
+            tile: [TileMode::Repeat; 2],
+            sampling: Sampling::Linear,
+            source: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0; 4],
+        },
         Material::RoundedRect {
             color,
             half_size: [1.0, 1.0],
@@ -725,7 +754,8 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
             // `shade` draws these in its core too, for the tile modes and
             // ramps the gradients variant leaves to it.
             MaterialVariant::Core | MaterialVariant::Gradient => None,
-            MaterialVariant::Image => Some("IMAGES"),
+            // `shade` draws a plain image too, behind the same part.
+            MaterialVariant::Image | MaterialVariant::PlainImage => Some("IMAGES"),
             MaterialVariant::Mesh => Some("MESHES"),
             MaterialVariant::Shape => Some("SHAPES"),
             MaterialVariant::Pass => Some("PASSES"),
@@ -766,11 +796,11 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
     let main = main.split_once("\nfn ").map_or(main, |(m, _)| m);
     let shortcut = main
         .lines()
-        .find(|line| line.contains("sample_image(") || line.trim_start().starts_with("if (IMAGES"))
+        .find(|line| line.contains("sample_image(") || line.contains("if (IMAGES"))
         .map(str::trim);
     assert_eq!(
         shortcut,
-        Some("if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {"),
+        Some("} else if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {"),
         "`fs_main` takes the images shortcut where a draw may be of another kind"
     );
     // The same of the gradients variant: linear and radial ask for it and
