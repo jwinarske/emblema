@@ -520,6 +520,8 @@ impl VulkanContext {
                 Some((id, (_, view))) => (id, *view),
                 None => {
                     self.make_room_for_a_pass_buffer()?;
+                    let old = self.kept_color.make_room();
+                    self.destroy_pass_buffers(old, Vec::new());
                     let made = self.create_multisample_buffer(target, pass.samples)?;
                     let (id, (_, view)) = self.kept_color.keep(key, made);
                     (id, *view)
@@ -541,6 +543,8 @@ impl VulkanContext {
                     Some((id, buffer)) => (id, buffer.view),
                     None => {
                         self.make_room_for_a_pass_buffer()?;
+                        let old = self.kept_stencil.make_room();
+                        self.destroy_pass_buffers(Vec::new(), old);
                         let made = match crate::stencil::create(self, extent, pass.samples, format)
                         {
                             Ok(made) => made,
@@ -565,16 +569,29 @@ impl VulkanContext {
     /// never submitted. Frees what that leaves past what is kept.
     pub(crate) fn release_pass_buffers_of(&mut self, uses: &mut PassBuffers) {
         if let Some(id) = uses.color.take() {
-            for (texture, view) in self.kept_color.release(id) {
-                // SAFETY: released by its last user, so in no submission.
-                unsafe { self.raw_device().destroy_image_view(view, None) };
-                self.free_texture(texture);
-            }
+            let old = self.kept_color.release(id);
+            self.destroy_pass_buffers(old, Vec::new());
         }
         if let Some(id) = uses.stencil.take() {
-            for buffer in self.kept_stencil.release(id) {
-                buffer.destroy(self);
-            }
+            let old = self.kept_stencil.release(id);
+            self.destroy_pass_buffers(Vec::new(), old);
+        }
+    }
+
+    /// Destroys multisample and stencil buffers the context no longer keeps.
+    /// `Kept` gives back only what no submission is using.
+    pub(crate) fn destroy_pass_buffers(
+        &mut self,
+        color: Vec<(VulkanTexture, vk::ImageView)>,
+        stencil: Vec<crate::stencil::StencilBuffer>,
+    ) {
+        for (texture, view) in color {
+            // SAFETY: released by its last user, so in no submission.
+            unsafe { self.raw_device().destroy_image_view(view, None) };
+            self.free_texture(texture);
+        }
+        for buffer in stencil {
+            buffer.destroy(self);
         }
     }
 
@@ -725,7 +742,7 @@ impl VulkanContext {
         for recorded in recorded {
             self.release_recorded(recorded);
         }
-        self.age_staged();
+        self.age_kept();
     }
 
     /// Record one render pass: everything it needs made, its command buffer
@@ -1124,12 +1141,15 @@ impl VulkanContext {
         self.staged.bytes()
     }
 
-    /// Counts a finished submission against the kept upload buffers, and
-    /// destroys the ones unused for too many.
-    pub(crate) fn age_staged(&mut self) {
+    /// Counts a finished submission against the kept upload, multisample and
+    /// stencil buffers, and destroys the ones unused for too many.
+    pub(crate) fn age_kept(&mut self) {
         for old in self.staged.tick() {
             self.destroy_staged(old);
         }
+        let now = std::time::Instant::now();
+        let (color, stencil) = (self.kept_color.tick(now), self.kept_stencil.tick(now));
+        self.destroy_pass_buffers(color, stencil);
     }
 
     /// Give back the upload buffers kept between submissions, and nothing

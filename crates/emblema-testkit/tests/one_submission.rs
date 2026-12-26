@@ -306,6 +306,69 @@ fn layers_of_many_sizes_hold_only_so_many_buffers() {
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
 
+/// A frame's multisample buffers are the next frame's, however many sizes its
+/// layers have, and are given back once frames have done without them.
+#[test]
+fn a_frame_of_many_sizes_makes_its_buffers_once() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        return;
+    }
+    let of_sizes = |first: u32, sizes: u32| {
+        let mut canvas = Canvas::new(EXTENT).with_samples(4);
+        canvas.clear(rgb(0.1, 0.2, 0.3));
+        for i in first..first + sizes {
+            let side = 40.0 + 6.0 * i as f32;
+            canvas.save_layer_bounds(Layer::opacity(0.8), Rect::new(4.0, 4.0, side, side));
+            canvas
+                .draw_path(
+                    &triangle(Vec2::splat(6.0), side - 8.0),
+                    &Paint::fill(rgb(i as f32 / 12.0, 1.0, 0.0)),
+                )
+                .expect("triangle");
+            canvas.restore();
+        }
+        canvas.finish()
+    };
+    let mut target = surface(&mut ctx);
+    let many = of_sizes(0, 5);
+    execute::<VulkanHal>(&mut ctx, &mut target, &many, &[]).expect("frame");
+    let first = ctx.read_texture(&mut target).expect("read");
+    let kept = ctx.pass_buffers_kept();
+    assert!(kept >= 5, "one for each size: {kept}");
+    for _ in 0..3 {
+        execute::<VulkanHal>(&mut ctx, &mut target, &many, &[]).expect("frame");
+        assert_eq!(ctx.pass_buffers_kept(), kept);
+    }
+    assert_eq!(ctx.read_texture(&mut target).expect("read"), first);
+    // Other sizes take the places of these, and do not add to them without
+    // end.
+    execute::<VulkanHal>(&mut ctx, &mut target, &of_sizes(5, 5), &[]).expect("frame");
+    let after = ctx.pass_buffers_kept();
+    assert!(after <= kept + 2, "{after} after {kept}");
+    // One size from here on, and the others go: not for the submissions
+    // alone, which a page of images makes as many of between two frames, but
+    // once they have gone on for a second.
+    let one = of_sizes(5, 1);
+    let mut frames = |ctx: &mut Validated| {
+        for _ in 0..70 {
+            execute::<VulkanHal>(ctx, &mut target, &one, &[]).expect("frame");
+        }
+    };
+    let start = std::time::Instant::now();
+    frames(&mut ctx);
+    let soon = ctx.pass_buffers_kept();
+    if start.elapsed() < std::time::Duration::from_secs(1) {
+        assert!(soon > 2, "{soon} left after {:?}", start.elapsed());
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    frames(&mut ctx);
+    let left = ctx.pass_buffers_kept();
+    assert!(left <= 2, "the root's and the layer's, not {left}");
+    ctx.destroy_texture(target);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
 /// An upload and then a pass that clears the same texture: the pass has to
 /// wait for the copy, though it reads nothing of it.
 #[test]
@@ -449,8 +512,14 @@ fn only_so_much_is_held_for_what_is_recorded() {
     let one = ctx.create_texture(&desc).expect("image");
     let each = ctx.memory_used().device - empty;
     ctx.destroy_texture(one);
-    let fit = (64 << 20) / each;
-    assert!((1..=16).contains(&fit), "{each} bytes each");
+    // 64 MiB, or a thirty-second of the memory of a device that has less than
+    // 2 GiB of it.
+    let most = match ctx.capabilities().gpu.device_local_memory {
+        0 => 64 << 20,
+        heap => (heap / 32).min(64 << 20),
+    };
+    let fit = most / each;
+    assert!(fit <= 16, "{each} bytes each");
     let before = ctx.submissions();
     for i in 0..=fit {
         assert_eq!(ctx.submissions(), before, "waited at {i}");
@@ -459,7 +528,11 @@ fn only_so_much_is_held_for_what_is_recorded() {
             .expect("write");
         ctx.destroy_texture(texture);
     }
-    assert_eq!(ctx.submissions() - before, 1, "more than 64 MiB was held");
+    assert_eq!(
+        ctx.submissions() - before,
+        1,
+        "more than {most} bytes were held"
+    );
 
     // Small ones by their number.
     ctx.finish_recorded().expect("finish");

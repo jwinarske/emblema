@@ -255,6 +255,26 @@ again: 1 to 16 MiB for a few hundred bytes.
 Not measured on a device. The atlas still keeps its texels on the heap, which
 is what it repacks from.
 
+**A frame with layers of many sizes keeps its multisample buffers.** On
+Vulkan a pass's multisample and stencil buffers are kept for the next frame,
+by size, but only two of each were once the frame was finished. A frame with
+layers of three sizes or more, drawn once the one before had finished, made
+the others again every time. What a frame used is now kept, up to seven of
+each. At 1920x1080 and four samples, a frame of six large clipped layers of
+six sizes takes 15.1 ms where it took 27.3 on a Raspberry Pi 5, where making
+them again took a block of memory from the driver every frame. Frames of up
+to four such layers take what they did there. An application whose layers
+change size every frame can hold more between frames than it did, for as long
+as it goes on.
+
+A buffer that 60 submissions have finished without, over at least a second,
+is freed, where the last two stayed until another size pushed them out: 28 MiB on that board after one
+1920x1080 frame, however long the application then drew smaller ones. The
+idle ones are also given back when the context's memory blocks cannot grow.
+
+Textures destroyed while recorded work still uses them are held up to a
+thirty-second of the device's memory, and at most the 64 MiB it was.
+
 **A debug build and a release build embed the same shaders.** The SPIR-V built
 into `emblema-shaders` carried names in a debug build and not in a release
 one, because the translator adds them by default only when it is
