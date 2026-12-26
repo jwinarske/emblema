@@ -80,6 +80,20 @@ x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
 pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
 keeps the size it was opened with (#526).
 
+**A layer off the target overwrites nothing.** A layer whose bounds are
+wholly off its target is given the whole target, so that a wrong bound loses
+no drawing. In a mode that writes where the layer is empty, such as `Src` or
+`DstIn`, or under a color filter or a program over the whole layer, it then
+wrote all of it. A shape with a mask blur or an image filter is drawn in such
+a layer, so one past the edge of the frame could erase the frame. These layers
+are now left out, and so is a recolored layer whose drawing is all off the
+target (#598).
+
+**A mask blur under an image filter keeps its halo.** The layer the filter
+works on was sized for the shape without its blur, which cut the halo off
+beside a shape partly off the target. A stroke's miter was cut off the same
+way for a limit under 2 or without end.
+
 **A backdrop filter off the target filters nothing.** A layer that filters
 its backdrop and is given bounds wholly off its target, as a frosted panel
 moved past the edge of the frame is, filtered the whole target. What is drawn
