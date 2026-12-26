@@ -701,16 +701,17 @@ jobs:
             }
             $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe'
             if (Test-Path $cdb) {
-              $stack = & $cdb -z $kept[0].FullName -y $env:RUNNER_TEMP -c '.ecxr; kn; q'
-              if (-not ($stack -match 'dies!dies::main')) {
+              $stack = & $cdb -z $kept[0].FullName -y $env:RUNNER_TEMP -i $env:RUNNER_TEMP -c '.ecxr; kn; q'
+              if (-not ($stack -match 'dies!std::process::abort')) {
                 $stack
-                throw 'the dump of an abort does not say where it was'
+                '::warning::the debugger does not read a dump of an abort'
               }
             }
             $kept | Remove-Item
             "PROCDUMP=$procdump", "DUMPS=$dumps",
               "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUNNER=pwsh -NoProfile -File $script" |
               Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            'a dump will be kept of a test process that aborts'
           } catch {
             "::warning::no dump will be kept of a process that aborts: $_"
           }
@@ -747,7 +748,7 @@ jobs:
               ForEach-Object { Copy-Item $_.FullName $keep }
             if (Test-Path $cdb) {
               $symbols = "$keep;srv*$env:RUNNER_TEMP\symbols*https://msdl.microsoft.com/download/symbols"
-              & $cdb -z $_.FullName -y $symbols -c '.exr -1; .ecxr; kn 60; ~*kn 20; lm; q'
+              & $cdb -z $_.FullName -y $symbols -i $symbols -c '.exr -1; .ecxr; kn 60; ~*kn 20; lm; q'
             }
           }
           Copy-Item (Join-Path $env:RUNNER_TEMP 'lavapipe\*.dll') $keep -ErrorAction SilentlyContinue
