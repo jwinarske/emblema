@@ -49,6 +49,9 @@ pub(crate) struct RenderPassKey {
 pub(crate) struct PipelineKey {
     pub(crate) format: vk::Format,
     pub(crate) blend: BlendMode,
+    /// Whether `blend` takes its factors for an opaque destination
+    /// (`BatchDraw::onto_opaque`).
+    pub(crate) onto_opaque: bool,
     /// Rasterization sample count, which is baked into a pipeline and must
     /// match the render pass it is used with.
     pub(crate) samples: u32,
@@ -338,6 +341,7 @@ impl VulkanContext {
                 PipelineKey {
                     format,
                     blend,
+                    onto_opaque: false,
                     samples,
                     stencil,
                     program: None,
@@ -803,6 +807,7 @@ impl VulkanContext {
                 format,
                 program: draw.material.program(),
                 blend: draw.unit_blend(),
+                onto_opaque: draw.onto_opaque,
                 shader: draw.shader_variant(),
                 samples: pass.samples,
                 stencil: stencil_format,
@@ -1549,7 +1554,11 @@ fn build_pipeline(
             vk::ColorComponentFlags::empty()
         },
     );
-    let blend_attachments = [match key.blend.factors() {
+    let factors = match key.onto_opaque {
+        true => key.blend.factors_on_opaque(),
+        false => key.blend.factors(),
+    };
+    let blend_attachments = [match factors {
         _ if key.blend.is_plain_write() || !blends => {
             // Writing the source outright needs no blend unit at all, which is
             // worth switching off rather than expressing as ONE and ZERO.
@@ -1596,7 +1605,7 @@ fn build_pipeline(
         .src_premultiplied(true)
         .dst_premultiplied(true)
         .blend_overlap(vk::BlendOverlapEXT::UNCORRELATED);
-    if key.blend.needs_advanced_equation() {
+    if factors.is_none() {
         blend = blend.push_next(&mut advanced);
     }
 

@@ -583,10 +583,25 @@ struct SavedState {
     layer: Option<LayerFrame>,
 }
 
+/// What is known of the alpha of a target's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Opacity {
+    /// Nothing drawn can have lowered it, so it is at least what the target
+    /// was cleared to.
+    #[default]
+    AsCleared,
+    /// One, everywhere.
+    Opaque,
+    /// A draw may have lowered it.
+    Unknown,
+}
+
 /// A layer in progress: the parent's recording, set aside until it returns.
 #[derive(Debug)]
 struct LayerFrame {
     batch: Batch,
+    /// What was known of the alpha of the parent's target.
+    opacity: Opacity,
     sources: Vec<TextureSource>,
     /// The stencil clips in force on the parent, set aside with its batch.
     ///
@@ -1274,6 +1289,8 @@ pub struct Canvas {
     /// Whether a draw has been blended with the background as it was, so that
     /// another set now would be under everything but that.
     background_drawn_over: bool,
+    /// What is known of the alpha of the target being drawn into.
+    opacity: Opacity,
     /// What the parts of this target drawn again since it was last cut took; see
     /// [`PARTS_MOST`].
     parts: Replay,
@@ -1378,6 +1395,7 @@ impl Canvas {
             cut_for_every_read: false,
             parts: Replay::default(),
             background_drawn_over: false,
+            opacity: Opacity::default(),
             samples: 4,
             ramps: Vec::new(),
             baked: HashMap::new(),
@@ -1419,7 +1437,8 @@ impl Canvas {
         self
     }
 
-    /// Whether the advanced modes that have blend factors, `Screen` among them,
+    /// Whether the advanced modes that have blend factors, `Screen` and over an
+    /// opaque target `Multiply`,
     /// may be left to the blend unit where the picture is the same. On unless
     /// asked otherwise, and of no effect without
     /// [`Self::with_advanced_blends_in_shader`].
@@ -1486,10 +1505,18 @@ impl Canvas {
         once: bool,
         reads: impl FnOnce(&Self) -> Option<[f32; 4]>,
     ) {
+        // Asked before this draw's own effect on it is taken in, which is
+        // whether or not this canvas blends in the shader yet.
+        let onto_opaque = self.target_is_opaque();
+        let in_the_shader = self.blends_in_the_shader(blend, once);
+        if !blend.keeps_opaque() {
+            self.opacity = Opacity::Unknown;
+        }
         if !self.advanced_blends_in_shader {
             return;
         }
-        if !self.blends_in_the_shader(blend, once) {
+        self.batch.set_onto_opaque(onto_opaque && !in_the_shader);
+        if !in_the_shader {
             // An advanced mode left to the blend unit is blended with the
             // background as much as one that reads a copy of it.
             self.background_drawn_over |= blend.is_advanced() && !self.in_layer();
@@ -1702,10 +1729,70 @@ impl Canvas {
     /// (`once`) the blend unit gives the same picture and nothing is copied.
     /// Where it may, the copy is what keeps it to one blend: the triangles of
     /// a stroke overlap at its joins, where the unit would blend each.
+    /// `Multiply` has factors where the target is opaque.
     fn blends_in_the_shader(&self, blend: BlendMode, once: bool) -> bool {
+        let factors = match self.target_is_opaque() {
+            true => blend.factors_on_opaque(),
+            false => blend.factors(),
+        };
         self.advanced_blends_in_shader
             && blend.is_advanced()
-            && (!once || !self.advanced_blend_factors || blend.needs_advanced_equation())
+            && (!once || !self.advanced_blend_factors || factors.is_none())
+    }
+
+    /// Whether every pixel of the target being drawn into is known to have an
+    /// alpha of one.
+    fn target_is_opaque(&self) -> bool {
+        match self.opacity {
+            Opacity::Opaque => true,
+            Opacity::Unknown => false,
+            Opacity::AsCleared => {
+                !self.in_layer()
+                    && self
+                        .background
+                        .is_some_and(|color| color.to_array()[3] >= 1.0)
+            }
+        }
+    }
+
+    /// Whether filling `rect` by `paint` makes every pixel of the target
+    /// opaque, whatever is there: a color of alpha one, put down over all of
+    /// it with nothing clipped away.
+    fn makes_opaque(&self, rect: Rect, paint: &Paint) -> bool {
+        if !matches!(paint.blend, BlendMode::Src | BlendMode::SrcOver)
+            || !matches!(paint.style, Style::Fill)
+            || paint.mask_blur > 0.0
+            || !paint.image_filter.is_identity()
+            || !paint.color_filter.is_identity()
+            || self.depth > 0
+        {
+            return false;
+        }
+        let Shader::Solid(color) = &*paint.effective_shader() else {
+            return false;
+        };
+        let (low, size) = (
+            self.target.origin,
+            Vec2::new(
+                self.target.extent.width as f32,
+                self.target.extent.height as f32,
+            ),
+        );
+        let Some(affine) = self.transform.to_affine() else {
+            return false;
+        };
+        let (x, y) = (affine.matrix2.x_axis, affine.matrix2.y_axis);
+        if color.to_array()[3] < 1.0 || x.y != 0.0 || y.x != 0.0 {
+            return false;
+        }
+        let a = affine.transform_point2(Vec2::new(rect.left, rect.top));
+        let b = affine.transform_point2(Vec2::new(rect.right, rect.bottom));
+        // Short of the edge by what a scale of the frame's size to logical
+        // units and back can be out, and by less than any sample lies in.
+        let slack = Vec2::splat(1.0 / 32.0);
+        a.min(b).cmple(low + slack).all()
+            && a.max(b).cmpge(low + size - slack).all()
+            && self.clip.is_none_or(|clip| clip.covers(self.target.extent))
     }
 
     /// Where one call's pieces have to be drawn into a layer of their own:
@@ -2521,6 +2608,12 @@ impl Canvas {
         let target = self.target;
         let mut batch = std::mem::take(&mut self.batch);
         let sources = std::mem::take(&mut self.sources);
+        // Known from here by itself: the background is given away below, and
+        // one set after this is under the redraw, where it says nothing.
+        self.opacity = match self.target_is_opaque() {
+            true => Opacity::Opaque,
+            false => Opacity::Unknown,
+        };
         // The clear belongs to the half that starts from nothing. A layer's
         // target clears to transparent and the frame's to its background; after
         // the cut neither clears again, since the redraw below covers every
@@ -2712,6 +2805,7 @@ impl Canvas {
                 parent: self.target,
                 anti_alias: std::mem::take(&mut self.anti_alias),
                 seeded_by_redraw: std::mem::take(&mut self.seeded_by_redraw),
+                opacity: std::mem::take(&mut self.opacity),
                 blur_basis: BlurBasis::of(self.transform),
                 on_dither_tile: false,
                 left_out: false,
@@ -4592,7 +4686,15 @@ impl Canvas {
             }
         }
         let path = rect.to_path();
-        self.draw_path(&path, paint)
+        // After the draw, whose own mode may be one that leaves it unknown.
+        let opaque = self.advanced_blends_in_shader && self.makes_opaque(rect, paint);
+        let before = self.batch.indices().len();
+        self.draw_path(&path, paint)?;
+        // Drawn, and not dropped as one too large to be made triangles of is.
+        if opaque && self.batch.indices().len() > before {
+            self.opacity = Opacity::Opaque;
+        }
+        Ok(self)
     }
 
     /// Fill or stroke a rectangle with rounded corners.
@@ -7020,6 +7122,7 @@ impl Canvas {
             self.aim_at(frame.parent);
             self.anti_alias = frame.anti_alias;
             self.seeded_by_redraw = frame.seeded_by_redraw;
+            self.opacity = frame.opacity;
             return;
         }
         let narrowed = self.narrowed(
@@ -7068,6 +7171,7 @@ impl Canvas {
         // multisampling cannot change.
         self.anti_alias = frame.anti_alias;
         self.seeded_by_redraw = frame.seeded_by_redraw;
+        self.opacity = frame.opacity;
         let mut index = self.finished.len() - 1;
         if frame.paint.blur.max_element() > 0.0 {
             index = self.blur_passes(index, layer, frame.paint.blur, frame.blur_basis);

@@ -283,6 +283,11 @@ pub struct BatchDraw {
     /// shader writes the whole result, once however often the draw covers a
     /// pixel: a translucent stroke that crosses itself is no darker there.
     pub pieces: bool,
+    /// Whether the blend unit takes the mode's factors for an opaque
+    /// destination ([`BlendMode::factors_on_opaque`]), which the recorder said
+    /// this draw has ([`Batch::set_onto_opaque`]). Only ever set where the
+    /// mode has no others and the draw reads no destination.
+    pub onto_opaque: bool,
 }
 
 impl BatchDraw {
@@ -821,6 +826,8 @@ pub struct Batch {
     /// lies, left, top, right and bottom, where that is known; see
     /// [`Self::push_mesh_tinted`].
     blended: Option<[f32; 4]>,
+    /// See [`Self::set_onto_opaque`].
+    onto_opaque: bool,
 }
 
 /// What [`Batch::within`] takes, or may.
@@ -1038,6 +1045,17 @@ impl Batch {
             area,
             fresh: true,
         });
+    }
+
+    /// Say whether what is under the draws to come is known to be opaque, each
+    /// pixel of it. A mode the blend unit can do there, and not over any
+    /// destination, is then left to it (`BatchDraw::onto_opaque`).
+    ///
+    /// The recorder's to know: a batch does not know what its pass starts
+    /// from. Said of a destination that is not opaque, the picture is wrong
+    /// and nothing refuses it.
+    pub fn set_onto_opaque(&mut self, opaque: bool) {
+        self.onto_opaque = opaque;
     }
 
     /// Whether the slot named by [`Self::read_destination_region`] holds what
@@ -1356,7 +1374,11 @@ impl Batch {
         // the second read the first only after a barrier, which a backend can
         // place between two draws and not inside one.
         let mut joins = true;
-        if blend.needs_advanced_equation() && destination.is_none() {
+        let onto_opaque = self.onto_opaque
+            && destination.is_none()
+            && blend.needs_advanced_equation()
+            && blend.factors_on_opaque().is_some();
+        if blend.needs_advanced_equation() && destination.is_none() && !onto_opaque {
             let own = bounds(vertices);
             let both = self
                 .blended
@@ -1382,6 +1404,7 @@ impl Batch {
                 // under them alike, merged or not.
                 && last.destination == destination
                 && last.destination_region == destination_region
+                && last.onto_opaque == onto_opaque
             {
                 last.index_count += indices.len() as u32;
                 last.pieces |= pieces;
@@ -1406,6 +1429,7 @@ impl Batch {
             destination,
             destination_region,
             pieces,
+            onto_opaque,
         });
         self.reaches.push(reach);
         Ok(())
@@ -1442,6 +1466,7 @@ impl Batch {
         self.draws.clear();
         self.reaches.clear();
         self.blended = None;
+        self.onto_opaque = false;
         self.forget_destination();
         self.since_copy = None;
     }
@@ -2110,6 +2135,7 @@ mod tests {
             destination: None,
             destination_region: None,
             pieces: false,
+            onto_opaque: false,
         }
     }
 

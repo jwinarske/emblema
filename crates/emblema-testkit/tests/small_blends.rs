@@ -299,8 +299,10 @@ where
         }
         canvas.finish()
     };
-    // One for each but `Screen`, which reads nothing.
-    let reading = MODES.iter().filter(|mode| mode.needs_advanced_equation());
+    // One for each but `Screen`, and `Multiply` over this opaque ground.
+    let reading = MODES
+        .iter()
+        .filter(|mode| mode.factors_on_opaque().is_none());
     assert_eq!(parts(&stacked(false)), reading.count());
     let (part, cut) = (
         render::<H>(ctx, &stacked(false)),
@@ -334,7 +336,7 @@ fn small_blends_on_gles() {
 /// which is not there to be drawn again, has no parts.
 #[test]
 fn many_blends_come_to_a_cut() {
-    let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(BlendMode::Multiply);
+    let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(BlendMode::Darken);
     let blends = |mut canvas: Canvas, count: usize, side: f32| {
         for _ in 0..count {
             canvas

@@ -508,10 +508,11 @@ impl Capabilities {
         // A draw that carries what is under it blends in the shader and asks
         // the blend unit for nothing it lacks.
         if !self.advanced_blend
-            && batch
-                .draws()
-                .iter()
-                .any(|draw| draw.blend.needs_advanced_equation() && draw.destination.is_none())
+            && batch.draws().iter().any(|draw| {
+                draw.blend.needs_advanced_equation()
+                    && draw.destination.is_none()
+                    && !draw.onto_opaque
+            })
         {
             return Err(crate::Error::Unsupported(
                 "advanced blend modes; this device has no advanced-blend extension",

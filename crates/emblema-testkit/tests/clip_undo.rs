@@ -146,7 +146,7 @@ const CLIPS: &[Clip] = &[
             .expect("a clip");
         c.draw_rect(
             Rect::new(60.0, 40.0, 120.0, 100.0),
-            &Paint::fill(Color::srgb(0.9, 0.9, 0.1, 1.0)).with_blend(BlendMode::Multiply),
+            &Paint::fill(Color::srgb(0.9, 0.9, 0.1, 1.0)).with_blend(BlendMode::Darken),
         )
         .expect("a rect");
     }),
@@ -160,7 +160,7 @@ fn everywhere() -> Rect {
 /// with the canvas as it was. `in_layer` puts all of it in a layer that
 /// does not start at the target's corner.
 fn scene(clip: fn(&mut Canvas), draws: bool, after: fn(&mut Canvas), in_layer: bool) -> Recording {
-    // Advanced modes in the shader, so the Multiply in one of the clips
+    // Advanced modes in the shader, so the Darken in one of the clips
     // cuts its pass and the clips are narrowed again in the next.
     let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(true);
     canvas.clear(Color::srgb(0.1, 0.1, 0.12, 1.0));

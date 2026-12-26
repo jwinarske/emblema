@@ -197,9 +197,10 @@ const ADVANCED_BLEND_DIVERGENCES: &[&str] = &[
 /// for the scissor defect, and for the same reason: a version is a guess about
 /// behavior and this is the behavior.
 ///
-/// A single opaque circle inside a `Multiply` group over a flat ground. The
+/// A single opaque circle inside a `Darken` group over a flat ground, that
+/// being a mode with no blend factors over any ground. The
 /// group's content is opaque and its alpha is one, so a device that composites
-/// it has to produce the same pixel a direct `Multiply` draw of that circle
+/// it has to produce the same pixel a direct `Darken` draw of that circle
 /// would -- and a device that drops the composite leaves the ground showing.
 /// Measured on lavapipe at Mesa 26.2.3: the ground, unchanged, for every one of
 /// the fifteen advanced modes. GLES through `GL_KHR_blend_equation_advanced`
@@ -242,12 +243,12 @@ fn composites_a_group_under_an_advanced_blend(ctx: &mut Validated) -> bool {
         radius: 20.0,
     };
     let direct = ground(vec![Node::Draw(Box::new(
-        Item::fill(circle.clone(), [0.9, 0.35, 0.2, 1.0]).with_blend(BlendMode::Multiply),
+        Item::fill(circle.clone(), [0.9, 0.35, 0.2, 1.0]).with_blend(BlendMode::Darken),
     ))]);
     let grouped = ground(vec![Node::Layer {
         layer: Box::new(LayerSpec {
             alpha: 1.0,
-            blend: BlendMode::Multiply,
+            blend: BlendMode::Darken,
             ..LayerSpec::default()
         }),
         bounds: None,
@@ -315,6 +316,12 @@ fn the_catalog_matches_across_backends() {
     // that drops the draw.
     let composites_groups = composites_a_group_under_an_advanced_blend(&mut vulkan);
 
+    // And whether one blends the advanced modes in its blend unit and the
+    // other in the shader, which round apart by two levels over a gradient.
+    // The group probe used to hold those plates out as well, by a multiplied
+    // group and the same draw coming out a level apart.
+    let blend_alike = vulkan.capabilities().advanced_blend == gles.capabilities().advanced_blend;
+
     for scene in catalog() {
         // A scene needing a capability a device does not have is coverage that
         // was not got, not a difference between backends. The scene derives
@@ -325,9 +332,9 @@ fn the_catalog_matches_across_backends() {
             gaps.push(scene.name);
             continue;
         }
-        if !composites_groups
-            && (groups_under_an_advanced_blend(&scene)
-                || ADVANCED_BLEND_DIVERGENCES.contains(&scene.name))
+        if !composites_groups && groups_under_an_advanced_blend(&scene)
+            || !(composites_groups && blend_alike)
+                && ADVANCED_BLEND_DIVERGENCES.contains(&scene.name)
         {
             gaps.push(scene.name);
             continue;

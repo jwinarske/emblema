@@ -456,6 +456,16 @@ joins, and a mesh, whose triangles may, read a copy as the other modes do, and
 fills, analytic shapes and layer composites do not. Pieces of one call that
 overlap go into a layer first either way.
 
+**`Multiply` is blend factors over an opaque destination.** What no factor says
+is that it leaves the source as it is where nothing is under it; with something
+opaque under it what is left is `s * d + d * (1 - sa)`. The canvas keeps what it
+knows of its target's alpha (`Opacity`): what the target was cleared to, opaque
+once an opaque rectangle has covered all of it unclipped, and unknown after a
+draw in a mode that can lower it (`BlendMode::keeps_opaque`). A layer starts
+transparent and is known by what is drawn in it. Erring toward unknown costs a
+copy; erring the other way would be a wrong picture, so only a rectangle counts,
+and a frame that starts from what its target held is not known to be anything.
+
 **Without the extension they are blended in the shader**, where a canvas is
 asked to (`Canvas::with_advanced_blends_in_shader`). That is most devices that
 are not a desktop's: none of Mesa's V3D, Panfrost or PowerVR Vulkan drivers

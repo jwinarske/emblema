@@ -310,7 +310,7 @@ impl GlesContext {
             if draw.material.program().is_none() {
                 self.ensure_variant(
                     solid_variant(draw.shader_variant()),
-                    draw.unit_blend().needs_advanced_equation(),
+                    draw.unit_blend().needs_advanced_equation() && !draw.onto_opaque,
                 )?;
             }
         }
@@ -483,7 +483,7 @@ impl GlesContext {
             // Blend and scissor state are both global, so each is set only
             // where a draw actually needs a different one. Tracking them here
             // is the direct analog of binding a pipeline only on change.
-            let mut current: Option<BlendMode> = None;
+            let mut current: Option<(BlendMode, bool)> = None;
             // `None` means the scissor test is off, which is how the pass
             // started and what an unclipped draw wants.
             let mut scissor: Option<Scissor> = None;
@@ -515,9 +515,11 @@ impl GlesContext {
                 } else {
                     draw.unit_blend()
                 };
-                if current != Some(unit_blend) {
-                    apply_blend(gl, unit_blend);
-                    current = Some(unit_blend);
+                let onto_opaque = draw.onto_opaque && !writes_only;
+                let by_equation = unit_blend.needs_advanced_equation() && !onto_opaque;
+                if current != Some((unit_blend, onto_opaque)) {
+                    apply_blend(gl, unit_blend, onto_opaque);
+                    current = Some((unit_blend, onto_opaque));
                 }
                 // Before every advanced draw, not only where two of them
                 // overlap. An advanced equation reads the destination, so
@@ -531,7 +533,7 @@ impl GlesContext {
                 // there is no barrier to call, and nothing on a batch with no
                 // advanced mode in it.
                 if let Some(barrier) = blend_barrier {
-                    if unit_blend.needs_advanced_equation() {
+                    if by_equation {
                         // SAFETY: a context is current, and the entry point
                         // was resolved for it.
                         barrier();
@@ -608,11 +610,7 @@ impl GlesContext {
                 // of its two forms. An advanced equation needs the qualified
                 // form; everything else needs the plain one, which is not the
                 // same picture on this driver.
-                let wanted = (
-                    draw.material.program(),
-                    draw.shader_variant(),
-                    unit_blend.needs_advanced_equation(),
-                );
+                let wanted = (draw.material.program(), draw.shader_variant(), by_equation);
                 if bound_program != Some(wanted) {
                     let object = match wanted.0 {
                         Some(id) => {
@@ -1358,7 +1356,8 @@ fn apply_stencil(gl: &glow::Context, state: ClipState) {
     }
 }
 
-fn apply_blend(gl: &glow::Context, blend: BlendMode) {
+/// `onto_opaque` is `BatchDraw::onto_opaque`.
+fn apply_blend(gl: &glow::Context, blend: BlendMode, onto_opaque: bool) {
     // SAFETY: a context is current.
     unsafe {
         if blend.is_plain_write() {
@@ -1376,7 +1375,11 @@ fn apply_blend(gl: &glow::Context, blend: BlendMode) {
         // this runs on a device without the extension, so arriving here with
         // one means the extension is present and the program was linked with
         // the qualifier that lets it be used.
-        let Some(factors) = blend.factors() else {
+        let factors = match onto_opaque {
+            true => blend.factors_on_opaque(),
+            false => blend.factors(),
+        };
+        let Some(factors) = factors else {
             gl.enable(glow::BLEND);
             // Factors are ignored by an advanced equation, but they are not
             // unset: leaving stale ones behind would take effect the moment a
