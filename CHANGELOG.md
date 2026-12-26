@@ -9,8 +9,8 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
-The next release is 0.10.0: `MaterialVariant`, `SolidKinds` and `Sampling`
-each have new values, which a `match` naming every one has to handle.
+The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
+`BlendFactor` each have new values, which a `match` naming every one has to handle.
 
 **A deferred submission can be waited for from another thread.**
 `Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
@@ -103,6 +103,20 @@ wrote all of it. A shape with a mask blur or an image filter is drawn in such
 a layer, so one past the edge of the frame could erase the frame. These layers
 are now left out, and so is a recolored layer whose drawing is all off the
 target (#598).
+
+**`Screen` no longer copies what is under it.** Its formula is blend factors
+on premultiplied color, so the blend unit does it on every device: a canvas that
+blends the advanced modes in the shader cuts no pass for a fill or a layer
+composite in `Screen`, and a device without the advanced-blend extension no
+longer refuses it. A stroke and a mesh, whose triangles can overlap, still read
+a copy on such a canvas, which blends them once. New are
+`BlendFactor::OneMinusSrcColor` and `BlendMode::needs_advanced_equation`, which
+is what to ask of a mode before using it on a device without the extension:
+`is_advanced` still says yes to `Screen`. A canvas whose target holds colors
+outside zero to one, or is a 32-bit float one the device cannot blend, should
+turn this off with the new `Canvas::with_advanced_blend_factors`: the blend unit
+does not hold a color to that range as the shader does, and does not blend the
+other at all.
 
 **A mask blur under an image filter keeps its halo.** The layer the filter
 works on was sized for the shape without its blur, which cut the halo off

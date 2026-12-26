@@ -1356,7 +1356,7 @@ impl Batch {
         // the second read the first only after a barrier, which a backend can
         // place between two draws and not inside one.
         let mut joins = true;
-        if blend.is_advanced() && destination.is_none() {
+        if blend.needs_advanced_equation() && destination.is_none() {
             let own = bounds(vertices);
             let both = self
                 .blended

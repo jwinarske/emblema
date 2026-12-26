@@ -296,7 +296,8 @@ fn a_device_without_the_extension_refuses_advanced_modes() {
             PixelFormat::Rgba8Unorm,
         ))
         .expect("texture");
-    for mode in BlendMode::ADVANCED {
+    let needing = |mode: &&BlendMode| mode.needs_advanced_equation();
+    for mode in BlendMode::ADVANCED.iter().filter(needing) {
         let result = ctx.draw_indexed(
             &mut tex,
             &FULL,

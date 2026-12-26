@@ -310,7 +310,7 @@ impl GlesContext {
             if draw.material.program().is_none() {
                 self.ensure_variant(
                     solid_variant(draw.shader_variant()),
-                    draw.unit_blend().is_advanced(),
+                    draw.unit_blend().needs_advanced_equation(),
                 )?;
             }
         }
@@ -531,7 +531,7 @@ impl GlesContext {
                 // there is no barrier to call, and nothing on a batch with no
                 // advanced mode in it.
                 if let Some(barrier) = blend_barrier {
-                    if unit_blend.is_advanced() {
+                    if unit_blend.needs_advanced_equation() {
                         // SAFETY: a context is current, and the entry point
                         // was resolved for it.
                         barrier();
@@ -611,7 +611,7 @@ impl GlesContext {
                 let wanted = (
                     draw.material.program(),
                     draw.shader_variant(),
-                    unit_blend.is_advanced(),
+                    unit_blend.needs_advanced_equation(),
                 );
                 if bound_program != Some(wanted) {
                     let object = match wanted.0 {
@@ -1404,14 +1404,13 @@ fn apply_blend(gl: &glow::Context, blend: BlendMode) {
 /// specification defines, which is what lets one conformance test check both
 /// backends against one reference.
 ///
-/// Panicking on a Porter-Duff mode is right for the reason the Vulkan side
+/// Panicking on a mode that has factors is right for the reason the Vulkan side
 /// gives: callers reach this only through the `None` arm of `factors`, so
 /// arriving with one means the two classifications have diverged, and guessing
 /// an equation would turn that into a wrong picture instead of a crash.
 fn gl_advanced_blend_equation(mode: BlendMode) -> u32 {
     match mode {
         BlendMode::Multiply => 0x9294,
-        BlendMode::Screen => 0x9295,
         BlendMode::Overlay => 0x9296,
         BlendMode::Darken => 0x9297,
         BlendMode::Lighten => 0x9298,
@@ -1442,6 +1441,7 @@ fn gl_blend_factor(factor: emblema_hal::BlendFactor) -> u32 {
         BlendFactor::DstAlpha => glow::DST_ALPHA,
         BlendFactor::OneMinusDstAlpha => glow::ONE_MINUS_DST_ALPHA,
         BlendFactor::DstColor => glow::DST_COLOR,
+        BlendFactor::OneMinusSrcColor => glow::ONE_MINUS_SRC_COLOR,
     }
 }
 
