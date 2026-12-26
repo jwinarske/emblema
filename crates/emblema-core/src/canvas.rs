@@ -632,10 +632,31 @@ struct LayerFrame {
     /// reaches and which way -- have to be settled together or a target is
     /// sized for one blur and filled by another.
     blur_basis: BlurBasis,
-    /// Whether nothing of the layer is composited: a backdrop filter whose
-    /// region is off the target, in a mode or under a color filter that
-    /// would write past that region.
+    /// Whether nothing of the layer is composited: its stated region is off
+    /// the target, and its mode or a filter would write past that region.
     left_out: bool,
+}
+
+/// Whether a layer composited with `blend` changes its parent where the layer
+/// is empty.
+///
+/// Fewer than [`BlendMode::is_destructive`], which follows upstream's list:
+/// `DstOut` and `Xor` are on that and leave what an empty source covers.
+fn writes_where_empty(blend: BlendMode) -> bool {
+    blend.is_destructive() && !matches!(blend, BlendMode::DstOut | BlendMode::Xor)
+}
+
+/// Whether a filter can make something of a layer nothing was drawn in.
+fn fills_the_empty(filter: &ImageFilter) -> bool {
+    match filter {
+        ImageFilter::None
+        | ImageFilter::Blur { .. }
+        | ImageFilter::Dilate { .. }
+        | ImageFilter::Erode { .. }
+        | ImageFilter::Matrix { .. } => false,
+        ImageFilter::Color(_) | ImageFilter::Runtime { .. } => true,
+        ImageFilter::Compose { outer, inner } => fills_the_empty(outer) || fills_the_empty(inner),
+    }
 }
 
 /// The two directions a blur runs along, in device pixels.
@@ -2674,7 +2695,11 @@ impl Canvas {
     /// to what the enclosing target can show, since a layer larger than that
     /// renders pixels nothing can sample. A region that comes out empty falls
     /// back to a full-size layer, that being a case where a smaller target
-    /// would be a guess and guessing wrong loses drawing.
+    /// would be a guess and guessing wrong loses drawing. Unless the layer
+    /// can write where nothing was drawn in it, by a mode such as
+    /// `Src` or `DstIn`, a color filter, or a color filter or a program over
+    /// the whole layer: the region is then all it may change, and an empty one
+    /// changes nothing.
     ///
     /// A layer that filters its backdrop is the exception to all of this: for
     /// it the bounds are not an optimization but the region filtered, so
@@ -2938,10 +2963,9 @@ impl Canvas {
             origin: Vec2::new(left, top),
             extent: Extent2D::new((right - left) as u32, (bottom - top) as u32),
         });
-        // A backdrop filter whose region leaves nothing on the target has
-        // nothing to filter. The full-size layer below is there so that no
-        // drawing is lost, and seeded it would filter everything: a panel
-        // stated past the edge of the frame blurred all of it (#595).
+        // Whether the region leaves nothing on the target. The layer is then
+        // opened at full size, so that no drawing is lost, and what it does
+        // to the region it must not do to the whole target instead.
         //
         // Asked of the region the caller stated and not of `narrowed`, which
         // the clip has cut down too. The composite is confined by the clip
@@ -2951,25 +2975,34 @@ impl Canvas {
             low.floor().max(from) < high.ceil().min(from + side as f32)
         };
         let spread = reach + filter_reach.unwrap_or(Vec2::ZERO);
-        let filters_nothing = captures_backdrop
-            && !(reaches(
-                stated.0.x - spread.x,
-                stated.1.x + spread.x,
-                parent.origin.x,
-                parent.extent.width,
-            ) && reaches(
-                stated.0.y - spread.y,
-                stated.1.y + spread.y,
-                parent.origin.y,
-                parent.extent.height,
-            ));
+        let off_target = !(reaches(
+            stated.0.x - spread.x,
+            stated.1.x + spread.x,
+            parent.origin.x,
+            parent.extent.width,
+        ) && reaches(
+            stated.0.y - spread.y,
+            stated.1.y + spread.y,
+            parent.origin.y,
+            parent.extent.height,
+        ));
+        // A backdrop filter has nothing to filter there. Seeded across the
+        // full-size layer it would filter everything: a panel stated past the
+        // edge of the frame blurred all of it (#595).
+        let filters_nothing = captures_backdrop && off_target;
         // Where the layer's composite writes even what the layer left empty,
         // the whole of it is left out: its region is all it may write, and
-        // none of that is on the target.
-        let left_out = filters_nothing
-            && (layer.blend.is_destructive()
+        // none of that is on the target. A matrix can move the region onto it,
+        // but nothing off the target was recorded for it to bring. A shape blurred by its mask or drawn
+        // through an image filter comes here as such a layer, and one past
+        // the edge of the frame drawn with `Src` erased the frame (#598).
+        //
+        // Not where the composite leaves alone what the layer left empty: the
+        // full-size layer then writes only what was drawn in it.
+        let left_out = off_target
+            && (writes_where_empty(layer.blend)
                 || layer.color_filter != ColorFilter::None
-                || filter.is_some());
+                || filter.as_ref().is_some_and(fills_the_empty));
         // With an id the capture is still made, and only not drawn: it is
         // what the later layers of that id have behind them, and made at one
         // of those it would hold what was drawn in between.
@@ -3803,6 +3836,19 @@ impl Canvas {
                 "a glyph in this run is not at a finite position",
             ));
         }
+        // A mask blur on the paint is drawn inside the layer, and its halo is
+        // part of what the filter is handed.
+        if paint.mask_blur > 0.0 {
+            let reach = Vec2::splat(self.mask_blur_reach(
+                Masked::Glyphs {
+                    glyphs,
+                    atlas,
+                    slot: atlas_slot,
+                },
+                paint,
+            ));
+            (min, max) = (min - reach, max + reach);
+        }
         let (min, max) = transformed_bounds(self.transform, min, max).unwrap_or_else(unbounded);
         let basis = BlurBasis::of(self.transform);
         let (min, max) = rest.covering(min, max, &|sigma| basis.reach(sigma));
@@ -3856,6 +3902,12 @@ impl Canvas {
         }
         if !min.is_finite() || !max.is_finite() {
             return Err(Error::Unsupported("a mesh position is not a finite number"));
+        }
+        // A mask blur on the paint is drawn inside the layer, and its halo is
+        // part of what the filter is handed.
+        if paint.mask_blur > 0.0 {
+            let reach = Vec2::splat(self.mask_blur_reach(Masked::Mesh(mesh), paint));
+            (min, max) = (min - reach, max + reach);
         }
         let (min, max) = transformed_bounds(self.transform, min, max).unwrap_or_else(unbounded);
         let basis = BlurBasis::of(self.transform);
@@ -3982,6 +4034,25 @@ impl Canvas {
             return Err(Error::Unsupported("this image filter is not implemented"));
         };
         let bounds = self.filter_bounds(path, paint);
+        // A mask blur on the paint is drawn inside the layer, and its halo is
+        // part of what the filter is handed.
+        let bounds = match paint.mask_blur > 0.0 {
+            // Asked of the paint the inner draw has, since what is drawn
+            // through a filter is never evaluated. The farther of that and a
+            // shadow mesh's, which this does not build to find out: the layer
+            // is narrowed to what was drawn in it.
+            true => {
+                let inner = paint.clone().with_image_filter(ImageFilter::None);
+                let scale = axis_scales_of(self.transform);
+                let uneven = scale.max_element() / scale.min_element();
+                let mesh = emblema_geometry::shadow_reach(
+                    paint.mask_blur,
+                    if uneven.is_finite() { uneven } else { 1.0 },
+                );
+                bounds.outset(self.mask_blur_reach(Masked::Path(path), &inner).max(mesh))
+            }
+            false => bounds,
+        };
         // In device pixels, because that is where a filter's reach is measured.
         // The outer layer has to cover everything the rest of the chain needs,
         // both what goes into it and what comes out -- a layer's target is
@@ -4046,8 +4117,12 @@ impl Canvas {
                 // Half the width from the path, and farther at a mitered
                 // corner, by up to the limit, and at the corners of a square
                 // cap. Half the width alone cut both off at the layer's edge.
+                // The limit is never under two as it is tessellated, nor is
+                // one that is not a number; one without end is held to a
+                // number no corner on a target needs more than.
                 let miter = match stroke.join {
-                    LineJoin::Miter if stroke.miter_limit.is_finite() => stroke.miter_limit,
+                    LineJoin::Miter if stroke.miter_limit.is_nan() => 2.0,
+                    LineJoin::Miter => stroke.miter_limit.clamp(2.0, 1.0e4),
                     _ => 1.0,
                 };
                 let cap = match stroke.cap {
@@ -6706,10 +6781,13 @@ impl Canvas {
     /// carries it.
     ///
     /// Not where the answer depends on more than where the draws are. A
-    /// destructive mode changes the parent where the layer is empty, a
-    /// filter over the whole layer or a color filter on its way back can
-    /// make something of nothing, and geometry at or past the vanishing
-    /// line has no place to speak of. Nor for geometry with no area on a
+    /// destructive mode changes the parent where the layer is empty, and
+    /// geometry at or past the vanishing line has no place to speak of. A
+    /// filter over the whole layer or a color filter on its way back can make
+    /// something of nothing, so a layer with one and no draws is kept; with
+    /// draws it is narrowed to them, and so is left out where they are off
+    /// the target. Except a caller's program, which can draw anywhere in
+    /// what it is given. Nor for geometry with no area on a
     /// pixel edge's tolerance, which [`Self::covered`] cannot tell from
     /// none: that keeps its target.
     fn lands_nothing(
@@ -6719,24 +6797,31 @@ impl Canvas {
         basis: BlurBasis,
         layer: Target,
     ) -> bool {
-        if paint.blend.is_destructive()
-            || filter.is_some()
-            || paint.color_filter != ColorFilter::None
-        {
+        if paint.blend.is_destructive() || filter.is_some_and(ImageFilter::is_sized_by_its_input) {
             return false;
         }
         if batch.vertices().is_empty() {
-            return true;
+            return filter.is_none() && paint.color_filter == ColorFilter::None;
         }
         let Some(content) = Self::covered(batch, layer) else {
             return false;
         };
         let reach = paint.reach(basis);
+        let (min, max) = (
+            Vec2::new(content.left - reach.x, content.top - reach.y),
+            Vec2::new(content.right + reach.x, content.bottom + reach.y),
+        );
+        // As `narrowed` has it: a filter works on what was drawn and as far
+        // around it as it reaches, wherever that lies.
+        let (min, max) = match filter {
+            Some(filter) => filter.covering(min, max, &|sigma| basis.reach(sigma)),
+            None => (min, max),
+        };
         let (w, h) = (layer.extent.width as f32, layer.extent.height as f32);
-        let left = (content.left - reach.x).floor().max(layer.origin.x);
-        let top = (content.top - reach.y).floor().max(layer.origin.y);
-        let right = (content.right + reach.x).ceil().min(layer.origin.x + w);
-        let bottom = (content.bottom + reach.y).ceil().min(layer.origin.y + h);
+        let left = min.x.floor().max(layer.origin.x);
+        let top = min.y.floor().max(layer.origin.y);
+        let right = max.x.ceil().min(layer.origin.x + w);
+        let bottom = max.y.ceil().min(layer.origin.y + h);
         !(right > left && bottom > top)
     }
 
