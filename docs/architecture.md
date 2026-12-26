@@ -2663,6 +2663,14 @@ canvas.restore();
 - The rectangle is on whole pixels, its left and top on multiples of eight.
   The dither of a gradient repeats every eight pixels from the layer's corner,
   and shows a seam of a level or two anywhere else.
+- On a target of ten bits a channel the repainted part has eight. A layer is
+  `Rgba8Unorm` for every target that is not a float one
+  (`PixelFormat::intermediate`), while a whole frame is drawn into the image
+  itself. On a Raspberry Pi 5, whose display target is `Rgb10A2Unorm`, the
+  repainted parts of three applications were mostly 1 to 3 steps of 1023 from
+  the whole frame and 16 at the most, which is 4 levels of 255. A caller that
+  compares the two allows for that. Layers of sixteen-bit floats would close
+  most of it for twice the memory and bandwidth of every layer.
 
 The root pass still loads and stores the whole image. On a Raspberry Pi 5 at
 1280x1440, with two hundred rounded rectangles, a whole frame took 4.7 ms, one
