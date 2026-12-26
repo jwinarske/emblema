@@ -205,6 +205,21 @@ fn lines_of_one_call_share_a_copy() {
     assert_eq!(canvas.finish().layer_count(), 1);
 }
 
+/// A clear given after a draw has been blended with the first is too late, as
+/// it is under the modes that copy it.
+#[test]
+fn a_background_screened_over_stays() {
+    let clear = |blend: BlendMode| {
+        let mut canvas = begun(false);
+        canvas
+            .draw_rect(Rect::new(10.0, 8.0, 70.0, 40.0), &paint(INK, blend, false))
+            .expect("rect");
+        canvas.clear(Color::TRANSPARENT);
+        canvas.finish().root().descriptor.clear
+    };
+    assert_ne!(clear(BlendMode::Screen), clear(BlendMode::SrcOver));
+}
+
 /// Told that its target holds more than the blend unit can be trusted with, a
 /// canvas leaves nothing to it.
 #[test]

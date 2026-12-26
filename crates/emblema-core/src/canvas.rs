@@ -1490,6 +1490,9 @@ impl Canvas {
             return;
         }
         if !self.blends_in_the_shader(blend, once) {
+            // An advanced mode left to the blend unit is blended with the
+            // background as much as one that reads a copy of it.
+            self.background_drawn_over |= blend.is_advanced() && !self.in_layer();
             self.batch.forget_destination();
             return;
         }
