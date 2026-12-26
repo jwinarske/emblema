@@ -1413,13 +1413,13 @@ impl Canvas {
         self
     }
 
-    /// Keep the triangles of filled paths in `cache`, and take from it
-    /// those it already holds.
+    /// Keep the triangles of filled and stroked paths in `cache`, and take
+    /// from it those it already holds.
     ///
     /// A canvas lasts one frame and tessellates everything drawn into it,
     /// so a path that is the same every frame is triangulated every frame.
     /// For rectangles and rounded rectangles that is next to nothing; for
-    /// concave outlines, icons and the like, it can be most of what
+    /// concave outlines, strokes, icons and the like, it can be most of what
     /// recording costs. Make one [`TessellationCache`], keep it, and hand
     /// each frame's canvas a clone: a path it has seen twice, at the scale
     /// it saw it, costs a lookup and a copy from then on.

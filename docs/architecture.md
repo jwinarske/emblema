@@ -798,7 +798,7 @@ flattened -- at a tolerance taken from the scale of the transform then in force
 -- and its vertices and its material are both in clip space. Nothing upstream
 of that survives.
 
-The triangles of a filled path can be kept from one frame to the next: a
+The triangles of a filled or stroked path can be kept from one frame to the next: a
 `TessellationCache` given to each frame's canvas answers a path it has met
 twice, at the scale it met it, with a copy. It changes what recording costs
 and nothing of what is recorded.

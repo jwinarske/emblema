@@ -52,6 +52,7 @@
 //! Checking the output was not enough on its own, which took generated input to find
 //! rather than reading -- `is_simple_polygon` has that story.
 
+use crate::cache::{Drawn, Lookup};
 use crate::flatten::{flatten, DEFAULT_TOLERANCE};
 use crate::path::{polygon_convexity, Convexity, FillRule, Path, Verb};
 use crate::stroke::{LineCap, LineJoin, StrokeStyle};
@@ -128,7 +129,7 @@ pub struct Tessellator {
     buffers: VertexBuffers,
     fill: lyon_tessellation::FillTessellator,
     stroke: lyon_tessellation::StrokeTessellator,
-    /// Fills kept across frames, where the caller gave somewhere to keep
+    /// Fills and strokes kept across frames, where the caller gave somewhere to keep
     /// them.
     cache: Option<crate::cache::TessellationCache>,
 }
@@ -138,7 +139,7 @@ impl Tessellator {
         Self::default()
     }
 
-    /// Keep fills in `cache`, and answer from it a fill it holds: the
+    /// Keep fills and strokes in `cache`, and answer from it those it holds: the
     /// same triangles as tessellating would give, without doing it. `None`
     /// goes back to tessellating every time.
     pub fn set_cache(&mut self, cache: Option<crate::cache::TessellationCache>) {
@@ -161,22 +162,39 @@ impl Tessellator {
             return &self.buffers;
         }
         let tolerance = usable_tolerance(tolerance);
-        let cache = self.cache.as_ref().filter(|cache| cache.serves(path));
+        self.through_cache(path, Drawn::Fill(path.fill_rule()), tolerance, |this| {
+            this.fill_uncached(path, tolerance);
+        });
+        &self.buffers
+    }
+
+    /// Leave `path` as `drawn` at `tolerance` in `self.buffers`: from the
+    /// cache where it is kept there, and by `make` where it is not.
+    fn through_cache(
+        &mut self,
+        path: &Path,
+        drawn: Drawn,
+        tolerance: f32,
+        make: impl FnOnce(&mut Self),
+    ) {
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|cache| cache.serves(path, drawn));
         let Some(cache) = cache else {
-            self.fill_uncached(path, tolerance);
-            return &self.buffers;
+            make(self);
+            return;
         };
-        match cache.get(path, tolerance, &mut self.buffers) {
-            crate::cache::Lookup::Hit => {}
-            crate::cache::Lookup::Miss(token) => {
+        match cache.get(path, drawn, tolerance, &mut self.buffers) {
+            Lookup::Hit => {}
+            Lookup::Miss(token) => {
                 let cache = cache.clone();
-                self.fill_uncached(path, tolerance);
+                make(self);
                 if let Some(token) = token {
                     cache.put(path, token, &self.buffers);
                 }
             }
         }
-        &self.buffers
     }
 
     /// [`Self::fill`] of a path already found fit to tessellate, at a
@@ -275,14 +293,24 @@ impl Tessellator {
         // Measured before the guard: `Paint::stroke(color, 1e30)` with a round
         // join, through `Canvas::draw_path`, aborted the process. See
         let tolerance = usable_tolerance(tolerance);
+        if path.is_empty() || !style.is_visible() {
+            self.buffers.clear();
+            return &self.buffers;
+        }
+        self.through_cache(path, Drawn::stroke(style), tolerance, |this| {
+            this.stroke_uncached(path, style, tolerance);
+        });
+        &self.buffers
+    }
+
+    /// [`Self::stroke`] of a path and a style already found fit to
+    /// tessellate, at a tolerance already made usable, into `self.buffers`.
+    fn stroke_uncached(&mut self, path: &Path, style: &StrokeStyle, tolerance: f32) {
         use lyon_tessellation::{
             BuffersBuilder, LineCap as LyonCap, LineJoin as LyonJoin, StrokeOptions,
         };
 
         self.buffers.clear();
-        if path.is_empty() || !style.is_visible() {
-            return &self.buffers;
-        }
 
         let lyon_path = to_lyon_path(path);
         let options = StrokeOptions::default()
@@ -322,13 +350,12 @@ impl Tessellator {
                 .tessellate_path(&lyon_path, &options, &mut builder)
                 .is_err()
             {
-                return &self.buffers;
+                return;
             }
         }
 
         self.buffers.vertices.extend_from_slice(&geometry.vertices);
         self.buffers.indices.extend_from_slice(&geometry.indices);
-        &self.buffers
     }
 
     pub fn buffers(&self) -> &VertexBuffers {

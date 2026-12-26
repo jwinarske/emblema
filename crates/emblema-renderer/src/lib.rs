@@ -239,7 +239,7 @@ impl Renderer {
         Self::to_clip_space(&mut self.clip_space, buffers, transform, projection)
     }
 
-    /// Keep fills in `cache` and answer from it those it holds, or with
+    /// Keep fills and strokes in `cache` and answer from it those it holds, or with
     /// `None` tessellate every one. See
     /// [`emblema_geometry::TessellationCache`].
     pub fn set_tessellation_cache(&mut self, cache: Option<emblema_geometry::TessellationCache>) {
