@@ -260,10 +260,9 @@ impl Renderer {
     ) -> Result<()> {
         let geo = self.fill_path(path, transform);
         let vertices = geo.vertices();
-        let indices = geo.indices.to_vec();
         batch.push_mesh(
             &vertices,
-            &indices,
+            geo.indices,
             paint.material.clone(),
             paint.filter,
             paint.blend,
@@ -348,10 +347,9 @@ impl Renderer {
     ) -> Result<()> {
         let geo = self.stroke_path(path, style, dash, transform);
         let vertices = geo.vertices();
-        let indices = geo.indices.to_vec();
         batch.push_mesh(
             &vertices,
-            &indices,
+            geo.indices,
             paint.material.clone(),
             paint.filter,
             paint.blend,

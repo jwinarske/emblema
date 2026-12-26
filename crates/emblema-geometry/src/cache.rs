@@ -21,7 +21,7 @@
 //! dashed one is kept as the path its dashes make. The transform is applied
 //! after, and is not part of any of it.
 //!
-//! **What is not kept.** Fills of a few points, whose triangles are quicker
+//! **What is not kept.** Fills of a few straight sides, whose triangles are quicker
 //! to make than to look up; one larger than a quarter of the
 //! budget; and one seen once. A path is kept the second time it is
 //! drawn, so that one that changes every frame, a shape in the middle of an
@@ -42,9 +42,11 @@ use std::sync::{Arc, Mutex};
 /// over, and small beside one frame's textures.
 pub const DEFAULT_BUDGET: usize = 4 << 20;
 
-/// Fewer verbs than this and a fill is not looked up: a rectangle or a
-/// triangle is a fan of its own points, and making it is cheaper than
-/// hashing it.
+/// Fewer verbs than this, all of them straight, and a fill is not looked up: a
+/// rectangle or a triangle is a fan of its own points, and making it is cheaper
+/// than hashing it. One with a curve in it is, however short: it is flattened to
+/// many points, and unless what they outline is convex it goes on to be cut
+/// into ears or to the general tessellator.
 const MIN_VERBS: usize = 7;
 
 /// The same for a stroke, which costs more to make: a line, of two verbs, is
@@ -104,7 +106,7 @@ pub struct CacheStats {
 /// multiplication, so its low bits are those of the last coordinate alone, and
 /// a chart's grid lines all fell in one set.
 const SEEN_SETS: usize = 1 << SEEN_BITS;
-const SEEN_BITS: u32 = 9;
+const SEEN_BITS: u32 = 10;
 const SEEN_EACH: usize = 8;
 
 /// A path that was looked for and not kept.
@@ -120,7 +122,11 @@ const NOTHING_SEEN: [Seen; SEEN_EACH] = [Seen { key: 0, tick: 0 }; SEEN_EACH];
 struct Inner {
     entries: HashMap<u64, Entry>,
     /// Those looked for and not kept: what says the next one like it is worth keeping.
-    seen: Box<[[Seen; SEEN_EACH]]>,
+    ///
+    /// Fills too short to be looked up but for a curve in them apart from the
+    /// rest: a chart of thousands of dots would push out of one table, every
+    /// frame, the few outlines that cost the most to make.
+    seen: [Box<[[Seen; SEEN_EACH]]>; 2],
     bytes: usize,
     budget: usize,
     /// Counts lookups, so that the entry used longest ago has the least.
@@ -131,6 +137,8 @@ struct Inner {
     hits: u64,
     misses: u64,
     evictions: u64,
+    /// See [`TessellationCache::note_recorded`].
+    recorded: [usize; 2],
 }
 
 /// How a path is drawn, as far as its triangles depend on it.
@@ -196,16 +204,17 @@ impl Entry {
 /// with a curve in it, and nothing for the fill of a path of lines, which
 /// flattens to itself.
 fn tolerance_key(path: &Path, drawn: Drawn, tolerance: f32) -> u32 {
-    let curved = matches!(drawn, Drawn::Stroke { .. })
-        || path
-            .verbs()
-            .iter()
-            .any(|verb| matches!(verb, Verb::QuadTo | Verb::CubicTo));
-    if curved {
+    if matches!(drawn, Drawn::Stroke { .. }) || is_curved(path) {
         tolerance.to_bits()
     } else {
         0
     }
+}
+
+fn is_curved(path: &Path) -> bool {
+    path.verbs()
+        .iter()
+        .any(|verb| matches!(verb, Verb::QuadTo | Verb::CubicTo))
 }
 
 fn hash(path: &Path, drawn: Drawn, tolerance: u32) -> u64 {
@@ -257,7 +266,7 @@ impl TessellationCache {
             budget: bytes,
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
-                seen: vec![NOTHING_SEEN; SEEN_SETS].into(),
+                seen: [(); 2].map(|()| vec![NOTHING_SEEN; SEEN_SETS].into()),
                 full_until: 0,
                 bytes: 0,
                 budget: bytes,
@@ -265,6 +274,7 @@ impl TessellationCache {
                 hits: 0,
                 misses: 0,
                 evictions: 0,
+                recorded: [0; 2],
             })),
         }
     }
@@ -286,9 +296,12 @@ impl TessellationCache {
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.entries.clear();
-        inner.seen.fill(NOTHING_SEEN);
+        for seen in &mut inner.seen {
+            seen.fill(NOTHING_SEEN);
+        }
         inner.full_until = 0;
         inner.bytes = 0;
+        inner.recorded = [0; 2];
     }
 
     /// A panic while the lock was held leaves entries that are each whole
@@ -298,14 +311,37 @@ impl TessellationCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `path` as `drawn` is worth looking up: not of a few points,
+    /// How many vertices and indices a recording made with this cache is
+    /// likely to hold in its largest pass, by those before it: what to make
+    /// room for ahead, where a batch that grows from nothing is copied each
+    /// time it outgrows what it has.
+    #[doc(hidden)]
+    pub fn likely_recorded(&self) -> [usize; 2] {
+        self.lock().recorded
+    }
+
+    /// Told how many vertices and indices the largest pass of a finished
+    /// recording holds, for [`Self::likely_recorded`].
+    ///
+    /// An eighth is let go at each smaller one and not all of it, since a
+    /// frame may be several recordings, a small one between two large.
+    #[doc(hidden)]
+    pub fn note_recorded(&self, sizes: [usize; 2]) {
+        let mut inner = self.lock();
+        for (likely, size) in inner.recorded.iter_mut().zip(sizes) {
+            *likely = size.max(*likely - likely.div_ceil(8));
+        }
+    }
+
+    /// Whether `path` as `drawn` is worth looking up: not of a few straight sides,
     /// and not in a cache that can keep nothing.
     pub(crate) fn serves(&self, path: &Path, drawn: Drawn) -> bool {
         let least = match drawn {
             Drawn::Fill(_) => MIN_VERBS,
             Drawn::Stroke { .. } => MIN_STROKE_VERBS,
         };
-        path.verbs().len() >= least && self.budget / 4 > std::mem::size_of::<Entry>()
+        (path.verbs().len() >= least || is_curved(path))
+            && self.budget / 4 > std::mem::size_of::<Entry>()
     }
 
     /// Copy `path` as `drawn` at `tolerance` into `out` if it is kept,
@@ -338,7 +374,8 @@ impl TessellationCache {
         // used, so a path that hashes to it is never kept: one in 2^64.
         // The newest first, over itself where it is there and otherwise over
         // the oldest.
-        let set = &mut inner.seen[(key >> (u64::BITS - SEEN_BITS)) as usize];
+        let short = matches!(drawn, Drawn::Fill(_)) && path.verbs().len() < MIN_VERBS;
+        let set = &mut inner.seen[usize::from(short)][(key >> (u64::BITS - SEEN_BITS)) as usize];
         let at = set.iter().position(|seen| seen.key == key);
         let before = at.filter(|_| key != 0).map(|at| set[at].tick);
         set[..=at.unwrap_or(SEEN_EACH - 1)].rotate_right(1);
@@ -646,6 +683,30 @@ mod tests {
     }
 
     #[test]
+    fn dots_beyond_counting_do_not_keep_an_outline_from_being_kept() {
+        let dot = |at: f32| {
+            let mut b = PathBuilder::new();
+            b.move_to(Vec2::new(at, 0.0))
+                .quad_to(Vec2::new(at + 2.0, 1.0), Vec2::new(at, 2.0))
+                .close();
+            b.build()
+        };
+        let outline = star(Vec2::ZERO, 36);
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        // Each frame's in places of their own, and more than are remembered.
+        for frame in 0..3 {
+            for i in 0..12_000 {
+                tessellator.fill(&dot((frame * 12_000 + i) as f32), 0.25);
+            }
+            let hits = cache.stats().hits;
+            tessellator.fill(&outline, 0.25);
+            assert_eq!(cache.stats().hits - hits, u64::from(frame == 2));
+        }
+        assert_eq!(cache.stats().entries, 1);
+    }
+
+    #[test]
     fn a_fill_seen_once_is_not_kept() {
         // What changes every frame is never seen twice, and costs the
         // cache nothing but the looking.
@@ -709,6 +770,48 @@ mod tests {
             assert_eq!(tessellator.fill(&square, 0.25).indices.len(), 6);
         }
         assert_eq!(cache.stats(), TessellationCache::new().stats());
+    }
+
+    #[test]
+    fn a_short_path_with_a_curve_in_it_is_looked_up() {
+        // Three verbs, and dozens of points once flattened. What a drawing is
+        // mostly made of, and it was made again each time.
+        let mut b = PathBuilder::new();
+        b.move_to(Vec2::ZERO).cubic_to(
+            Vec2::new(60.0, 10.0),
+            Vec2::new(-20.0, 50.0),
+            Vec2::new(40.0, 40.0),
+        );
+        b.close();
+        let leaf = b.build();
+        assert!(leaf.verbs().len() < MIN_VERBS);
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        for _ in 0..3 {
+            assert_eq!(*tessellator.fill(&leaf, 0.05), uncached(&leaf, 0.05));
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.misses, stats.hits), (1, 2, 1));
+    }
+
+    #[test]
+    fn what_a_recording_is_likely_to_hold_follows_those_before_it() {
+        let cache = TessellationCache::new();
+        assert_eq!(cache.likely_recorded(), [0, 0]);
+        cache.note_recorded([800, 2400]);
+        assert_eq!(cache.likely_recorded(), [800, 2400]);
+        // A small one between two large takes little from it, and a run of
+        // small ones takes it all.
+        cache.note_recorded([4, 6]);
+        assert_eq!(cache.likely_recorded(), [700, 2100]);
+        cache.note_recorded([900, 100]);
+        assert_eq!(cache.likely_recorded(), [900, 1837]);
+        for _ in 0..80 {
+            cache.note_recorded([4, 6]);
+        }
+        assert_eq!(cache.likely_recorded(), [4, 6]);
+        cache.clear();
+        assert_eq!(cache.likely_recorded(), [0, 0]);
     }
 
     #[test]
@@ -912,8 +1015,7 @@ mod tests {
                 assert_eq!(*tessellator.fill(path, 0.1), uncached(path, 0.1));
             }
         }
-        // The open path is too short for its fill to be looked for.
-        let kept = paths.len() * styles.len() + 2;
+        let kept = paths.len() * (styles.len() + 1);
         let stats = cache.stats();
         assert_eq!(stats.entries, kept);
         assert_eq!((stats.misses, stats.hits), (2 * kept as u64, kept as u64));
