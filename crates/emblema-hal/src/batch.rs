@@ -1411,6 +1411,30 @@ impl Batch {
         Ok(())
     }
 
+    /// Make room for `vertices` and `indices` more, so that pushing up to as
+    /// many copies nothing already here.
+    pub fn reserve(&mut self, vertices: usize, indices: usize) {
+        self.vertices.reserve(vertices);
+        self.indices.reserve(indices);
+    }
+
+    /// Give back what [`Self::reserve`] took and nothing used, where that is
+    /// more than is in use: a batch that grew by itself has no more than that.
+    pub fn trim(&mut self) {
+        if self.vertices.capacity() > 2 * self.vertices.len() {
+            self.vertices.shrink_to_fit();
+        }
+        if self.indices.capacity() > 2 * self.indices.len() {
+            self.indices.shrink_to_fit();
+        }
+    }
+
+    /// Vertices and indices there is room for without copying.
+    #[doc(hidden)]
+    pub fn room(&self) -> [usize; 2] {
+        [self.vertices.capacity(), self.indices.capacity()]
+    }
+
     /// Drop the contents but keep the allocations, for reuse next frame.
     pub fn clear(&mut self) {
         self.vertices.clear();

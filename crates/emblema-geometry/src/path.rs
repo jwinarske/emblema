@@ -98,7 +98,7 @@ pub enum Convexity {
 }
 
 /// A path: a verb stream plus the points those verbs consume.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Path {
     verbs: Vec<Verb>,
     points: Vec<Vec2>,
@@ -121,6 +121,17 @@ pub struct Path {
     /// equality because two paths differing in it are two different claims
     /// about the same outline, and nothing here compares whole paths anyway.
     rounded_rect: Option<(Rect, f32)>,
+    /// See [`Self::bounds`]. Taken once, when the path is built: a draw asks
+    /// for it several times, to cull it, to bound what it reads and to choose
+    /// its tolerance.
+    bounds: Rect,
+}
+
+impl Default for Path {
+    /// A path of nothing, whose bounds are empty.
+    fn default() -> Self {
+        PathBuilder::new().build()
+    }
 }
 
 /// The largest coordinate magnitude the tessellator will accept.
@@ -210,11 +221,7 @@ impl Path {
     /// where a conservative overestimate is safe and cheap while a tight fit
     /// costs a solve per curve.
     pub fn bounds(&self) -> Rect {
-        let mut r = Rect::empty();
-        for p in &self.points {
-            r.union_point(*p);
-        }
-        r
+        self.bounds
     }
 
     /// Walk the path as `(verb, points)` pairs.
@@ -683,7 +690,12 @@ impl PathBuilder {
     }
 
     pub fn build(self) -> Path {
+        let mut bounds = Rect::empty();
+        for point in &self.points {
+            bounds.union_point(*point);
+        }
         Path {
+            bounds,
             verbs: self.verbs,
             points: self.points,
             fill_rule: self.fill_rule,
@@ -774,6 +786,24 @@ mod tests {
         }
         // Control-point hull, not a tight fit: the curve never reaches y=10.
         assert_eq!(bounds.max.y, 10.0);
+    }
+
+    #[test]
+    fn bounds_are_of_every_point_a_path_was_built_with() {
+        let mut b = PathBuilder::new();
+        b.move_to(Vec2::new(3.0, 4.0))
+            .quad_to(Vec2::new(-9.0, 5.0), Vec2::new(6.0, 7.0))
+            .cubic_to(
+                Vec2::new(8.0, -2.0),
+                Vec2::new(20.0, 1.0),
+                Vec2::new(5.0, 30.0),
+            )
+            .close();
+        let path = b.build();
+        let want = Rect::new(Vec2::new(-9.0, -2.0), Vec2::new(20.0, 30.0));
+        assert_eq!(path.bounds(), want);
+        assert_eq!(path.clone().bounds(), want);
+        assert_eq!(PathBuilder::new().build(), Path::default());
     }
 
     #[test]
