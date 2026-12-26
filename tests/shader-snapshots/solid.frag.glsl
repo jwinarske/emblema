@@ -29,6 +29,7 @@ const bool MESHES = true;
 const bool SHAPES = true;
 const bool PASSES = true;
 const bool GRADIENTS = true;
+const bool PLAIN_IMAGES = false;
 const bool FILTERS = true;
 const bool TINT_BLENDS = true;
 const bool DST_READ = true;
@@ -938,11 +939,30 @@ vec4 dithered_gradient(vec4 color_2, vec2 frag_2) {
     return vec4((color_2.xyz + vec3(offset_3)), _e48);
 }
 
-vec4 simple_gradient(vec3 clip_8) {
+vec4 plain_image(vec3 clip_8) {
+    vec2 coord_4 = vec2(0.0);
+    vec2 _e1 = to_gradient_space(clip_8);
+    vec4 source_2 = _group_1_binding_0_fs.stops[0];
+    vec4 bounds = _group_1_binding_0_fs.offsets;
+    coord_4 = clamp((source_2.xy + (_e1 * (source_2.zw - source_2.xy))), bounds.xy, bounds.zw);
+    float _e22 = _group_1_binding_0_fs.params.z;
+    if ((_e22 > 0.5)) {
+        vec2 _e25 = texture_size();
+        vec2 _e26 = coord_4;
+        coord_4 = ((floor((_e26 * _e25)) + vec2(0.5)) / _e25);
+    }
+    vec2 _e35 = coord_4;
+    vec4 texel_3 = textureLod(_group_0_binding_0_fs, vec2(_e35), 0.0);
+    vec4 tint_5 = _group_1_binding_0_fs.stops[1];
+    float _e51 = _group_1_binding_0_fs.geometry.z;
+    return ((texel_3 * vec4((tint_5.xyz * tint_5.w), tint_5.w)) * _e51);
+}
+
+vec4 simple_gradient(vec3 clip_9) {
     vec4 lower = vec4(0.0);
     vec4 upper = vec4(0.0);
     vec2 ends = vec2(0.0);
-    vec2 _e1 = to_gradient_space(clip_8);
+    vec2 _e1 = to_gradient_space(clip_9);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 axis = _e4.zw;
     float along_1 = (dot(_e1, axis) / max(dot(axis, axis), 1e-6));
@@ -982,7 +1002,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
     vec4 color_3 = vec4(0.0);
     float t_4 = 0.0;
     bool covered = false;
-    vec3 clip_9 = vec3(0.0);
+    vec3 clip_10 = vec3(0.0);
     vec2 uv_9 = vec2(0.0);
     vec4 _e5 = _group_1_binding_0_fs.stops[0];
     color_3 = _e5;
@@ -1068,12 +1088,12 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
             }
         }
     }
-    clip_9 = in_3.clip;
+    clip_10 = in_3.clip;
     uv_9 = in_3.uv;
     switch(int((kind_1 + 0.5))) {
         case 4: {
             if (IMAGES) {
-                vec3 _e202 = clip_9;
+                vec3 _e202 = clip_10;
                 vec4 _e203 = sample_image(_e202);
                 return _e203;
             }
@@ -1091,7 +1111,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         }
         case 8: {
             if (SHAPES) {
-                vec3 _e209 = clip_9;
+                vec3 _e209 = clip_10;
                 float _e210 = ellipse_coverage(_e209);
                 covers_1 = _e210;
                 vec4 _e211 = uncovered();
@@ -1101,7 +1121,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         }
         case 12: {
             if (SHAPES) {
-                vec3 _e213 = clip_9;
+                vec3 _e213 = clip_10;
                 float _e214 = rrect_blur_coverage(_e213);
                 covers_1 = _e214;
                 vec4 _e215 = uncovered();
@@ -1131,7 +1151,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         }
         case 6: {
             if (PASSES) {
-                vec3 _e225 = clip_9;
+                vec3 _e225 = clip_10;
                 vec4 _e226 = blur_along_axis(_e225);
                 return _e226;
             }
@@ -1139,7 +1159,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         }
         case 11: {
             if (PASSES) {
-                vec3 _e228 = clip_9;
+                vec3 _e228 = clip_10;
                 vec4 _e229 = morphology_along_axis(_e228);
                 return _e229;
             }
@@ -1174,6 +1194,7 @@ void main() {
     VertexOutput in_ = VertexOutput(gl_FragCoord, _vs2fs_location0, _vs2fs_location1, _vs2fs_location2, _vs2fs_location3);
     float covers = 1.0;
     vec4 shaded = vec4(0.0);
+    vec3 plain_clip = vec3(0.0);
     vec3 image_clip = vec3(0.0);
     vec3 gradient_clip = vec3(0.0);
     int tint_mode = 0;
@@ -1182,56 +1203,63 @@ void main() {
     vec4 under = vec4(0.0);
     vec2 place = vec2(0.0);
     vec4 position_1 = vec4(0.0);
-    if (false) {
-        image_clip = in_.clip;
-        vec3 _e24 = image_clip;
-        vec4 _e25 = sample_image(_e24);
-        shaded = _e25;
+    if (PLAIN_IMAGES) {
+        plain_clip = in_.clip;
+        vec3 _e7 = plain_clip;
+        vec4 _e8 = plain_image(_e7);
+        shaded = _e8;
     } else {
         if (false) {
-            gradient_clip = in_.clip;
-            vec3 _e46 = gradient_clip;
-            vec4 _e47 = simple_gradient(_e46);
-            shaded = _e47;
+            image_clip = in_.clip;
+            vec3 _e29 = image_clip;
+            vec4 _e30 = sample_image(_e29);
+            shaded = _e30;
         } else {
-            vec4 _e48 = shade(in_, covers);
-            shaded = _e48;
+            if (false) {
+                gradient_clip = in_.clip;
+                vec3 _e51 = gradient_clip;
+                vec4 _e52 = simple_gradient(_e51);
+                shaded = _e52;
+            } else {
+                vec4 _e53 = shade(in_, covers);
+                shaded = _e53;
+            }
         }
     }
-    float _e52 = _group_1_binding_0_fs.filter_params.y;
-    int packed_modes = int((_e52 + 0.5));
+    float _e57 = _group_1_binding_0_fs.filter_params.y;
+    int packed_modes = int((_e57 + 0.5));
     tint_mode = packed_modes;
     if (DST_READ) {
         tint_mode = (packed_modes & 31);
     }
-    vec4 _e61 = shaded;
-    tinted = (in_.tint * _e61);
+    vec4 _e66 = shaded;
+    tinted = (in_.tint * _e66);
     if (TINT_BLENDS) {
-        int _e65 = tint_mode;
-        if ((_e65 != 13)) {
+        int _e70 = tint_mode;
+        if ((_e70 != 13)) {
             tint_1 = in_.tint;
-            int _e70 = tint_mode;
-            vec4 _e71 = shaded;
-            vec4 _e72 = tint_1;
-            vec4 _e74 = blend_tint(_e70, _e71, _e72, 1.0);
-            tinted = _e74;
+            int _e75 = tint_mode;
+            vec4 _e76 = shaded;
+            vec4 _e77 = tint_1;
+            vec4 _e79 = blend_tint(_e75, _e76, _e77, 1.0);
+            tinted = _e79;
         }
     }
-    vec4 _e75 = tinted;
-    float _e79 = _group_1_binding_0_fs.filter_params.w;
-    tinted = (_e75 * _e79);
+    vec4 _e80 = tinted;
+    float _e84 = _group_1_binding_0_fs.filter_params.w;
+    tinted = (_e80 * _e84);
     if (FILTERS) {
-        vec4 _e82 = tinted;
-        vec4 _e83 = filtered(_e82);
-        tinted = _e83;
+        vec4 _e87 = tinted;
+        vec4 _e88 = filtered(_e87);
+        tinted = _e88;
     }
-    vec4 _e84 = tinted;
-    float _e85 = covers;
-    tinted = (_e84 * _e85);
+    vec4 _e89 = tinted;
+    float _e90 = covers;
+    tinted = (_e89 * _e90);
     if (DST_READ) {
-        float _e92 = _group_1_binding_0_fs.to_local[0].w;
-        float _e97 = _group_1_binding_0_fs.to_local[1].w;
-        vec2 corner = vec2(_e92, _e97);
+        float _e97 = _group_1_binding_0_fs.to_local[0].w;
+        float _e102 = _group_1_binding_0_fs.to_local[1].w;
+        vec2 corner = vec2(_e97, _e102);
         if (DST_SAMPLED) {
             vec2 ndc = (in_.clip.xy / vec2(in_.clip.z));
             place = vec2((0.5 + (0.5 * ndc.x)), (0.5 - (0.5 * ndc.y)));
@@ -1241,32 +1269,34 @@ void main() {
                 vec2 size = vec2((packed_size - (4096.0 * high_7)), high_7);
                 place = ((in_.position.xy - corner) / size);
             }
-            vec2 _e139 = place;
-            vec4 _e141 = textureLod(_group_0_binding_2_fs, vec2(_e139), 0.0);
-            under = _e141;
+            vec2 _e144 = place;
+            vec4 _e146 = textureLod(_group_0_binding_2_fs, vec2(_e144), 0.0);
+            under = _e146;
         } else {
-            vec4 _e148 = texelFetch(_group_0_binding_2_fs, ivec2((in_.position.xy - corner)), 0);
-            under = _e148;
+            vec4 _e153 = texelFetch(_group_0_binding_2_fs, ivec2((in_.position.xy - corner)), 0);
+            under = _e153;
         }
-        vec4 _e153 = tinted;
-        vec4 _e154 = under;
-        vec4 _e158 = blend_tint(((packed_modes >> 5u) & 31), _e153, _e154, float((packed_modes >> 10u)));
-        tinted = _e158;
+        vec4 _e158 = tinted;
+        vec4 _e159 = under;
+        vec4 _e163 = blend_tint(((packed_modes >> 5u) & 31), _e158, _e159, float((packed_modes >> 10u)));
+        tinted = _e163;
     }
     position_1 = in_.position;
     if (false) {
-        vec4 _e179 = tinted;
-        vec4 _e180 = position_1;
-        vec4 _e182 = dithered_gradient(_e179, _e180.xy);
-        tinted = _e182;
+        vec4 _e184 = tinted;
+        vec4 _e185 = position_1;
+        vec4 _e187 = dithered_gradient(_e184, _e185.xy);
+        tinted = _e187;
     } else {
-        vec4 _e183 = tinted;
-        vec4 _e184 = position_1;
-        vec4 _e186 = dithered(_e183, _e184.xy);
-        tinted = _e186;
+        if (true) {
+            vec4 _e191 = tinted;
+            vec4 _e192 = position_1;
+            vec4 _e194 = dithered(_e191, _e192.xy);
+            tinted = _e194;
+        }
     }
-    vec4 _e187 = tinted;
-    _fs2p_location0 = _e187;
+    vec4 _e195 = tinted;
+    _fs2p_location0 = _e195;
     return;
 }
 

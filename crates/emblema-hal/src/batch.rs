@@ -720,6 +720,20 @@ impl BatchDraw {
                 let at = crate::material::layout::TEXTURE_SIZE;
                 out[at] = texture.extent.width as f32;
                 out[at + 1] = texture.extent.height as f32;
+                if let Material::Image { source, .. } = &self.material {
+                    let size = [out[at], out[at + 1]];
+                    let bounds = &mut out[crate::material::layout::IMAGE_BOUNDS..][..4];
+                    for axis in 0..2 {
+                        // Half a texel in, and no further out than what is
+                        // selected: for one under a texel, or flipped, the
+                        // half texel leads outside it.
+                        let half = 0.5 / size[axis];
+                        let (from, to) = (source[axis], source[axis + 2]);
+                        let (near, far) = (from + half, to - half);
+                        bounds[axis] = near.min(far).max(from.min(to));
+                        bounds[axis + 2] = near.max(far).min(from.max(to));
+                    }
+                }
             }
         }
         if let Material::Blur { slot, step, .. } = &self.material {
@@ -2274,6 +2288,62 @@ mod tests {
             gradient.to_uniform_sampling(eight_bit, true, texture_of),
             gradient.to_uniform(eight_bit)
         );
+    }
+
+    /// An image carries the coordinates it may be read between: half a texel
+    /// inside what it selects, and the whole of a selection that is flipped or
+    /// under a texel, as `sample_image` has them. One that is tiled or read by another quality has the
+    /// images variant and not the plain one.
+    #[test]
+    fn an_image_carries_the_bounds_it_is_read_in() {
+        use crate::material::{layout::IMAGE_BOUNDS, Sampling, TileMode};
+        let image = |source, tile, sampling| {
+            draw_of(Material::Image {
+                to_local: [0.0; 12],
+                slot: 0,
+                alpha: 1.0,
+                tile,
+                sampling,
+                source,
+                tint: [1.0; 4],
+            })
+        };
+        let clamped = [TileMode::Clamp; 2];
+        let bounds = |source| {
+            let packed = image(source, clamped, Sampling::Linear).to_uniform_sampling(
+                crate::PixelFormat::Rgba8Unorm,
+                true,
+                |_| {
+                    Some(SampledTexture {
+                        extent: Extent2D::new(8, 4),
+                        filtered: true,
+                    })
+                },
+            );
+            let at = IMAGE_BOUNDS;
+            [packed[at], packed[at + 1], packed[at + 2], packed[at + 3]]
+        };
+        assert_eq!(bounds([0.0, 0.0, 1.0, 1.0]), [0.0625, 0.125, 0.9375, 0.875]);
+        assert_eq!(bounds([1.0, 0.0, 0.5, 1.0]), [0.5, 0.125, 1.0, 0.875]);
+        assert_eq!(bounds([0.5, 0.5, 0.5, 0.5]), [0.5, 0.5, 0.5, 0.5]);
+
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        let variant = |tile, sampling| image(whole, tile, sampling).shader_variant().material;
+        for sampling in [Sampling::Linear, Sampling::Nearest] {
+            assert_eq!(
+                variant(clamped, sampling),
+                crate::MaterialVariant::PlainImage
+            );
+        }
+        for (tile, sampling) in [
+            (clamped, Sampling::Cubic),
+            (clamped, Sampling::Mipmap),
+            (clamped, Sampling::Halving),
+            ([TileMode::Clamp, TileMode::Decal], Sampling::Linear),
+            ([TileMode::Repeat, TileMode::Clamp], Sampling::Linear),
+        ] {
+            assert_eq!(variant(tile, sampling), crate::MaterialVariant::Image);
+        }
     }
 
     /// Two taps of a blur are one read only where the sampler blends what lies

@@ -29,6 +29,7 @@ const bool MESHES = true;
 const bool SHAPES = true;
 const bool PASSES = true;
 const bool GRADIENTS = true;
+const bool PLAIN_IMAGES = false;
 const bool FILTERS = true;
 const bool TINT_BLENDS = true;
 const bool DST_READ = true;

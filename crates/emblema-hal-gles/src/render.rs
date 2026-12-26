@@ -1070,9 +1070,11 @@ impl GlesContext {
 
     /// Link one more variant of the built-in program, in its plain form,
     /// ahead of the first draw that needs it: [`MaterialVariant::Shape`] for
-    /// rounded rectangles and shadows, [`MaterialVariant::Image`] for images
-    /// and composited layers. [`GlesContext::prepare_pipelines`] links the
-    /// core and gradient variants alone.
+    /// rounded rectangles and shadows, [`MaterialVariant::PlainImage`] for
+    /// composited layers and most images, [`MaterialVariant::Image`] for
+    /// images tiled, or read by another quality than linear and nearest.
+    /// [`GlesContext::prepare_pipelines`] links the core and gradient variants
+    /// alone.
     ///
     /// The format and sample count make no difference, as there.
     /// [`MaterialVariant::Runtime`] is refused: its fragment stage is a
@@ -1153,6 +1155,7 @@ fn solid_variant(variant: ShaderVariant) -> SolidVariant {
         MaterialVariant::Shape => SolidKinds::Shapes,
         MaterialVariant::Pass => SolidKinds::Passes,
         MaterialVariant::Gradient => SolidKinds::Gradients,
+        MaterialVariant::PlainImage => SolidKinds::PlainImages,
     };
     SolidVariant {
         kinds,

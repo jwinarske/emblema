@@ -2208,8 +2208,9 @@ a driver checks them itself is not one to test with a crash inside it.
 The shader variant is which parts of `solid.wgsl` a pipeline is built with
 (`ShaderVariant`, from `BatchDraw::shader_variant`): the core — a solid color,
 the gradients and glyphs — alone or with one of meshes, shapes or the
-blur and morphology passes; or images alone; or the commonest gradients alone
-(linear and radial, two to four stops, clamped). And whether the draw filters
+blur and morphology passes; or images alone; or the commonest images alone
+(clamped and read once, as every composited layer is); or the commonest
+gradients alone (linear and radial, two to four stops, clamped). And whether the draw filters
 its color, blends its tint by a mode other than `Modulate`, and reads what is
 under it. Each part is behind an `override` in the source, and the build step
 emits a translation for each set (`SolidVariant::COUNT`) with the parts it
@@ -2238,7 +2239,7 @@ of those two variants.
 What else a first screen draws with is its application's to know, and
 `prepare_variant(format, samples, variant)` builds one more variant's
 source-over pipelines the same way: the shape variant for rounded rectangles
-and shadows, the image variant for images and composited layers. A Flutter
+and shadows, the plain image variant for composited layers and images. A Flutter
 counter's first frame, hover and click draw with both. A variant that reads its
 destination gets `Src` pipelines as well. Each is a compile of
 its own, so it goes with a step that prepares once and keeps what the driver

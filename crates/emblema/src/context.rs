@@ -404,8 +404,10 @@ impl Context {
     /// gradient ones:
     /// [`MaterialVariant::Shape`](crate::MaterialVariant::Shape) for
     /// rounded rectangles and shadows,
-    /// [`MaterialVariant::Image`](crate::MaterialVariant::Image) for
-    /// images and composited layers. On a device without advanced blending
+    /// [`MaterialVariant::PlainImage`](crate::MaterialVariant::PlainImage) for
+    /// composited layers and most images, and
+    /// [`MaterialVariant::Image`](crate::MaterialVariant::Image) for images
+    /// tiled, or read by another quality than linear and nearest. On a device without advanced blending
     /// (`Capabilities::advanced_blend`), a canvas made
     /// `with_advanced_blends_in_shader` draws an advanced mode with the
     /// variant that has `reads_destination`, whatever the mode.
