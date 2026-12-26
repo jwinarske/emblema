@@ -443,7 +443,12 @@ impl GlesContext {
             let mut paints = vec![0u8; batch.draw_count().max(1) * program.paint_stride];
             for (index, draw) in batch.draws().iter().enumerate() {
                 let packed = draw.to_uniform_sampling(target_format, !writes_only, |slot| {
-                    textures.get(slot as usize).map(|texture| texture.extent())
+                    textures
+                        .get(slot as usize)
+                        .map(|texture| emblema_hal::SampledTexture {
+                            extent: texture.extent(),
+                            filtered: !self.capabilities().samples_nearest(texture.format()),
+                        })
                 });
                 let at = index * program.paint_stride;
                 paints[at..at + MATERIAL_BYTES].copy_from_slice(cast_bytes(&packed));

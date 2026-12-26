@@ -1040,9 +1040,12 @@ fn disc_coverage(point: vec2<f32>, axes: vec2<f32>) -> f32 {
 /// radius of sixteen, thirty-three taps against a thousand and eighty-nine.
 ///
 /// The weights are computed rather than looked up. A table would need a size
-/// chosen in advance and a branch per size; an exponential per tap is a handful
-/// of instructions on hardware that has one, and this is bandwidth-bound long
-/// before it is arithmetic-bound.
+/// chosen in advance and a branch per size; each weight here is two multiplies
+/// from the one before it.
+///
+/// Along an axis of the texture two taps are one read, which is most of what a
+/// pass costs: on a Raspberry Pi 5 a layer of 1920x1080 blurred by a deviation
+/// of eight takes over a third less time than with a read to a tap (#515).
 fn blur_along_axis(clip: vec3<f32>) -> vec4<f32> {
     let uv = to_gradient_space(clip);
     let step = paint.geometry.zw;
@@ -1083,24 +1086,49 @@ fn blur_along_axis(clip: vec3<f32>) -> vec4<f32> {
     let spread = max(reach / max_taps, 1.0);
     let taps = min(ceil(reach / spread), max_taps);
 
-    // Hoisted out of the loop, which the compiler may or may not do for a
-    // divide by a uniform expression.
-    let denominator = -0.5 / (sigma * sigma);
-    var total = vec4<f32>(0.0);
-    var weight_sum = 0.0;
-    var i = -taps;
+    // The curve at each tap from the one before it, with no exponential per
+    // tap. At equal steps the ratio of one weight to the last falls by one
+    // factor each time: `weight` is the curve, `ratio` takes it to the next
+    // tap and `fall` takes the ratio to the next ratio.
+    let last = exp(-0.5 * spread * spread / (sigma * sigma));
+    let fall = last * last;
+    var ratio = last;
+    var weight = 1.0;
+
+    // Clamped, so the edge extends rather than the blur pulling in
+    // transparent black from outside and darkening the border. The target
+    // is sized to the content, so there is nothing outside worth reading.
+    var total = textureSampleLevel(
+        image_texture, image_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+    var weight_sum = 1.0;
+
+    // Along one axis of the texture with a tap to a texel, two neighbors are
+    // one read: the sampler blends the two texels it falls between, and placed
+    // by their weights it returns both in the proportion they are wanted in.
+    // Whether this draw is one of those is decided where its texture is known;
+    // see `layout::BLUR_PAIRS`. And with the taps spread apart a read already
+    // blends two texels that are not both taps.
+    let paired = spread == 1.0 && paint.params.w > 0.5;
+    var i = 1.0;
     loop {
         if (i > taps) { break; }
-        // Weighted by where the tap actually lands, not by which tap it is.
-        let offset = i * spread;
-        let weight = exp(offset * offset * denominator);
-        // Clamped, so the edge extends rather than the blur pulling in
-        // transparent black from outside and darkening the border. The target
-        // is sized to the content, so there is nothing outside worth reading.
-        let coord = clamp(uv + step * offset, vec2<f32>(0.0), vec2<f32>(1.0));
-        total = total + textureSampleLevel(image_texture, image_sampler, coord, 0.0) * weight;
-        weight_sum = weight_sum + weight;
+        weight = weight * ratio;
+        ratio = ratio * fall;
+        var offset = i * spread;
+        var both = weight;
         i = i + 1.0;
+        if (paired && i <= taps) {
+            weight = weight * ratio;
+            ratio = ratio * fall;
+            both = both + weight;
+            offset = offset + weight / both;
+            i = i + 1.0;
+        }
+        let ahead = clamp(uv + step * offset, vec2<f32>(0.0), vec2<f32>(1.0));
+        let behind = clamp(uv - step * offset, vec2<f32>(0.0), vec2<f32>(1.0));
+        total = total + (textureSampleLevel(image_texture, image_sampler, ahead, 0.0)
+            + textureSampleLevel(image_texture, image_sampler, behind, 0.0)) * both;
+        weight_sum = weight_sum + 2.0 * both;
     }
     // Normalized by what was actually summed rather than by the analytic
     // integral, so a truncated tail does not darken the result.

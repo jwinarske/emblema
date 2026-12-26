@@ -119,7 +119,12 @@ pub fn build(
     let blends = !ctx.capabilities().writes_without_blending(target_format);
     for (index, draw) in batch.draws().iter().enumerate() {
         let packed = draw.to_uniform_sampling(target_format, blends, |slot| {
-            textures.get(slot as usize).map(|texture| texture.extent())
+            textures
+                .get(slot as usize)
+                .map(|texture| emblema_hal::SampledTexture {
+                    extent: texture.extent(),
+                    filtered: !ctx.capabilities().samples_nearest(texture.format()),
+                })
         });
         let at = index * stride as usize;
         let words = cast_bytes(&packed);

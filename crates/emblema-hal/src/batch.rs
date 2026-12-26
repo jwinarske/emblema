@@ -691,13 +691,14 @@ impl BatchDraw {
         out
     }
 
-    /// [`to_uniform`](Self::to_uniform), with the size of the texture an image
-    /// or a mesh samples written where the shader reads it.
+    /// [`to_uniform`](Self::to_uniform), with what the shader has to know of
+    /// the texture it samples: its size for an image or a mesh, and for a blur
+    /// whether two taps may be one read.
     ///
-    /// `extent_of` answers for a slot with the extent of the texture bound
-    /// there, which only the backend knows. Every other material ignores it.
-    /// A slot it cannot answer for leaves the size at zero, and the backend
-    /// has already refused a batch that names a slot nobody supplied.
+    /// `texture_of` answers for a slot with the texture bound there, which
+    /// only the backend knows. Every other material ignores it. A slot it
+    /// cannot answer for leaves the size at zero, and the backend has already
+    /// refused a batch that names a slot nobody supplied.
     ///
     /// See [`TEXTURE_SIZE`](crate::material::layout::TEXTURE_SIZE) for why the
     /// shader does not ask the texture itself.
@@ -711,14 +712,19 @@ impl BatchDraw {
         &self,
         target: crate::PixelFormat,
         blends: bool,
-        extent_of: impl Fn(u32) -> Option<Extent2D>,
+        texture_of: impl Fn(u32) -> Option<SampledTexture>,
     ) -> [f32; crate::MATERIAL_FLOATS] {
         let mut out = self.to_uniform(target);
         if let Material::Image { slot, .. } | Material::Mesh { slot, .. } = &self.material {
-            if let Some(extent) = extent_of(*slot) {
+            if let Some(texture) = texture_of(*slot) {
                 let at = crate::material::layout::TEXTURE_SIZE;
-                out[at] = extent.width as f32;
-                out[at + 1] = extent.height as f32;
+                out[at] = texture.extent.width as f32;
+                out[at + 1] = texture.extent.height as f32;
+            }
+        }
+        if let Material::Blur { slot, step, .. } = &self.material {
+            if texture_of(*slot).is_some_and(|texture| texture.pairs_taps(*step)) {
+                out[crate::material::layout::BLUR_PAIRS] = 1.0;
             }
         }
         // Above the two modes `to_uniform` packs there, each below 32. Not in a
@@ -730,6 +736,30 @@ impl BatchDraw {
             out[crate::material::layout::FILTER_PARAMS + 1] += 1024.0;
         }
         out
+    }
+}
+
+/// What a backend says of a texture a draw samples. See
+/// [`BatchDraw::to_uniform_sampling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampledTexture {
+    pub extent: Extent2D,
+    /// Whether the sampler blends between texels. Not where the device cannot
+    /// filter the format
+    /// ([`Capabilities::samples_nearest`](crate::Capabilities::samples_nearest)).
+    pub filtered: bool,
+}
+
+impl SampledTexture {
+    /// Whether two taps a `step` apart, in this texture's coordinates, can be
+    /// one read between them: one texel along one axis, and as good as nothing
+    /// along the other, which a quarter turn leaves a trace of.
+    fn pairs_taps(&self, step: [f32; 2]) -> bool {
+        const NEAR: f32 = 1e-3;
+        let along = (step[0] * self.extent.width as f32).abs();
+        let across = (step[1] * self.extent.height as f32).abs();
+        let one = |texels: f32| (texels - 1.0).abs() < NEAR;
+        self.filtered && ((one(along) && across < NEAR) || (one(across) && along < NEAR))
     }
 }
 
@@ -2209,9 +2239,15 @@ mod tests {
                 height: 7,
             },
         ];
-        let extent_of = |slot: u32| sizes.get(slot as usize).copied();
+        let texture_of = |slot: u32| {
+            let extent = *sizes.get(slot as usize)?;
+            Some(SampledTexture {
+                extent,
+                filtered: true,
+            })
+        };
         let size_of = |material: Material| {
-            let packed = draw_of(material).to_uniform_sampling(eight_bit, true, extent_of);
+            let packed = draw_of(material).to_uniform_sampling(eight_bit, true, texture_of);
             [packed[TEXTURE_SIZE], packed[TEXTURE_SIZE + 1]]
         };
         let image = |slot| Material::Image {
@@ -2235,9 +2271,39 @@ mod tests {
         assert_eq!(size_of(image(5)), [0.0, 0.0]);
         let gradient = draw_of(wash());
         assert_eq!(
-            gradient.to_uniform_sampling(eight_bit, true, extent_of),
+            gradient.to_uniform_sampling(eight_bit, true, texture_of),
             gradient.to_uniform(eight_bit)
         );
+    }
+
+    /// Two taps of a blur are one read only where the sampler blends what lies
+    /// between them, and that is the two of them and nothing else (#515).
+    #[test]
+    fn a_blur_pairs_its_taps_only_along_an_axis_of_a_texture_that_is_filtered() {
+        let extent = Extent2D::new(200, 50);
+        let paired = |step: [f32; 2], filtered: bool| {
+            let blur = Material::Blur {
+                to_local: [0.0; 12],
+                slot: 0,
+                step,
+                sigma: 3.0,
+            };
+            let packed =
+                draw_of(blur).to_uniform_sampling(crate::PixelFormat::Rgba8Unorm, true, |_| {
+                    Some(SampledTexture { extent, filtered })
+                });
+            packed[crate::material::layout::BLUR_PAIRS] == 1.0
+        };
+        let (w, h) = (1.0 / 200.0, 1.0 / 50.0);
+        assert!(paired([w, 0.0], true) && paired([0.0, h], true));
+        assert!(paired([-w, 0.0], true), "the other way along it");
+        assert!(paired([-4.4e-8 * w, h], true), "a quarter turn");
+        assert!(!paired([w, 0.0], false), "read at the nearest texel");
+        assert!(!paired([0.6 * w, 0.8 * h], true), "off the axes");
+        assert!(!paired([0.9999 * w, 0.0141 * h], true), "a degree off them");
+        assert!(!paired([0.5 * w, 0.0], true), "half a texel");
+        assert!(!paired([2.0 * w, 0.0], true), "two texels");
+        assert!(!paired([f32::NAN, 0.0], true));
     }
 
     /// A batch with no effect still has bytes to bind, and only a vector.

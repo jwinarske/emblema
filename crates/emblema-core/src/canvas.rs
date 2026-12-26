@@ -7493,7 +7493,7 @@ impl Canvas {
 
     /// How far to shrink a target before blurring it, as a power of two.
     ///
-    /// A blur pass reads a tap for every texel of its radius, and the radius
+    /// A blur pass takes a tap for every texel of its radius, and the radius
     /// is about 1.7 deviations, so the cost of a pass grows with the deviation
     /// for as long as the image stays the size it was. Upstream answers this
     /// by blurring a smaller copy, and so does this: halved, the same blur is

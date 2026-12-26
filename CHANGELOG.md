@@ -80,6 +80,21 @@ x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
 pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
 keeps the size it was opened with (#526).
 
+**A blur reads its layer about half as often.** Two taps along an axis are
+one read placed between them, and a tap's weight comes from the one before it
+and not from an exponential. On a Raspberry Pi 5 a frame of one 1920x1080
+layer takes about a quarter less at a deviation of 4 and over a third less at
+8, 60 ms to 37 in one session and 76 to 50 in another. A
+pixel is up to 3 levels of 255 from what it was, and nearly all are what they
+were. A blur turned off the target's axes keeps a read to a tap, and so does
+one of a 32-bit float layer where the device cannot filter that. A turned one
+gains about a tenth on that board and is a tenth slower at one deviation of
+the four measured on a GC7000UL (#515).
+
+A backend outside this workspace answers `BatchDraw::to_uniform_sampling` with
+a `SampledTexture`, the texture's extent and whether it is filtered, where it
+gave the extent alone. One that gives no answer for a blur draws it as before.
+
 **A layer off the target overwrites nothing.** A layer whose bounds are
 wholly off its target is given the whole target, so that a wrong bound loses
 no drawing. In a mode that writes where the layer is empty, such as `Src` or
