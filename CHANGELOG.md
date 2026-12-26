@@ -80,6 +80,13 @@ x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
 pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
 keeps the size it was opened with (#526).
 
+**A backdrop filter off the target filters nothing.** A layer that filters
+its backdrop and is given bounds wholly off its target, as a frosted panel
+moved past the edge of the frame is, filtered the whole target. What is drawn
+in such a layer is still kept, unless its blend mode or color filter would
+write past those bounds: then nothing of it is. A panel stated by a clip was
+right already (#595).
+
 **A blur wider than a deviation of eight is run on a smaller copy.** A blur
 pass reads a tap for every texel of its radius, and until now the image was
 only made smaller once the radius outgrew the thirty-two taps a pass may
