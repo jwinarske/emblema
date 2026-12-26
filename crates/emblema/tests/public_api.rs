@@ -20190,7 +20190,7 @@ fn points_drawn_one_at_a_time_cut_the_pass_once_in_the_shader() {
             true => Paint::fill(Color::srgb(0.35, 0.5, 0.8, 1.0)).with_mask_blur(blur),
         }
         .with_style(emblema::Style::Stroke(stroke))
-        .with_blend(emblema::BlendMode::Multiply);
+        .with_blend(emblema::BlendMode::Darken);
         let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(in_shader);
         canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
         let calls: Vec<&[Vec2]> = match a_call_each {

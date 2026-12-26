@@ -118,6 +118,16 @@ turn this off with the new `Canvas::with_advanced_blend_factors`: the blend unit
 does not hold a color to that range as the shader does, and does not blend the
 other at all.
 
+**`Multiply` no longer copies what is under it where that is opaque.** Over an
+opaque destination it has blend factors as well, and a canvas that blends the
+advanced modes in the shader leaves it to the blend unit where it can tell that
+its target is opaque: cleared to an opaque color, or covered by an opaque
+`draw_rect` with nothing clipping it, with nothing drawn since that can lower its
+alpha. Elsewhere, and for strokes and meshes, it reads a copy as before. A
+`Batch` recorded by hand says so with `Batch::set_onto_opaque`; `BatchDraw` has a
+new field, `onto_opaque`, and `BlendMode` two new questions,
+`factors_on_opaque` and `keeps_opaque`.
+
 **A mask blur under an image filter keeps its halo.** The layer the filter
 works on was sized for the shape without its blur, which cut the halo off
 beside a shape partly off the target. A stroke's miter was cut off the same

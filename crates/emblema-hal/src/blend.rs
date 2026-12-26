@@ -365,6 +365,35 @@ impl BlendMode {
         })
     }
 
+    /// The factors this mode blends with where the destination is known to be
+    /// opaque: [`Self::factors`], and for `Multiply`, which has none for any
+    /// destination, its own.
+    ///
+    /// `Multiply` leaves the source as it is where nothing is under it, and no
+    /// factor says that. Over an opaque destination what is left is
+    /// `s * d + d * (1 - sa)`, and an alpha of one by the same factors.
+    pub const fn factors_on_opaque(self) -> Option<BlendFactors> {
+        match self {
+            Self::Multiply => Some(BlendFactors::new(
+                BlendFactor::DstColor,
+                BlendFactor::OneMinusSrcAlpha,
+            )),
+            _ => self.factors(),
+        }
+    }
+
+    /// Whether a draw in this mode leaves an opaque destination opaque,
+    /// whatever the draw's own alpha.
+    ///
+    /// Not said of `Plus`, whose alpha comes to more than one on a target that
+    /// can hold it.
+    pub const fn keeps_opaque(self) -> bool {
+        matches!(
+            self,
+            Self::Dst | Self::SrcOver | Self::DstOver | Self::SrcATop
+        ) || self.is_advanced()
+    }
+
     /// Whether the destination contributes to the result.
     ///
     /// A mode that ignores it can skip loading the target on a tiler, which is
@@ -759,7 +788,10 @@ mod tests {
 
     /// The blend equation, as the hardware applies it.
     fn blend(mode: BlendMode, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
-        let f = mode.factors().expect("Porter-Duff mode");
+        blend_by(mode.factors().expect("a mode with factors"), src, dst)
+    }
+
+    fn blend_by(f: BlendFactors, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
         let mut out = [0.0f32; 4];
         for channel in 0..4 {
             out[channel] = (src[channel] * value(f.src, src, dst, channel)
@@ -868,6 +900,40 @@ mod tests {
                     close(got, want),
                     "{src:?} on {dst:?}: {got:?}, not {want:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_factors_of_multiply_are_its_formula_on_an_opaque_destination() {
+        let levels = [0.0, 0.2, 0.5, 0.9, 1.0];
+        let factors = BlendMode::Multiply.factors_on_opaque().expect("factors");
+        for alpha in levels {
+            for red in levels {
+                let src = [red * alpha, 0.35 * alpha, alpha, alpha];
+                for under in levels {
+                    let dst = [under, 0.6, 1.0 - under, 1.0];
+                    let want = blend_advanced(BlendMode::Multiply, src, dst).expect("advanced");
+                    let got = blend_by(factors, src, dst);
+                    assert!(
+                        close(got, want),
+                        "{src:?} on {dst:?}: {got:?}, not {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_modes_that_keep_an_opaque_destination_do() {
+        for mode in BlendMode::ALL.iter().filter(|mode| mode.keeps_opaque()) {
+            for alpha in [0.0, 0.3, 1.0] {
+                let (src, dst) = ([0.2 * alpha, 0.0, alpha, alpha], [0.4, 0.5, 0.6, 1.0]);
+                let out = match mode.is_advanced() {
+                    true => blend_advanced(*mode, src, dst).expect("advanced"),
+                    false => blend(*mode, src, dst),
+                };
+                assert!((out[3] - 1.0).abs() < 1e-6, "{mode} at {alpha}: {out:?}");
             }
         }
     }

@@ -36,7 +36,7 @@ use glam::Vec2;
 const SIZE: Extent2D = Extent2D::new(256, 256);
 
 const MODES: [BlendMode; 6] = [
-    BlendMode::Multiply,
+    BlendMode::Darken,
     BlendMode::Screen,
     BlendMode::Overlay,
     BlendMode::Difference,
@@ -159,7 +159,7 @@ fn blends(every_read_cuts: bool) -> Recording {
     canvas.restore();
     // Inside a layer, which has a pass and a copy of its own, and whose
     // composite is itself a read of what is under the layer.
-    canvas.save_layer(Layer::opacity(0.8).with_blend(BlendMode::Multiply));
+    canvas.save_layer(Layer::opacity(0.8).with_blend(BlendMode::Darken));
     for column in 0..6 {
         let at = Vec2::new(20.0 + 38.0 * column as f32, 226.0);
         plain(&mut canvas, at, offsets[which % offsets.len()], which);
@@ -289,7 +289,7 @@ fn awkward(every_read_cuts: bool, smooth: bool) -> Recording {
         .expect("where the layer lands");
     canvas.save_layer_bounds(
         Layer::opacity(1.0)
-            .with_blend(BlendMode::Multiply)
+            .with_blend(BlendMode::Darken)
             .with_matrix(glam::Affine2::from_translation(Vec2::new(100.0, 0.0))),
         rect(20.0, 44.0, 24.0, 16.0),
     );
@@ -484,7 +484,7 @@ fn a_draw_over_the_next_read_is_what_cuts_again() {
     // is given in place of a cut.
     let recorded = |between: Rect| {
         let mut canvas = ground(false, true);
-        let paint = Paint::fill(hue(1, 1.0)).with_blend(BlendMode::Multiply);
+        let paint = Paint::fill(hue(1, 1.0)).with_blend(BlendMode::Darken);
         canvas
             .draw_rect(Rect::new(10.0, 20.0, 245.0, 60.0), &paint)
             .expect("the first read");
