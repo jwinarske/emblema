@@ -2151,8 +2151,10 @@ the fence waiter.
 A pass's multisample color buffer and its stencil buffer are the exception:
 transient in what they hold, and **kept between submissions** in what they are.
 A context keeps one of each by extent, format and sample count, shared by
-every submission using it, and up to two of each that none is using, the
-least recently used freed to make room; `VulkanContext::release_pass_buffers`
+every submission using it, and keeps what a frame used for the next, up to
+seven of each. Making one of a new size frees the least recently used where
+more than two are idle, and one that 60 submissions have finished without over
+at least a second is freed; `VulkanContext::release_pass_buffers`
 gives them all back, those in use when their fences retire. They were allocated
 and freed inside every submission until that was measured on a PowerVR
 BXE-4-32, where at 1280x720 and four samples it was 3.5 ms of a frame's 12:

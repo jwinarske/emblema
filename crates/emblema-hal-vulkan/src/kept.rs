@@ -30,21 +30,39 @@
 //! none of what is counted here. Making and freeing them still costs what
 //! it did, which is what keeping them is for.
 //!
-//! # Why so few
+//! # Which are kept
 //!
-//! [`CAPACITY`] of each that nothing is using. A buffer here is the size of
-//! its target times its sample count, 33 MB for a 1920x1080 target at four
-//! samples, so keeping one per size ever drawn would hold memory nothing uses.
-//! Two covers a frame and the layers inside it where those are one size; a frame
-//! of more has them all in use at once, up to `recorded::SIZES_RECORDED`. A submission that finds none
-//! makes its own, and the least recently used of those idle is freed to make
-//! room.
+//! A buffer here is the size of its target times its sample count, 33 MB for a
+//! 1920x1080 target at four samples, so keeping one per size ever drawn would
+//! hold memory nothing uses. Keeping a fixed few is no better: at two, a frame
+//! with layers of three sizes made all of them again every frame.
+//!
+//! So what a frame used is kept for the next, up to
+//! `recorded::SIZES_RECORDED`, the most one submission holds, and two things
+//! bound it. Making a buffer where more than [`CAPACITY`] are idle first frees
+//! one of them, the least recently used: a frame whose sizes all repeat makes
+//! none and loses none, and one whose layers change size replaces old buffers
+//! with new, with at most [`CAPACITY`] stale ones beside what it uses. And a
+//! buffer that [`IDLE_SUBMISSIONS`] have finished without, over at least
+//! [`IDLE_TIME`], is freed, where a size drawn once stayed until another
+//! pushed it out.
 
+use crate::recorded::SIZES_RECORDED;
 use ash::vk;
 use emblema_hal::{Extent2D, PixelFormat};
+use std::time::{Duration, Instant};
 
-/// How many buffers of each kind are kept with no submission using them.
+/// How many buffers of each kind may be idle while another is made.
 pub(crate) const CAPACITY: usize = 2;
+
+/// How many submissions finish without a buffer before it may be freed: about
+/// a second of frames.
+pub(crate) const IDLE_SUBMISSIONS: u64 = 60;
+
+/// And for how long it has been idle by then. A submission is not always a
+/// frame: each texture written and waited for is one, and a page of images
+/// loaded between two frames would take every buffer from the second.
+pub(crate) const IDLE_TIME: Duration = Duration::from_secs(1);
 
 /// What makes one multisample color buffer usable in place of another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +91,10 @@ struct Entry<K, T> {
     id: u64,
     /// The submissions using it.
     users: usize,
+    /// The count of finished submissions when its last user released it.
+    released: u64,
+    /// When a submission first finished with it idle since then.
+    idle_since: Option<Instant>,
     /// Freed once `users` is none, whatever the capacity: given back by
     /// [`Kept::drain`] while a submission still had it.
     doomed: bool,
@@ -83,13 +105,16 @@ struct Entry<K, T> {
 pub(crate) struct Kept<K, T> {
     buffers: Vec<Entry<K, T>>,
     next: u64,
+    /// Submissions finished so far.
+    finished: u64,
 }
 
 impl<K, T> Default for Kept<K, T> {
     fn default() -> Self {
         Self {
-            buffers: Vec::with_capacity(CAPACITY + 1),
+            buffers: Vec::with_capacity(SIZES_RECORDED + 1),
             next: 0,
+            finished: 0,
         }
     }
 }
@@ -103,6 +128,7 @@ impl<K: PartialEq, T> Kept<K, T> {
             .position(|e| !e.doomed && &e.key == key)?;
         let mut entry = self.buffers.remove(at);
         entry.users += 1;
+        entry.idle_since = None;
         let id = Use(entry.id);
         self.buffers.push(entry);
         let entry = self.buffers.last().expect("pushed above");
@@ -118,37 +144,90 @@ impl<K: PartialEq, T> Kept<K, T> {
             buffer,
             id,
             users: 1,
+            released: 0,
+            idle_since: None,
             doomed: false,
         });
         let entry = self.buffers.last().expect("pushed above");
         (Use(id), &entry.buffer)
     }
 
-    /// One submission fewer using a buffer. What that leaves past the
-    /// capacity, or given back while in use, is the caller's to destroy.
+    /// One submission fewer using a buffer. What that leaves idle past
+    /// [`SIZES_RECORDED`], or given back while in use, is the caller's to
+    /// destroy.
     #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
     pub(crate) fn release(&mut self, id: Use) -> Vec<T> {
+        let finished = self.finished;
         if let Some(entry) = self.buffers.iter_mut().find(|e| e.id == id.0) {
             entry.users = entry.users.saturating_sub(1);
+            entry.released = finished;
         }
-        self.trim()
+        self.trim(SIZES_RECORDED)
     }
 
-    /// The idle buffers past the capacity, the least recently used first, and
-    /// the doomed ones no submission has.
-    fn trim(&mut self) -> Vec<T> {
-        let mut freed = Vec::new();
+    /// Before a buffer is made: the least recently used of the idle ones, to
+    /// destroy first, where more than [`CAPACITY`] are idle.
+    ///
+    /// One for the one made, and not all past the capacity: where a frame has
+    /// a layer of a new size, the oldest idle buffer is that layer's old one,
+    /// and those after it are what the rest of the frame is about to use.
+    /// Where the layer is one more than the frame had, that oldest is wanted
+    /// after all, and the frame makes the rest again, once.
+    #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
+    pub(crate) fn make_room(&mut self) -> Vec<T> {
+        let idle = self.buffers.iter().filter(|e| e.users == 0).count();
+        self.trim(CAPACITY.max(idle.saturating_sub(1)))
+    }
+
+    /// Counts a submission that finished by `now`, and returns the idle
+    /// buffers that more than [`IDLE_SUBMISSIONS`] have finished without, over
+    /// [`IDLE_TIME`] or longer. Nothing is allocated where there is none,
+    /// which is nearly every time.
+    #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<T> {
+        self.finished += 1;
+        let finished = self.finished;
+        for entry in self.buffers.iter_mut().filter(|e| e.users == 0) {
+            entry.idle_since.get_or_insert(now);
+        }
+        self.take(|e| {
+            finished - e.released > IDLE_SUBMISSIONS
+                && e.idle_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_TIME)
+        })
+    }
+
+    /// Every idle buffer, to destroy.
+    #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
+    pub(crate) fn take_idle(&mut self) -> Vec<T> {
+        self.trim(0)
+    }
+
+    /// The idle buffers past `most`, the least recently used first, and the
+    /// doomed ones no submission has.
+    fn trim(&mut self, most: usize) -> Vec<T> {
+        let idle = self.buffers.iter().filter(|e| e.users == 0).count();
+        let mut over = idle.saturating_sub(most);
+        self.take(|e| {
+            let past = over > 0;
+            over = over.saturating_sub(1);
+            past || e.doomed
+        })
+    }
+
+    /// Removes the idle buffers `freed` says yes to, asked of each once, the
+    /// least recently used first.
+    fn take(&mut self, mut freed: impl FnMut(&Entry<K, T>) -> bool) -> Vec<T> {
+        let mut taken = Vec::new();
         let mut at = 0;
         while at < self.buffers.len() {
-            let entry = &self.buffers[at];
-            let idle = self.buffers.iter().filter(|e| e.users == 0).count();
-            if entry.users == 0 && (entry.doomed || idle > CAPACITY) {
-                freed.push(self.buffers.remove(at).buffer);
+            if self.buffers[at].users == 0 && freed(&self.buffers[at]) {
+                taken.push(self.buffers.remove(at).buffer);
             } else {
                 at += 1;
             }
         }
-        freed
+        taken
     }
 
     /// Everything no submission is using, for destroying. A buffer still in
@@ -157,7 +236,7 @@ impl<K: PartialEq, T> Kept<K, T> {
         for entry in &mut self.buffers {
             entry.doomed = true;
         }
-        self.trim()
+        self.take_idle()
     }
 
     /// Buffers kept, in use or not.
@@ -201,10 +280,80 @@ mod tests {
         let (c, _) = kept.keep(3, "c");
         // All three in use: past the capacity, and nothing to free.
         assert_eq!(kept.len(), 3);
+        assert!(kept.make_room().is_empty(), "all three are in use");
         assert!(kept.release(a).is_empty(), "the first idle one is kept");
         assert!(kept.release(b).is_empty(), "and the second");
-        assert_eq!(kept.release(c), ["a"], "the third pushes out the oldest");
+        assert!(
+            kept.release(c).is_empty(),
+            "and the third, for a next frame"
+        );
+        assert_eq!(kept.make_room(), ["a"], "the oldest, for another size");
         assert_eq!(kept.len(), CAPACITY);
+    }
+
+    #[test]
+    fn a_frame_of_many_sizes_finds_them_all_again() {
+        let mut kept = Kept::default();
+        let mut made = 0;
+        let mut frame = |kept: &mut Kept<usize, usize>, sizes: &[usize]| {
+            let mut freed = Vec::new();
+            let mut uses = Vec::new();
+            for size in sizes {
+                let id = match kept.share(size) {
+                    Some((id, _)) => id,
+                    None => {
+                        freed.extend(kept.make_room());
+                        made += 1;
+                        kept.keep(*size, *size).0
+                    }
+                };
+                uses.push(id);
+            }
+            for id in uses {
+                freed.extend(kept.release(id));
+            }
+            freed.extend(kept.tick(Instant::now()));
+            (made, freed)
+        };
+        assert_eq!(frame(&mut kept, &[1, 2, 3, 4, 5, 6]), (6, vec![]));
+        assert_eq!(frame(&mut kept, &[1, 2, 3, 4, 5, 6]), (6, vec![]));
+        // A layer of a new size takes the place of the one it was, where the
+        // sizes before it in the frame are those of the frame before.
+        assert_eq!(frame(&mut kept, &[1, 2, 7, 4, 5, 6]), (7, vec![3]));
+        // And more than one submission can hold are not kept.
+        let all: Vec<usize> = (10..10 + SIZES_RECORDED + 2).collect();
+        frame(&mut kept, &all);
+        assert_eq!(kept.len(), SIZES_RECORDED);
+    }
+
+    #[test]
+    fn a_buffer_no_submission_asks_for_is_freed_in_the_end() {
+        let mut kept = Kept::default();
+        let (a, _) = kept.keep(1, "a");
+        let (b, _) = kept.keep(2, "b");
+        let (held, _) = kept.keep(3, "held");
+        assert!(kept.release(a).is_empty());
+        assert!(kept.release(b).is_empty());
+        let start = Instant::now();
+        for _ in 0..IDLE_SUBMISSIONS {
+            let (b, _) = kept.share(&2).expect("used every frame");
+            assert!(kept.release(b).is_empty());
+            assert!(kept.tick(start).is_empty());
+        }
+        // Enough of them, and all at once: uploads, and not frames.
+        assert!(kept.tick(start + IDLE_TIME / 2).is_empty());
+        assert_eq!(kept.tick(start + IDLE_TIME), ["a"], "unused by all of them");
+        assert_eq!(kept.len(), 2);
+        // One in use is never freed by age, and ages from its release.
+        let later = start + IDLE_TIME * 3;
+        for _ in 0..=IDLE_SUBMISSIONS {
+            let _ = kept.tick(later);
+        }
+        assert_eq!(kept.len(), 1, "b has gone and the one in use has not");
+        assert!(kept.release(held).is_empty());
+        assert!(kept.tick(later).is_empty(), "released only now");
+        // Long enough, and too few submissions to say it is not wanted.
+        assert!(kept.tick(later + IDLE_TIME * 9).is_empty());
     }
 
     #[test]
@@ -238,7 +387,8 @@ mod tests {
         let (a, _) = kept.share(&1).expect("shared");
         assert!(kept.release(a).is_empty());
         let (c, _) = kept.keep(3, "c");
-        assert_eq!(kept.release(c), ["b"]);
+        assert!(kept.release(c).is_empty());
+        assert_eq!(kept.make_room(), ["b"]);
         assert!(kept.share(&1).is_some());
     }
 

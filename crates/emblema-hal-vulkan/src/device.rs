@@ -2147,13 +2147,23 @@ impl VulkanContext {
     {
         let allocation = match self.allocator_mut().allocate(desc) {
             Ok(allocation) => allocation,
-            // The upload buffers kept for later are memory nothing is using:
-            // given back, the allocation may fit after all.
-            Err(_) if !self.staged.is_empty() => {
+            // The upload, multisample and stencil buffers kept for later are
+            // memory nothing is using: given back, the allocation may fit
+            // after all. What has been waited for is released first, since
+            // its buffers are not idle until then.
+            Err(e) => {
+                let finished = !self.finished.get_mut().is_empty();
+                self.release_finished();
+                let color = self.kept_color.take_idle();
+                let stencil = self.kept_stencil.take_idle();
+                let idle = !(self.staged.is_empty() && color.is_empty() && stencil.is_empty());
+                if !finished && !idle {
+                    return Err(e);
+                }
                 self.release_staged();
+                self.destroy_pass_buffers(color, stencil);
                 self.allocator_mut().allocate(desc)?
             }
-            Err(e) => return Err(e),
         };
         // Only an allocation takes memory from the driver, so the most ever
         // taken is known here and nowhere else has to ask.
@@ -2793,8 +2803,9 @@ impl VulkanContext {
     /// Free the multisample and stencil buffers and the upload buffers kept
     /// between submissions, and the descriptor pools.
     ///
-    /// A context keeps the last few a pass used, since a frame loop asks for
-    /// the same ones every frame. Where the device has no lazily allocated
+    /// A context keeps those the last frame used, up to seven of each, since a
+    /// frame loop asks for the same ones every frame, and frees one that 60
+    /// submissions have finished without over at least a second. Where the device has no lazily allocated
     /// memory for them they are the largest allocations a context holds, so
     /// a caller that has stopped drawing for a while, or is about to
     /// draw at another size, can give them back; the next multisampled or
@@ -2803,14 +2814,8 @@ impl VulkanContext {
     /// One a deferred submission still uses is freed when its fence retires.
     pub fn release_pass_buffers(&mut self) {
         self.release_finished();
-        for (texture, view) in self.kept_color.drain() {
-            // SAFETY: `drain` gives only what no submission is using.
-            unsafe { self.device.destroy_image_view(view, None) };
-            self.free_texture(texture);
-        }
-        for buffer in self.kept_stencil.drain() {
-            buffer.destroy(self);
-        }
+        let (color, stencil) = (self.kept_color.drain(), self.kept_stencil.drain());
+        self.destroy_pass_buffers(color, stencil);
         self.release_kept_sets();
         self.release_staged();
     }

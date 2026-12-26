@@ -32,11 +32,23 @@ pub(crate) const SIZES_RECORDED: usize = 7;
 /// A frame loop holds next to nothing: what it destroys is an earlier frame's,
 /// which nothing recorded uses. The bounds are for a caller that records,
 /// destroys, and never submits.
+///
+/// The most on any device; [`held_bytes`] is what one is held to.
 const HELD_BYTES: u64 = 64 << 20;
 
 /// And how many of them, since small ones cost more than their bytes: each has
 /// a recording, a command buffer and a place in the scan for the next.
 const HELD_TEXTURES: usize = 64;
+
+/// [`HELD_BYTES`], or a thirty-second of the device's memory where that is
+/// less: 32 MiB of a board's 1 GiB, and the whole of it from 2 GiB up. A
+/// device that does not say how much it has is held to the whole.
+fn held_bytes(device_local_memory: u64) -> u64 {
+    match device_local_memory {
+        0 => HELD_BYTES,
+        heap => (heap / 32).min(HELD_BYTES),
+    }
+}
 
 /// A command buffer that has been ended, and everything it reads.
 #[derive(Default)]
@@ -149,7 +161,7 @@ impl VulkanContext {
     }
 
     /// Keep a destroyed texture for the recordings that use it, or give it
-    /// back where it has to be waited for: where they hold [`HELD_BYTES`] or
+    /// back where it has to be waited for: where they hold [`held_bytes`] or
     /// [`HELD_TEXTURES`] already, and where its memory is not from the pool.
     /// Such memory is shared with somebody, who may take the destruction to
     /// mean that it has been read.
@@ -160,13 +172,14 @@ impl VulkanContext {
         let Some(size) = texture.pooled_size() else {
             return Some(texture);
         };
+        let most = held_bytes(self.capabilities().gpu.device_local_memory);
         let pending = self.pending.get_mut();
         let held = pending.iter().flat_map(|recorded| &recorded.textures);
         let (count, bytes) = held.fold((0, 0), |(count, bytes), texture| {
             (count + 1, bytes + texture.pooled_size().unwrap_or(0))
         });
         match pending.last_mut() {
-            Some(newest) if count < HELD_TEXTURES && bytes + size <= HELD_BYTES => {
+            Some(newest) if count < HELD_TEXTURES && bytes + size <= most => {
                 newest.textures.push(texture);
                 None
             }
@@ -212,7 +225,7 @@ impl VulkanContext {
             self.release_recorded(recorded);
         }
         // Once for the submission, however many recordings it carried.
-        self.age_staged();
+        self.age_kept();
     }
 
     /// Release what was recorded and never submitted, with the rest.
@@ -247,5 +260,19 @@ impl VulkanContext {
         for texture in recorded.textures {
             self.free_texture(texture);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_held_is_a_share_of_a_small_device_s_memory() {
+        assert_eq!(held_bytes(0), HELD_BYTES, "not known");
+        assert_eq!(held_bytes(256 << 20), 8 << 20);
+        assert_eq!(held_bytes(1 << 30), 32 << 20);
+        assert_eq!(held_bytes(2 << 30), HELD_BYTES);
+        assert_eq!(held_bytes(u64::MAX), HELD_BYTES);
     }
 }
