@@ -68,7 +68,8 @@ compile_error!(
 );
 
 pub use batch::{
-    Batch, BatchDraw, ClipRole, ClipState, DestinationRegion, EffectBlock, Replay, Vertex,
+    Batch, BatchDraw, ClipRole, ClipState, DestinationRegion, EffectBlock, Replay, SampledTexture,
+    Vertex,
 };
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{

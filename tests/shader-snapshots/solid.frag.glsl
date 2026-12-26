@@ -168,7 +168,7 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
     vec2 _e3 = texture_size();
     vec2 position_2 = ((coord_1 * _e3) - vec2(0.5));
     vec2 base = floor(position_2);
-    vec2 offset = (position_2 - base);
+    vec2 offset_1 = (position_2 - base);
     bool loop_init_1 = true;
     while(true) {
         if (!loop_init_1) {
@@ -183,7 +183,7 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
         }
         {
             int _e18 = j;
-            float _e22 = cubic_weight((float(_e18) - offset.y));
+            float _e22 = cubic_weight((float(_e18) - offset_1.y));
             i_1 = -1;
             bool loop_init_2 = true;
             while(true) {
@@ -199,14 +199,14 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
                 }
                 {
                     int _e28 = i_1;
-                    float _e32 = cubic_weight((float(_e28) - offset.x));
-                    float weight = (_e32 * _e22);
+                    float _e32 = cubic_weight((float(_e28) - offset_1.x));
+                    float weight_1 = (_e32 * _e22);
                     int _e34 = i_1;
                     int _e36 = j;
                     vec2 texel_2 = clamp((((base + vec2(float(_e34), float(_e36))) + vec2(0.5)) / _e3), low, high);
                     vec4 _e45 = total;
                     vec4 _e49 = textureLod(_group_0_binding_0_fs, vec2(texel_2), 0.0);
-                    total = (_e45 + (_e49 * weight));
+                    total = (_e45 + (_e49 * weight_1));
                 }
             }
         }
@@ -472,9 +472,13 @@ float shadow_mesh_coverage(vec2 uv_7) {
 }
 
 vec4 blur_along_axis(vec3 clip_6) {
+    float ratio = 0.0;
+    float weight = 1.0;
     vec4 total_1 = vec4(0.0);
-    float weight_sum = 0.0;
-    float i_2 = 0.0;
+    float weight_sum = 1.0;
+    float i_2 = 1.0;
+    float offset = 0.0;
+    float both = 0.0;
     vec2 _e1 = to_gradient_space(clip_6);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 step_ = _e4.zw;
@@ -483,28 +487,62 @@ vec4 blur_along_axis(vec3 clip_6) {
     float reach_1 = max(((sigma - 0.5) * 1.7320508), 0.0);
     float spread = max((reach_1 / 32.0), 1.0);
     float taps = min(ceil((reach_1 / spread)), 32.0);
-    float denominator = (-0.5 / (sigma * sigma));
-    i_2 = -(taps);
+    float last = exp((((-0.5 * spread) * spread) / (sigma * sigma)));
+    float fall = (last * last);
+    ratio = last;
+    vec4 _e43 = textureLod(_group_0_binding_0_fs, vec2(clamp(_e1, vec2(0.0), vec2(1.0))), 0.0);
+    total_1 = _e43;
+    float _e52 = _group_1_binding_0_fs.params.w;
+    bool paired = ((spread == 1.0) && (_e52 > 0.5));
     while(true) {
-        float _e35 = i_2;
-        if ((_e35 > taps)) {
+        float _e58 = i_2;
+        if ((_e58 > taps)) {
             break;
         }
-        float _e37 = i_2;
-        float offset_1 = (_e37 * spread);
-        float weight_1 = exp(((offset_1 * offset_1) * denominator));
-        vec2 coord_4 = clamp((_e1 + (step_ * offset_1)), vec2(0.0), vec2(1.0));
-        vec4 _e49 = total_1;
-        vec4 _e53 = textureLod(_group_0_binding_0_fs, vec2(coord_4), 0.0);
-        total_1 = (_e49 + (_e53 * weight_1));
-        float _e56 = weight_sum;
-        weight_sum = (_e56 + weight_1);
-        float _e58 = i_2;
-        i_2 = (_e58 + 1.0);
+        float _e60 = weight;
+        float _e61 = ratio;
+        weight = (_e60 * _e61);
+        float _e63 = ratio;
+        ratio = (_e63 * fall);
+        float _e65 = i_2;
+        offset = (_e65 * spread);
+        float _e68 = weight;
+        both = _e68;
+        float _e70 = i_2;
+        i_2 = (_e70 + 1.0);
+        float _e73 = i_2;
+        if ((paired && (_e73 <= taps))) {
+            float _e76 = weight;
+            float _e77 = ratio;
+            weight = (_e76 * _e77);
+            float _e79 = ratio;
+            ratio = (_e79 * fall);
+            float _e81 = both;
+            float _e82 = weight;
+            both = (_e81 + _e82);
+            float _e84 = offset;
+            float _e85 = weight;
+            float _e86 = both;
+            offset = (_e84 + (_e85 / _e86));
+            float _e89 = i_2;
+            i_2 = (_e89 + 1.0);
+        }
+        float _e92 = offset;
+        vec2 ahead = clamp((_e1 + (step_ * _e92)), vec2(0.0), vec2(1.0));
+        float _e100 = offset;
+        vec2 behind = clamp((_e1 - (step_ * _e100)), vec2(0.0), vec2(1.0));
+        vec4 _e108 = total_1;
+        vec4 _e112 = textureLod(_group_0_binding_0_fs, vec2(ahead), 0.0);
+        vec4 _e116 = textureLod(_group_0_binding_0_fs, vec2(behind), 0.0);
+        float _e118 = both;
+        total_1 = (_e108 + ((_e112 + _e116) * _e118));
+        float _e121 = weight_sum;
+        float _e122 = both;
+        weight_sum = (_e121 + (2.0 * _e122));
     }
-    vec4 _e61 = total_1;
-    float _e62 = weight_sum;
-    return (_e61 / vec4(max(_e62, 1e-6)));
+    vec4 _e126 = total_1;
+    float _e127 = weight_sum;
+    return (_e126 / vec4(max(_e127, 1e-6)));
 }
 
 vec4 sample_or_nothing(vec2 uv_8) {
@@ -890,8 +928,8 @@ vec4 dithered(vec4 color_1, vec2 frag_1) {
 vec4 dithered_gradient(vec4 color_2, vec2 frag_2) {
     float alpha_1 = 0.0;
     uint x_4 = uint(frag_2.x);
-    uint both = ((x_4 & 7u) | (((uint(frag_2.y) ^ x_4) & 7u) << 8u));
-    uint spread_1 = ((((both & 257u) << 4u) | ((both & 514u) << 1u)) | ((both >> 2u) & 257u));
+    uint both_1 = ((x_4 & 7u) | (((uint(frag_2.y) ^ x_4) & 7u) << 8u));
+    uint spread_1 = ((((both_1 & 257u) << 4u) | ((both_1 & 514u) << 1u)) | ((both_1 >> 2u) & 257u));
     uint m_3 = ((spread_1 & 255u) | (spread_1 >> 7u));
     float _e41 = _group_1_binding_0_fs.filter_params.z;
     float offset_3 = (((float(m_3) * 0.015625) - 0.4921875) * _e41);

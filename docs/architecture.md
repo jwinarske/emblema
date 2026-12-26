@@ -3328,7 +3328,8 @@ did; it is 743 instructions and 110 uniforms against 3,376 and 527. See
   point, and covering the curve better made every blur here about seventeen
   percent wider than the same request gives it.
 
-  A pass reads a tap for every texel of its radius, so a wide blur at full
+  A pass takes a tap for every texel of its radius, two of them to a read where
+  it runs along an axis of a texture the sampler filters, so a wide blur at full
   size is the most expensive kind, and past a sigma of about nineteen the
   radius no longer fits in the taps a bounded shader loop may take. So above a
   sigma of eight the image is halved until eight or less is left, each halving

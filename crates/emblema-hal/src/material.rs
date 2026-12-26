@@ -128,6 +128,15 @@ pub mod layout {
     /// put every sample at the image's center (#433).
     pub const TEXTURE_SIZE: usize = STOPS + 12;
 
+    /// For a blur only: one where two neighboring taps may be read as one,
+    /// from between them, and zero where each needs a read of its own.
+    ///
+    /// Written by the backend at submission, as [`TEXTURE_SIZE`] is and for the
+    /// same reason. It takes a texture the sampler filters, and a step of one
+    /// of its texels along one of its axes; see
+    /// `BatchDraw::to_uniform_sampling`.
+    pub const BLUR_PAIRS: usize = PARAMS + 3;
+
     /// For a runtime effect only: clip space to the draw's own space, packed as
     /// [`TO_LOCAL`] is, in the last three vectors of the block.
     ///

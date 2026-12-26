@@ -414,6 +414,23 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
         // Two floats inside `stops`, the last stop's first two, which an image
         // and a mesh have no use for. The shader reads them in one place, and
         // that place is asserted to be where the constant says.
+        // A blur's own use of the parameters' last float, which other kinds
+        // read as something else: matched where the blur reads it.
+        if name == "BLUR_PAIRS" {
+            assert_eq!(layout::BLUR_PAIRS, layout::PARAMS + 3);
+            let (_, solid) = crate::sources()
+                .into_iter()
+                .find(|(name, _)| name == "solid.wgsl")
+                .expect("solid.wgsl");
+            let from = solid.find("fn blur_along_axis(").expect("the blur");
+            let body = &solid[from..];
+            let body = &body[..body.find("\n}").expect("its end")];
+            assert!(
+                body.contains("paint.params.w"),
+                "the blur does not read `params.w`, where `layout::BLUR_PAIRS` is"
+            );
+            continue;
+        }
         if name == "TEXTURE_SIZE" {
             let (_, solid) = crate::sources()
                 .into_iter()
