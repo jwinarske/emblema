@@ -1202,6 +1202,8 @@ pub struct Canvas {
     /// under each such draw, rather than in the device's blend unit. See
     /// [`Canvas::with_advanced_blends_in_shader`].
     advanced_blends_in_shader: bool,
+    /// The renderer's, told at the end how much was recorded.
+    tessellation_cache: Option<TessellationCache>,
     renderer: Renderer,
     batch: Batch,
     transform: Transform2D,
@@ -1354,6 +1356,7 @@ impl Canvas {
         Self {
             renderer,
             batch: Batch::new(),
+            tessellation_cache: None,
             transform: Transform2D::IDENTITY,
             clip: None,
             // The whole target to start with, which is what an unclipped
@@ -1424,10 +1427,17 @@ impl Canvas {
     /// each frame's canvas a clone: a path it has seen twice, at the scale
     /// it saw it, costs a lookup and a copy from then on.
     ///
+    /// The cache also remembers how much was recorded with it, and the next
+    /// canvas given it starts with room for as much, given back at the end
+    /// where the recording used less than half of it.
+    ///
     /// The recording is the same with or without. What it costs is the
     /// cache's budget in memory, 4 MiB unless it was made with another.
     pub fn with_tessellation_cache(mut self, cache: TessellationCache) -> Self {
-        self.renderer.set_tessellation_cache(Some(cache));
+        let [vertices, indices] = cache.likely_recorded();
+        self.batch.reserve(vertices, indices);
+        self.renderer.set_tessellation_cache(Some(cache.clone()));
+        self.tessellation_cache = Some(cache);
         self
     }
 
@@ -7732,6 +7742,18 @@ impl Canvas {
         };
         let mut passes = self.finished;
         passes.push(root);
+        if let Some(cache) = &self.tessellation_cache {
+            // A recording may be kept, and one of a few draws is not to keep
+            // the room a whole frame was expected to need.
+            for pass in &mut passes {
+                pass.batch.trim();
+            }
+            let largest = |of: fn(&Batch) -> usize| passes.iter().map(|p| of(&p.batch)).max();
+            cache.note_recorded([
+                largest(|batch| batch.vertices().len()).unwrap_or(0),
+                largest(|batch| batch.indices().len()).unwrap_or(0),
+            ]);
+        }
         Recording {
             passes,
             extent: self.extent,
@@ -8927,6 +8949,37 @@ mod tests {
         assert!(first == plain, "the frame that met the paths");
         assert!(second == plain, "the frame that filled the cache");
         assert!(third == plain, "the frame that was answered from it");
+    }
+
+    #[test]
+    fn a_canvas_starts_with_room_for_a_frame_and_a_small_recording_keeps_none() {
+        let cache = TessellationCache::new();
+        let record = |draws: usize| {
+            let mut canvas = canvas().with_tessellation_cache(cache.clone());
+            let room = canvas.batch.room();
+            for i in 0..draws {
+                let at = i as f32 % 100.0;
+                let paint = Paint::fill(Color::WHITE).with_anti_alias(false);
+                canvas
+                    .draw_rect(Rect::new(at, 0.0, at + 9.0, 20.0), &paint)
+                    .unwrap();
+            }
+            (room, canvas.finish())
+        };
+        let (none, frame) = record(500);
+        assert_eq!(none, [0, 0], "nothing recorded yet");
+        let held = [
+            frame.root().batch.vertices().len(),
+            frame.root().batch.indices().len(),
+        ];
+        assert_eq!(held, [2000, 3000]);
+        let (room, small) = record(1);
+        assert!(room[0] >= held[0] && room[1] >= held[1], "{room:?}");
+        let kept = small.root().batch.room();
+        assert!(kept[0] < 100 && kept[1] < 100, "{kept:?}");
+        // And the next frame starts with most of it still.
+        let (room, _) = record(500);
+        assert!(room[0] >= held[0] / 2, "{room:?}");
     }
 
     /// The outline a closed oval stroke is filled as stays half the width

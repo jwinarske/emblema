@@ -150,9 +150,9 @@ the vanishing line is undone over the whole target as before (#526).
 
 **Filled and stroked paths can be kept from frame to frame.** A canvas lasts
 one frame and tessellates everything drawn into it, so a path that never
-changes was flattened and triangulated again every frame. `TessellationCache` keeps the
-triangles: make one, keep it, and give each frame's canvas a clone with
-`Canvas::with_tessellation_cache`. The recording is the same with or without.
+changes was flattened and triangulated again every frame. `TessellationCache`
+keeps the triangles: make one, keep it, and give each frame's canvas a clone
+with `Canvas::with_tessellation_cache`. The recording is the same with or without.
 A hundred and sixty concave stars of seventy-two points record in 0.58 ms
 where they took 4.13 on a Raspberry Pi 5, against 1.6 ms to draw them; of
 twelve points, in 0.14 ms where 0.46; a hundred and sixty rounded rectangles
@@ -177,9 +177,10 @@ tessellate: 0.03 ms either way.
   every frame costs a hash and pushes nothing out.
 - Where a frame draws more than the budget holds, what is kept stays and the
   rest is made each frame.
-- Not kept: paths of fewer than seven verbs, which are quicker to make than
-  to find, unless they are stroked; and one of more than a quarter of the
-  budget.
+- Not kept: fills of fewer than seven verbs, all of them straight, which are
+  quicker to make than to find; and one of more than a quarter of the budget.
+- It also remembers how much was recorded with it, and the next canvas given
+  it starts with room for as much, given back where less than half was used.
 
 Without a cache nothing changes.
 
