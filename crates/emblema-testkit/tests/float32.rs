@@ -249,10 +249,10 @@ fn a_float32_target_blends_where_the_device_can_and_is_written_where_not() {
     }
 }
 
-/// A multiply in the shader over a known color: the mode's result whether or
-/// not the device can blend the target, as the shader gives what the blend unit
+/// A multiply and a screen over a known color: the mode's result whether or not
+/// the device can blend the target, as the shader gives what the blend unit
 /// can't add. Beside the draw the target keeps what it held.
-fn multiplies_in_the_shader<H: Hal>(ctx: &mut H::Context, backend: &str, mesh: bool)
+fn blends_in_the_shader<H: Hal>(ctx: &mut H::Context, backend: &str, mesh: bool, mode: BlendMode)
 where
     H::Context: HalContext<Hal = H>,
 {
@@ -265,12 +265,16 @@ where
     // such a target, whatever the mode, which is not what this asks about.
     let mut canvas = Canvas::new(Extent2D::new(16, 16))
         .with_samples(1)
-        .with_advanced_blends_in_shader(true);
+        .with_advanced_blends_in_shader(true)
+        .with_advanced_blend_factors(
+            !ctx.capabilities()
+                .writes_without_blending(PixelFormat::Rgba32Float),
+        );
     canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
     let gray = Color::srgb(0.5, 0.5, 0.5, 0.5);
     if mesh {
         // A round point over the first texel checked and not the second.
-        let mut paint = Paint::stroke(gray, 16.0).with_blend(BlendMode::Multiply);
+        let mut paint = Paint::stroke(gray, 16.0).with_blend(mode);
         if let Style::Stroke(stroke) = &mut paint.style {
             stroke.cap = LineCap::Round;
         }
@@ -278,7 +282,7 @@ where
             .draw_points(PointMode::Points, &[glam::Vec2::new(0.0, 8.0)], &paint)
             .expect("point");
     } else {
-        let paint = Paint::fill(gray).with_blend(BlendMode::Multiply);
+        let paint = Paint::fill(gray).with_blend(mode);
         canvas
             .draw_rect(Rect::new(0.0, 0.0, 8.0, 16.0), &paint)
             .expect("rect");
@@ -291,11 +295,15 @@ where
         [0, 4, 8, 12]
             .map(|c| f32::from_ne_bytes(bytes[at + c..at + c + 4].try_into().expect("four bytes")))
     };
-    for (x, want) in [(3, [0.6, 0.45, 0.3, 1.0]), (12, [0.8, 0.6, 0.4, 1.0])] {
+    let drawn = match mode {
+        BlendMode::Screen => [0.85, 0.7, 0.55, 1.0],
+        _ => [0.6, 0.45, 0.3, 1.0],
+    };
+    for (x, want) in [(3, drawn), (12, [0.8, 0.6, 0.4, 1.0])] {
         for (got, want) in pixel(x).into_iter().zip(want) {
             assert!(
                 (got - want).abs() < 1e-3,
-                "{backend}, mesh {mesh}, at {x}: {:?}, not {want}",
+                "{backend}, {mode}, mesh {mesh}, at {x}: {:?}, not {want}",
                 pixel(x)
             );
         }
@@ -304,20 +312,23 @@ where
 
 #[test]
 fn a_mode_blended_in_the_shader_is_whole_on_a_target_that_cannot_blend() {
-    for mesh in [false, true] {
+    for (mesh, mode) in [false, true]
+        .into_iter()
+        .flat_map(|mesh| [BlendMode::Multiply, BlendMode::Screen].map(|mode| (mesh, mode)))
+    {
         if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
-            multiplies_in_the_shader::<VulkanHal>(&mut ctx, "vulkan", mesh);
+            blends_in_the_shader::<VulkanHal>(&mut ctx, "vulkan", mesh, mode);
         }
         if let Ok(mut ctx) = Validated::without(DevicePreference::Auto, Capability::Float32Blend) {
-            multiplies_in_the_shader::<VulkanHal>(&mut ctx, "vulkan without blending", mesh);
+            blends_in_the_shader::<VulkanHal>(&mut ctx, "vulkan without blending", mesh, mode);
         }
         if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
-            multiplies_in_the_shader::<GlesHal>(&mut ctx, "gles", mesh);
+            blends_in_the_shader::<GlesHal>(&mut ctx, "gles", mesh, mode);
         }
         if let Ok(mut ctx) =
             GlesValidated::without(DisplayTarget::Surfaceless, Capability::Float32Blend)
         {
-            multiplies_in_the_shader::<GlesHal>(&mut ctx, "gles without blending", mesh);
+            blends_in_the_shader::<GlesHal>(&mut ctx, "gles without blending", mesh, mode);
         }
     }
 }

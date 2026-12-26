@@ -1596,7 +1596,7 @@ fn build_pipeline(
         .src_premultiplied(true)
         .dst_premultiplied(true)
         .blend_overlap(vk::BlendOverlapEXT::UNCORRELATED);
-    if key.blend.is_advanced() {
+    if key.blend.needs_advanced_equation() {
         blend = blend.push_next(&mut advanced);
     }
 
@@ -1823,7 +1823,6 @@ fn vk_advanced_blend_op(mode: emblema_hal::BlendMode) -> vk::BlendOp {
     use emblema_hal::BlendMode;
     match mode {
         BlendMode::Multiply => vk::BlendOp::MULTIPLY_EXT,
-        BlendMode::Screen => vk::BlendOp::SCREEN_EXT,
         BlendMode::Overlay => vk::BlendOp::OVERLAY_EXT,
         BlendMode::Darken => vk::BlendOp::DARKEN_EXT,
         BlendMode::Lighten => vk::BlendOp::LIGHTEN_EXT,
@@ -1855,6 +1854,7 @@ fn vk_blend_factor(factor: emblema_hal::BlendFactor) -> vk::BlendFactor {
         BlendFactor::DstAlpha => vk::BlendFactor::DST_ALPHA,
         BlendFactor::OneMinusDstAlpha => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
         BlendFactor::DstColor => vk::BlendFactor::DST_COLOR,
+        BlendFactor::OneMinusSrcColor => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
     }
 }
 

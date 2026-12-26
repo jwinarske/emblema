@@ -511,7 +511,7 @@ impl Capabilities {
             && batch
                 .draws()
                 .iter()
-                .any(|draw| draw.blend.is_advanced() && draw.destination.is_none())
+                .any(|draw| draw.blend.needs_advanced_equation() && draw.destination.is_none())
         {
             return Err(crate::Error::Unsupported(
                 "advanced blend modes; this device has no advanced-blend extension",

@@ -40,6 +40,7 @@ pub enum BlendFactor {
     DstAlpha,
     OneMinusDstAlpha,
     DstColor,
+    OneMinusSrcColor,
 }
 
 /// The factors for one blend mode.
@@ -201,7 +202,7 @@ impl BlendMode {
         Self::Modulate,
     ];
 
-    /// The modes that need advanced blending.
+    /// The modes [`Self::is_advanced`] says yes to.
     pub const ADVANCED: &'static [Self] = &[
         Self::Screen,
         Self::Overlay,
@@ -298,11 +299,12 @@ impl BlendMode {
         }
     }
 
-    /// Whether this mode needs advanced blending.
+    /// Whether this is one of the modes upstream calls advanced: what one call
+    /// draws is put together first, each piece over the last, and blended by
+    /// the mode once.
     ///
-    /// Callers check [`crate::Capabilities::advanced_blend`] before using one, and a
-    /// backend without it refuses rather than substituting something that looks
-    /// close: a silently wrong blend mode is a picture nobody can debug from.
+    /// Not quite whether the blend unit needs an extension for it, which is
+    /// [`Self::needs_advanced_equation`]: `Screen` is advanced and has factors.
     pub const fn is_advanced(self) -> bool {
         !matches!(
             self,
@@ -323,12 +325,21 @@ impl BlendMode {
         )
     }
 
+    /// Whether no blend factors express this mode, so that a blend unit needs
+    /// an extension for it: every advanced mode but `Screen`.
+    ///
+    /// Callers check [`crate::Capabilities::advanced_blend`] before using one, and a
+    /// backend without it refuses rather than substituting something that looks
+    /// close: a silently wrong blend mode is a picture nobody can debug from.
+    pub const fn needs_advanced_equation(self) -> bool {
+        self.factors().is_none()
+    }
+
     /// The factors this mode blends with, assuming premultiplied color.
     ///
-    /// `None` for an advanced mode: those are not expressible as factors at
-    /// all, which is exactly why they need an extension. Returning an
-    /// option rather than a plausible pair keeps a backend from silently
-    /// rendering the wrong thing.
+    /// `None` for a mode that is not expressible as factors at all, which is
+    /// exactly why it needs an extension. Returning an option rather than a
+    /// plausible pair keeps a backend from silently rendering the wrong thing.
     pub const fn factors(self) -> Option<BlendFactors> {
         use BlendFactor::*;
         Some(match self {
@@ -346,6 +357,10 @@ impl BlendMode {
             Self::Xor => BlendFactors::new(OneMinusDstAlpha, OneMinusSrcAlpha),
             Self::Plus => BlendFactors::new(One, One),
             Self::Modulate => BlendFactors::new(DstColor, Zero),
+            // The compositing formula for `Screen`, whose blend function is
+            // `cs + cb - cs * cb`, comes to `s + d - s * d` on premultiplied
+            // color, and to the same on alpha.
+            Self::Screen => BlendFactors::new(One, OneMinusSrcColor),
             _ => return None,
         })
     }
@@ -365,7 +380,7 @@ impl BlendMode {
                             | BlendFactor::DstColor
                     )
             }
-            // Every advanced mode is a function of both sides by definition.
+            // A mode with no factors is a function of both sides by definition.
             None => true,
         }
     }
@@ -380,8 +395,8 @@ impl BlendMode {
     /// to leave the destination alone for a fully transparent source, or the
     /// quad erases what is behind it in the gap between the two.
     ///
-    /// Which is exactly the destination factor being `One` or
-    /// `OneMinusSrcAlpha`: the source term vanishes with the alpha whatever its
+    /// Which is exactly the destination factor being `One`, `OneMinusSrcAlpha` or
+    /// `OneMinusSrcColor`: the source term vanishes with the alpha whatever its
     /// own factor is, so only the destination's own weight is left. Every
     /// advanced mode qualifies as well — their equations carry a
     /// `(1 - source alpha)` on the destination by construction, and reduce to
@@ -396,7 +411,7 @@ impl BlendMode {
         match self.factors() {
             Some(factors) => matches!(
                 factors.dst,
-                BlendFactor::One | BlendFactor::OneMinusSrcAlpha
+                BlendFactor::One | BlendFactor::OneMinusSrcAlpha | BlendFactor::OneMinusSrcColor
             ),
             None => true,
         }
@@ -693,6 +708,7 @@ mod coverage_tests {
             BlendMode::Xor,
             BlendMode::SrcATop,
             BlendMode::DstOut,
+            BlendMode::Screen,
         ] {
             assert!(mode.respects_coverage(), "{} should", mode.name());
         }
@@ -737,6 +753,7 @@ mod tests {
             BlendFactor::DstAlpha => dst[3],
             BlendFactor::OneMinusDstAlpha => 1.0 - dst[3],
             BlendFactor::DstColor => dst[channel],
+            BlendFactor::OneMinusSrcColor => 1.0 - src[channel],
         }
     }
 
@@ -829,6 +846,39 @@ mod tests {
         // Saturating rather than wrapping: two bright sources must not go dark.
         let bright = blend(BlendMode::Plus, [0.8, 0.8, 0.8, 1.0], [0.8, 0.8, 0.8, 1.0]);
         assert!(close(bright, [1.0, 1.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn the_factors_of_screen_are_the_compositing_formula() {
+        // Every combination of a few alphas and colors on both sides, each
+        // color no more than its alpha: the formula mixes in what of either
+        // side is not covered by the other, and the factors have to as well.
+        let levels = [0.0, 0.2, 0.5, 0.9, 1.0];
+        let mut sides = Vec::new();
+        for alpha in levels {
+            for red in levels {
+                sides.push([red * alpha, 0.35 * alpha, alpha, alpha]);
+            }
+        }
+        for src in &sides {
+            for dst in &sides {
+                let want = blend_advanced(BlendMode::Screen, *src, *dst).expect("advanced");
+                let got = blend(BlendMode::Screen, *src, *dst);
+                assert!(
+                    close(got, want),
+                    "{src:?} on {dst:?}: {got:?}, not {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mode_with_factors_needs_no_advanced_equation() {
+        for mode in BlendMode::ALL {
+            let has = !mode.is_advanced() || *mode == BlendMode::Screen;
+            assert_eq!(mode.factors().is_some(), has, "{mode}");
+            assert_eq!(mode.needs_advanced_equation(), !has, "{mode}");
+        }
     }
 
     #[test]
@@ -1027,17 +1077,13 @@ mod tests {
     #[test]
     fn the_two_families_do_not_overlap() {
         // Every mode belongs to exactly one family, and the family it claims
-        // agrees with whether it has factors.
+        // agrees with whether it has a formula of its own. Factors do not
+        // tell them apart: `Screen` has both.
         assert_eq!(
             BlendMode::PORTER_DUFF.len() + BlendMode::ADVANCED.len(),
             BlendMode::ALL.len()
         );
         for mode in BlendMode::ALL {
-            assert_eq!(
-                mode.is_advanced(),
-                mode.factors().is_none(),
-                "{mode} disagrees with itself about which family it is in"
-            );
             let has_formula = separable_blend(*mode, 0.5, 0.5).is_some()
                 || nonseparable_blend(*mode, [0.5; 3], [0.5; 3]).is_some();
             assert_eq!(

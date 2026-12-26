@@ -1202,6 +1202,8 @@ pub struct Canvas {
     /// under each such draw, rather than in the device's blend unit. See
     /// [`Canvas::with_advanced_blends_in_shader`].
     advanced_blends_in_shader: bool,
+    /// See [`Canvas::with_advanced_blend_factors`].
+    advanced_blend_factors: bool,
     /// The renderer's, told at the end how much was recorded.
     tessellation_cache: Option<TessellationCache>,
     renderer: Renderer,
@@ -1381,6 +1383,7 @@ impl Canvas {
             baked: HashMap::new(),
             backdrops: std::collections::HashMap::new(),
             advanced_blends_in_shader: false,
+            advanced_blend_factors: true,
         }
     }
 
@@ -1413,6 +1416,24 @@ impl Canvas {
     /// (`Canvas::pieces_layer`).
     pub fn with_advanced_blends_in_shader(mut self, on: bool) -> Self {
         self.advanced_blends_in_shader = on;
+        self
+    }
+
+    /// Whether the advanced modes that have blend factors, `Screen` among them,
+    /// may be left to the blend unit where the picture is the same. On unless
+    /// asked otherwise, and of no effect without
+    /// [`Self::with_advanced_blends_in_shader`].
+    ///
+    /// Turn it off for a target on which it is not the same. One is a target the
+    /// device cannot blend
+    /// ([`Capabilities::writes_without_blending`](emblema_hal::Capabilities::writes_without_blending)),
+    /// where such a draw would replace what is under it. The other is any float
+    /// target given colors outside zero to one, as `Rgba16Float` is for a wide
+    /// gamut: the shader holds a color to that range before it blends, and the
+    /// blend unit, given more than one on both sides, goes below zero. A canvas
+    /// does not know its target's format, so this is the caller's to say.
+    pub fn with_advanced_blend_factors(mut self, on: bool) -> Self {
+        self.advanced_blend_factors = on;
         self
     }
 
@@ -1456,15 +1477,19 @@ impl Canvas {
     /// last cut is what is under the call wherever nothing has been drawn
     /// since, so a call that lies clear of all of it reads that copy and
     /// the pass is not cut again; `None` is a call that may draw anywhere.
+    ///
+    /// `once` says that the call covers no pixel twice: see
+    /// [`Self::blends_in_the_shader`].
     fn prepare_destination(
         &mut self,
         blend: BlendMode,
+        once: bool,
         reads: impl FnOnce(&Self) -> Option<[f32; 4]>,
     ) {
         if !self.advanced_blends_in_shader {
             return;
         }
-        if !blend.is_advanced() {
+        if !self.blends_in_the_shader(blend, once) {
             self.batch.forget_destination();
             return;
         }
@@ -1669,8 +1694,15 @@ impl Canvas {
 
     /// Whether a draw blending by `blend` has the mode computed by the
     /// built-in fragment shader, from a copy of what is under it.
-    fn blends_in_the_shader(&self, blend: BlendMode) -> bool {
-        self.advanced_blends_in_shader && blend.is_advanced()
+    ///
+    /// `Screen` has blend factors, so where the draw covers no pixel twice
+    /// (`once`) the blend unit gives the same picture and nothing is copied.
+    /// Where it may, the copy is what keeps it to one blend: the triangles of
+    /// a stroke overlap at its joins, where the unit would blend each.
+    fn blends_in_the_shader(&self, blend: BlendMode, once: bool) -> bool {
+        self.advanced_blends_in_shader
+            && blend.is_advanced()
+            && (!once || !self.advanced_blend_factors || blend.needs_advanced_equation())
     }
 
     /// Where one call's pieces have to be drawn into a layer of their own:
@@ -3274,7 +3306,7 @@ impl Canvas {
     }
 
     pub fn draw_path(&mut self, path: &Path, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| {
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
             let bounds = path.bounds();
             canvas.reads_of(bounds.min, bounds.max, paint)
         });
@@ -3316,7 +3348,8 @@ impl Canvas {
         // and the effect replaced what it covered (#506). The layer's
         // composite is a draw of the built-in stage, which has both.
         if matches!(paint.shader, Shader::RuntimeEffect { .. })
-            && (!paint.color_filter.is_identity() || self.blends_in_the_shader(paint.blend))
+            && (!paint.color_filter.is_identity()
+                || self.blends_in_the_shader(paint.blend, matches!(paint.style, Style::Fill)))
         {
             return self.draw_effect_filtered(path, paint);
         }
@@ -4544,7 +4577,9 @@ impl Canvas {
     /// is careful about a corner the field would otherwise round -- see
     /// `analytic_rrect` -- and nothing here has measured what that costs.
     pub fn draw_rect(&mut self, rect: Rect, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(rect, paint)
+        });
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4591,7 +4626,9 @@ impl Canvas {
     /// solid paint that asked for antialiasing -- and anything else goes to
     /// `draw_path`.
     pub fn draw_rrect(&mut self, rect: Rect, radius: f32, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(rect, paint)
+        });
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4631,7 +4668,9 @@ impl Canvas {
         radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(rect, paint)
+        });
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4664,7 +4703,9 @@ impl Canvas {
         radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(rect, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(rect, paint)
+        });
         if rect.is_empty() {
             return Ok(self);
         }
@@ -4884,6 +4925,8 @@ impl Canvas {
         if mesh.is_empty() {
             return Some(Ok(()));
         }
+        // Its strips are not known to be free of overlap.
+        self.prepare_destination(paint.blend, false, |_| None);
         let to_clip = self.target.projection() * self.transform;
         let vertices: Vec<Vertex> = mesh
             .positions
@@ -5335,7 +5378,7 @@ impl Canvas {
     /// pixel once: stroked as a band, its inner edge would pass the center and
     /// the band would lie over itself.
     pub fn draw_circle(&mut self, center: Vec2, radius: f32, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| {
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
             let reach = Vec2::splat(radius.abs());
             canvas.reads_of(center - reach, center + reach, paint)
         });
@@ -5390,7 +5433,9 @@ impl Canvas {
     /// as well, the distance field being exact for a circle and not for an
     /// ellipse this far from its outline.
     pub fn draw_oval(&mut self, bounds: Rect, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(bounds, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(bounds, paint)
+        });
         if bounds.is_empty() {
             return Ok(self);
         }
@@ -5472,7 +5517,7 @@ impl Canvas {
         atlas_slot: u32,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, true, |_| None);
         if glyphs.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5616,7 +5661,7 @@ impl Canvas {
     /// image paint with no coordinates maps by position, the same as on any
     /// other shape.
     pub fn draw_vertices(&mut self, mesh: &Vertices, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, drawn_in_a_layer(paint), |_| None);
         if mesh.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5657,7 +5702,7 @@ impl Canvas {
         // A caller's program cannot blend by a mode computed in the shader,
         // as in `draw_path`; the layer's composite does it.
         if matches!(paint.shader, Shader::RuntimeEffect { .. })
-            && self.blends_in_the_shader(paint.blend)
+            && self.blends_in_the_shader(paint.blend, false)
         {
             return self.draw_effect_mesh_blended(mesh, paint);
         }
@@ -5802,7 +5847,7 @@ impl Canvas {
         sheet: Extent2D,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, true, |_| None);
         if sprites.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -5955,7 +6000,9 @@ impl Canvas {
         points: &[Vec2],
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        // Segments are strokes, and one copy made here serves them all.
+        let points_alone = matches!(mode, PointMode::Points);
+        self.prepare_destination(paint.blend, points_alone, |_| None);
         let stroke = match &paint.style {
             Style::Stroke(stroke) => *stroke,
             Style::Fill => StrokeStyle::default(),
@@ -6028,7 +6075,8 @@ impl Canvas {
                 // they were.
                 let singly = paint.mask_blur > 0.0
                     || !matches!(&*paint.effective_shader(), Shader::Solid(_));
-                let apart_too = singly && self.blends_in_the_shader(paint.blend);
+                let apart_too =
+                    singly && self.blends_in_the_shader(paint.blend, paint.mask_blur <= 0.0);
                 if let Some(bounds) = self.pieces_layer(paint.blend, boxes, apart_too) {
                     let inner = self.begin_pieces_layer(paint, bounds);
                     let failure = self.draw_points(mode, points, &inner).err();
@@ -6264,7 +6312,7 @@ impl Canvas {
     /// Its layers and its baked gradients are renumbered, since those name
     /// positions in lists this recording is appending to.
     pub fn draw_recording(&mut self, recording: &Recording, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, true, |_| None);
         if recording.is_empty() || !paint.is_visible() {
             return Ok(self);
         }
@@ -6371,7 +6419,9 @@ impl Canvas {
         inner_radius: f32,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(outer, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(outer, paint)
+        });
         if outer.is_empty() {
             return Ok(self);
         }
@@ -6398,7 +6448,9 @@ impl Canvas {
         inner_radii: RoundingRadii,
         paint: &Paint,
     ) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of_rect(outer, paint));
+        self.prepare_destination(paint.blend, covers_once(paint), |canvas| {
+            canvas.reads_of_rect(outer, paint)
+        });
         if outer.is_empty() {
             return Ok(self);
         }
@@ -6422,7 +6474,7 @@ impl Canvas {
     /// admits -- and the clip then removes the excess, which is what makes a
     /// superset the safe direction to be wrong in.
     pub fn draw_paint(&mut self, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, covers_once(paint), |_| None);
         let bounds = self.local_clip_bounds();
         if bounds.is_empty() {
             return Ok(self);
@@ -6436,7 +6488,7 @@ impl Canvas {
     /// replaces the whole target and ignores the clip: this is a draw, so it
     /// blends and it obeys what is in force.
     pub fn draw_color(&mut self, color: Color, blend: BlendMode) -> Result<&mut Self> {
-        self.prepare_destination(blend, |_| None);
+        self.prepare_destination(blend, true, |_| None);
         self.draw_paint(&Paint::fill(color).with_blend(blend))
     }
 
@@ -6473,7 +6525,7 @@ impl Canvas {
     ) -> Result<&mut Self> {
         // Anywhere, which is what the mesh it comes down to says of itself: a
         // box given here would have a part made that the mesh does not read.
-        self.prepare_destination(paint.blend, |_| None);
+        self.prepare_destination(paint.blend, false, |_| None);
         if size.width == 0 || size.height == 0 || into.is_empty() {
             return Ok(self);
         }
@@ -6653,7 +6705,9 @@ impl Canvas {
     /// and this draws in device space, so the two would disagree under a scale --
     /// and a snap is worth half a pixel, not a wrong blur.
     pub fn draw_line(&mut self, from: Vec2, to: Vec2, paint: &Paint) -> Result<&mut Self> {
-        self.prepare_destination(paint.blend, |canvas| canvas.reads_of(from, to, paint));
+        self.prepare_destination(paint.blend, false, |canvas| {
+            canvas.reads_of(from, to, paint)
+        });
         if let Some((p0, p1)) = self.hairline_snap(from, to, paint) {
             let mut b = PathBuilder::new();
             b.move_to(p0).line_to(p1);
@@ -7049,7 +7103,7 @@ impl Canvas {
         // The composite is the layer's own rectangle, unless a matrix moves
         // it.
         let matrix = frame.paint.matrix;
-        self.prepare_destination(frame.paint.blend, |canvas| {
+        self.prepare_destination(frame.paint.blend, true, |canvas| {
             let size = Vec2::new(layer.extent.width as f32, layer.extent.height as f32);
             match matrix {
                 None => canvas.reads_within(layer.origin, layer.origin + size),
@@ -7891,6 +7945,24 @@ fn thin_stroke(transform: Transform2D, width: f32, zero: Zero) -> (f32, f32) {
 /// The side of the tile a gradient's dither repeats on, in pixels: the
 /// built-in shader's `ordered_dither`.
 const DITHER_TILE: f32 = 8.0;
+
+/// Whether a shape drawn by `paint` covers no pixel twice: a fill, whose
+/// triangles do not overlap, or what is drawn into a layer, whose composite is
+/// one rectangle. A stroke's triangles overlap where it turns or crosses
+/// itself.
+fn covers_once(paint: &Paint) -> bool {
+    matches!(paint.style, Style::Fill) || drawn_in_a_layer(paint)
+}
+
+/// Whether a shape or a mesh drawn by `paint` goes into a layer first where its
+/// mode needs it blended once. A mask blur that does not is evaluated in one
+/// quad, or drawn as a mesh, which asks for itself
+/// ([`Canvas::shadow_mesh_blur`]).
+fn drawn_in_a_layer(paint: &Paint) -> bool {
+    paint.mask_blur > 0.0
+        || !paint.image_filter.is_identity()
+        || matches!(paint.shader, Shader::RuntimeEffect { .. })
+}
 
 /// The edge at or before `edge` that is a whole number of the dither's tiles
 /// from `start`, for the left or top of a layer whose parent starts there.

@@ -379,7 +379,7 @@ fn awkward(every_read_cuts: bool, smooth: bool) -> Recording {
     canvas.finish()
 }
 
-/// Every draw in an advanced mode was given a copy to read. The batch gives
+/// Every draw in a mode that has to read what is under it was given a copy. The batch gives
 /// none to a draw that lies over something drawn since the copy it was
 /// offered, which is how a read box that is too small shows.
 fn every_read_has_its_copy(recording: &Recording) -> bool {
@@ -387,7 +387,7 @@ fn every_read_has_its_copy(recording: &Recording) -> bool {
         pass.batch
             .draws()
             .iter()
-            .all(|draw| !draw.blend.is_advanced() || draw.destination.is_some())
+            .all(|draw| !draw.blend.needs_advanced_equation() || draw.destination.is_some())
     })
 }
 

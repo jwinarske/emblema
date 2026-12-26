@@ -299,7 +299,9 @@ where
         }
         canvas.finish()
     };
-    assert_eq!(parts(&stacked(false)), MODES.len());
+    // One for each but `Screen`, which reads nothing.
+    let reading = MODES.iter().filter(|mode| mode.needs_advanced_equation());
+    assert_eq!(parts(&stacked(false)), reading.count());
     let (part, cut) = (
         render::<H>(ctx, &stacked(false)),
         render::<H>(ctx, &stacked(true)),

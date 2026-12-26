@@ -79,6 +79,7 @@ fn factor_value(factor: BlendFactor, src: [f32; 4], dst: [f32; 4], channel: usiz
         BlendFactor::DstAlpha => dst[3],
         BlendFactor::OneMinusDstAlpha => 1.0 - dst[3],
         BlendFactor::DstColor => dst[channel],
+        BlendFactor::OneMinusSrcColor => 1.0 - src[channel],
     }
 }
 
@@ -107,7 +108,9 @@ fn colors(mode: BlendMode) -> ([f32; 4], [f32; 4], [f32; 4]) {
 /// What the blend equation says the result should be.
 fn expected(mode: BlendMode) -> [u8; 4] {
     let (_, src, dst) = colors(mode);
-    match mode.factors() {
+    // The formula before the factors: `Screen` has both, and is held to the
+    // specification's.
+    match mode.factors().filter(|_| !mode.is_advanced()) {
         Some(factors) => {
             let mut out = [0.0f32; 4];
             for (channel, slot) in out.iter_mut().enumerate() {
@@ -254,6 +257,13 @@ fn every_mode_matches_its_equation_on_gles() {
     check_against_equation::<GlesHal>(&mut ctx, "gles");
 }
 
+/// The modes a blend unit without the extension cannot do.
+fn needing_the_extension() -> impl Iterator<Item = &'static BlendMode> {
+    BlendMode::ADVANCED
+        .iter()
+        .filter(|mode| mode.needs_advanced_equation())
+}
+
 #[test]
 fn a_mode_the_device_cannot_do_is_refused_rather_than_approximated() {
     // The failure this guards against is not an error but a picture: a backend
@@ -276,7 +286,12 @@ fn a_mode_the_device_cannot_do_is_refused_rather_than_approximated() {
     if let Ok(mut restricted) =
         Validated::without(DevicePreference::Auto, Capability::AdvancedBlend)
     {
-        for mode in BlendMode::ADVANCED {
+        let screen = render::<VulkanHal>(&mut restricted, BlendMode::Screen);
+        assert!(
+            near(screen.expect("screen"), expected(BlendMode::Screen)),
+            "screen is blend factors, and no extension's to withhold"
+        );
+        for mode in needing_the_extension() {
             assert!(
                 matches!(
                     render::<VulkanHal>(&mut restricted, *mode),
@@ -307,7 +322,12 @@ fn a_mode_the_device_cannot_do_is_refused_rather_than_approximated() {
     if let Ok(mut restricted) =
         GlesValidated::without(DisplayTarget::Surfaceless, Capability::AdvancedBlend)
     {
-        for mode in BlendMode::ADVANCED {
+        let screen = render::<GlesHal>(&mut restricted, BlendMode::Screen);
+        assert!(
+            near(screen.expect("screen"), expected(BlendMode::Screen)),
+            "screen is blend factors, and no extension's to withhold"
+        );
+        for mode in needing_the_extension() {
             assert!(
                 matches!(
                     render::<GlesHal>(&mut restricted, *mode),
@@ -884,10 +904,11 @@ fn a_canvas_blends_advanced_modes_in_the_shader_when_asked() {
             }
         }
         expect_true!(
-            matches!(
-                canvas_draw::<VulkanHal>(&mut ctx, *mode, false),
-                Err(Error::Unsupported(_))
-            ),
+            !mode.needs_advanced_equation()
+                || matches!(
+                    canvas_draw::<VulkanHal>(&mut ctx, *mode, false),
+                    Err(Error::Unsupported(_))
+                ),
             "{mode} drew on a device without the modes from a canvas not asked to blend them"
         );
     }

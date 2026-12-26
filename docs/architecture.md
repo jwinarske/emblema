@@ -436,15 +436,25 @@ compositing a layer onto something else.
 The separable modes — multiply, screen, overlay and the rest — mix the two sides
 arithmetically rather than deciding where each survives, and the non-separable
 four — hue, saturation, color and luminosity — exchange whole attributes of a
-color, so each output channel depends on all three inputs. Neither is expressible
-as blend factors. In a device's blend unit they need an advanced-blend extension and are
-capability-gated. A renderer that could not composite at all without one would
+color, so each output channel depends on all three inputs. But for `Screen`,
+none is expressible as blend factors. In a device's blend unit they need an
+advanced-blend extension and are capability-gated. A renderer that could not composite at all without one would
 be unusable on the hardware least likely to have it, which is why the
 fixed-function set came first. `BlendMode::factors` returns an option rather
 than a plausible pair for these, so a backend cannot silently render one as
 something close: a wrong blend mode is a picture nobody can debug from, and the
 check that refuses it lives in `Capabilities` so both backends refuse the same
 batch for the same reason.
+
+**`Screen` is blend factors.** Its formula comes to `s + d - s * d` on
+premultiplied color and on alpha, which is a source factor of one and a
+destination factor of one less the source color, so every device has it and
+nothing under the draw is copied. It is still one of the modes that blend a call
+once (`BlendMode::is_advanced`), and a blend unit blends each triangle: so on a
+canvas asked to blend in the shader, a stroke, whose triangles overlap at its
+joins, and a mesh, whose triangles may, read a copy as the other modes do, and
+fills, analytic shapes and layer composites do not. Pieces of one call that
+overlap go into a layer first either way.
 
 **Without the extension they are blended in the shader**, where a canvas is
 asked to (`Canvas::with_advanced_blends_in_shader`). That is most devices that
