@@ -664,20 +664,58 @@ jobs:
       # 0xc0000409 and nothing in the log (#551). That code is a fast fail,
       # which is how Rust's own abort ends a process on Windows as well as how
       # the C runtime does, and the harness holds what the process wrote. So:
-      # a minidump of any process that ends that way is kept, the generated
+      # a dump of any test process that ends that way is kept, the generated
       # cases are seeded from the run so that a failing one can be drawn
       # again, and the testkit's tests write straight to the log.
+      #
+      # By ProcDump, attached by cargo's runner: see the script. Windows Error
+      # Reporting's `LocalDumps` was tried first and kept nothing in three
+      # aborts, nor for a program that only aborts. Such a program is run here
+      # to show that this does. A download that fails costs the dumps and not
+      # the tests.
       - name: Keep a dump of a process that aborts
         shell: pwsh
         run: |
           $dumps = Join-Path $env:RUNNER_TEMP 'dumps'
           New-Item -ItemType Directory -Force $dumps | Out-Null
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item -Path $key -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value $dumps -Force | Out-Null
-          # 1 is a minidump: the threads' stacks and the loaded modules.
-          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 1 -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 4 -Force | Out-Null
+          $script = Join-Path $env:GITHUB_WORKSPACE '.github\keep-a-dump.ps1'
+          $tools = Join-Path $env:RUNNER_TEMP 'procdump'
+          $procdump = Join-Path $tools 'procdump64a.exe'
+          try {
+            Invoke-WebRequest https://download.sysinternals.com/files/Procdump.zip -OutFile "$tools.zip"
+            Expand-Archive "$tools.zip" $tools
+            $signed = Get-AuthenticodeSignature $procdump
+            if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+              throw "ProcDump is not signed by Microsoft: $($signed.Status)"
+            }
+            $env:PROCDUMP = $procdump
+            $env:DUMPS = $dumps
+            $dies = Join-Path $env:RUNNER_TEMP 'dies'
+            'fn main() { std::thread::sleep(std::time::Duration::from_secs(5)); std::process::abort() }' |
+              Out-File "$dies.rs" -Encoding ascii
+            rustc -g "$dies.rs" -o "$dies.exe"
+            & pwsh -NoProfile -File $script "$dies.exe"
+            $kept = @(Get-ChildItem $dumps -Filter *.dmp)
+            if ($LASTEXITCODE -ne -1073740791 -or $kept.Count -ne 1) {
+              throw "an abort gave exit code $LASTEXITCODE and $($kept.Count) dumps"
+            }
+            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe'
+            if (Test-Path $cdb) {
+              $stack = & $cdb -z $kept[0].FullName -y $env:RUNNER_TEMP -i $env:RUNNER_TEMP -c '.ecxr; kn; q'
+              if (-not ($stack -match 'dies!std::process::abort')) {
+                $stack
+                '::warning::the debugger does not read a dump of an abort'
+              }
+            }
+            $kept | Remove-Item
+            "PROCDUMP=$procdump", "DUMPS=$dumps",
+              "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUNNER=pwsh -NoProfile -File $script" |
+              Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            'a dump will be kept of a test process that aborts'
+          } catch {
+            "::warning::no dump will be kept of a process that aborts: $_"
+          }
+          $global:LASTEXITCODE = 0
           # One seed for the run and its attempt, printed, and the same for
           # every generated test: PROPTEST_RNG_SEED is read by each.
           $seed = [uint64]$env:GITHUB_RUN_ID * 16 + [uint64]$env:GITHUB_RUN_ATTEMPT
@@ -692,8 +730,8 @@ jobs:
       # Uncaptured, so that what a process writes before it aborts is here.
       - name: Test the testkit on lavapipe
         run: cargo test -p emblema-testkit --locked -- --nocapture
-      # The dump names the executable and its process; the executable and its
-      # symbols are what a debugger needs beside it.
+      # The dump names the executable; the executable and its symbols are what
+      # a debugger needs beside it. The stacks go to the log as well.
       - name: Keep the dumps
         if: failure()
         shell: pwsh
@@ -701,15 +739,22 @@ jobs:
           $dumps = Join-Path $env:RUNNER_TEMP 'dumps'
           $keep = Join-Path $env:RUNNER_TEMP 'abort'
           New-Item -ItemType Directory -Force $keep | Out-Null
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64\cdb.exe'
           Get-ChildItem $dumps -Filter *.dmp -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName $keep
-            # `name.exe.1234.dmp`: the executable, and the symbols beside it.
-            $stem = $_.Name -replace '\.exe\.\d+\.dmp$', ''
+            # `name.exe_261225_172348.dmp`: the executable, and the symbols beside it.
+            $stem = $_.Name -replace '\.exe_.*\.dmp$', ''
             Get-ChildItem 'target\debug\deps' -Filter "$stem.*" | Where-Object { $_.Extension -in '.exe', '.pdb' } |
               ForEach-Object { Copy-Item $_.FullName $keep }
+            if (Test-Path $cdb) {
+              $symbols = "$keep;srv*$env:RUNNER_TEMP\symbols*https://msdl.microsoft.com/download/symbols"
+              & $cdb -z $_.FullName -y $symbols -i $symbols -c '.exr -1; .ecxr; kn 60; ~*kn 20; lm; q'
+            }
           }
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'lavapipe\*.dll') $keep -ErrorAction SilentlyContinue
           "PROPTEST_RNG_SEED=$env:PROPTEST_RNG_SEED" | Out-File (Join-Path $keep 'seed.txt')
           Get-ChildItem $keep | Format-Table Name, Length
+          exit 0
       - name: Upload the dumps
         if: failure()
         uses: actions/upload-artifact@v7
