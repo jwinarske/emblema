@@ -1,4 +1,4 @@
-//! Fills kept from one frame to the next.
+//! Fills and strokes kept from one frame to the next.
 //!
 //! A recording is tessellated geometry, and a canvas lives for one frame, so
 //! a path that does not change is flattened and triangulated again every
@@ -8,24 +8,28 @@
 //! 1.6 ms to draw.
 //!
 //! This keeps what the tessellator made, in path space, under the path that
-//! made it. The key is the path itself and the flattening tolerance, compared
-//! in full: a hash finds the entry and the verbs and points confirm it, so a
+//! made it. The key is the path itself, how it is drawn and the flattening
+//! tolerance, compared in full: a hash finds the entry and the verbs and points confirm it, so a
 //! collision is a miss and never another path's triangles.
 //!
 //! **What changes the key.** Any point or verb, the fill rule, and for a path
 //! with curves the tolerance, which follows the scale it is drawn at: a curve
 //! animated through scales is tessellated at each. A path of straight lines
-//! flattens to itself at any tolerance, and is kept once. The transform is
-//! applied after, and is not part of it.
+//! flattens to itself at any tolerance, and its fill is kept once. A stroke is
+//! kept by its width, cap, join and miter limit in place of the fill rule, and
+//! by the tolerance whatever the path, since round caps and joins follow it. A
+//! dashed one is kept as the path its dashes make. The transform is applied
+//! after, and is not part of any of it.
 //!
-//! **What is not kept.** Paths of a few points, whose triangles are quicker
-//! to make than to look up; strokes; a fill larger than a quarter of the
-//! budget; and a fill seen once. A path is kept the second time it is
-//! filled, so that one that changes every frame, a shape in the middle of an
+//! **What is not kept.** Fills of a few points, whose triangles are quicker
+//! to make than to look up; one larger than a quarter of the
+//! budget; and one seen once. A path is kept the second time it is
+//! drawn, so that one that changes every frame, a shape in the middle of an
 //! animation or a curve whose scale is moving, costs a hash and no more,
 //! and pushes out nothing that is being used.
 
 use crate::path::{FillRule, Path, Verb};
+use crate::stroke::{LineCap, LineJoin, StrokeStyle};
 use crate::tessellate::VertexBuffers;
 use glam::Vec2;
 use std::collections::HashMap;
@@ -43,11 +47,15 @@ pub const DEFAULT_BUDGET: usize = 4 << 20;
 /// hashing it.
 const MIN_VERBS: usize = 7;
 
-/// Fills kept across frames, shared by every [`crate::Tessellator`] it is
+/// The same for a stroke, which costs more to make: a line, of two verbs, is
+/// 154 ns to stroke on a desktop and about 20 to find.
+const MIN_STROKE_VERBS: usize = 2;
+
+/// Fills and strokes kept across frames, shared by every [`crate::Tessellator`] it is
 /// given to.
 ///
 /// Cloning gives another handle on the same cache. It holds up to about its
-/// budget in bytes, counting each fill's triangles and its key and not the
+/// budget in bytes, counting each one's triangles and its key and not the
 /// table they are found through, and past that discards what was used
 /// longest ago.
 #[derive(Clone)]
@@ -69,43 +77,90 @@ impl std::fmt::Debug for TessellationCache {
 /// What a cache holds and how it has served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CacheStats {
-    /// Fills kept now.
+    /// Fills and strokes kept now.
     pub entries: usize,
     /// Their size, keys included.
     pub bytes: usize,
     /// The most [`Self::bytes`] may be.
     pub budget: usize,
-    /// Fills answered from the cache.
+    /// Those answered from the cache.
     pub hits: u64,
-    /// Fills that were looked for, not found, and tessellated.
+    /// Those that were looked for, not found, and tessellated.
     pub misses: u64,
-    /// Fills discarded to stay within the budget.
+    /// Those discarded to stay within the budget.
     pub evictions: u64,
 }
 
-/// How many hashes of fills seen once are remembered. One slot a hash, so a
-/// newer one takes an older one's place, and a path met again after that
-/// is taken for new: it is kept one fill later than it might have been.
-const SEEN: usize = 1024;
+/// How many hashes of what was seen once are remembered: this many sets, by
+/// a hash's high bits, of the last [`SEEN_EACH`] that fell in each. One pushed
+/// out before it is met again is taken for new, and kept a drawing later than
+/// it might have been.
+///
+/// Sets, and not a slot for each: two paths drawn in turn whose hashes share a
+/// slot push each other out every time, and neither is ever kept. Of 98 paths
+/// drawn over and over, about nine share one of 1024.
+///
+/// By the high bits, which every point has a part in. The hash ends in a
+/// multiplication, so its low bits are those of the last coordinate alone, and
+/// a chart's grid lines all fell in one set.
+const SEEN_SETS: usize = 1 << SEEN_BITS;
+const SEEN_BITS: u32 = 9;
+const SEEN_EACH: usize = 8;
+
+/// A path that was looked for and not kept.
+#[derive(Clone, Copy)]
+struct Seen {
+    key: u64,
+    /// The lookup it was.
+    tick: u64,
+}
+
+const NOTHING_SEEN: [Seen; SEEN_EACH] = [Seen { key: 0, tick: 0 }; SEEN_EACH];
 
 struct Inner {
     entries: HashMap<u64, Entry>,
-    /// The hash of a fill that was looked for and not kept, by its low
-    /// bits: what says the next one like it is worth keeping.
-    seen: Box<[u64; SEEN]>,
+    /// Those looked for and not kept: what says the next one like it is worth keeping.
+    seen: Box<[[Seen; SEEN_EACH]]>,
     bytes: usize,
     budget: usize,
     /// Counts lookups, so that the entry used longest ago has the least.
     tick: u64,
+    /// The lookup until which nothing more is kept, everything here having
+    /// been found in use. See [`Inner::make_room`].
+    full_until: u64,
     hits: u64,
     misses: u64,
     evictions: u64,
 }
 
+/// How a path is drawn, as far as its triangles depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Drawn {
+    Fill(FillRule),
+    /// The width and the miter limit, bit for bit, and the cap and join.
+    Stroke {
+        width: u32,
+        miter_limit: u32,
+        cap: LineCap,
+        join: LineJoin,
+    },
+}
+
+impl Drawn {
+    pub(crate) fn stroke(style: &StrokeStyle) -> Self {
+        Self::Stroke {
+            width: style.width.to_bits(),
+            miter_limit: style.miter_limit.to_bits(),
+            cap: style.cap,
+            join: style.join,
+        }
+    }
+}
+
 struct Entry {
     verbs: Box<[Verb]>,
     points: Box<[Vec2]>,
-    rule: FillRule,
+    drawn: Drawn,
     tolerance: u32,
     vertices: Box<[Vec2]>,
     indices: Box<[u32]>,
@@ -121,12 +176,12 @@ impl Entry {
             + std::mem::size_of_val(&*self.indices)
     }
 
-    /// Whether this is the fill of `path` at `tolerance`, bit for bit. Bits
+    /// Whether this is `path` as `drawn` at `tolerance`, bit for bit. Bits
     /// and not values, so that a path holding a NaN, which equals nothing,
     /// still finds itself, and zero and negative zero stay two paths.
-    fn is(&self, path: &Path, tolerance: u32) -> bool {
+    fn is(&self, path: &Path, drawn: Drawn, tolerance: u32) -> bool {
         self.tolerance == tolerance
-            && self.rule == path.fill_rule()
+            && self.drawn == drawn
             && *self.verbs == *path.verbs()
             && self.points.len() == path.points().len()
             && self
@@ -137,13 +192,15 @@ impl Entry {
     }
 }
 
-/// The tolerance as it enters the key: the one given for a path with a
-/// curve in it, and nothing for a path of lines, which flattens to itself.
-fn tolerance_key(path: &Path, tolerance: f32) -> u32 {
-    let curved = path
-        .verbs()
-        .iter()
-        .any(|verb| matches!(verb, Verb::QuadTo | Verb::CubicTo));
+/// The tolerance as it enters the key: the one given for a stroke or a path
+/// with a curve in it, and nothing for the fill of a path of lines, which
+/// flattens to itself.
+fn tolerance_key(path: &Path, drawn: Drawn, tolerance: f32) -> u32 {
+    let curved = matches!(drawn, Drawn::Stroke { .. })
+        || path
+            .verbs()
+            .iter()
+            .any(|verb| matches!(verb, Verb::QuadTo | Verb::CubicTo));
     if curved {
         tolerance.to_bits()
     } else {
@@ -151,17 +208,26 @@ fn tolerance_key(path: &Path, tolerance: f32) -> u32 {
     }
 }
 
-fn hash(path: &Path, tolerance: u32) -> u64 {
+fn hash(path: &Path, drawn: Drawn, tolerance: u32) -> u64 {
     // FxHash's step. The key is the caller's own geometry and a miss costs
     // one tessellation, so there is nothing here for a keyed hash to defend.
     const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
     let mut state = 0u64;
     let mut add = |word: u64| state = (state.rotate_left(5) ^ word).wrapping_mul(SEED);
     add(u64::from(tolerance));
-    add(match path.fill_rule() {
-        FillRule::NonZero => 1,
-        FillRule::EvenOdd => 2,
-    });
+    match drawn {
+        Drawn::Fill(FillRule::NonZero) => add(1),
+        Drawn::Fill(FillRule::EvenOdd) => add(2),
+        Drawn::Stroke {
+            width,
+            miter_limit,
+            cap,
+            join,
+        } => {
+            add(3 + 3 * cap as u64 + join as u64);
+            add(u64::from(width) << 32 | u64::from(miter_limit));
+        }
+    }
     add(path.verbs().len() as u64);
     for verb in path.verbs() {
         add(*verb as u64);
@@ -184,14 +250,15 @@ impl TessellationCache {
         Self::with_budget(DEFAULT_BUDGET)
     }
 
-    /// An empty cache that holds up to `bytes`. No one fill of more than
+    /// An empty cache that holds up to `bytes`. No one drawing of more than
     /// a quarter of that is kept, and nothing is by one of no bytes.
     pub fn with_budget(bytes: usize) -> Self {
         Self {
             budget: bytes,
             inner: Arc::new(Mutex::new(Inner {
                 entries: HashMap::new(),
-                seen: Box::new([0; SEEN]),
+                seen: vec![NOTHING_SEEN; SEEN_SETS].into(),
+                full_until: 0,
                 bytes: 0,
                 budget: bytes,
                 tick: 0,
@@ -219,33 +286,44 @@ impl TessellationCache {
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.entries.clear();
-        inner.seen.fill(0);
+        inner.seen.fill(NOTHING_SEEN);
+        inner.full_until = 0;
         inner.bytes = 0;
     }
 
     /// A panic while the lock was held leaves entries that are each whole
     /// or absent, and a count of bytes that may be off by the one being
-    /// added; nothing a fill reads through is half made.
+    /// added; nothing a lookup reads through is half made.
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether a fill of `path` is worth looking up: not of a few points,
+    /// Whether `path` as `drawn` is worth looking up: not of a few points,
     /// and not in a cache that can keep nothing.
-    pub(crate) fn serves(&self, path: &Path) -> bool {
-        path.verbs().len() >= MIN_VERBS && self.budget / 4 > std::mem::size_of::<Entry>()
+    pub(crate) fn serves(&self, path: &Path, drawn: Drawn) -> bool {
+        let least = match drawn {
+            Drawn::Fill(_) => MIN_VERBS,
+            Drawn::Stroke { .. } => MIN_STROKE_VERBS,
+        };
+        path.verbs().len() >= least && self.budget / 4 > std::mem::size_of::<Entry>()
     }
 
-    /// Copy the fill of `path` at `tolerance` into `out` if it is kept,
+    /// Copy `path` as `drawn` at `tolerance` into `out` if it is kept,
     /// and otherwise say whether it should be once it is made.
-    pub(crate) fn get(&self, path: &Path, tolerance: f32, out: &mut VertexBuffers) -> Lookup {
-        let tolerance = tolerance_key(path, tolerance);
-        let key = hash(path, tolerance);
+    pub(crate) fn get(
+        &self,
+        path: &Path,
+        drawn: Drawn,
+        tolerance: f32,
+        out: &mut VertexBuffers,
+    ) -> Lookup {
+        let tolerance = tolerance_key(path, drawn, tolerance);
+        let key = hash(path, drawn, tolerance);
         let mut inner = self.lock();
         inner.tick += 1;
         let tick = inner.tick;
         if let Some(entry) = inner.entries.get_mut(&key) {
-            if entry.is(path, tolerance) {
+            if entry.is(path, drawn, tolerance) {
                 entry.used = tick;
                 out.vertices.clear();
                 out.vertices.extend_from_slice(&entry.vertices);
@@ -258,13 +336,22 @@ impl TessellationCache {
         inner.misses += 1;
         // Kept the second time it is met. Zero stands for a slot never
         // used, so a path that hashes to it is never kept: one in 2^64.
-        let slot = key as usize % SEEN;
-        let again = key != 0 && inner.seen[slot] == key;
-        inner.seen[slot] = key;
-        Lookup::Miss(again.then_some(Token { key, tolerance }))
+        // The newest first, over itself where it is there and otherwise over
+        // the oldest.
+        let set = &mut inner.seen[(key >> (u64::BITS - SEEN_BITS)) as usize];
+        let at = set.iter().position(|seen| seen.key == key);
+        let before = at.filter(|_| key != 0).map(|at| set[at].tick);
+        set[..=at.unwrap_or(SEEN_EACH - 1)].rotate_right(1);
+        set[0] = Seen { key, tick };
+        Lookup::Miss(before.map(|before| Token {
+            key,
+            drawn,
+            tolerance,
+            before,
+        }))
     }
 
-    /// Keep `made` as the fill `token` was given for, which is that of
+    /// Keep `made` as what `token` was given for, which is a drawing of
     /// `path`.
     pub(crate) fn put(&self, path: &Path, token: Token, made: &VertexBuffers) {
         let bytes = std::mem::size_of::<Entry>()
@@ -272,16 +359,16 @@ impl TessellationCache {
             + std::mem::size_of_val(path.points())
             + std::mem::size_of_val(made.vertices.as_slice())
             + std::mem::size_of_val(made.indices.as_slice());
-        // One fill that is most of the budget would push out everything
+        // One that is most of the budget would push out everything
         // else to be kept alone. Decided before anything is copied.
-        if bytes > self.budget / 4 {
+        if bytes > self.budget / 4 || !self.lock().make_room(bytes, token.before) {
             return;
         }
-        // Copied before the lock is taken.
+        // Copied with the lock let go.
         let mut entry = Entry {
             verbs: path.verbs().into(),
             points: path.points().into(),
-            rule: path.fill_rule(),
+            drawn: token.drawn,
             tolerance: token.tolerance,
             vertices: made.vertices.as_slice().into(),
             indices: made.indices.as_slice().into(),
@@ -295,43 +382,74 @@ impl TessellationCache {
             inner.bytes -= old.bytes();
         }
         inner.bytes += bytes;
+        // Room made may have been taken by another thread meanwhile.
         if inner.bytes > inner.budget {
-            inner.evict();
+            inner.evict(u64::MAX, 0);
         }
     }
 }
 
-/// What a cache answered a fill with.
+/// What a cache answered with.
 pub(crate) enum Lookup {
-    /// The fill, copied out.
+    /// The triangles, copied out.
     Hit,
-    /// Nothing, and where the fill is worth keeping, what to keep it under.
+    /// Nothing, and where they are worth keeping, what to keep it under.
     Miss(Option<Token>),
 }
 
-/// A fill's place in the cache, worked out when it was looked for.
+/// A place in the cache, worked out when it was looked for.
 pub(crate) struct Token {
     key: u64,
+    drawn: Drawn,
     tolerance: u32,
+    /// The lookup it was last met at before this one.
+    before: u64,
 }
 
 impl Inner {
-    /// Discard what was used longest ago until three quarters of the budget
-    /// is in use: to the budget itself would be to do this again at the
-    /// next fill. Every entry is looked at and sorted, a third of a
+    /// Whether there is room for `bytes` more, for a path last met at `before`:
+    /// with what is here, or by discarding what has not been used since then.
+    ///
+    /// What has been used since is wanted as often as the path is, and giving
+    /// it up for the path gains nothing. Where a frame draws more than the
+    /// budget holds, doing so discarded each path shortly before it was drawn
+    /// again, and none was ever found; this way what is kept stays, and serves
+    /// its share of every frame.
+    ///
+    /// Having found no room it says so without looking for as many lookups as
+    /// there are entries, since looking is a walk over them.
+    fn make_room(&mut self, bytes: usize, before: u64) -> bool {
+        if self.bytes + bytes <= self.budget {
+            return true;
+        }
+        if self.tick < self.full_until {
+            return false;
+        }
+        self.evict(before, bytes);
+        let room = self.bytes + bytes <= self.budget;
+        if !room {
+            self.full_until = self.tick + self.entries.len() as u64;
+        }
+        room
+    }
+
+    /// Discard what was used longest ago, and not since `before`, until three
+    /// quarters of the budget is in use with `more` bytes to come: to the
+    /// budget itself would be to do this again at the next path. Every entry is looked at and sorted, a third of a
     /// millisecond for ten thousand of them on a desktop, once for each
-    /// quarter of the budget that is replaced; with fills kept only on a
+    /// quarter of the budget that is replaced; with paths kept only on a
     /// second sighting that is content changing, not a frame.
-    fn evict(&mut self) {
+    fn evict(&mut self, before: u64, more: usize) {
         let mut by_age: Vec<(u64, u64, usize)> = self
             .entries
             .iter()
+            .filter(|(_, entry)| entry.used < before)
             .map(|(key, entry)| (entry.used, *key, entry.bytes()))
             .collect();
         by_age.sort_unstable();
         let keep = self.budget / 4 * 3;
         for (_, key, bytes) in by_age {
-            if self.bytes <= keep {
+            if self.bytes + more <= keep {
                 break;
             }
             self.entries.remove(&key);
@@ -453,6 +571,81 @@ mod tests {
     }
 
     #[test]
+    fn many_paths_drawn_in_turn_are_all_kept() {
+        // A drawing repeated is its paths in the same order over and over.
+        // Two that pushed each other out of what was seen were never kept.
+        let paths: Vec<_> = (0..300)
+            .map(|i| star(Vec2::new(i as f32 * 0.5, 0.0), 8))
+            .collect();
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        for _ in 0..3 {
+            for path in &paths {
+                tessellator.fill(path, 0.25);
+            }
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.misses, stats.hits), (300, 600, 300));
+
+        // Lines that differ in one coordinate of their ends, as a chart's do.
+        let line = |from: Vec2, to: Vec2| {
+            let mut b = PathBuilder::new();
+            b.move_to(from).line_to(to);
+            b.build()
+        };
+        type Lines<'a> = &'a dyn Fn(f32) -> Path;
+        let sets: [Lines; 4] = [
+            &|i| line(Vec2::ZERO, Vec2::new(i, 50.0)),
+            &|i| line(Vec2::new(100.0, 500.0), Vec2::new(100.0, i)),
+            &|i| line(Vec2::new(i * 10.0, 0.0), Vec2::new(i * 10.0, 400.0)),
+            &|i| line(Vec2::new(0.0, i * 10.0), Vec2::new(400.0, i * 10.0)),
+        ];
+        for (at, lines) in sets.iter().enumerate() {
+            let cache = TessellationCache::new();
+            let mut tessellator = with(&cache);
+            for _ in 0..3 {
+                for i in 0..300 {
+                    tessellator.stroke(&lines(i as f32), &StrokeStyle::new(1.0), 0.25);
+                }
+            }
+            assert_eq!(cache.stats().entries, 300, "lines of kind {at}");
+        }
+    }
+
+    #[test]
+    fn a_frame_of_more_than_the_budget_is_served_as_far_as_it_goes() {
+        let one = {
+            let cache = TessellationCache::new();
+            keep(&mut with(&cache), &star(Vec2::ZERO, 20), 0.25);
+            cache.stats().bytes
+        };
+        // Room for ten, and thirty drawn in turn.
+        let cache = TessellationCache::with_budget(one * 10);
+        let mut tessellator = with(&cache);
+        let draw = |tessellator: &mut Tessellator, from: usize| {
+            for i in from..from + 30 {
+                let path = star(Vec2::new(i as f32, 0.0), 20);
+                assert_eq!(*tessellator.fill(&path, 0.25), uncached(&path, 0.25));
+            }
+        };
+        for _ in 0..3 {
+            draw(&mut tessellator, 0);
+        }
+        let before = cache.stats();
+        draw(&mut tessellator, 0);
+        let after = cache.stats();
+        assert_eq!(after.hits - before.hits, 10, "what was kept stays");
+        assert_eq!(after.evictions, 0);
+        // And another frame's paths take their places.
+        for _ in 0..4 {
+            draw(&mut tessellator, 1000);
+        }
+        let then = cache.stats();
+        assert!(then.bytes <= then.budget && then.evictions >= 7, "{then:?}");
+        assert!(then.hits - after.hits >= 7, "{then:?}");
+    }
+
+    #[test]
     fn a_fill_seen_once_is_not_kept() {
         // What changes every frame is never seen twice, and costs the
         // cache nothing but the looking.
@@ -561,12 +754,17 @@ mod tests {
         let one = cache.stats().bytes;
         {
             let mut inner = cache.lock();
-            let entry = inner.entries.remove(&hash(&first, 0)).expect("kept");
-            inner.entries.insert(hash(&second, 0), entry);
+            let entry = inner
+                .entries
+                .remove(&hash(&first, Drawn::Fill(FillRule::NonZero), 0))
+                .expect("kept");
+            inner
+                .entries
+                .insert(hash(&second, Drawn::Fill(FillRule::NonZero), 0), entry);
         }
         let mut out = VertexBuffers::default();
         assert!(matches!(
-            cache.get(&second, 0.25, &mut out),
+            cache.get(&second, Drawn::Fill(FillRule::NonZero), 0.25, &mut out),
             Lookup::Miss(None)
         ));
         assert!(out.vertices.is_empty(), "nothing of the other path's");
@@ -655,6 +853,105 @@ mod tests {
             assert_eq!(*tessellator.fill(&path, 0.25), uncached(&path, 0.25));
         }
         assert_eq!((cache.stats().entries, cache.stats().hits), (1, 1));
+    }
+
+    #[test]
+    fn a_stroke_from_the_cache_is_the_stroke() {
+        // Every part of the style, each beside a style that differs in it
+        // alone, and the fill of the same path: all kept apart.
+        let base = StrokeStyle::new(3.0);
+        let styles = [
+            base,
+            StrokeStyle { width: 3.5, ..base },
+            StrokeStyle {
+                cap: LineCap::Round,
+                ..base
+            },
+            StrokeStyle {
+                cap: LineCap::Square,
+                ..base
+            },
+            StrokeStyle {
+                join: LineJoin::Round,
+                ..base
+            },
+            StrokeStyle {
+                join: LineJoin::Bevel,
+                ..base
+            },
+            StrokeStyle {
+                miter_limit: 9.0,
+                ..base
+            },
+        ];
+        // Open, so that it has caps, and sharp, so that the miter limit tells.
+        let mut b = PathBuilder::new();
+        b.move_to(Vec2::ZERO)
+            .line_to(Vec2::new(40.0, 0.0))
+            .line_to(Vec2::new(0.0, 12.0))
+            .cubic_to(
+                Vec2::new(10.0, 40.0),
+                Vec2::new(30.0, -10.0),
+                Vec2::new(50.0, 30.0),
+            );
+        let paths = [b.build(), star(Vec2::ZERO, 9), blob(Vec2::new(9.0, 4.0))];
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        let plain = |path, style| Tessellator::new().stroke(path, style, 0.1).clone();
+        for (i, style) in styles.iter().enumerate() {
+            for other in &styles[..i] {
+                assert_ne!(plain(&paths[0], style), plain(&paths[0], other));
+            }
+        }
+        for round in 0..3 {
+            for path in &paths {
+                for style in &styles {
+                    let made = tessellator.stroke(path, style, 0.1).clone();
+                    assert_eq!(made, plain(path, style), "round {round}, {style:?}");
+                }
+                assert_eq!(*tessellator.fill(path, 0.1), uncached(path, 0.1));
+            }
+        }
+        // The open path is too short for its fill to be looked for.
+        let kept = paths.len() * styles.len() + 2;
+        let stats = cache.stats();
+        assert_eq!(stats.entries, kept);
+        assert_eq!((stats.misses, stats.hits), (2 * kept as u64, kept as u64));
+    }
+
+    #[test]
+    fn a_stroke_is_kept_for_each_tolerance_even_of_straight_lines() {
+        // A round join is an arc, however straight the lines it joins.
+        let round = StrokeStyle {
+            join: LineJoin::Round,
+            ..StrokeStyle::new(12.0)
+        };
+        let path = star(Vec2::ZERO, 9);
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        for _ in 0..3 {
+            for tolerance in [1.0, 0.01] {
+                assert_eq!(
+                    *tessellator.stroke(&path, &round, tolerance),
+                    *Tessellator::new().stroke(&path, &round, tolerance)
+                );
+            }
+        }
+        assert_eq!((cache.stats().entries, cache.stats().hits), (2, 2));
+    }
+
+    #[test]
+    fn a_stroke_that_is_not_tessellated_is_not_kept() {
+        let cache = TessellationCache::new();
+        let mut tessellator = with(&cache);
+        let path = star(Vec2::ZERO, 9);
+        for width in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            for _ in 0..3 {
+                let stroke = tessellator.stroke(&path, &StrokeStyle::new(width), 0.1);
+                assert!(stroke.vertices.is_empty() && stroke.indices.is_empty());
+            }
+        }
+        assert_eq!(cache.stats(), TessellationCache::new().stats());
     }
 
     #[test]

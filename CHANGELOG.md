@@ -148,9 +148,9 @@ its own path clip in a 1920x1080 frame: 25.8 to 2.1 ms on RADV, and 73.5 to
 being the target with a hole, and a clip under a perspective that reaches
 the vanishing line is undone over the whole target as before (#526).
 
-**Filled paths can be kept from frame to frame.** A canvas lasts one frame and
-tessellates everything drawn into it, so a path that never changes was
-flattened and triangulated again every frame. `TessellationCache` keeps the
+**Filled and stroked paths can be kept from frame to frame.** A canvas lasts
+one frame and tessellates everything drawn into it, so a path that never
+changes was flattened and triangulated again every frame. `TessellationCache` keeps the
 triangles: make one, keep it, and give each frame's canvas a clone with
 `Canvas::with_tessellation_cache`. The recording is the same with or without.
 A hundred and sixty concave stars of seventy-two points record in 0.58 ms
@@ -160,18 +160,26 @@ as paths in 0.22 ms where 0.28 to 0.35. A frame of rectangles, gradients and
 shapes drawn from a distance field gains nothing, having next to nothing to
 tessellate: 0.03 ms either way.
 
-- The key is the path, point for point, its fill rule, and for a path with
-  curves the flattening tolerance, which follows the scale it is drawn at; a
-  path of straight lines is kept once for every scale. Where it is drawn is
-  not part of it.
+- A stroke is kept by its width, cap, join and miter limit, and by the
+  flattening tolerance. On a desktop, stroking a path of ten cubics takes 4.7
+  us and finding it again 0.3; one that changes every frame costs 1 to 2%
+  more than it did, and a line of two points 12%. 78 strokes drawn 64 times
+  over record in 13 ms where 35 on a Raspberry Pi 5.
+- The key of a fill is the path, point for point, its fill rule, and for a
+  path with curves the flattening tolerance, which follows the scale it is
+  drawn at; a path of straight lines is kept once for every scale. Where it is
+  drawn is not part of it.
 - It holds 4 MiB unless made with `TessellationCache::with_budget`, and past
   that discards what was used longest ago. The budget counts triangles and
   keys, not the table that finds them. `stats` reports entries, bytes,
   hits, misses and evictions.
-- A fill is kept the second time it is asked for, so a path that changes
+- A path is kept the second time it is asked for, so a path that changes
   every frame costs a hash and pushes nothing out.
+- Where a frame draws more than the budget holds, what is kept stays and the
+  rest is made each frame.
 - Not kept: paths of fewer than seven verbs, which are quicker to make than
-  to find; strokes; and one fill of more than a quarter of the budget.
+  to find, unless they are stroked; and one of more than a quarter of the
+  budget.
 
 Without a cache nothing changes.
 
