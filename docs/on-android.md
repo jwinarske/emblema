@@ -227,9 +227,13 @@ in each. It is off unless asked for, and the example asks.
 Not measured: a frame heavy enough that the two routes could differ in GPU
 time, and any device but this one.
 
-Turning the tablet while the example runs loses the device ("device lost",
-then a black window), with this on or off and before this change as after:
-started in any orientation it is right. Not yet looked into.
+**Turning it while frames are drawn** used to lose the device and leave the
+window black. Vulkan lets `vkCreateSwapchainKHR` free the images of the
+swapchain named as the old one, and Android 11 does. `SwapchainTarget` waited
+for the frames in flight only after that call, so a frame presented a few
+milliseconds earlier was still drawing into one of them. It now waits first.
+On the tablet the example then went through three runs of 12 turns between the
+four orientations, where before it failed in every run.
 
 ## What is not done
 

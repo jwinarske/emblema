@@ -594,6 +594,22 @@ impl SwapchainTarget {
             count = count.min(capabilities.max_image_count);
         }
 
+        // Before the new swapchain is made, not only before the old one is
+        // destroyed: naming a swapchain as the old one lets the engine free
+        // every image of it that is not acquired, there and then. Android 11
+        // does, and a frame presented a moment earlier may still be drawing
+        // into one, which loses the device on a Mali. A full stall is
+        // unavoidable here: the alternative is freeing an image the GPU is
+        // drawing into.
+        self.drain_in_flight(ctx);
+        // The wait may be what finds the device lost, and nothing can be made
+        // on it then.
+        self.answerable(ctx)?;
+        // Until all of it is made: a failure from here on leaves images,
+        // semaphores and sizes that do not go together, and the next
+        // acquisition has to make them again rather than draw with them.
+        self.stale = true;
+
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
@@ -628,10 +644,8 @@ impl SwapchainTarget {
             .map_err(|e| driver_err(ctx, "create_swapchain", e))?;
 
         // The old swapchain is retired by creating the new one but still has to
-        // be destroyed, and only after nothing is using its images. That is the
-        // one place a full stall is unavoidable: the alternative is freeing an
-        // image the GPU is drawing into.
-        self.drain_in_flight(ctx);
+        // be destroyed. Nothing is using its images: the wait above saw to it,
+        // and no frame has been submitted since.
         self.release_images(ctx);
         if self.swapchain != vk::SwapchainKHR::null() {
             unsafe { self.loader.destroy_swapchain(self.swapchain, None) };
