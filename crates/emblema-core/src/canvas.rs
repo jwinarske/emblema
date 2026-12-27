@@ -1258,6 +1258,8 @@ pub struct Canvas {
     /// under each such draw, rather than in the device's blend unit. See
     /// [`Canvas::with_advanced_blends_in_shader`].
     advanced_blends_in_shader: bool,
+    /// See [`Canvas::with_mixed_blend_factors`].
+    mixed_blend_factors: bool,
     /// See [`Canvas::with_advanced_blend_factors`].
     advanced_blend_factors: bool,
     /// The renderer's, told at the end how much was recorded.
@@ -1446,6 +1448,7 @@ impl Canvas {
             baked: HashMap::new(),
             backdrops: std::collections::HashMap::new(),
             advanced_blends_in_shader: false,
+            mixed_blend_factors: true,
             advanced_blend_factors: true,
         }
     }
@@ -1498,6 +1501,27 @@ impl Canvas {
     /// does not know its target's format, so this is the caller's to say.
     pub fn with_advanced_blend_factors(mut self, on: bool) -> Self {
         self.advanced_blend_factors = on;
+        self
+    }
+
+    /// Whether the blend unit may be given a mode whose two factors scale by
+    /// different things: `SrcATop`, `DstATop`, `Xor`, and over an opaque target
+    /// `Multiply`. On unless asked otherwise.
+    ///
+    /// Give it the device's
+    /// [`Capabilities::mixed_blend_factors`](emblema_hal::Capabilities::mixed_blend_factors).
+    /// Every device takes such a mode, and one driver draws it wrong wherever
+    /// a pass is multisampled. With this off the shader blends it against a
+    /// copy of what is under the draw, at the cost
+    /// [`Self::with_advanced_blends_in_shader`] has for the advanced modes, and
+    /// a stroke that crosses itself is blended once where it does.
+    ///
+    /// Each canvas needs telling, one recorded to be drawn into another
+    /// ([`Self::draw_recording`]) too. Two things stay the blend unit's: a
+    /// caller's program in `DstATop`, and every draw into a frame that was not
+    /// cleared, which has one sample.
+    pub fn with_mixed_blend_factors(mut self, on: bool) -> Self {
+        self.mixed_blend_factors = on;
         self
     }
 
@@ -1557,10 +1581,11 @@ impl Canvas {
         if !blend.keeps_opaque() {
             self.opacity = Opacity::Unknown;
         }
-        if !self.advanced_blends_in_shader {
+        if !self.advanced_blends_in_shader && self.mixed_blend_factors {
             return;
         }
-        self.batch.set_onto_opaque(onto_opaque && !in_the_shader);
+        self.batch
+            .set_onto_opaque(onto_opaque && !in_the_shader && self.advanced_blends_in_shader);
         if !in_the_shader {
             // An advanced mode left to the blend unit is blended with the
             // background as much as one that reads a copy of it.
@@ -1844,14 +1869,43 @@ impl Canvas {
     /// Where it may, the copy is what keeps it to one blend: the triangles of
     /// a stroke overlap at its joins, where the unit would blend each.
     /// `Multiply` has factors where the target is opaque.
+    ///
+    /// A mode of Porter and Duff's is left to the unit, however often it covers
+    /// a pixel, but for one whose factors this device gets wrong
+    /// ([`Self::with_mixed_blend_factors`]).
     fn blends_in_the_shader(&self, blend: BlendMode, once: bool) -> bool {
         let factors = match self.target_is_opaque() {
             true => blend.factors_on_opaque(),
             false => blend.factors(),
-        };
+        }
+        .filter(|factors| self.unit_may_mix() || !factors.mixed());
+        if !blend.is_advanced() {
+            return factors.is_none();
+        }
         self.advanced_blends_in_shader
-            && blend.is_advanced()
             && (!once || !self.advanced_blend_factors || factors.is_none())
+    }
+
+    /// Whether the blend unit may be given mixed factors in the pass being
+    /// recorded.
+    ///
+    /// Where it may not on this device, it still may in a frame that starts
+    /// from what its target held. Such a pass has one sample, where no driver
+    /// is known to be wrong, and it cannot be cut: what it started from is not
+    /// here to be drawn again.
+    fn unit_may_mix(&self) -> bool {
+        let clears = self.in_layer() || self.background.is_some() || self.seeded_by_redraw;
+        self.mixed_blend_factors || !clears
+    }
+
+    /// Whether a caller's program goes into a layer, whose composite blends it
+    /// by `blend` in the shader.
+    ///
+    /// Not for `DstATop`: the composite would erase what is under the whole of
+    /// the layer, and not under the shape alone. It stays the blend unit's,
+    /// right or wrong.
+    fn effect_blends_in_a_layer(&self, blend: BlendMode, once: bool) -> bool {
+        blend != BlendMode::DstATop && self.blends_in_the_shader(blend, once)
     }
 
     /// Whether every pixel of the target being drawn into is known to have an
@@ -1941,7 +1995,13 @@ impl Canvas {
         boxes: impl ExactSizeIterator<Item = [f32; 4]>,
         apart_too: bool,
     ) -> Option<(Vec2, Vec2)> {
-        if !blend.is_advanced() || boxes.len() < 2 {
+        // Not for `DstATop` blended in the shader: it erases what is under a
+        // transparent source, and the layer has that between the pieces. So a
+        // call of blurred points in that mode, on the one device that needs it
+        // in the shader, does cost a cut for each.
+        let mixed =
+            !self.mixed_blend_factors && matches!(blend, BlendMode::SrcATop | BlendMode::Xor);
+        if !(blend.is_advanced() || mixed) || boxes.len() < 2 {
             return None;
         }
         let boxes = boxes.collect::<Vec<_>>();
@@ -3563,7 +3623,7 @@ impl Canvas {
         // composite is a draw of the built-in stage, which has both.
         if matches!(paint.shader, Shader::RuntimeEffect { .. })
             && (!paint.color_filter.is_identity()
-                || self.blends_in_the_shader(paint.blend, matches!(paint.style, Style::Fill)))
+                || self.effect_blends_in_a_layer(paint.blend, matches!(paint.style, Style::Fill)))
         {
             return self.draw_effect_filtered(path, paint);
         }
@@ -4192,7 +4252,7 @@ impl Canvas {
     /// composited by the paint's advanced mode: [`Self::draw_effect_filtered`]
     /// for a mesh, and for the mode alone. The program cannot blend by a mode
     /// computed in the shader, and the composite can.
-    fn draw_effect_mesh_blended(&mut self, mesh: &Vertices, paint: &Paint) -> Result<&mut Self> {
+    fn draw_mesh_blended(&mut self, mesh: &Vertices, paint: &Paint) -> Result<&mut Self> {
         let (mut min, mut max) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
         for point in mesh.positions() {
             min = min.min(*point);
@@ -5924,9 +5984,19 @@ impl Canvas {
         // A caller's program cannot blend by a mode computed in the shader,
         // as in `draw_path`; the layer's composite does it.
         if matches!(paint.shader, Shader::RuntimeEffect { .. })
+            && self.effect_blends_in_a_layer(paint.blend, false)
+        {
+            return self.draw_mesh_blended(mesh, paint);
+        }
+        // Triangles that differ in color and may overlap. The shader writes a
+        // mode of Porter and Duff's whole, so where a later one is transparent
+        // it would put back what was under an earlier one. A layer, as for
+        // glyphs that overlap, and as there not for `DstATop`.
+        if matches!(paint.blend, BlendMode::SrcATop | BlendMode::Xor)
+            && !(mesh.colors().is_empty() && mesh.texture_coords().is_empty())
             && self.blends_in_the_shader(paint.blend, false)
         {
-            return self.draw_effect_mesh_blended(mesh, paint);
+            return self.draw_mesh_blended(mesh, paint);
         }
 
         let textured = !mesh.texture_coords().is_empty();

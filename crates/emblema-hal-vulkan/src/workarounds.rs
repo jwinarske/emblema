@@ -58,6 +58,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::RefuseVertexReadsOfTargets,
     Workaround::SampleDestination,
     Workaround::RefuseDrawsIntoImports,
+    Workaround::AvoidMixedBlendFactors,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -226,6 +227,32 @@ const RULES: &[Rule<Driver>] = &[
         applies: |d| d.vendor == QUALCOMM && d.device == 0x0604_0001,
         versions: Versions::UpTo([512, 649, 0]),
     },
+    // Whether this driver draws a mode wrong whose two factors scale by
+    // different things (`BlendFactors::mixed`), in a multisampled pass.
+    //
+    // Mesa's PanVK on a Mali-G52, measured on an RK3566 with Mesa main of
+    // 2026-12-04 (3cab3758c7) and 2026-12-26 (b5233740dc): `SrcATop`, `DstATop`,
+    // `Xor`, and `Multiply` by its factors over an opaque target, left some
+    // 1,650 pixels wrong inside 64 shapes on a 400x400 target, others at each
+    // render. At one sample they are right, and at four so are `SrcOver`,
+    // `Plus`, `Modulate`, `Screen`, and `Multiply` blended in the shader. The
+    // blend unit has one multiplier, and Mesa's source gives a mode it has no
+    // form for to a shader the driver makes; that is what the wrong modes share
+    // and the right ones do not. In a larger scene the kernel reported faults
+    // in fragment jobs (`INSTR_INVALID_ENC`), of which Vulkan says nothing. The
+    // validation layer has no complaint.
+    //
+    // The G52 alone, the one measured. Every version, since none is known to be
+    // right. `modes_with_mixed_factors_are_right_when_smoothed`, with this off,
+    // says whether a Mesa still has it.
+    Rule {
+        workaround: Workaround::AvoidMixedBlendFactors,
+        driver: "Mesa's PanVK on a Mali-G52",
+        applies: |d| {
+            d.name.starts_with("Mali-G52") && d.id.is_none_or(|id| id == vk::DriverId::MESA_PANVK)
+        },
+        versions: Versions::All,
+    },
 ];
 
 /// A `driverVersion` taken apart as `VK_MAKE_VERSION` puts one together.
@@ -353,10 +380,14 @@ mod tests {
         );
         // PanVK reports the same vendor, and is a GPU's driver.
         let panvk = Some(vk::DriverId::MESA_PANVK);
-        assert_eq!(
-            needs((MESA, 0), INTEGRATED, "Mali-G52", panvk, [26, 0, 0]),
-            []
-        );
+        let mali = |name, id| needs((MESA, 0), INTEGRATED, name, id, [26, 0, 0]);
+        let mixed = [AvoidMixedBlendFactors];
+        assert_eq!(mali("Mali-G52 r1 MC1", panvk), mixed);
+        assert_eq!(mali("Mali-G52 r1 MC1", None), mixed);
+        assert_eq!(mali("Mali-G610", panvk), []);
+        // Arm's own driver for the same GPU, which was not measured.
+        let arm = Some(vk::DriverId::ARM_PROPRIETARY);
+        assert_eq!(mali("Mali-G52", arm), []);
 
         // By the driver's id where it can be asked, and by name where not.
         let powervr = |id| needs((0x1010, 1), INTEGRATED, "PowerVR A-Series", id, [26, 0, 8]);

@@ -651,7 +651,9 @@ where
 {
     use emblema_core::{Canvas, Color, Layer, Paint, Rect};
 
-    let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(in_shader);
+    let mut canvas = Canvas::new(SIZE)
+        .with_advanced_blends_in_shader(in_shader)
+        .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
     // What a clear writes is what it is given: these are the numbers that end
     // up in the target, so the equation below takes them as they are rather
     // than premultiplying them again.
@@ -800,7 +802,9 @@ where
 {
     use emblema_core::{Canvas, Color, Paint, Rect};
 
-    let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(in_shader);
+    let mut canvas = Canvas::new(SIZE)
+        .with_advanced_blends_in_shader(in_shader)
+        .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
     canvas.clear(Color::srgb(ADV_DST[0], ADV_DST[1], ADV_DST[2], ADV_DST[3]));
     canvas
         .draw_rect(
@@ -1026,7 +1030,9 @@ fn overlapping_advanced_draws_blend_with_each_other_in_the_shader() {
     };
     let ground = [0.8, 0.6, 0.4, 1.0];
     let source = [0.5, 0.5, 0.5, 1.0];
-    let mut canvas = Canvas::new(SIZE).with_advanced_blends_in_shader(true);
+    let mut canvas = Canvas::new(SIZE)
+        .with_advanced_blends_in_shader(true)
+        .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
     canvas.clear(Color::srgb(ground[0], ground[1], ground[2], ground[3]));
     let whole = Rect::new(0.0, 0.0, SIZE.width as f32, SIZE.height as f32);
     let paint = Paint::fill(Color::srgb(source[0], source[1], source[2], source[3]))
@@ -1061,7 +1067,9 @@ where
     use glam::Vec2;
 
     let size = Extent2D::new(32, 32);
-    let mut canvas = Canvas::new(size).with_advanced_blends_in_shader(in_shader);
+    let mut canvas = Canvas::new(size)
+        .with_advanced_blends_in_shader(in_shader)
+        .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
     canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
     let circle = Paint::fill(Color::srgb(0.2, 0.4, 0.9, 0.8)).with_blend(mode);
     canvas
@@ -1283,8 +1291,9 @@ fn an_advanced_draw_in_a_multisampled_pass_is_the_same_after_any_frame() {
             continue;
         }
         let mut frame = |antialiased: bool, mode: BlendMode| {
-            let mut canvas =
-                Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+            let mut canvas = Canvas::new(Extent2D::new(32, 32))
+                .with_advanced_blends_in_shader(in_shader)
+                .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
             canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
             if antialiased {
                 // A triangle, for a pass with samples and an edge in them.
@@ -1506,8 +1515,9 @@ where
     for &mode in BlendMode::ADVANCED {
         for (kind, pieces) in PIECES {
             let mut draw = |which: &[usize]| {
-                let mut canvas =
-                    Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+                let mut canvas = Canvas::new(Extent2D::new(32, 32))
+                    .with_advanced_blends_in_shader(in_shader)
+                    .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
                 canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
                 if !which.is_empty() {
                     pieces(&mut canvas, which, mode);
@@ -1612,8 +1622,9 @@ where
     for &mode in BlendMode::ADVANCED {
         for (kind, pieces) in PIECES {
             let mut draw = |calls: &[&[usize]], in_a_layer: bool| {
-                let mut canvas =
-                    Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+                let mut canvas = Canvas::new(Extent2D::new(32, 32))
+                    .with_advanced_blends_in_shader(in_shader)
+                    .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
                 canvas.clear(Color::srgb(0.8, 0.6, 0.4, 1.0));
                 for which in calls {
                     match in_a_layer {
@@ -1717,8 +1728,9 @@ where
     let mut checked = 0;
     for &mode in BlendMode::ADVANCED {
         let mut draw = |multisampled: bool| {
-            let mut canvas =
-                Canvas::new(Extent2D::new(32, 32)).with_advanced_blends_in_shader(in_shader);
+            let mut canvas = Canvas::new(Extent2D::new(32, 32))
+                .with_advanced_blends_in_shader(in_shader)
+                .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
             let ground = Color::srgb(0.8, 0.6, 0.4, 1.0);
             canvas.clear(ground);
             if multisampled {

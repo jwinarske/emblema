@@ -615,13 +615,20 @@ impl BatchDraw {
         slots
     }
 
+    /// Whether the shader leaves what shows through the draw for the blend unit
+    /// to add. Only for an advanced mode, whose result has the alpha that
+    /// source-over then gives the right share by.
+    fn adds_what_shows(&self) -> bool {
+        self.destination.is_some() && self.pieces && self.blend.is_advanced()
+    }
+
     /// The mode a backend's blend unit applies to this draw: its own, or for
     /// one that reads its destination and so blends in the shader, replacing
     /// what it covers, or source-over where its pieces can overlap
     /// ([`Self::pieces`]). A target the device cannot blend is written whatever
     /// this says.
     pub fn unit_blend(&self) -> BlendMode {
-        if self.destination.is_some() && self.pieces {
+        if self.adds_what_shows() {
             BlendMode::SrcOver
         } else if self.destination.is_some() {
             BlendMode::Src
@@ -754,7 +761,7 @@ impl BatchDraw {
         }
         // Above the two modes `to_uniform` packs there, each below 32. Not in a
         // caller's program, whose block this is not to write in.
-        if !(blends && self.pieces)
+        if !(blends && self.adds_what_shows())
             && self.destination.is_some()
             && self.material.variant() != crate::MaterialVariant::Runtime
         {
@@ -1000,7 +1007,8 @@ impl Batch {
     }
 
     /// Name the slot holding what is under the draws to come: each of them
-    /// that blends by an advanced mode reads it and blends in the shader
+    /// that blends by an advanced mode, or by one whose factors are mixed
+    /// ([`BlendMode::mixes_factors`]), reads it and blends in the shader
     /// (`BatchDraw::destination`).
     ///
     /// For a recorder that cut its pass to make the texture, as the canvas
@@ -1344,17 +1352,22 @@ impl Batch {
         // failure nobody finds.
         let reach = bounds(vertices);
         let own = self.since_copy.as_ref().map(|_| reach);
+        // Those with factors that a recorder may have blended in the shader all
+        // the same, which it asks for by having named a destination. A caller's
+        // program can't, and has its mode from the blend unit.
+        let reads = blend.is_advanced()
+            || (blend.mixes_factors() && material.variant() != crate::MaterialVariant::Runtime);
         let destination = match (&self.since_copy, own) {
             _ if self.part.is_some() => self.destination.filter(|_| {
-                blend.is_advanced()
+                reads
                     && reach
                         .zip(self.part)
                         .is_some_and(|(own, part)| inside(own, part.area))
             }),
-            (Some(since), Some(own)) if blend.is_advanced() => {
+            (Some(since), Some(own)) if reads => {
                 self.destination.filter(|_| since.untouched_at_read(own))
             }
-            _ if blend.is_advanced() => self.destination,
+            _ if reads => self.destination,
             _ => None,
         };
         // Noted after the draw has been judged against what came before it,
@@ -1488,7 +1501,7 @@ impl Batch {
     /// it holds is no longer what is under the draws to come. An advanced
     /// draw pushed after this, without a slot named again, carries none and
     /// is refused by a device that cannot blend it, rather than blended with
-    /// a stale picture.
+    /// a stale picture. One whose mode has factors is left to the blend unit.
     pub fn forget_destination(&mut self) {
         self.destination = None;
         self.part = None;

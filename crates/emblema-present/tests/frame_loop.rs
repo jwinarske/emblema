@@ -65,9 +65,9 @@ where
     // scene format grew.
     // For this device, as `render_scene` records it: the advanced blend modes
     // in the shader where the blend unit has none of them.
-    let in_shader = !HalContext::capabilities(ctx).advanced_blend;
+    let blending = emblema_testkit::Blending::for_device(HalContext::capabilities(ctx));
     let recording =
-        emblema_testkit::record_scene_for(scene, Culling::Applied, in_shader).expect("record");
+        emblema_testkit::record_scene_for(scene, Culling::Applied, blending).expect("record");
 
     // The loop the architecture promises is the same everywhere. Presenting a
     // recording rather than a batch is what lets a scene with a layer through:

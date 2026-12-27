@@ -173,11 +173,14 @@ fn shapes(canvas: &mut Canvas, dice: &mut Dice, count: usize, depth: usize, smoo
 }
 
 fn ground(cut: bool) -> Canvas {
-    ground_of(SIZE, cut)
+    ground_of(SIZE, cut, true)
 }
 
-fn ground_of(size: Extent2D, cut: bool) -> Canvas {
-    let mut canvas = Canvas::new(size).with_advanced_blends_in_shader(true);
+/// `mixed` is the device's `Capabilities::mixed_blend_factors`.
+fn ground_of(size: Extent2D, cut: bool, mixed: bool) -> Canvas {
+    let mut canvas = Canvas::new(size)
+        .with_advanced_blends_in_shader(true)
+        .with_mixed_blend_factors(mixed);
     if cut {
         canvas.cut_for_every_read();
     }
@@ -185,8 +188,8 @@ fn ground_of(size: Extent2D, cut: bool) -> Canvas {
     canvas
 }
 
-fn scene(size: Extent2D, seed: u64, smooth: bool, cut: bool) -> Recording {
-    let mut canvas = ground_of(size, cut);
+fn scene(size: Extent2D, seed: u64, smooth: bool, cut: bool, mixed: bool) -> Recording {
+    let mut canvas = ground_of(size, cut, mixed);
     shapes(&mut canvas, &mut Dice(seed), 40, 2, smooth);
     canvas.finish()
 }
@@ -343,11 +346,12 @@ where
     H::Context: HalContext<Hal = H>,
 {
     let exact = cuts_are_exact::<H>(ctx);
+    let mixed = ctx.capabilities().mixed_blend_factors;
     let mut read = 0;
     for smooth in [false, true] {
         for seed in 1..=28 {
             let size = if seed > 24 { LARGE } else { SIZE };
-            let scene = |cut| scene(size, seed, smooth, cut);
+            let scene = |cut| scene(size, seed, smooth, cut, mixed);
             let (part, cut) = (scene(false), scene(true));
             read += parts(&part);
             let (a, b) = (render::<H>(ctx, &part), render::<H>(ctx, &cut));
@@ -378,7 +382,7 @@ where
     // One straight after another over the same place, with nothing else
     // between: each blends with what the one before it left.
     let stacked = |cut: bool| {
-        let mut canvas = ground(cut);
+        let mut canvas = ground_of(SIZE, cut, mixed);
         for mode in MODES {
             let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(mode);
             let rect = Rect::new(100.0, 90.0, 160.0, 150.0);
@@ -387,9 +391,10 @@ where
         canvas.finish()
     };
     // One for each but `Screen`, and `Multiply` over this opaque ground.
-    let reading = MODES
-        .iter()
-        .filter(|mode| mode.factors_on_opaque().is_none());
+    let reading = MODES.iter().filter(|mode| match mode.factors_on_opaque() {
+        Some(factors) => factors.mixed() && !mixed,
+        None => true,
+    });
     assert_eq!(parts(&stacked(false)), reading.count());
     let (part, cut) = (
         render::<H>(ctx, &stacked(false)),

@@ -75,6 +75,11 @@ pub enum Workaround {
     /// **Set off on a driver that needs it, the driver writes outside its own
     /// memory.**
     KeepUniformArrays,
+    /// Leave
+    /// [`Capabilities::mixed_blend_factors`](crate::Capabilities::mixed_blend_factors)
+    /// false, so that a canvas told of it blends the modes with such factors in
+    /// the shader. Both backends.
+    AvoidMixedBlendFactors,
 }
 
 impl Workaround {
@@ -89,6 +94,7 @@ impl Workaround {
         Self::SampleDestination,
         Self::RefuseDrawsIntoImports,
         Self::KeepUniformArrays,
+        Self::AvoidMixedBlendFactors,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -103,6 +109,7 @@ impl Workaround {
             Self::SampleDestination => "sample-destination",
             Self::RefuseDrawsIntoImports => "refuse-draws-into-imports",
             Self::KeepUniformArrays => "keep-uniform-arrays",
+            Self::AvoidMixedBlendFactors => "avoid-mixed-blend-factors",
         }
     }
 

@@ -35,6 +35,8 @@ use crate::format::FormatModifierSet;
 pub enum Capability {
     /// [`Capabilities::advanced_blend`].
     AdvancedBlend,
+    /// [`Capabilities::mixed_blend_factors`].
+    MixedBlendFactors,
     /// [`Capabilities::float_render_targets`].
     FloatRenderTargets,
     /// [`Float32Support::render`], for both 32-bit float formats.
@@ -65,7 +67,7 @@ pub enum Capability {
 
 impl Capability {
     /// Every capability, for a backend or a test that walks them all.
-    pub const ALL: [Capability; 14] = [
+    pub const ALL: [Capability; 15] = [
         Self::AdvancedBlend,
         Self::FloatRenderTargets,
         Self::Float32RenderTargets,
@@ -80,6 +82,7 @@ impl Capability {
         Self::SubresourceLoad,
         Self::ForeignAcquire,
         Self::SamplerAnisotropy,
+        Self::MixedBlendFactors,
     ];
 
     /// Which bit of a [`Withheld`] set stands for this one.
@@ -99,6 +102,7 @@ impl Capability {
             Self::SubresourceLoad => 1 << 11,
             Self::ForeignAcquire => 1 << 12,
             Self::SamplerAnisotropy => 1 << 13,
+            Self::MixedBlendFactors => 1 << 14,
         }
     }
 }
@@ -165,6 +169,7 @@ impl Withheld {
             let float32 = [&mut capabilities.rgba32_float, &mut capabilities.r32_float];
             match capability {
                 Capability::AdvancedBlend => capabilities.advanced_blend = false,
+                Capability::MixedBlendFactors => capabilities.mixed_blend_factors = false,
                 Capability::FloatRenderTargets => capabilities.float_render_targets = false,
                 Capability::Float32RenderTargets => {
                     float32.into_iter().for_each(|f| f.render = false)
@@ -436,6 +441,16 @@ pub struct Capabilities {
     ///
     /// [`BlendMode::is_advanced`]: crate::BlendMode::is_advanced
     pub advanced_blend: bool,
+    /// Whether the blend unit is right for a mode whose two factors scale by
+    /// different things ([`BlendFactors::mixed`](crate::BlendFactors::mixed)):
+    /// `SrcATop`, `DstATop`, `Xor`, and `Multiply` over an opaque destination.
+    ///
+    /// Every device takes them, and a draw using one is not refused where this
+    /// is false. It is false where the driver is known to draw them wrong
+    /// ([`Workaround::AvoidMixedBlendFactors`](crate::workarounds::Workaround::AvoidMixedBlendFactors)).
+    /// Give it to the canvas (`Canvas::with_mixed_blend_factors`), which then
+    /// blends them in the shader.
+    pub mixed_blend_factors: bool,
     /// Whether a floating-point color attachment can be rendered into.
     ///
     /// A color outside the sRGB primaries' triangle has a component outside
@@ -653,6 +668,7 @@ mod tests {
                 import_sync_file: true,
             },
             advanced_blend: true,
+            mixed_blend_factors: true,
             float_render_targets: true,
             rgba32_float: Float32Support::ALL,
             r32_float: Float32Support::ALL,

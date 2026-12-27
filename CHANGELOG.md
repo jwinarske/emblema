@@ -219,6 +219,20 @@ much as the whole target, the pass is cut as before. `BatchDraw` has `destinatio
 part of the target the texture under a draw holds, and a backend outside this
 workspace that packs its own uniforms has it to pass on.
 
+**`SrcATop`, `DstATop`, `Xor` and `Multiply` are right on Mesa's PanVK on a
+Mali-G52, for a canvas told of it.** Where a pass is multisampled that driver
+draws a mode wrong, and differently each time, whose two blend factors scale by
+different things. `Capabilities::mixed_blend_factors` is false there, and a
+canvas given it with the new `Canvas::with_mixed_blend_factors` blends those
+modes in the shader. **An application has to make that call**: without it nothing
+changes. It costs what an advanced mode does on a device without the extension,
+and a runtime effect in `DstATop` is left as it was. The new workaround is
+`avoid-mixed-blend-factors`. `SrcATop`, `DstATop` and `Xor` were always given to
+the blend unit; `Multiply` only since a change below that no release has. New
+are `BlendFactors::mixed` and `BlendMode::mixes_factors`. A `Batch` given a
+destination by hand now has those modes read it. Breaking for a caller that
+builds a `Capabilities` field by field or matches every `Capability`.
+
 **Small draws in advanced blend modes share the passes that read what is under
 them.** Each had a small pass of its own, most of whose texture was empty. The
 parts of shapes that lie apart are now drawn in one, and a shape over another

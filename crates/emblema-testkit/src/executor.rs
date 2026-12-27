@@ -193,7 +193,12 @@ fn rect_of([left, top, right, bottom]: [f32; 4]) -> Rect {
 /// transform, the clip or the stencil reaches its siblings. That is what makes
 /// a corpus scene a list of independent things rather than a sequence whose
 /// meaning depends on what came before.
-fn record_node(canvas: &mut Canvas, node: &Node, anti_alias: bool, in_shader: bool) -> Result<()> {
+fn record_node(
+    canvas: &mut Canvas,
+    node: &Node,
+    anti_alias: bool,
+    blending: Blending,
+) -> Result<()> {
     match node {
         Node::Picture(picture) => {
             // Recorded into a canvas of its own and then drawn, which is the
@@ -202,10 +207,10 @@ fn record_node(canvas: &mut Canvas, node: &Node, anti_alias: bool, in_shader: bo
             // layer, a run, an effect -- and those become passes of the
             // picture's recording rather than of this one, which is the
             // difference the call exists to make.
-            let mut inner = Canvas::new(picture.size).with_advanced_blends_in_shader(in_shader);
+            let mut inner = blending.told_to(Canvas::new(picture.size));
             inner.clear(emblema_core::Color::linear(0.0, 0.0, 0.0, 0.0));
             for child in &picture.children {
-                record_node(&mut inner, child, anti_alias, in_shader)?;
+                record_node(&mut inner, child, anti_alias, blending)?;
             }
             let recording = inner.finish();
             canvas.save();
@@ -572,7 +577,7 @@ fn record_node(canvas: &mut Canvas, node: &Node, anti_alias: bool, in_shader: bo
                 canvas.save_layer_backdrop(layer, bounds.map(rect_of), &backdrop)?;
             }
             for child in children {
-                record_node(canvas, child, anti_alias, in_shader)?;
+                record_node(canvas, child, anti_alias, blending)?;
             }
             canvas.restore();
             canvas.restore();
@@ -603,7 +608,7 @@ fn record_node(canvas: &mut Canvas, node: &Node, anti_alias: bool, in_shader: bo
                 canvas.clip_path(&shape.to_path())?;
             }
             for child in children {
-                record_node(canvas, child, anti_alias, in_shader)?;
+                record_node(canvas, child, anti_alias, blending)?;
             }
             canvas.restore();
         }
@@ -618,6 +623,37 @@ fn record_node(canvas: &mut Canvas, node: &Node, anti_alias: bool, in_shader: bo
 /// ended up reading a field that no longer existed.
 pub fn record_scene(scene: &Scene) -> Result<Recording> {
     record_scene_with(scene, Culling::Applied)
+}
+
+/// Which blend modes a scene is recorded to have blended in the shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blending {
+    /// `Canvas::with_advanced_blends_in_shader`.
+    pub advanced_in_shader: bool,
+    /// `Canvas::with_mixed_blend_factors`.
+    pub mixed_factors: bool,
+}
+
+impl Blending {
+    /// Every mode left to the blend unit.
+    pub const IN_THE_UNIT: Self = Self {
+        advanced_in_shader: false,
+        mixed_factors: true,
+    };
+
+    /// What a device needs to draw them all, and right.
+    pub fn for_device(capabilities: &emblema_hal::Capabilities) -> Self {
+        Self {
+            advanced_in_shader: !capabilities.advanced_blend,
+            mixed_factors: capabilities.mixed_blend_factors,
+        }
+    }
+
+    fn told_to(self, canvas: Canvas) -> Canvas {
+        canvas
+            .with_advanced_blends_in_shader(self.advanced_in_shader)
+            .with_mixed_blend_factors(self.mixed_factors)
+    }
 }
 
 /// Whether the recording keeps the draws occlusion culling would remove.
@@ -639,24 +675,22 @@ pub enum Culling {
 /// them refuses the recording; [`render_scene`] records for its device with
 /// [`record_scene_for`].
 pub fn record_scene_with(scene: &Scene, culling: Culling) -> Result<Recording> {
-    record_scene_for(scene, culling, false)
+    record_scene_for(scene, culling, Blending::IN_THE_UNIT)
 }
 
 /// Turn a scene into a recording, saying whether culling runs and whether the
 /// advanced blend modes are blended in the shader
 /// (`Canvas::with_advanced_blends_in_shader`): what a device whose blend unit
 /// has none of them needs to draw them at all.
-pub fn record_scene_for(scene: &Scene, culling: Culling, in_shader: bool) -> Result<Recording> {
-    let mut canvas = Canvas::new(scene.size)
-        .with_samples(scene.samples)
-        .with_advanced_blends_in_shader(in_shader);
+pub fn record_scene_for(scene: &Scene, culling: Culling, blending: Blending) -> Result<Recording> {
+    let mut canvas = blending.told_to(Canvas::new(scene.size).with_samples(scene.samples));
     if culling == Culling::Kept {
         canvas.keep_hidden_draws();
     }
     canvas.clear(color_of(scene.background));
     let anti_alias = scene.samples > 1;
     for node in &scene.items {
-        record_node(&mut canvas, node, anti_alias, in_shader)?;
+        record_node(&mut canvas, node, anti_alias, blending)?;
     }
     Ok(canvas.finish())
 }
@@ -704,8 +738,8 @@ where
 {
     // In the shader wherever the blend unit cannot: every board's driver, and
     // lavapipe since emblema 0.4.2. Where it can, the unit, as before.
-    let in_shader = !ctx.capabilities().advanced_blend;
-    let recording = record_scene_for(scene, culling, in_shader)?;
+    let blending = Blending::for_device(ctx.capabilities());
+    let recording = record_scene_for(scene, culling, blending)?;
     // Uploaded per scene that asks for it rather than held by the caller,
     // which keeps every consumer of this function -- the window, the
     // comparison, the sheet renderer -- from having to know that some scenes

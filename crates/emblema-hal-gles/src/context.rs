@@ -68,6 +68,8 @@ fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'stati
         emblema_hal::Capability::AdvancedBlend => {
             &[ext::BLEND_ADVANCED, ext::BLEND_ADVANCED_COHERENT]
         }
+        // Nothing the device offers: a driver's defect.
+        emblema_hal::Capability::MixedBlendFactors => &[],
         emblema_hal::Capability::FloatRenderTargets => {
             &[ext::COLOR_BUFFER_FLOAT, ext::COLOR_BUFFER_HALF_FLOAT]
         }
@@ -447,6 +449,8 @@ impl GlesContext {
         // should hold no entry point it will never call, which is what a driver
         // without the extension leaves it holding.
         settings.withheld.apply_to(&mut capabilities);
+        capabilities.mixed_blend_factors &=
+            !is_active(&workarounds, Workaround::AvoidMixedBlendFactors);
 
         // Only where the equations are available and the driver does not order
         // overlapping draws itself. A missing entry point where the extension
@@ -1253,6 +1257,8 @@ fn detect_capabilities(
         // Reporting the extension is therefore honest here, where reporting it
         // before would have produced plain source-over silently.
         advanced_blend: gl_extensions.contains(ext::BLEND_ADVANCED),
+        // Every device takes them; where one is wrong is the registry's to say.
+        mixed_blend_factors: true,
         max_texture_size,
         sample_counts: SampleCounts::from_mask(mask),
         dma_buf,
@@ -1338,7 +1344,8 @@ mod tests {
                 target: DisplayTarget::Surfaceless,
                 workarounds: Workarounds::default()
                     .set(Workaround::AvoidAdvancedBlend, setting)
-                    .set(Workaround::KeepUniformArrays, setting),
+                    .set(Workaround::KeepUniformArrays, setting)
+                    .set(Workaround::AvoidMixedBlendFactors, setting),
                 ..Default::default()
             };
             let Ok(ctx) = GlesContext::with_config(config) else {
@@ -1346,6 +1353,7 @@ mod tests {
                 return;
             };
             assert_eq!(ctx.keep_block_arrays_live, active);
+            assert_eq!(ctx.capabilities.mixed_blend_factors, !active);
             // A driver may have no such extension to keep.
             if active {
                 assert!(!ctx.capabilities.advanced_blend);

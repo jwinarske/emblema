@@ -466,6 +466,21 @@ transparent and is known by what is drawn in it. Erring toward unknown costs a
 copy; erring the other way would be a wrong picture, so only a rectangle counts,
 and a frame that starts from what its target held is not known to be anything.
 
+**Two factors that scale by different things are not safe everywhere.** The
+factors of `SrcATop`, `DstATop`, `Xor` and of `Multiply` over an opaque
+destination do (`BlendFactors::mixed`), and a Mali's blend unit has one multiplier: its driver runs such a mode as a shader of
+its own, and Mesa's PanVK gets that wrong on a Mali-G52 where the pass is
+multisampled. So the device says whether they are right
+(`Capabilities::mixed_blend_factors`), and a canvas told they are not
+(`Canvas::with_mixed_blend_factors`) blends them as the next paragraph has it,
+three modes of Porter and Duff's among them. Those the shader writes whole even
+for a draw of pieces, since their alpha is not what source-over would add the
+rest by; overlapping pieces, and a mesh with colors or coordinates of its own,
+go into a layer first, but for `DstATop`, which would erase what is between them.
+A caller's program in `DstATop` stays the blend unit's for the same reason, and
+so does a frame that starts from what its target held: it has one sample, where
+the unit is right, and cannot be cut.
+
 **Without the extension they are blended in the shader**, where a canvas is
 asked to (`Canvas::with_advanced_blends_in_shader`). That is most devices that
 are not a desktop's: none of Mesa's V3D, Panfrost or PowerVR Vulkan drivers
