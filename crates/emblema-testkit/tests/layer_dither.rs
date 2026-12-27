@@ -223,9 +223,10 @@ type Pixel = [u8; 4];
 
 /// Holds a gradient drawn from another corner to the one it was.
 ///
-/// Some drivers round otherwise what they interpolate from another corner: 134
-/// of the 6300 pixels, by a level, on SwiftShader. A pattern that moved is
-/// nearly all of them.
+/// Some drivers round otherwise what they interpolate from another corner: up
+/// to 324 of the 6300 pixels were seen to, by a level, on SwiftShader. A pattern
+/// that moved is some 5900 of them, by two. The limit is a fifth, well clear
+/// of both.
 fn alike(what: &str, one: impl Fn(u32, u32) -> Pixel, other: impl Fn(u32, u32) -> Pixel) {
     let (mut apart, mut most) = (0, 0);
     for (x, y) in (50..120).flat_map(|y| (60..150).map(move |x| (x, y))) {
@@ -234,7 +235,7 @@ fn alike(what: &str, one: impl Fn(u32, u32) -> Pixel, other: impl Fn(u32, u32) -
         most = a.iter().zip(b).fold(most, |m, (a, b)| m.max(a.abs_diff(b)));
     }
     assert!(
-        apart <= 315 && most <= 1,
+        apart <= 1260 && most <= 1,
         "{what}: {apart} pixels, by up to {most} levels"
     );
 }
