@@ -134,6 +134,11 @@ driver that has stopped loading otherwise passes every test. On a machine
 with no Vulkan at all, set `EMBLEMA_NO_VULKAN=1` to have them skip. A device
 asked for by name, such as the software rasterizer, still skips on its own.
 
+The GLES suites of the backend and the test kit skip where no context can be
+made, and print `GLES NOT TESTED` where the capture does not hide it. Set
+`EMBLEMA_REQUIRE_GLES=1` to have them fail instead, as CI does on Linux and in
+the Android emulator.
+
 ## Toolchains
 
 `rust-toolchain.toml` pins the compiler this is *built* with to 1.94.1, which

@@ -6,7 +6,7 @@
 //! would not do by itself. What each changes is checked beside each context.
 
 use emblema_hal::workarounds::{Decision, Reason, Setting, Workaround, Workarounds, ENVIRONMENT};
-use emblema_hal_gles::{DisplayTarget, GlesConfig, GlesContext};
+use emblema_hal_gles::{DisplayTarget, GlesConfig, Validated as GlesValidated};
 use emblema_hal_vulkan::{ContextConfig, VulkanContext};
 
 fn of(decisions: &[Decision], workaround: Workaround) -> Decision {
@@ -76,7 +76,7 @@ fn a_gles_context_does_as_it_is_told_and_says_so() {
         return;
     }
     let make = |workarounds| {
-        GlesContext::with_config(GlesConfig {
+        GlesValidated::with_config(GlesConfig {
             target: DisplayTarget::Surfaceless,
             workarounds,
             ..Default::default()

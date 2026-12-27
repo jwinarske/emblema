@@ -122,6 +122,14 @@ pub enum DisplayTarget {
     /// The node is `EMBLEMA_GBM_NODE` when set, and otherwise the first
     /// `/dev/dri/renderD*` that GBM accepts.
     Gbm,
+    /// The platform's default display, which is how Android gives one.
+    ///
+    /// Android's EGL has neither of the platforms above, and an application
+    /// there has no libgbm and no render node. Its default display needs no
+    /// window. Refused anywhere but Android: elsewhere the default display is
+    /// the driver's guess at a window system, and may be one the application
+    /// has open already, which this backend would terminate.
+    DefaultDisplay,
 }
 
 /// A GLES context and what it can do.
@@ -259,11 +267,18 @@ impl GlesContext {
         // resulting context is the same context, since neither binds a
         // surface. Which one was used is [`GlesContext::display_target`], so a
         // report says it rather than leaving it to be inferred.
+        //
+        // On Android the fallback is the default display, since GBM is never
+        // there either.
         let target = match target {
             DisplayTarget::Surfaceless
                 if !client_extensions.contains("EGL_MESA_platform_surfaceless") =>
             {
-                DisplayTarget::Gbm
+                if cfg!(target_os = "android") {
+                    DisplayTarget::DefaultDisplay
+                } else {
+                    DisplayTarget::Gbm
+                }
             }
             other => other,
         };
@@ -314,6 +329,16 @@ impl GlesContext {
                     ));
                 }
             }
+            DisplayTarget::DefaultDisplay => {
+                if !cfg!(target_os = "android") {
+                    return Err(Error::Unsupported("the default EGL display off Android"));
+                }
+                // Android's EGL counts initializations of this display, so
+                // terminating it does not take it from the rest of the process.
+                // SAFETY: the default display is a value every EGL accepts.
+                unsafe { egl.get_display(khronos_egl::DEFAULT_DISPLAY) }
+                    .ok_or(Error::Unsupported("a default EGL display"))?
+            }
         };
 
         acquire_display(&egl, display)?;
@@ -341,7 +366,7 @@ impl GlesContext {
         // which reads as "this driver has no ES3 RGBA8" and is nothing of the
         // kind.
         let surface_type = match target {
-            DisplayTarget::Surfaceless => khronos_egl::PBUFFER_BIT,
+            DisplayTarget::Surfaceless | DisplayTarget::DefaultDisplay => khronos_egl::PBUFFER_BIT,
             DisplayTarget::Gbm => khronos_egl::WINDOW_BIT,
         };
         let config_attrs = [
@@ -512,7 +537,8 @@ impl GlesContext {
     /// Not always what was asked for: a request for
     /// [`DisplayTarget::Surfaceless`] on a stack without the Mesa platform
     /// falls back to [`DisplayTarget::Gbm`], which is what makes a vendor
-    /// driver reachable at all.
+    /// driver reachable at all, and on Android to
+    /// [`DisplayTarget::DefaultDisplay`].
     pub fn display_target(&self) -> DisplayTarget {
         self.display_target
     }

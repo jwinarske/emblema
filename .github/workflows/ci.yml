@@ -152,6 +152,8 @@ jobs:
           echo "using $icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
+          # Most tests that find no GLES context pass; here they must not.
+          echo "EMBLEMA_REQUIRE_GLES=1" >> "$GITHUB_ENV"
 
       - name: Report devices
         run: |
@@ -492,11 +494,14 @@ jobs:
           grep -qx suites <<< "$avds" \
             || { echo "the AVD is not where the emulator looks" >&2; exit 1; }
           "$ANDROID_HOME/emulator/emulator" -accel-check
+      # ANGLE in the guest, by name: left to choose, the emulator gave the guest
+      # its older GLES driver, on which emblema could make no context.
       - name: Boot
         run: |
           adb="$ANDROID_HOME/platform-tools/adb"
           "$ANDROID_HOME/emulator/emulator" -avd suites -no-window -no-audio \
             -no-boot-anim -no-snapshot -gpu swiftshader_indirect \
+            -feature GuestAngle \
             > emulator.log 2>&1 &
           pid=$!
           for _ in $(seq 1 120); do
@@ -528,6 +533,14 @@ jobs:
           echo "$report"
           grep -q 'device *SwiftShader' <<< "$report" \
             || { echo "the guest's Vulkan device is not SwiftShader" >&2; exit 1; }
+          grep -q '^gles' <<< "$report" \
+            && exit 0
+          # The report leaves out why, and a test that requires GLES says it.
+          echo "the guest has no GLES device" >&2
+          "$adb" push suites/bin/context-* /data/local/tmp/context > /dev/null
+          "$adb" shell "cd /data/local/tmp && chmod 755 context && EMBLEMA_REQUIRE_GLES=1 ./context --exact the_context_is_at_least_gles_three" || true
+          "$adb" shell getprop | grep -i egl || true
+          exit 1
       # Each binary's output is printed in a group of its own, and the step
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
@@ -542,6 +555,7 @@ jobs:
           "$adb" push suites "$dir" > /dev/null
           "$adb" shell "chmod 755 $dir/bin/*"
           env="TMPDIR=/data/local/tmp \
+            EMBLEMA_REQUIRE_GLES=1 \
             EMBLEMA_SHADER_SNAPSHOTS=$dir/tree/shader-snapshots \
             EMBLEMA_GOLDEN_IMAGES=$dir/tree/golden \
             EMBLEMA_COST_BASELINE=$dir/tree/cost-baseline.txt"
