@@ -72,8 +72,9 @@ fills is now a change of pipeline each way: nothing measurable through Vulkan,
 and about 10 us each on a Raspberry Pi 4 through GLES. A program that embeds
 the shaders is about 0.3 MB larger. On GLES a mask is drawn by the one-color
 shader, a program there having to have a fragment stage. Vivante's drivers
-crash with either half of this: under a new workaround, `shade-stencil-masks`,
-a mask there keeps its fragment stage, and under `keep-uniform-arrays` GLES
+crash with either half of this, and Mesa's KosmicKrisp leaves pixels clipped
+after such a mask is undone: under a new workaround, `shade-stencil-masks`, a
+mask keeps its fragment stage on both, and under `keep-uniform-arrays` GLES
 draws one color as before.
 
 **A target says how old the picture in an image is.**

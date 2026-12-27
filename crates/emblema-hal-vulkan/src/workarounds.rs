@@ -35,6 +35,8 @@ const BROADCOM: u32 = 0x14e4;
 const MESA: u32 = 0x10005;
 /// Qualcomm's PCI vendor id.
 const QUALCOMM: u32 = 0x5143;
+/// `VK_DRIVER_ID_MESA_KOSMICKRISP`, which `ash` has no name for yet.
+const KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
 /// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
 const VERISILICON: u32 = 0x10002;
 
@@ -205,6 +207,20 @@ const RULES: &[Rule<Driver>] = &[
         workaround: Workaround::ShadeStencilMasks,
         driver: "VeriSilicon's driver",
         applies: |d| d.vendor == VERISILICON,
+        versions: Versions::All,
+    },
+    // Whether a mask drawn with no fragment stage leaves the stencil wrong.
+    //
+    // Mesa's KosmicKrisp, of the 1.4.363.1 SDK, on an Apple M5 Pro: pixels
+    // stayed clipped after the clip was undone, 2645 of one path's in
+    // `clip_undo`. It gives such a pipeline an empty stage of its own, since
+    // Metal needs one; why the stencil then comes out wrong was not found. Every
+    // version, since it costs what a mask cost before and the fault is a wrong
+    // picture.
+    Rule {
+        workaround: Workaround::ShadeStencilMasks,
+        driver: "Mesa's KosmicKrisp",
+        applies: |d| d.id == Some(KOSMICKRISP),
         versions: Versions::All,
     },
     // Whether what this driver draws into an imported dma-buf never reaches the
@@ -409,6 +425,19 @@ mod tests {
         // Arm's own driver for the same GPU, which was not measured.
         let arm = Some(vk::DriverId::ARM_PROPRIETARY);
         assert_eq!(mali("Mali-G52", arm), []);
+
+        // By the driver alone: MoltenVK drives the same GPU.
+        let apple = |id| {
+            needs(
+                (0x106b, 1),
+                INTEGRATED,
+                "Apple M5 Pro",
+                Some(id),
+                [26, 2, 99],
+            )
+        };
+        assert_eq!(apple(KOSMICKRISP), [ShadeStencilMasks]);
+        assert_eq!(apple(vk::DriverId::MOLTENVK), []);
 
         // By the driver's id where it can be asked, and by name where not.
         let powervr = |id| needs((0x1010, 1), INTEGRATED, "PowerVR A-Series", id, [26, 0, 8]);

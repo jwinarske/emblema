@@ -83,10 +83,11 @@ pub enum Workaround {
     /// the shader. Both backends.
     AvoidMixedBlendFactors,
     /// Draw a clip's mask, which only steps the stencil, with the core shader's
-    /// fragment stage, whose color is not kept. Costs a tiling GPU the shading of what the masks
-    /// cover. Vulkan.
+    /// fragment stage, whose color is not kept. Costs a tiling GPU the shading
+    /// of what the masks cover. Vulkan.
     ///
-    /// **Set off on a driver that needs it, the driver crashes the process.**
+    /// **Set off on a driver that needs it, the driver crashes the process or
+    /// leaves pixels clipped that should not be.**
     ShadeStencilMasks,
 }
 
