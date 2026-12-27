@@ -245,6 +245,16 @@ Rive animations drawn by a Flutter engine on this renderer went from 40.1 to
 for a backend outside this workspace, which has to put the draw where `offset`
 says.
 
+**Advanced blend modes are right on a Mali-G52 through GLES.** With the equations
+of Mesa's Panfrost there (25.0.7), a shape at four samples had a seam where its
+triangles meet, and a layer composited by one was 5 to 54 levels off, each in 13
+of the 15 modes. `avoid-advanced-blend` is on for that GPU, as for the
+Mali-T860, so `advanced_blend` is false and a canvas made
+`with_advanced_blends_in_shader` draws those modes right, most of them from a
+copy of what is under the draw. One made without it is refused them there now,
+all but `Screen`. Arm's own driver keeps its equations: on a Mali-G57 it has
+neither fault.
+
 **A backdrop filter or an advanced blend mode reads the last copy of the
 target where it still can.** Both read what is under them from a copy, which
 the canvas makes by ending its pass and drawing the whole target again into a

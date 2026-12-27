@@ -7147,7 +7147,8 @@ were blended twice.
 | llvmpipe of the same Mesa, 4 samples | 0 in a circle, 7 in a gradient |
 
 So `avoid-advanced-blend` is on there, as it is on V3D. Whether
-a later Mesa still does it, or a Mali-G52 does, is not known.
+a later Mesa still does it on this GPU is not known. A Mali-G52 does, on Mesa
+25.0.7 (measured 2026-12-26), and has it on too.
 `an_advanced_fill_has_no_seam_between_its_triangles` looks for it on any device
 that uses the modes; `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off` has it look on
 this one. It draws four rectangles and a circle through a canvas, and compares the

@@ -1252,7 +1252,7 @@ where
 }
 
 /// A flat fill blended by an advanced mode is one color, the line where its two
-/// triangles meet included. On a Mali-T860 it was not; see
+/// triangles meet included. On a Mali-T860 and a Mali-G52 it was not; see
 /// `avoid-advanced-blend` in `emblema-hal-gles`'s registry. A driver that does
 /// without the modes is not looked at unless that is turned off.
 #[gtest]
