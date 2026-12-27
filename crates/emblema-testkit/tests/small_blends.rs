@@ -561,3 +561,215 @@ fn a_shared_pass_lists_no_later_one() {
         Some(&TextureSource::Ramp(0))
     );
 }
+
+/// Not a whole number of the dither's tiles either way.
+const UNEVEN: Extent2D = Extent2D::new(1021, 1035);
+
+/// Strips across the target and down it, some two together and some running
+/// off it, each over others and over the rest of a scene.
+fn strips(cut: bool, mixed: bool, smooth: bool) -> Recording {
+    let mut canvas = ground_of(UNEVEN, cut, mixed);
+    let (w, h) = (UNEVEN.width as f32, UNEVEN.height as f32);
+    let mut dice = Dice(11);
+    for _ in 0..30 {
+        let center = Vec2::new(dice.within(0.0, w), dice.within(0.0, h));
+        let color = Color::srgb(dice.next(), dice.next(), dice.next(), 1.0);
+        let paint = Paint::linear_gradient(
+            center,
+            center + Vec2::splat(120.0),
+            vec![
+                GradientStop::new(color, 0.0),
+                GradientStop::new(Color::srgb(dice.next(), 0.4, 0.6, 1.0), 1.0),
+            ],
+        )
+        .with_anti_alias(smooth);
+        canvas
+            .draw_path(&blob(center, dice.within(30.0, 150.0)), &paint)
+            .expect("a shape");
+    }
+    let modes = [
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::Difference,
+    ];
+    let along = [
+        // From edge to edge, past both, and to the last odd pixels.
+        Rect::new(0.0, 300.0, w, 380.0),
+        Rect::new(-50.0, 330.0, w + 50.0, 390.0),
+        Rect::new(9.0, h - 61.0, w, h),
+        Rect::new(200.0, -30.0, 1000.0, 40.0),
+        // And down.
+        Rect::new(500.0, 0.0, 570.0, h),
+        Rect::new(530.0, -20.0, 600.0, h + 20.0),
+        Rect::new(w - 53.0, 3.0, w, h),
+    ];
+    // A pass of small parts first, with room that a strip does not fit in.
+    speck(&mut canvas, 20.0, 20.0, smooth);
+    for (i, strip) in along.into_iter().enumerate() {
+        let paint = Paint::fill(Color::srgb(0.8, 0.3 + 0.1 * i as f32, 0.2, 0.7))
+            .with_blend(modes[i % 3])
+            .with_anti_alias(smooth);
+        canvas.draw_rect(strip, &paint).expect("a strip");
+    }
+    canvas.finish()
+}
+
+fn strips_are_as_cut<H: Hal>(ctx: &mut H::Context, backend: &str)
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let exact = cuts_are_exact::<H>(ctx);
+    let mixed = ctx.capabilities().mixed_blend_factors;
+    let (part, cut) = (strips(false, mixed, false), strips(true, mixed, false));
+    let (a, b) = (render::<H>(ctx, &part), render::<H>(ctx, &cut));
+    // A gradient drawn again comes out a level or two apart on some drivers,
+    // which one blend over another makes more of, as in `cases`.
+    let most = if exact { 8 } else { 24 };
+    let apart = a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > most);
+    assert_eq!(apart.count(), 0, "{backend}: strips against cuts");
+}
+
+#[test]
+fn strips_on_vulkan() {
+    let Ok(mut ctx) = Validated::new(DevicePreference::Auto) else {
+        eprintln!("no Vulkan device; not run");
+        return;
+    };
+    strips_are_as_cut::<VulkanHal>(&mut ctx, "vulkan");
+    a_strip_after_a_speck::<VulkanHal>(&mut ctx, "vulkan");
+}
+
+#[test]
+fn strips_on_gles() {
+    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
+        eprintln!("no GLES device; not run");
+        return;
+    };
+    strips_are_as_cut::<GlesHal>(&mut ctx, "gles");
+    a_strip_after_a_speck::<GlesHal>(&mut ctx, "gles");
+}
+
+/// The passes of a frame of `size` after `draw`, by their extents.
+fn extents(size: Extent2D, draw: impl Fn(&mut Canvas)) -> Vec<Extent2D> {
+    let mut canvas = ground_of(size, false, true);
+    let black = Paint::fill(Color::BLACK);
+    canvas
+        .draw_rect(Rect::new(0.0, 0.0, 20.0, 20.0), &black)
+        .expect("a rect");
+    draw(&mut canvas);
+    canvas.finish().passes.iter().map(|p| p.extent).collect()
+}
+
+fn read(canvas: &mut Canvas, rect: Rect) {
+    let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6)).with_blend(BlendMode::Overlay);
+    canvas.draw_rect(rect, &paint).expect("a blend");
+}
+
+/// A strip across the target or down it costs a part and no cut. One too
+/// deep, on a target it is much of, or longer than a part can be, still cuts.
+#[test]
+fn a_strip_cuts_no_pass() {
+    let one = |size: Extent2D, rect: Rect| extents(size, |canvas| read(canvas, rect));
+    let across = Rect::new(0.0, 100.0, 1021.0, 200.0);
+    let down = Rect::new(100.0, 0.0, 200.0, 1035.0);
+    assert_eq!(one(UNEVEN, across), [Extent2D::new(1021, 128), UNEVEN]);
+    assert_eq!(one(UNEVEN, down), [Extent2D::new(128, 1035), UNEVEN]);
+
+    let deep = Rect::new(0.0, 100.0, 1021.0, 300.0);
+    assert_eq!(one(UNEVEN, deep), [UNEVEN, UNEVEN]);
+    let low = Extent2D::new(1021, 400);
+    assert_eq!(one(low, across), [low, low]);
+    let long = Extent2D::new(4096, 1200);
+    assert_eq!(
+        one(long, Rect::new(0.0, 100.0, 4096.0, 150.0)),
+        [long, long]
+    );
+
+    // One a larger square would hold, on a target too small for the square.
+    let screen = Extent2D::new(1280, 720);
+    let short = Rect::new(100.0, 100.0, 400.0, 160.0);
+    assert_eq!(one(screen, short), [Extent2D::new(1280, 128), screen]);
+}
+
+/// Strips apart come to a cut, which serves the rest of them, and those in a
+/// layer go straight to one.
+#[test]
+fn many_strips_come_to_a_cut() {
+    let strip = |i: usize| Rect::new(0.0, 140.0 * i as f32, 1021.0, 140.0 * i as f32 + 70.0);
+    let part = Extent2D::new(1021, 128);
+    let six = extents(UNEVEN, |canvas| {
+        for i in 1..=6 {
+            read(canvas, strip(i));
+        }
+    });
+    assert_eq!(six, [part, part, UNEVEN, UNEVEN]);
+    // Thin ones go eight to a texture, the second filled as the first is.
+    let thin = extents(UNEVEN, |canvas| {
+        for i in 1..=16 {
+            let y = 60.0 * i as f32 + 4.0;
+            read(canvas, Rect::new(0.0, y, 1021.0, y + 2.0));
+        }
+    });
+    assert_eq!(thin, [part, part, UNEVEN]);
+    // And a cut in a layer between them does not start the count again.
+    let layers = extents(UNEVEN, |canvas| {
+        for i in 1..=3 {
+            read(canvas, strip(i));
+            canvas.save_layer(Layer::opacity(0.5));
+            let all = Rect::new(0.0, 0.0, 1021.0, 1035.0);
+            canvas
+                .draw_rect(all, &Paint::fill(Color::BLACK))
+                .expect("a rect");
+            read(canvas, all);
+            canvas.restore();
+        }
+    });
+    let parts = layers.iter().filter(|extent| **extent == part);
+    assert_eq!(parts.count(), 2, "{layers:?}");
+    let in_a_layer = extents(UNEVEN, |canvas| {
+        canvas.save_layer(Layer::opacity(0.5));
+        canvas
+            .draw_rect(
+                Rect::new(0.0, 0.0, 1021.0, 1035.0),
+                &Paint::fill(Color::BLACK),
+            )
+            .expect("a rect");
+        read(canvas, strip(1));
+        canvas.restore();
+    });
+    assert!(!in_a_layer.contains(&part), "{in_a_layer:?}");
+}
+
+/// A box larger than the room in a pass of small parts is not put there.
+fn a_strip_after_a_speck<H: Hal>(ctx: &mut H::Context, backend: &str)
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let size = Extent2D::new(1920, 1080);
+    for rect in [
+        Rect::new(10.0, 200.0, 310.0, 240.0),
+        Rect::new(10.0, 200.0, 1910.0, 240.0),
+        Rect::new(10.0, 200.0, 50.0, 500.0),
+    ] {
+        let mut render = |cut: bool| {
+            let mut canvas = ground_of(size, cut, true);
+            for i in 0..24 {
+                let x = 80.0 * i as f32;
+                let paint =
+                    Paint::fill(Color::srgb(0.04 * i as f32, 0.7, 0.3, 1.0)).with_anti_alias(false);
+                canvas
+                    .draw_rect(Rect::new(x, 0.0, x + 80.0, 1080.0), &paint)
+                    .expect("a band");
+            }
+            speck(&mut canvas, 20.0, 20.0, false);
+            let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6))
+                .with_blend(BlendMode::Overlay)
+                .with_anti_alias(false);
+            canvas.draw_rect(rect, &paint).expect("a blend");
+            render::<H>(ctx, &canvas.finish())
+        };
+        let (part, cut) = (render(false), render(true));
+        let apart = part.iter().zip(&cut).filter(|(a, b)| a.abs_diff(**b) > 24);
+        assert_eq!(apart.count(), 0, "{backend}: {rect:?} after a speck");
+    }
+}

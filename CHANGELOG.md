@@ -12,6 +12,14 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
 `BlendFactor` each have new values, which a `match` naming every one has to handle.
 
+**A strip blended in an advanced mode no longer costs a pass over the whole
+target.** What is under a small shape is drawn again into a small texture in
+place of cutting the pass, and a shape longer than 512 pixels was never small.
+Now one about 115 pixels deep or less can be, across the target or down it,
+where the texture for it is no more than a quarter of the target. Two such
+textures at most between cuts, each holding what strips fit in it, and none in
+a layer.
+
 **A deferred submission can be waited for from another thread.**
 `Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
 `Clone`, and whose `wait` asks the device what `VulkanContext::gpu_wait` asks,
