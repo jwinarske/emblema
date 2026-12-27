@@ -329,6 +329,11 @@ fn check<H: emblema_hal::Hal>(ctx: &mut H::Context, backend: &str)
 where
     H::Context: HalContext<Hal = H>,
 {
+    if !ctx.capabilities().mixed_blend_factors {
+        // Told of it, a canvas has no other way to compare: `mixed_factors.rs`.
+        eprintln!("{backend}: the blend unit has these factors wrong; not run");
+        return;
+    }
     for smooth in [false, true] {
         let [told, untold] = [true, false].map(|told| picture(told, smooth).finish());
         assert!(told.layer_count() < untold.layer_count());

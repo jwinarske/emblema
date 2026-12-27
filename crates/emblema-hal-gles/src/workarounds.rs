@@ -16,6 +16,7 @@ struct Driver {
 const KNOWN: &[Workaround] = &[
     Workaround::AvoidAdvancedBlend,
     Workaround::KeepUniformArrays,
+    Workaround::AvoidMixedBlendFactors,
 ];
 
 const RULES: &[Rule<Driver>] = &[

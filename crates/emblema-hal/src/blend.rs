@@ -54,6 +54,29 @@ impl BlendFactors {
     const fn new(src: BlendFactor, dst: BlendFactor) -> Self {
         Self { src, dst }
     }
+
+    /// Whether the two scale by different things, as `SrcATop`'s do by the
+    /// destination's alpha and the source's.
+    ///
+    /// Hardware with one multiplier has no form for that. A Mali's has none,
+    /// and its driver runs such a mode as a shader of its own, which one driver
+    /// gets wrong: see
+    /// [`Capabilities::mixed_blend_factors`](crate::Capabilities::mixed_blend_factors).
+    /// A factor and one less it are the same thing, and zero and one scale by
+    /// nothing.
+    pub const fn mixed(self) -> bool {
+        const fn scales_by(factor: BlendFactor) -> u32 {
+            match factor {
+                BlendFactor::Zero | BlendFactor::One => 0,
+                BlendFactor::SrcAlpha | BlendFactor::OneMinusSrcAlpha => 1,
+                BlendFactor::DstAlpha | BlendFactor::OneMinusDstAlpha => 2,
+                BlendFactor::DstColor => 3,
+                BlendFactor::OneMinusSrcColor => 4,
+            }
+        }
+        let (src, dst) = (scales_by(self.src), scales_by(self.dst));
+        src != 0 && dst != 0 && src != dst
+    }
 }
 
 /// How a draw combines with what a target already holds.
@@ -446,6 +469,16 @@ impl BlendMode {
         }
     }
 
+    /// Whether this mode's factors are [`BlendFactors::mixed`]: `SrcATop`,
+    /// `DstATop` and `Xor`. `Multiply` has none but over an opaque destination,
+    /// where they are.
+    pub const fn mixes_factors(self) -> bool {
+        match self.factors() {
+            Some(factors) => factors.mixed(),
+            None => false,
+        }
+    }
+
     /// Whether this simply writes the source, so blending can be switched off.
     pub const fn is_plain_write(self) -> bool {
         matches!(self, Self::Src)
@@ -754,6 +787,21 @@ mod coverage_tests {
         ] {
             assert!(!mode.respects_coverage(), "{} should not", mode.name());
         }
+    }
+
+    #[test]
+    fn three_modes_and_multiply_on_opaque_mix_their_factors() {
+        let mixing: Vec<_> = BlendMode::ALL
+            .iter()
+            .filter(|m| m.mixes_factors())
+            .collect();
+        assert_eq!(
+            mixing,
+            [&BlendMode::SrcATop, &BlendMode::DstATop, &BlendMode::Xor]
+        );
+        let on_opaque = |mode: BlendMode| mode.factors_on_opaque().is_some_and(BlendFactors::mixed);
+        assert!(on_opaque(BlendMode::Multiply));
+        assert!(!on_opaque(BlendMode::Screen) && !on_opaque(BlendMode::Hue));
     }
 
     #[test]

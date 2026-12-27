@@ -303,6 +303,8 @@ pub struct FrameSync<'a> {
 fn withheld_extensions(capability: emblema_hal::Capability) -> &'static [&'static str] {
     match capability {
         emblema_hal::Capability::AdvancedBlend => &[ext::BLEND_OPERATION_ADVANCED],
+        // Nothing the device offers: a driver's defect.
+        emblema_hal::Capability::MixedBlendFactors => &[],
         // Format queries, all three: cleared after detection.
         emblema_hal::Capability::FloatRenderTargets
         | emblema_hal::Capability::Float32RenderTargets
@@ -1328,6 +1330,7 @@ impl VulkanContext {
         // format query rather than from an extension. Idempotent, so the fields
         // already false because their extension was left out stay false.
         withheld.apply_to(&mut capabilities);
+        capabilities.mixed_blend_factors &= !on(Workaround::AvoidMixedBlendFactors);
 
         // The allocator sizes a block by its memory type: the host's size for
         // a type the host can map, the device's for one it cannot. A device
@@ -3329,6 +3332,8 @@ fn detect_capabilities(
     Capabilities {
         gpu,
         advanced_blend,
+        // Every device takes them; where one is wrong is the registry's to say.
+        mixed_blend_factors: true,
         float_render_targets,
         rgba32_float,
         r32_float,
@@ -3520,6 +3525,9 @@ mod tests {
         type Done = fn(&VulkanContext) -> bool;
         let each: &[(Workaround, Done)] = &[
             (Workaround::SampleDestination, |c| c.samples_destination),
+            (Workaround::AvoidMixedBlendFactors, |c| {
+                !c.capabilities().mixed_blend_factors
+            }),
             #[cfg(feature = "gpu")]
             (Workaround::RepeatPendingBarriers, |c| {
                 c.loses_pending_barriers
