@@ -35,6 +35,14 @@ platforms.
 there is no context, where the test harness does not hide it, and panics
 where `EMBLEMA_REQUIRE_GLES=1`.
 
+**Turning an Android device while frames are drawn no longer loses the
+Vulkan device.** `SwapchainTarget` waited for the frames in flight after it had
+made the new swapchain, and making it may free the old one's images, as
+Android 11 does. A frame still drawing into one lost the device: on a
+Mali-G57 the window went black and stayed so. It now waits first, and says so
+if the wait finds the device lost. A rebuild that fails partway is made again
+by the next acquisition, which could panic before.
+
 **A target says how old the picture in an image is.**
 `PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
 how many presents ago the image was last presented, and zero where what it
