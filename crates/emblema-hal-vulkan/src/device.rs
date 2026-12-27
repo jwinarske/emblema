@@ -904,6 +904,9 @@ pub struct VulkanContext {
     /// The built-in shader samples its destination rather than fetching it; see
     /// [`Workaround::SampleDestination`].
     pub(crate) samples_destination: bool,
+    /// Whether a clip's mask has a fragment stage all the same; see
+    /// [`Workaround::ShadeStencilMasks`].
+    pub(crate) shades_masks: bool,
     /// Recorded and not submitted: the next submission takes them. See
     /// `crate::recorded`. In a cell because some submissions have the context
     /// shared.
@@ -1457,6 +1460,7 @@ impl VulkanContext {
             #[cfg(feature = "gpu")]
             vertex_reads_render_targets: !on(Workaround::RefuseVertexReadsOfTargets),
             samples_destination: on(Workaround::SampleDestination),
+            shades_masks: on(Workaround::ShadeStencilMasks),
             pending: Default::default(),
             submitted: Default::default(),
             finished: Default::default(),
@@ -3525,6 +3529,7 @@ mod tests {
         type Done = fn(&VulkanContext) -> bool;
         let each: &[(Workaround, Done)] = &[
             (Workaround::SampleDestination, |c| c.samples_destination),
+            (Workaround::ShadeStencilMasks, |c| c.shades_masks),
             (Workaround::AvoidMixedBlendFactors, |c| {
                 !c.capabilities().mixed_blend_factors
             }),

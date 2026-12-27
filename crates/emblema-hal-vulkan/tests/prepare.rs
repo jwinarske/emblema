@@ -142,13 +142,14 @@ fn a_prepared_context_builds_nothing_for_a_first_frame() {
     assert_eq!(ctx.pipeline_count(), 0);
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 4)
         .expect("prepare");
-    // Source-over at one and four samples: one with no stencil, three with,
-    // and the gradient shader's, with no stencil and with one.
-    assert_eq!(ctx.pipeline_count(), 12);
+    // Source-over at one and four samples for one color, the core and the
+    // gradients, with no stencil and with one, and the two a clip's mask is
+    // drawn with.
+    assert_eq!(ctx.pipeline_count(), 16);
     frames(&mut ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        12,
+        16,
         "a first frame built a pipeline prepare_pipelines should have"
     );
 }
@@ -169,11 +170,11 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
         .expect("prepare the variant");
     // The variant's source-over at one and four samples, with a stencil and
-    // without: four more. A mask is the core variant's, built above.
-    assert_eq!(ctx.pipeline_count(), 16);
+    // without: four more. A mask has no variant, and was built above.
+    assert_eq!(ctx.pipeline_count(), 20);
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
         .expect("prepare it again");
-    assert_eq!(ctx.pipeline_count(), 16);
+    assert_eq!(ctx.pipeline_count(), 20);
     for samples in [1, 4] {
         let mut plain = Batch::new();
         plain
@@ -184,7 +185,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     }
     assert_eq!(
         ctx.pipeline_count(),
-        16,
+        20,
         "a shape's first draw built a pipeline prepare_variant should have"
     );
 
@@ -196,7 +197,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     assert!(ctx
         .prepare_variant(PixelFormat::Rgba8Unorm, 4, runtime)
         .is_err());
-    assert_eq!(ctx.pipeline_count(), 16);
+    assert_eq!(ctx.pipeline_count(), 20);
 }
 
 /// One pipeline at a time, and each the one its draw wants.
@@ -207,7 +208,7 @@ fn a_variant_is_prepared_one_pipeline_at_a_time() {
         eprintln!("skipping: no four-sample rendering");
         return;
     }
-    // Not the masks a clip draws with, which are the core variant's.
+    // Not the masks a clip draws with, which have no variant.
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 4)
         .expect("prepare");
     let shape = ShaderVariant {
@@ -312,13 +313,13 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
         .expect("prepare");
     let reads = ShaderVariant {
         reads_destination: true,
-        ..ShaderVariant::CORE
+        ..ShaderVariant::ONE_COLOR
     };
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, reads)
         .expect("prepare the variant");
     // The variant's `Src` and source-over at one and four samples, with a
     // stencil and without: eight more.
-    assert_eq!(ctx.pipeline_count(), 20);
+    assert_eq!(ctx.pipeline_count(), 24);
     let mut under = ctx
         .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
         .expect("texture");
@@ -355,7 +356,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     assert_clean_of_errors(&ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        20,
+        24,
         "a destination read's first draw built a pipeline prepare_variant should have"
     );
 }
@@ -388,11 +389,11 @@ fn preparing_again_builds_nothing_more() {
     let Some(mut ctx) = context() else { return };
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare");
-    // One sample only: one with no stencil, three with.
-    assert_eq!(ctx.pipeline_count(), 6);
+    // One sample only: three with no stencil, and five with.
+    assert_eq!(ctx.pipeline_count(), 8);
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare again");
-    assert_eq!(ctx.pipeline_count(), 6);
+    assert_eq!(ctx.pipeline_count(), 8);
 }
 
 #[test]

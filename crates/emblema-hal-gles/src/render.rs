@@ -99,7 +99,7 @@ pub(crate) struct SolidProgram {
     ///
     /// Per variant because linking the whole shader cost about five seconds on
     /// an RK3566's Mali-G52 with the shader cache empty, and the core variant
-    /// most of a frame draws with about one.
+    /// about one.
     pub(crate) programs: HashMap<(SolidVariant, bool), glow::Program>,
     pub(crate) vao: glow::VertexArray,
     pub(crate) vertices: glow::Buffer,
@@ -309,13 +309,14 @@ impl GlesContext {
         for draw in batch.draws() {
             if draw.material.program().is_none() {
                 self.ensure_variant(
-                    solid_variant(draw.shader_variant()),
+                    solid_variant(draw.shader_variant(), self.keep_block_arrays_live),
                     draw.unit_blend().needs_advanced_equation() && !draw.onto_opaque,
                 )?;
             }
         }
         // Read before the context is borrowed for the draw loop below.
         let blend_barrier = self.blend_barrier();
+        let keeps_arrays = self.keep_block_arrays_live;
 
         let extent = target.extent;
         // Rendering goes to a transient multisample framebuffer and is resolved
@@ -502,7 +503,7 @@ impl GlesContext {
             // Relinking the programs did too, and linking leaves none bound,
             // which fits. Why the driver needs it is not known.
             gl.use_program(None);
-            let mut bound_program: Option<(Option<u32>, ShaderVariant, bool)> = None;
+            let mut bound_program: Option<(Option<u32>, SolidVariant, bool)> = None;
             let mut stencil_state: Option<ClipState> = None;
             let mut bound_texture: Option<[Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES]> = None;
             // Unknown at the start, so the first draw states it either way
@@ -620,7 +621,8 @@ impl GlesContext {
                 // of its two forms. An advanced equation needs the qualified
                 // form; everything else needs the plain one, which is not the
                 // same picture on this driver.
-                let wanted = (draw.material.program(), draw.shader_variant(), by_equation);
+                let variant = solid_variant(draw.shader_variant(), keeps_arrays);
+                let wanted = (draw.material.program(), variant, by_equation);
                 if bound_program != Some(wanted) {
                     let object = match wanted.0 {
                         Some(id) => {
@@ -642,7 +644,7 @@ impl GlesContext {
                         }
                         None => *program
                             .programs
-                            .get(&(solid_variant(wanted.1), wanted.2))
+                            .get(&(wanted.1, wanted.2))
                             .expect("ensured above"),
                     };
                     gl.use_program(Some(object));
@@ -1055,9 +1057,10 @@ impl GlesContext {
         }
     }
 
-    /// Link the programs most draws use, before any draw asks for them: the
-    /// core variant ([`ShaderVariant::CORE`]: solid colors, gradients and
-    /// glyphs) and the one that draws the commonest gradients
+    /// Link the programs most draws use, before any draw asks for them: the one
+    /// for one color ([`ShaderVariant::ONE_COLOR`]), which clips draw their
+    /// masks with too, the core variant ([`ShaderVariant::CORE`]: glyphs and
+    /// the rarer gradients) and the one that draws the commonest gradients
     /// ([`MaterialVariant::Gradient`]), in their plain form. Every other
     /// variant and the form an advanced blend needs are linked by the first
     /// draw that uses them.
@@ -1068,12 +1071,19 @@ impl GlesContext {
     /// backend.
     pub fn prepare_pipelines(&mut self, _format: PixelFormat, _samples: u32) -> Result<()> {
         self.ensure_program()?;
-        self.ensure_variant(solid_variant(ShaderVariant::CORE), false)?;
+        self.ensure_variant(
+            solid_variant(ShaderVariant::ONE_COLOR, self.keep_block_arrays_live),
+            false,
+        )?;
+        self.ensure_variant(
+            solid_variant(ShaderVariant::CORE, self.keep_block_arrays_live),
+            false,
+        )?;
         let gradient = ShaderVariant {
             material: MaterialVariant::Gradient,
             ..ShaderVariant::CORE
         };
-        self.ensure_variant(solid_variant(gradient), false)
+        self.ensure_variant(solid_variant(gradient, self.keep_block_arrays_live), false)
     }
 
     /// Link one more variant of the built-in program, in its plain form,
@@ -1081,8 +1091,8 @@ impl GlesContext {
     /// rounded rectangles and shadows, [`MaterialVariant::PlainImage`] for
     /// composited layers and most images, [`MaterialVariant::Image`] for
     /// images tiled, or read by another quality than linear and nearest.
-    /// [`GlesContext::prepare_pipelines`] links the core and gradient variants
-    /// alone.
+    /// [`GlesContext::prepare_pipelines`] links the one-color, core and
+    /// gradient variants alone.
     ///
     /// The format and sample count make no difference, as there.
     /// [`MaterialVariant::Runtime`] is refused: its fragment stage is a
@@ -1099,7 +1109,7 @@ impl GlesContext {
             ));
         }
         self.ensure_program()?;
-        self.ensure_variant(solid_variant(shader), false)
+        self.ensure_variant(solid_variant(shader, self.keep_block_arrays_live), false)
     }
 
     /// [`GlesContext::prepare_variant`], which is one program here already: the
@@ -1155,7 +1165,11 @@ impl GlesContext {
 ///
 /// A caller's program does not reach here: it replaces the built-in fragment
 /// stage, so no variant of it is linked for one.
-fn solid_variant(variant: ShaderVariant) -> SolidVariant {
+///
+/// `keeps_arrays` is [`Workaround::KeepUniformArrays`]'s: Vivante's driver writes
+/// outside its own memory for the one-color program, which reads a part of
+/// one of the paint's arrays, and is given the core's there, as every color was once.
+fn solid_variant(variant: ShaderVariant, keeps_arrays: bool) -> SolidVariant {
     let kinds = match variant.material {
         MaterialVariant::Core if variant.places_dither => SolidKinds::PlacedCore,
         MaterialVariant::Gradient if variant.places_dither => SolidKinds::PlacedGradients,
@@ -1166,6 +1180,8 @@ fn solid_variant(variant: ShaderVariant) -> SolidVariant {
         MaterialVariant::Pass => SolidKinds::Passes,
         MaterialVariant::Gradient => SolidKinds::Gradients,
         MaterialVariant::PlainImage => SolidKinds::PlainImages,
+        MaterialVariant::OneColor if keeps_arrays => SolidKinds::Core,
+        MaterialVariant::OneColor => SolidKinds::OneColor,
     };
     SolidVariant {
         kinds,
@@ -1973,6 +1989,15 @@ fn cast_bytes<T>(slice: &[T]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    /// One color has its own program but under `keep-uniform-arrays`, where it
+    /// has the core's: Vivante's driver crashes on its own.
+    #[test]
+    fn one_color_is_the_cores_where_arrays_are_kept() {
+        let kinds = |keeps| super::solid_variant(super::ShaderVariant::ONE_COLOR, keeps).kinds;
+        assert_eq!(kinds(false), super::SolidKinds::OneColor);
+        assert_eq!(kinds(true), super::SolidKinds::Core);
+    }
+
     use super::*;
 
     /// Every fragment stage the translator writes can have its transparent

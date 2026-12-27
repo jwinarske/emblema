@@ -2254,16 +2254,18 @@ a driver checks them itself is not one to test with a crash inside it.
 `what_is_not_this_device_s_cache_is_left_alone` holds that.
 
 The shader variant is which parts of `solid.wgsl` a pipeline is built with
-(`ShaderVariant`, from `BatchDraw::shader_variant`): the core — a solid color,
-the gradients and glyphs — alone or with one of meshes, shapes or the blur and
-morphology passes; or images alone; or the commonest images alone (clamped and
-read once, as every composited layer is); or the commonest gradients alone
-(linear and radial, two to four stops, clamped). The core and the commonest
-gradients each come a second time, for a gradient in a pass that starts off the
-dither's tile, as most layers do; `prepare_pipelines` builds neither of those.
-And whether the draw filters its color, blends its tint by a mode other than
-`Modulate`, and reads what is under it. Each part is behind an `override` in
-the source, and the build step emits a translation for each set
+(`ShaderVariant`, from `BatchDraw::shader_variant`): one color alone; or the
+core — glyphs and the gradients — alone or with one of meshes, shapes or the
+blur and morphology passes; or images alone; or the commonest images alone
+(clamped and read once, as every composited layer is); or the commonest
+gradients alone (linear and radial, two to four stops, clamped). The core and
+the commonest gradients each come a second time, for a gradient in a pass that
+starts off the dither's tile, as most layers do; `prepare_pipelines` builds
+neither of those. And whether the draw filters its color, blends its tint by a
+mode other than `Modulate`, and reads what is under it. A draw that only steps
+the stencil, a clip's mask, has no variant and, but under
+`shade-stencil-masks`, on Vulkan no fragment stage. Each part is behind an
+`override` in the source, and the build step emits a translation for each set
 (`SolidVariant::COUNT`) with the parts it turns off taken out, branches and the
 functions only they reached, so a driver compiles what a pipeline can run and
 nothing else. The GLES backend links a program per variant the same way, on
@@ -2277,14 +2279,14 @@ for it; an RK3566's Mali-G52 about five, under Vulkan or GLES. What
 at one and four, and on the RK3566 0.27 s and 0.5 to 0.58 s through Vulkan and
 0.33 s through GLES; a variant a frame
 never draws with is never compiled. `prepare_pipelines(format, samples)` builds
-the source-over pipeline with the core variant and with the gradient one, each
-at one sample and at `samples`, with no stencil and with one, and the two a clip's mask is drawn with, before
+the source-over pipeline with the one-color variant, the core one and the
+gradient one, each at one sample and at `samples`, with no stencil and with one, and the two a clip's mask is drawn with, before
 any frame. A mask's are built with `Src`, the blend a canvas draws one with:
 until 2026-11-19 they were built source-over, which no canvas asked for, and
 its first clip built its own two. Building every key instead would cost
 lavapipe, which compiles each pipeline afresh at about 26 ms, seconds a context
 for keys most frames never use. The GLES backend links the programs
-of those two variants.
+of those three variants.
 
 What else a first screen draws with is its application's to know, and
 `prepare_variant(format, samples, variant)` builds one more variant's

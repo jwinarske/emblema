@@ -69,8 +69,10 @@ pub enum Workaround {
     /// Refuse to draw into an imported dma-buf. Vulkan.
     RefuseDrawsIntoImports,
     /// Keep every array of a runtime program's uniform block in use, whatever
-    /// the program reads of it. GLES. Refuses a program whose source it cannot
-    /// rewrite for that, one using a name that begins `emblema_` among them.
+    /// the program reads of it, and draw one color with the core shader and not
+    /// its own, which reads a part of one. GLES. Refuses a program whose source
+    /// it cannot rewrite for that, one using a name that begins `emblema_`
+    /// among them.
     ///
     /// **Set off on a driver that needs it, the driver writes outside its own
     /// memory.**
@@ -80,6 +82,12 @@ pub enum Workaround {
     /// false, so that a canvas told of it blends the modes with such factors in
     /// the shader. Both backends.
     AvoidMixedBlendFactors,
+    /// Draw a clip's mask, which only steps the stencil, with the core shader's
+    /// fragment stage, whose color is not kept. Costs a tiling GPU the shading of what the masks
+    /// cover. Vulkan.
+    ///
+    /// **Set off on a driver that needs it, the driver crashes the process.**
+    ShadeStencilMasks,
 }
 
 impl Workaround {
@@ -95,6 +103,7 @@ impl Workaround {
         Self::RefuseDrawsIntoImports,
         Self::KeepUniformArrays,
         Self::AvoidMixedBlendFactors,
+        Self::ShadeStencilMasks,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -110,6 +119,7 @@ impl Workaround {
             Self::RefuseDrawsIntoImports => "refuse-draws-into-imports",
             Self::KeepUniformArrays => "keep-uniform-arrays",
             Self::AvoidMixedBlendFactors => "avoid-mixed-blend-factors",
+            Self::ShadeStencilMasks => "shade-stencil-masks",
         }
     }
 

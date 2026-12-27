@@ -6,9 +6,9 @@
 /// Which material arms of the built-in shader a variant carries, beyond the
 /// core: a solid color, the gradients, and glyphs. Every variant has the core
 /// but [`SolidKinds::Images`], which draws images and nothing else,
-/// [`SolidKinds::PlainImages`], which draws the commonest of them, and
+/// [`SolidKinds::PlainImages`], which draws the commonest of them,
 /// [`SolidKinds::Gradients`] and [`SolidKinds::PlacedGradients`], which draw the
-/// commonest gradients.
+/// commonest gradients, and [`SolidKinds::OneColor`], which draws one color.
 ///
 /// One at most, because a draw has one material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,11 +37,15 @@ pub enum SolidKinds {
     PlacedCore,
     /// [`SolidKinds::Gradients`], in such a pass.
     PlacedGradients,
+    /// One color, the commonest of all. The core draws it too, by way of the
+    /// tests that tell its kinds apart, and V3D runs both sides of nearly every
+    /// branch: a color paid for the gradients it is not.
+    OneColor,
 }
 
 impl SolidKinds {
     /// Every value, in the order the variants are laid out.
-    pub const ALL: [SolidKinds; 9] = [
+    pub const ALL: [SolidKinds; 10] = [
         SolidKinds::Core,
         SolidKinds::Images,
         SolidKinds::Meshes,
@@ -51,6 +55,7 @@ impl SolidKinds {
         SolidKinds::PlainImages,
         SolidKinds::PlacedCore,
         SolidKinds::PlacedGradients,
+        SolidKinds::OneColor,
     ];
 }
 
@@ -112,8 +117,9 @@ impl SolidVariant {
     /// How many variants there are.
     pub const COUNT: usize = SolidKinds::ALL.len() * Destination::ALL.len() * 4;
 
-    /// The variant a draw with a solid color, a gradient or a glyph needs,
-    /// unfiltered and tinted by `Modulate`: what most of a frame draws with.
+    /// The variant a draw with a glyph needs, or a gradient that
+    /// [`SolidKinds::Gradients`] does not draw, unfiltered and tinted by
+    /// `Modulate`.
     pub const CORE: SolidVariant = SolidVariant {
         kinds: SolidKinds::Core,
         filters: false,
@@ -133,6 +139,7 @@ impl SolidVariant {
             SolidKinds::PlainImages => 6,
             SolidKinds::PlacedCore => 7,
             SolidKinds::PlacedGradients => 8,
+            SolidKinds::OneColor => 9,
         };
         let destination = match self.destination {
             Destination::None => 0,
@@ -162,7 +169,7 @@ impl SolidVariant {
     }
 
     /// The value of each of `solid.wgsl`'s overrides for this variant.
-    pub fn overrides(self) -> [(&'static str, bool); 11] {
+    pub fn overrides(self) -> [(&'static str, bool); 12] {
         [
             ("IMAGES", self.kinds == SolidKinds::Images),
             ("MESHES", self.kinds == SolidKinds::Meshes),
@@ -183,6 +190,7 @@ impl SolidVariant {
                 ),
             ),
             ("PLAIN_IMAGES", self.kinds == SolidKinds::PlainImages),
+            ("ONE_COLOR", self.kinds == SolidKinds::OneColor),
             ("FILTERS", self.filters),
             ("TINT_BLENDS", self.tint_blends),
             ("DST_READ", self.destination.reads()),

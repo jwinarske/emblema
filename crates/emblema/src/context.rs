@@ -400,8 +400,8 @@ impl Context {
     }
 
     /// Build one more variant of the built-in shader ahead of the first draw
-    /// that needs it, as [`Context::prepare_pipelines`] builds the core and
-    /// gradient ones:
+    /// that needs it, as [`Context::prepare_pipelines`] builds the one-color,
+    /// core and gradient ones:
     /// [`MaterialVariant::Shape`](crate::MaterialVariant::Shape) for
     /// rounded rectangles and shadows,
     /// [`MaterialVariant::PlainImage`](crate::MaterialVariant::PlainImage) for

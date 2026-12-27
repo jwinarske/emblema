@@ -51,6 +51,31 @@ Mali-G57 the window went black and stayed so. It now waits first, and says so
 if the wait finds the device lost. A rebuild that fails partway is made again
 by the next acquisition, which could panic before.
 
+**One color is drawn by a shader of its own, and a clip's mask by none.** Both
+went through the shader that also draws glyphs and the rarer gradients. V3D runs
+both sides of nearly every branch, so a flat fill paid for all of it, and a mask
+for that and wrote no color. GPU time a frame, on displays of 1280x1440:
+
+| Rive file | Raspberry Pi 4 | Raspberry Pi 5 |
+|---|---|---|
+| hero | 44.0 ms, now 25.6 | 11.4, now 9.9 |
+| rewards | 56.6, now 36.6 | 14.0, now 11.0 |
+| hunter_x_v2 | 263, now 172 | 63.3, now 47.5 |
+| tiger | 129, now 66 | 36.4, now 28.2 |
+
+`MaterialVariant` has a new value, `OneColor`, which `Material::Solid` asks for
+where it asked for `Core`; `ShaderVariant::ONE_COLOR` is the plain one. Prepare
+it where you prepared `CORE` for flat fills. `prepare_pipelines` builds it,
+four pipelines more, or two at one sample. The picture is the same, to a
+rounding step through GLES on a target of floats or of ten bits. Text between
+fills is now a change of pipeline each way: nothing measurable through Vulkan,
+and about 10 us each on a Raspberry Pi 4 through GLES. A program that embeds
+the shaders is about 0.3 MB larger. On GLES a mask is drawn by the one-color
+shader, a program there having to have a fragment stage. Vivante's drivers
+crash with either half of this: under a new workaround, `shade-stencil-masks`,
+a mask there keeps its fragment stage, and under `keep-uniform-arrays` GLES
+draws one color as before.
+
 **A target says how old the picture in an image is.**
 `PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
 how many presents ago the image was last presented, and zero where what it
