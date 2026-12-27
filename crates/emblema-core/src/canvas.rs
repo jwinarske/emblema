@@ -1332,6 +1332,10 @@ pub struct Canvas {
     /// Whether a draw has been blended with the background as it was, so that
     /// another set now would be under everything but that.
     background_drawn_over: bool,
+    /// Whether the shape being drawn needs a copy of what is under it and
+    /// shows nowhere, and so was given none and is not to be recorded. Set
+    /// by [`Canvas::prepare_destination`] for the one call.
+    unseen: bool,
     /// What is known of the alpha of the target being drawn into.
     opacity: Opacity,
     /// What the parts of this target drawn again since it was last cut took; see
@@ -1442,6 +1446,7 @@ impl Canvas {
             parts: Replay::default(),
             shared_parts: Vec::new(),
             background_drawn_over: false,
+            unseen: false,
             opacity: Opacity::default(),
             samples: 4,
             ramps: Vec::new(),
@@ -1568,16 +1573,43 @@ impl Canvas {
     ///
     /// `once` says that the call covers no pixel twice: see
     /// [`Self::blends_in_the_shader`].
+    ///
+    /// A call that needs a copy and shows nowhere is given none, and
+    /// [`Self::unseen`] says so to where its shape would be recorded.
     fn prepare_destination(
         &mut self,
         blend: BlendMode,
         once: bool,
         reads: impl FnOnce(&Self) -> Option<[f32; 4]>,
     ) {
+        self.prepare_copy(blend, once, true, reads);
+    }
+
+    /// [`Self::prepare_destination`], which leaves a call out only where
+    /// `may_leave_out` says that what follows asks [`Self::unseen`].
+    fn prepare_copy(
+        &mut self,
+        blend: BlendMode,
+        once: bool,
+        may_leave_out: bool,
+        reads: impl FnOnce(&Self) -> Option<[f32; 4]>,
+    ) {
+        self.unseen = false;
         // Asked before this draw's own effect on it is taken in, which is
         // whether or not this canvas blends in the shader yet.
         let onto_opaque = self.target_is_opaque();
         let in_the_shader = self.blends_in_the_shader(blend, once);
+        let reads = match in_the_shader {
+            true => reads(self),
+            false => None,
+        };
+        if may_leave_out && reads.is_some_and(|area| self.shows_nowhere(area)) {
+            self.unseen = true;
+            // As a blend that shows has it: a background given after this
+            // comes too late, whether or not the shape was in view.
+            self.background_drawn_over = true;
+            return;
+        }
         if !blend.keeps_opaque() {
             self.opacity = Opacity::Unknown;
         }
@@ -1593,7 +1625,6 @@ impl Canvas {
             self.batch.forget_destination();
             return;
         }
-        let reads = reads(self);
         if let Some(area) = reads {
             // Asked twice before drawing, the second finds the first's.
             if !self.cut_for_every_read
@@ -1605,6 +1636,55 @@ impl Canvas {
         let copy = self.copy_under(reads);
         let slot = self.slot_for(TextureSource::Layer(copy));
         self.batch.read_destination_from(slot);
+    }
+
+    /// Whether nothing drawn within `area`, a box in clip space, can show:
+    /// what the scissor, the shaped clips and the target leave of it is
+    /// nothing.
+    ///
+    /// Asked for a draw that reads what is under it. A copy for one costs a
+    /// pass over the whole target, and a picture larger than its window, or
+    /// one that hides a part of itself behind a clip, has many that show
+    /// nowhere: a Rive animation was cut three times a frame for them alone.
+    ///
+    /// `false` inside a layer, which is narrowed to what was drawn into it,
+    /// seen or not: see [`Self::misses_the_clip`]. And on a frame with no
+    /// background: a cut gives the pass after it something to clear to, which
+    /// a multisampled one has to have, so whether such a frame can be drawn
+    /// would hang on whether the shape shows.
+    fn shows_nowhere(&self, area: [f32; 4]) -> bool {
+        if self.keep_hidden_draws || self.stack.iter().any(|saved| saved.layer.is_some()) {
+            return false;
+        }
+        if self.background.is_none() && !self.seeded_by_redraw {
+            return false;
+        }
+        let [mut left, mut top, mut right, mut bottom] = area;
+        let mut narrow = |[l, t, r, b]: [f32; 4]| {
+            // `max` and `min` pass over a bound that is not a number.
+            left = left.max(l);
+            top = top.max(t);
+            right = right.min(r);
+            bottom = bottom.min(b);
+        };
+        narrow([-1.0, -1.0, 1.0, 1.0]);
+        if let Some(clip) = self.clip {
+            // In the target's own pixels, where the boxes below are in the
+            // frame's.
+            let low = self.target.origin + Vec2::new(clip.x as f32, clip.y as f32);
+            let high = low + Vec2::new(clip.width as f32, clip.height as f32);
+            if let Some(admits) = self.reads_within(low, high) {
+                narrow(admits);
+            }
+        }
+        // The box each clip's own draw was recorded in, which has the margin
+        // `reads_within` gives it to spare. One not known narrows nothing.
+        for (low, high) in self.clips.iter().filter_map(|clip| clip.drawn) {
+            if let Some(admits) = self.reads_within(low, high) {
+                narrow(admits);
+            }
+        }
+        left > right || top > bottom
     }
 
     /// Give the draws of a call that keeps to `area`, a box in clip space,
@@ -2154,6 +2234,11 @@ impl Canvas {
         // An analytic shape's fringe and the rounding of a scissor's edges,
         // with room to spare.
         const SLACK: f32 = 2.0;
+        // Found already, and by the shaped clips too, before a copy was made
+        // for it: see [`Self::shows_nowhere`].
+        if self.unseen {
+            return true;
+        }
         if self.keep_hidden_draws || !self.transform.is_affine() {
             return false;
         }
@@ -7398,7 +7483,7 @@ impl Canvas {
         // The composite is the layer's own rectangle, unless a matrix moves
         // it.
         let matrix = frame.paint.matrix;
-        self.prepare_destination(frame.paint.blend, true, |canvas| {
+        self.prepare_copy(frame.paint.blend, true, false, |canvas| {
             let size = Vec2::new(layer.extent.width as f32, layer.extent.height as f32);
             match matrix {
                 None => canvas.reads_within(layer.origin, layer.origin + size),

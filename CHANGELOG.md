@@ -47,6 +47,14 @@ DRM target needs no setting. The default is zero, so a target written outside
 this workspace goes on as it was. "Repainting only what changed" in
 `docs/architecture.md` has how such a frame is drawn and what it costs.
 
+**A shape blended where it cannot be seen no longer costs a pass.** Where the
+shader blends an advanced mode, a draw needs a copy of what is under it, which
+is a pass over the whole target. The copy was made before asking whether the
+draw shows at all. A shape or a line that lies off the target, or outside the
+scissor or a shaped clip in force, is now left out first. Not in a layer, not
+on a frame that was never cleared, and not for a blurred or filtered paint,
+points, glyphs, sprites or meshes, which still make the copy.
+
 **Images made to be kept no longer leave a quarter of each memory block
 unused.** On Vulkan an image was given memory of its own only above half a
 block, and with the 32 MiB default an image of a third to a half of one fits
