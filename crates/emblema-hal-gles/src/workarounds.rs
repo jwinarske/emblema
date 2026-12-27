@@ -64,6 +64,22 @@ const RULES: &[Rule<Driver>] = &[
         applies: |d| d.renderer.starts_with("Mali-T860 ") && d.renderer.ends_with("(Panfrost)"),
         versions: Versions::All,
     },
+    // The same on the same driver on a Mali-G52, measured 2026-12-26 on an
+    // RK3566 with Mesa 25.0.7 installed. At four samples a rectangle and a
+    // circle are apart from themselves inside in 13 of the 15 modes, by up to
+    // 28 levels in `Overlay`, within a level of the T860's figures. A layer
+    // composited by one is 5 to 54 levels off, in 13 as well, the same each
+    // time. Blended in the shader both are right, and so are the modes with
+    // blend factors, given to the unit. Arm's own driver on a Mali-G57 has
+    // neither fault with its equations. Why is not known, nor whether the
+    // driver or this backend is at fault. Every revision and every version,
+    // as above, and the same tests say whether a Mesa still has it.
+    Rule {
+        workaround: Workaround::AvoidAdvancedBlend,
+        driver: "Mesa's Panfrost on a Mali-G52",
+        applies: |d| d.renderer.starts_with("Mali-G52 ") && d.renderer.ends_with("(Panfrost)"),
+        versions: Versions::All,
+    },
     // The same on Mesa's radeonsi, where a draw blended by an advanced equation
     // in a multisampled pass is not the same picture from one frame to the
     // next, and is the picture blending in the shader gives on none of them.
@@ -165,6 +181,8 @@ mod tests {
             "V3D 4.2",
             "Mali-T860 (Panfrost)",
             "Mali-T860 MC4 (Panfrost)",
+            "Mali-G52 (Panfrost)",
+            "Mali-G52 r1 MC1 (Panfrost)",
             "AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 21.1.8, DRM 3.64)",
             "AMD Ryzen 9 9950X 16-Core Processor (radeonsi, raphael_mendocino, ACO, DRM 3.64, 7.3.9)",
         ] {
@@ -179,10 +197,12 @@ mod tests {
             // The same GPU under another driver, and one that only names it.
             "zink Vulkan 1.4(AMD Radeon RX 7900 XTX (RADV NAVI31) (MESA_RADV))",
             "radeonsi",
-            "Mali-G52 (Panfrost)",
-            "Mali-G52 r1 MC1 (Panfrost)",
-            // Arm's own driver for the same GPU, which was not measured.
+            "Mali-G57 (Panfrost)",
+            "Mali-G520 (Panfrost)",
+            "zink Vulkan 1.4(Mali-G52 r1 MC1 (MESA_PANVK))",
+            // Arm's own driver for the same GPUs, which was not measured.
             "Mali-T860",
+            "Mali-G52",
             "PowerVR B-Series BXE-4-32",
             // The Pi 0 to 3's driver, which names V3D but is not it.
             "VC4 V3D 2.1",
