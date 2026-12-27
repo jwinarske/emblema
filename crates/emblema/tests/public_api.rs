@@ -13297,15 +13297,10 @@ fn every_material_draws_the_same_inside_a_layer_as_outside_one() {
         if layered {
             canvas.save_layer_bounds(
                 Layer::opacity(1.0),
-                // The origin is a multiple of eight on purpose. A gradient is
-                // dithered, and the dither is an eight-by-eight tile keyed to
-                // the target rather than to the frame, so a layer offset by
-                // anything else meets it at a different phase and a handful of
-                // pixels round the other way -- measured at one level from
-                // (30, 30) and two from (33, 33). That is a real property and
-                // it has a test of its own; it is not what this one is asking
-                // about, and leaving it in the way would only make the bound
-                // here loose enough to stop catching what it is for.
+                // The origin is a multiple of eight, from when a gradient was
+                // dithered by its place in the layer and one from anywhere
+                // else came out a level or two apart. It goes by the frame
+                // now, which `layer_dither.rs` in the testkit has scenes for.
                 Rect::new(32.0, 32.0, 100.0, 100.0),
             );
         }

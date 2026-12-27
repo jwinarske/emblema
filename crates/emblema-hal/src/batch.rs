@@ -275,6 +275,10 @@ pub struct BatchDraw {
     /// With [`Self::destination`]: the part of the target the texture holds.
     /// `None` is a texture of the target's own size and place.
     pub destination_region: Option<DestinationRegion>,
+    /// Where on the dither's tile the pass this is drawn in starts: its
+    /// corner's pixels past a multiple of eight, across and down. See
+    /// [`Batch::set_dither_from`].
+    pub dither_from: [u8; 2],
     /// With [`Self::destination`]: whether the draw's pieces can give one pixel
     /// different colors, its vertices carrying texture coordinates or colors,
     /// as a glyph run's do. Such a draw is composited by the blend unit
@@ -564,6 +568,11 @@ impl BatchDraw {
             .all(|&i| vertices.get(i as usize).is_some_and(|v| v.color == WHITE))
     }
 
+    /// Whether the draw is dithered and its pass starts off the dither's tile.
+    fn places_dither(&self) -> bool {
+        self.dither_from != [0; 2] && self.material.dithers()
+    }
+
     /// The parts of the built-in shader this draw needs, which a backend keys
     /// its pipeline by.
     ///
@@ -581,6 +590,7 @@ impl BatchDraw {
                 filters: false,
                 tint_blends: false,
                 reads_destination: false,
+                places_dither: false,
             };
         }
         // The gradient shader reads a gradient at the fragment's position
@@ -596,6 +606,7 @@ impl BatchDraw {
             filters: !matches!(self.filter, ColorFilter::None),
             tint_blends: self.tint_blend != BlendMode::Modulate,
             reads_destination: self.destination.is_some(),
+            places_dither: self.places_dither(),
         }
     }
 
@@ -706,6 +717,14 @@ impl BatchDraw {
         } else {
             0.0
         };
+        if self.places_dither() {
+            for (at, start) in self.dither_from.into_iter().enumerate() {
+                let slot = &mut out[crate::material::layout::DITHER_FROM + at];
+                // A quarter is under what the flag beside this is told by.
+                let held = if *slot == 0.0 { 0.25 } else { *slot };
+                *slot = f32::from_bits(f32::to_bits(held) | u32::from(start));
+            }
+        }
         out
     }
 
@@ -1453,6 +1472,7 @@ impl Batch {
             paint_at_texture_coords,
             destination,
             destination_region,
+            dither_from: [0; 2],
             pieces,
             onto_opaque,
             offset: None,
@@ -1626,6 +1646,22 @@ impl Batch {
                 region.origin[0] -= dx as i32;
                 region.origin[1] -= dy as i32;
             }
+        }
+    }
+
+    /// Say that the pass these are drawn in starts at `corner` of the frame, in
+    /// pixels, so that a gradient is dithered by where it is on the frame.
+    ///
+    /// The dither repeats every eight pixels and the shader knows a pixel by
+    /// its place in the pass. A layer's pass starts at its content, so without
+    /// this the pattern of a gradient in one moves with whatever else the
+    /// layer holds: it shimmers, and a frame drawn in part differs from the
+    /// same frame drawn whole.
+    pub fn set_dither_from(&mut self, corner: [f32; 2]) {
+        // A cast saturates, and takes what is not a number to zero.
+        let from = corner.map(|at| at.rem_euclid(8.0) as u8 & 7);
+        for draw in &mut self.draws {
+            draw.dither_from = from;
         }
     }
 
@@ -2289,9 +2325,47 @@ mod tests {
             paint_at_texture_coords: false,
             destination: None,
             destination_region: None,
+            dither_from: [0; 2],
             pieces: false,
             onto_opaque: false,
             offset: None,
+        }
+    }
+
+    /// Where a pass starts reaches the shader for every start, beside the flag
+    /// for a gradient read at a mesh's coordinates and not over it, and with
+    /// the shader that reads it; and a draw that is not dithered, or whose
+    /// pass starts on the tile, has neither.
+    #[test]
+    fn where_a_pass_starts_is_packed_for_the_shader_that_reads_it() {
+        use crate::material::layout::{DITHER_FROM, GEOMETRY};
+        let target = crate::PixelFormat::Rgba8Unorm;
+        for from in 0..64u8 {
+            let from = [from % 8, from / 8];
+            for coordinates in [false, true] {
+                let mut draw = draw_of(wash());
+                draw.paint_at_texture_coords = coordinates;
+                let plain = draw.to_uniform(target);
+                assert!(!draw.shader_variant().places_dither);
+                draw.dither_from = from;
+                let packed = draw.to_uniform(target);
+                let moved = from != [0, 0];
+                assert_eq!(draw.shader_variant().places_dither, moved);
+                assert_eq!(packed[GEOMETRY] > 0.5, coordinates, "{from:?}");
+                for (at, start) in from.into_iter().enumerate() {
+                    let held = packed[DITHER_FROM + at];
+                    assert_eq!(held.to_bits() & 7, u32::from(start), "{from:?}");
+                    assert!(!moved || held.is_normal());
+                }
+                if !moved {
+                    assert_eq!(packed, plain);
+                }
+            }
+            let mut solid = draw_of(Material::solid([1.0; 4]));
+            let plain = solid.to_uniform(target);
+            solid.dither_from = from;
+            assert_eq!(solid.to_uniform(target), plain);
+            assert!(!solid.shader_variant().places_dither);
         }
     }
 

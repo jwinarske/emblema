@@ -44,7 +44,8 @@ struct Paint {
     // The xy half is unclaimed for every kind that carries a mapping, because
     // the paint's origin used to live there and now rides inside `to_local`. A
     // mesh, which has no mapping, still reads x and y for its alpha and its
-    // tile mode.
+    // tile mode. A gradient has where on the dither's tile its pass starts in
+    // the last bits of x and y, as whole numbers.
     geometry: vec4<f32>,
     // Clip space to the paint's own space, as three columns of a three by three
     // in column order, each padded to four.
@@ -129,6 +130,9 @@ override GRADIENTS: bool = true;
 // The commonest images, on their own (`plain_image`), and nothing else: off in
 // the whole shader, whose `shade` draws every image.
 override PLAIN_IMAGES: bool = false;
+// A gradient's dither by where the pixel is on the frame, for a pass that does
+// not start on its tile (`layout::DITHER_FROM`).
+override PLACED: bool = true;
 // A color filter, any but none.
 override FILTERS: bool = true;
 // A tint blend other than `Modulate`.
@@ -1612,6 +1616,25 @@ fn dithered_gradient(color: vec4<f32>, frag: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(color.rgb + vec3<f32>(offset), alpha);
 }
 
+/// `dithered` and `dithered_gradient` by where the pixel is on the frame, for
+/// a pass that starts off the dither's tile, as a layer's does: the pattern
+/// then stays where it is as the layer moves.
+///
+/// Where the pass starts is added as a whole number, to a whole number: as a
+/// fraction it cost a Raspberry Pi 5 twice as much. Only the last three bits
+/// of the sum are used, so what is above them in the float does not matter.
+fn dithered_placed(color: vec4<f32>, frag: vec2<f32>) -> vec4<f32> {
+    let start = bitcast<vec2<u32>>(paint.geometry.xy);
+    let x = u32(frag.x) + start.x;
+    let both = (x & 7u) | ((((u32(frag.y) + start.y) ^ x) & 7u) << 8u);
+    let spread = ((both & 0x101u) << 4u) | ((both & 0x202u) << 1u) | ((both >> 2u) & 0x101u);
+    let m = (spread & 0xffu) | (spread >> 7u);
+    let offset = (f32(m) * (2.0 / 128.0) - (63.0 / 128.0)) * paint.filter_params.z;
+    // See the note in `gradient_space`: a load, not an extract of a parameter.
+    var alpha = color.a;
+    return vec4<f32>(color.rgb + vec3<f32>(offset), alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The vertex color multiplies the material, and the filter applies to what
@@ -1760,7 +1783,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Through a `var` too, though nothing measured failed this way, so that
     // no argument here is a member of `in`.
     var position = in.position;
-    if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
+    if (PLACED && !IMAGES && !MESHES && !SHAPES && !PASSES) {
+        tinted = dithered_placed(tinted, position.xy);
+    } else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
         tinted = dithered_gradient(tinted, position.xy);
     } else if (!PLAIN_IMAGES) {
         // An image is never dithered (`Material::dithers`).

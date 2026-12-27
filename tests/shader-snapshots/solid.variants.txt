@@ -1,252 +1,324 @@
 SolidVariant { kinds: Core, filters: false, tint_blends: false, destination: None }
-  spirv 3645 words, fnv1a 342bbbcfdc76bab5
-  glsl  2725 words, fnv1a 92def5a7c1f781e9
+  spirv 3653 words, fnv1a 384d753cc3e68435
+  glsl  2743 words, fnv1a a5694f06118f9b1c
 SolidVariant { kinds: Core, filters: false, tint_blends: true, destination: None }
-  spirv 5649 words, fnv1a d2c4f46eea6e4d77
-  glsl  4458 words, fnv1a 38dce48324096455
+  spirv 5657 words, fnv1a 9c89adde75c8e73b
+  glsl  4476 words, fnv1a b185e683efbd5cdc
 SolidVariant { kinds: Core, filters: true, tint_blends: false, destination: None }
-  spirv 6361 words, fnv1a e931b2c1dbd509ab
-  glsl  5033 words, fnv1a 7e0cc1f8a9ca0070
+  spirv 6369 words, fnv1a bd9d2b69b67f7d3f
+  glsl  5050 words, fnv1a 69d015416c627c93
 SolidVariant { kinds: Core, filters: true, tint_blends: true, destination: None }
-  spirv 6418 words, fnv1a beaa38ba199adbd2
-  glsl  5103 words, fnv1a 6d57f5a808c14fa1
+  spirv 6426 words, fnv1a d356817e1e81b17e
+  glsl  5121 words, fnv1a 0e3f651dce1970b8
 SolidVariant { kinds: Core, filters: false, tint_blends: false, destination: Fetched }
-  spirv 5720 words, fnv1a e477a62a9be967a7
-  glsl  4529 words, fnv1a e2702405f983d3f6
+  spirv 5728 words, fnv1a a8d8e3751b79fa97
+  glsl  4547 words, fnv1a a2685cbf397ef4d9
 SolidVariant { kinds: Core, filters: false, tint_blends: true, destination: Fetched }
-  spirv 5777 words, fnv1a e50c6933ae4f8f76
-  glsl  4600 words, fnv1a b3fb7d8d720d08fb
+  spirv 5785 words, fnv1a dbe6abfa2936326a
+  glsl  4618 words, fnv1a 96f18dc02059a5f2
 SolidVariant { kinds: Core, filters: true, tint_blends: false, destination: Fetched }
-  spirv 6489 words, fnv1a 3b73a0a9bddc99b2
-  glsl  5175 words, fnv1a b42f694953913156
+  spirv 6497 words, fnv1a a707e322f7ab2d4e
+  glsl  5192 words, fnv1a 079342aaf9842275
 SolidVariant { kinds: Core, filters: true, tint_blends: true, destination: Fetched }
-  spirv 6546 words, fnv1a 25efab2ca8bbd083
-  glsl  5245 words, fnv1a e19bfa13fd31c67f
+  spirv 6554 words, fnv1a 784d42acb07a85df
+  glsl  5263 words, fnv1a 949786bd092a99fe
 SolidVariant { kinds: Core, filters: false, tint_blends: false, destination: Sampled }
-  spirv 5858 words, fnv1a 8a3a55ca3997e969
-  glsl  4644 words, fnv1a 27fb2aecfd498c26
+  spirv 5866 words, fnv1a 2350fb7a4da1bedd
+  glsl  4662 words, fnv1a 95800997d37b9525
 SolidVariant { kinds: Core, filters: false, tint_blends: true, destination: Sampled }
-  spirv 5915 words, fnv1a 703172d013283194
-  glsl  4717 words, fnv1a ddbc7a9c9d1e6ab3
+  spirv 5923 words, fnv1a 209bee861680e6a0
+  glsl  4735 words, fnv1a 8ac1582356dc4b5a
 SolidVariant { kinds: Core, filters: true, tint_blends: false, destination: Sampled }
-  spirv 6627 words, fnv1a 6a00e8d41ebf2c51
-  glsl  5290 words, fnv1a fd3c911df8a93938
+  spirv 6635 words, fnv1a 04851a7b463f5855
+  glsl  5307 words, fnv1a 14103ee084a4951f
 SolidVariant { kinds: Core, filters: true, tint_blends: true, destination: Sampled }
-  spirv 6684 words, fnv1a 89e06b2c406ae79d
-  glsl  5363 words, fnv1a db01e67139987269
+  spirv 6692 words, fnv1a 78c7f04e50d917c9
+  glsl  5380 words, fnv1a ba738c9ccabd6ae8
 SolidVariant { kinds: Images, filters: false, tint_blends: false, destination: None }
-  spirv 3461 words, fnv1a 4849de36b66b6acd
-  glsl  2364 words, fnv1a b8df72e2d9e441f9
+  spirv 3469 words, fnv1a d65df93915a63701
+  glsl  2381 words, fnv1a c569497abba19128
 SolidVariant { kinds: Images, filters: false, tint_blends: true, destination: None }
-  spirv 5439 words, fnv1a 87de828a9ce483b5
-  glsl  4098 words, fnv1a 7897eb1a5c31ea74
+  spirv 5447 words, fnv1a 0777d40f028b868c
+  glsl  4115 words, fnv1a a6d63b6327432333
 SolidVariant { kinds: Images, filters: true, tint_blends: false, destination: None }
-  spirv 6159 words, fnv1a 0e552571776ed38a
-  glsl  4663 words, fnv1a f1292393409eaffb
+  spirv 6167 words, fnv1a 1996e2745d312446
+  glsl  4681 words, fnv1a a40210cd70ba8bba
 SolidVariant { kinds: Images, filters: true, tint_blends: true, destination: None }
-  spirv 6216 words, fnv1a 65455feb0be0bdb2
-  glsl  4734 words, fnv1a b3f0dfecd298ddac
+  spirv 6224 words, fnv1a 91559a17a3da88b6
+  glsl  4752 words, fnv1a e2ec788e406a8f63
 SolidVariant { kinds: Images, filters: false, tint_blends: false, destination: Fetched }
-  spirv 5514 words, fnv1a 366da09583e6c2a6
-  glsl  4169 words, fnv1a b6e8acaac24099d9
+  spirv 5522 words, fnv1a 1aef39830757ba42
+  glsl  4187 words, fnv1a db976e1c3ff8dad4
 SolidVariant { kinds: Images, filters: false, tint_blends: true, destination: Fetched }
-  spirv 5571 words, fnv1a 996651951c6d4c32
-  glsl  4240 words, fnv1a 65ff49ce9bb7b9b4
+  spirv 5579 words, fnv1a e731a193e9d0167e
+  glsl  4257 words, fnv1a 9c90d7ef3181166f
 SolidVariant { kinds: Images, filters: true, tint_blends: false, destination: Fetched }
-  spirv 6291 words, fnv1a 3f598f0dc3079d31
-  glsl  4805 words, fnv1a 6ecde8e847bbb599
+  spirv 6299 words, fnv1a cdae08971cc55879
+  glsl  4823 words, fnv1a b694f443fafa3470
 SolidVariant { kinds: Images, filters: true, tint_blends: true, destination: Fetched }
-  spirv 6348 words, fnv1a 465f31e31fdf770d
-  glsl  4876 words, fnv1a 579bd5e17720ab80
+  spirv 6356 words, fnv1a 243df707f89df30d
+  glsl  4894 words, fnv1a 1488cdf72f9217b7
 SolidVariant { kinds: Images, filters: false, tint_blends: false, destination: Sampled }
-  spirv 5648 words, fnv1a 51b11b3aed07252a
-  glsl  4285 words, fnv1a b631a7f3f7c8e8f8
+  spirv 5656 words, fnv1a 951d17cdd772629e
+  glsl  4302 words, fnv1a 16416c53a881f54f
 SolidVariant { kinds: Images, filters: false, tint_blends: true, destination: Sampled }
-  spirv 5705 words, fnv1a 465c5522be7ff925
-  glsl  4357 words, fnv1a 741dac40f5649133
+  spirv 5713 words, fnv1a 90653546779ce021
+  glsl  4375 words, fnv1a 5723bbf51d1e09fe
 SolidVariant { kinds: Images, filters: true, tint_blends: false, destination: Sampled }
-  spirv 6425 words, fnv1a 3d0e94a6cefba869
-  glsl  4921 words, fnv1a 79fb855b85655a20
+  spirv 6433 words, fnv1a 9aa3211253e9bfb9
+  glsl  4939 words, fnv1a 5ea797f605e8af2b
 SolidVariant { kinds: Images, filters: true, tint_blends: true, destination: Sampled }
-  spirv 6482 words, fnv1a d921a00efdb9931a
-  glsl  4994 words, fnv1a cc10c2f2832bbb75
+  spirv 6490 words, fnv1a 2d19aa6d2e88a90a
+  glsl  5012 words, fnv1a 60b529cd306d077c
 SolidVariant { kinds: Meshes, filters: false, tint_blends: false, destination: None }
-  spirv 5232 words, fnv1a e409d191782111df
-  glsl  4150 words, fnv1a 8fdde3343a682915
+  spirv 5240 words, fnv1a b97bdc17da5d69c7
+  glsl  4168 words, fnv1a 134a4f7469f00f64
 SolidVariant { kinds: Meshes, filters: false, tint_blends: true, destination: None }
-  spirv 7210 words, fnv1a fc36e42ff22469de
-  glsl  5886 words, fnv1a 98a4ba27c8c2b632
+  spirv 7218 words, fnv1a 1864fcc01664078e
+  glsl  5904 words, fnv1a 3b4c6402f1dcd0f5
 SolidVariant { kinds: Meshes, filters: true, tint_blends: false, destination: None }
-  spirv 7922 words, fnv1a e420dbb614d83e51
-  glsl  6459 words, fnv1a e9b9d9f37eddda4c
+  spirv 7930 words, fnv1a 5d9c0c931851c219
+  glsl  6476 words, fnv1a ee359c46dc7bdcff
 SolidVariant { kinds: Meshes, filters: true, tint_blends: true, destination: None }
-  spirv 7979 words, fnv1a ca410a15c11f7cde
-  glsl  6529 words, fnv1a f79acaf2d2a1adb9
+  spirv 7987 words, fnv1a 602f57bf6abd456e
+  glsl  6547 words, fnv1a 285e7bb5f60c7b98
 SolidVariant { kinds: Meshes, filters: false, tint_blends: false, destination: Fetched }
-  spirv 7281 words, fnv1a f837f0f0f98d214d
-  glsl  5958 words, fnv1a 70793bad08b0d7bf
+  spirv 7289 words, fnv1a d5d265dd8378dd39
+  glsl  5976 words, fnv1a 6299be260dce6722
 SolidVariant { kinds: Meshes, filters: false, tint_blends: true, destination: Fetched }
-  spirv 7338 words, fnv1a d3674fa4fa1e4330
-  glsl  6028 words, fnv1a dc205616f3f0f424
+  spirv 7346 words, fnv1a 7dfede9e0ca69f90
+  glsl  6046 words, fnv1a a88f46221886da27
 SolidVariant { kinds: Meshes, filters: true, tint_blends: false, destination: Fetched }
-  spirv 8050 words, fnv1a 3970632d99a17712
-  glsl  6601 words, fnv1a ac46e53eb68a0a08
+  spirv 8058 words, fnv1a 8af1656c0a205df6
+  glsl  6618 words, fnv1a 44d9460a4d07427b
 SolidVariant { kinds: Meshes, filters: true, tint_blends: true, destination: Fetched }
-  spirv 8107 words, fnv1a 92be3f9664b5556c
-  glsl  6671 words, fnv1a 9835a5b245ef980d
+  spirv 8115 words, fnv1a a5de6f1cf5fc8fa8
+  glsl  6689 words, fnv1a 5a43d75123d179f8
 SolidVariant { kinds: Meshes, filters: false, tint_blends: false, destination: Sampled }
-  spirv 7419 words, fnv1a d74ff3be30c88b66
-  glsl  6073 words, fnv1a 15cf6d167c5f2bef
+  spirv 7427 words, fnv1a cf1929f15a9e7c6e
+  glsl  6091 words, fnv1a 0a968885c269968a
 SolidVariant { kinds: Meshes, filters: false, tint_blends: true, destination: Sampled }
-  spirv 7476 words, fnv1a 60f501c4a3071d86
-  glsl  6146 words, fnv1a 86a717f056934b1c
+  spirv 7484 words, fnv1a f7c54192e8ec262a
+  glsl  6164 words, fnv1a 1fc5ecd39ddde8eb
 SolidVariant { kinds: Meshes, filters: true, tint_blends: false, destination: Sampled }
-  spirv 8188 words, fnv1a 0419f5448208ce75
-  glsl  6716 words, fnv1a 7ae1c8fa743e42b8
+  spirv 8196 words, fnv1a 1ee869220c2e8619
+  glsl  6733 words, fnv1a 0ff61da62f6dbf7f
 SolidVariant { kinds: Meshes, filters: true, tint_blends: true, destination: Sampled }
-  spirv 8245 words, fnv1a 232096de9e77f102
-  glsl  6789 words, fnv1a 66d3b3a616b22315
+  spirv 8253 words, fnv1a 808e490c499f4142
+  glsl  6806 words, fnv1a 232477b9ebb020fc
 SolidVariant { kinds: Shapes, filters: false, tint_blends: false, destination: None }
-  spirv 5352 words, fnv1a 4801d58b7bb210b4
-  glsl  4344 words, fnv1a bb604b518b0b40bd
+  spirv 5360 words, fnv1a 770030513cfbef40
+  glsl  4362 words, fnv1a 620c9b3f87670dd8
 SolidVariant { kinds: Shapes, filters: false, tint_blends: true, destination: None }
-  spirv 7348 words, fnv1a 9b7c50b7cf8abe92
-  glsl  6077 words, fnv1a 532f3dfd71f27f19
+  spirv 7356 words, fnv1a 50e5bbce9246feca
+  glsl  6095 words, fnv1a c90cc9a00c9c344c
 SolidVariant { kinds: Shapes, filters: true, tint_blends: false, destination: None }
-  spirv 8060 words, fnv1a 3cf4cd05c989911a
-  glsl  6650 words, fnv1a 03a1e26dceb19635
+  spirv 8068 words, fnv1a 7d37ba98b37e2b26
+  glsl  6668 words, fnv1a 09dffb75209442bc
 SolidVariant { kinds: Shapes, filters: true, tint_blends: true, destination: None }
-  spirv 8117 words, fnv1a 4974d64c0007b388
-  glsl  6721 words, fnv1a 89e1df2cda8e5156
+  spirv 8125 words, fnv1a 08eceb3dd19da941
+  glsl  6738 words, fnv1a 6c844d1602f28fa5
 SolidVariant { kinds: Shapes, filters: false, tint_blends: false, destination: Fetched }
-  spirv 7419 words, fnv1a c4015a5fb877cc45
-  glsl  6149 words, fnv1a b882bfae382407b0
+  spirv 7427 words, fnv1a 4a289eb40faa6bd1
+  glsl  6167 words, fnv1a f88011d588046c53
 SolidVariant { kinds: Shapes, filters: false, tint_blends: true, destination: Fetched }
-  spirv 7476 words, fnv1a 16d093fa75885bcb
-  glsl  6219 words, fnv1a 7ec44763b136e8f5
+  spirv 7484 words, fnv1a 1d4ac4dd01df0d7f
+  glsl  6237 words, fnv1a 209124111dd01b78
 SolidVariant { kinds: Shapes, filters: true, tint_blends: false, destination: Fetched }
-  spirv 8188 words, fnv1a f4dcc85ce1aa94f2
-  glsl  6792 words, fnv1a e3b558f4d8ce410b
+  spirv 8196 words, fnv1a 3dba8cc42a90584a
+  glsl  6810 words, fnv1a 6bade0ef4318be26
 SolidVariant { kinds: Shapes, filters: true, tint_blends: true, destination: Fetched }
-  spirv 8245 words, fnv1a 53d4ae8312a138f4
-  glsl  6863 words, fnv1a 21a079ed75aebd78
+  spirv 8253 words, fnv1a 3725365d95523428
+  glsl  6880 words, fnv1a 3d3abac273491b67
 SolidVariant { kinds: Shapes, filters: false, tint_blends: false, destination: Sampled }
-  spirv 7557 words, fnv1a 62c4627a756fa716
-  glsl  6264 words, fnv1a 513d4ac0e536537c
+  spirv 7565 words, fnv1a 76af0725c1110a66
+  glsl  6282 words, fnv1a 16b1d42a954b6c8f
 SolidVariant { kinds: Shapes, filters: false, tint_blends: true, destination: Sampled }
-  spirv 7614 words, fnv1a 2c70df524eb5e2a1
-  glsl  6337 words, fnv1a 0ab37c2328195e75
+  spirv 7622 words, fnv1a 568aa29439043659
+  glsl  6355 words, fnv1a e427b2dc73277f84
 SolidVariant { kinds: Shapes, filters: true, tint_blends: false, destination: Sampled }
-  spirv 8326 words, fnv1a a6985ab6b2417c68
-  glsl  6907 words, fnv1a bc93eb1fdb61a453
+  spirv 8334 words, fnv1a 9828320ac594fb3c
+  glsl  6925 words, fnv1a 77c5aa53b7b8a132
 SolidVariant { kinds: Shapes, filters: true, tint_blends: true, destination: Sampled }
-  spirv 8383 words, fnv1a 72aec5e0d5de195e
-  glsl  6980 words, fnv1a 3692735a49a87254
+  spirv 8391 words, fnv1a 8e56ac44fbeef0ba
+  glsl  6998 words, fnv1a 045b4694431ee8b7
 SolidVariant { kinds: Passes, filters: false, tint_blends: false, destination: None }
-  spirv 4615 words, fnv1a dd4ebd5724f56491
-  glsl  3727 words, fnv1a ba0918d9d026b901
+  spirv 4623 words, fnv1a 01f4813c88ebd0ad
+  glsl  3745 words, fnv1a 4c25a290559f479c
 SolidVariant { kinds: Passes, filters: false, tint_blends: true, destination: None }
-  spirv 6612 words, fnv1a 926ddb702dab0f85
-  glsl  5460 words, fnv1a 343ef784d84b8299
+  spirv 6620 words, fnv1a 2e7adc952d7ec08d
+  glsl  5478 words, fnv1a 2dfc2da436aa278c
 SolidVariant { kinds: Passes, filters: true, tint_blends: false, destination: None }
-  spirv 7324 words, fnv1a 0e4cfccac01c74f5
-  glsl  6035 words, fnv1a 9ec9bda2257d1c02
+  spirv 7332 words, fnv1a cd14d7658c03d8a1
+  glsl  6052 words, fnv1a accee50571d408a1
 SolidVariant { kinds: Passes, filters: true, tint_blends: true, destination: None }
-  spirv 7381 words, fnv1a 587ab7cdd5d149d4
-  glsl  6105 words, fnv1a c8d5451a85e6708f
+  spirv 7389 words, fnv1a bb98de25ee73e8dc
+  glsl  6123 words, fnv1a 3c053ca5e9c30d46
 SolidVariant { kinds: Passes, filters: false, tint_blends: false, destination: Fetched }
-  spirv 6683 words, fnv1a c1018461a3c658f1
-  glsl  5531 words, fnv1a f74d8f7b0be2d2d0
+  spirv 6691 words, fnv1a 967c30aa2cecbd15
+  glsl  5549 words, fnv1a 4a80ad208c377473
 SolidVariant { kinds: Passes, filters: false, tint_blends: true, destination: Fetched }
-  spirv 6740 words, fnv1a e86beb95a190da74
-  glsl  5602 words, fnv1a 82e57f5e06b49bad
+  spirv 6748 words, fnv1a 699b16e806725c20
+  glsl  5620 words, fnv1a 8572268d3ba93b78
 SolidVariant { kinds: Passes, filters: true, tint_blends: false, destination: Fetched }
-  spirv 7452 words, fnv1a 87f3697e27340bad
-  glsl  6177 words, fnv1a 0b7545c5daca8f8a
+  spirv 7460 words, fnv1a 1e6abfc7e003abd1
+  glsl  6194 words, fnv1a f507f4ce1385686d
 SolidVariant { kinds: Passes, filters: true, tint_blends: true, destination: Fetched }
-  spirv 7509 words, fnv1a a54f2be3933e416c
-  glsl  6247 words, fnv1a 9711b1da143b8bfb
+  spirv 7517 words, fnv1a d3ed9e2539f6b1bc
+  glsl  6265 words, fnv1a 0790d6fc65ab7f2a
 SolidVariant { kinds: Passes, filters: false, tint_blends: false, destination: Sampled }
-  spirv 6821 words, fnv1a cd4f00901b13920e
-  glsl  5646 words, fnv1a d961e0de2de23f84
+  spirv 6829 words, fnv1a 3c0407c8184990e2
+  glsl  5664 words, fnv1a 00260662c4e9145f
 SolidVariant { kinds: Passes, filters: false, tint_blends: true, destination: Sampled }
-  spirv 6878 words, fnv1a c1eac2255b241a3a
-  glsl  5719 words, fnv1a 40dea3a4cd5790cd
+  spirv 6886 words, fnv1a 54e7499e76583592
+  glsl  5737 words, fnv1a fd4a68ef1730765c
 SolidVariant { kinds: Passes, filters: true, tint_blends: false, destination: Sampled }
-  spirv 7590 words, fnv1a 1a03a7786e3cf04e
-  glsl  6292 words, fnv1a 357dee604468c860
+  spirv 7598 words, fnv1a 63aa8222be4c30de
+  glsl  6309 words, fnv1a 38043b810479a00f
 SolidVariant { kinds: Passes, filters: true, tint_blends: true, destination: Sampled }
-  spirv 7647 words, fnv1a 6d1f9a7ab04a987a
-  glsl  6365 words, fnv1a df5be3d27b22b17d
+  spirv 7655 words, fnv1a 7d082109c442c106
+  glsl  6382 words, fnv1a 16f1f507bf4c8708
 SolidVariant { kinds: Gradients, filters: false, tint_blends: false, destination: None }
-  spirv 2033 words, fnv1a d0103ea587c3eace
-  glsl  1151 words, fnv1a 17e3a3d46c1f2118
+  spirv 2041 words, fnv1a 997c5abe6443fc16
+  glsl  1167 words, fnv1a 78def0a96a4035e5
 SolidVariant { kinds: Gradients, filters: false, tint_blends: true, destination: None }
-  spirv 4041 words, fnv1a 5213953e345d98f8
-  glsl  2881 words, fnv1a 93a6bbe39b540ed9
+  spirv 4049 words, fnv1a 27b0cec51bf2760c
+  glsl  2897 words, fnv1a e9a974c081a1a426
 SolidVariant { kinds: Gradients, filters: true, tint_blends: false, destination: None }
-  spirv 4765 words, fnv1a bb5a1bade6722792
-  glsl  3446 words, fnv1a 3e7ff431dd4b7260
+  spirv 4773 words, fnv1a 48ee7295859cb5d6
+  glsl  3461 words, fnv1a 65ee1d455a157961
 SolidVariant { kinds: Gradients, filters: true, tint_blends: true, destination: None }
-  spirv 4822 words, fnv1a ae7b2f4517bb6903
-  glsl  3516 words, fnv1a 4ac97c9d9f22b32d
+  spirv 4830 words, fnv1a 7b4abd776d9da307
+  glsl  3532 words, fnv1a cce0fc8f14138222
 SolidVariant { kinds: Gradients, filters: false, tint_blends: false, destination: Fetched }
-  spirv 4120 words, fnv1a d4184a463cdf72dc
-  glsl  2953 words, fnv1a 7e7f6ab11e49c6f2
+  spirv 4128 words, fnv1a d6540bf4e166c330
+  glsl  2969 words, fnv1a 50e5d0f6d050e4c3
 SolidVariant { kinds: Gradients, filters: false, tint_blends: true, destination: Fetched }
-  spirv 4177 words, fnv1a 7e72992357813fa0
-  glsl  3023 words, fnv1a 87595ededfb2cd2d
+  spirv 4185 words, fnv1a 7dc50338736b84d3
+  glsl  3039 words, fnv1a cea560b8e8525aae
 SolidVariant { kinds: Gradients, filters: true, tint_blends: false, destination: Fetched }
-  spirv 4897 words, fnv1a a958cd0512155a58
-  glsl  3588 words, fnv1a 3011908c9f964ee2
+  spirv 4905 words, fnv1a 8fe0672c827bee80
+  glsl  3603 words, fnv1a 70ca5700d734d2d7
 SolidVariant { kinds: Gradients, filters: true, tint_blends: true, destination: Fetched }
-  spirv 4954 words, fnv1a c735ba8d2f6f1ba3
-  glsl  3658 words, fnv1a 0f58ccc781a60095
+  spirv 4962 words, fnv1a 77924880cdbe961b
+  glsl  3674 words, fnv1a 78e2a51d7977fb16
 SolidVariant { kinds: Gradients, filters: false, tint_blends: false, destination: Sampled }
-  spirv 4257 words, fnv1a 4251710dad09bc80
-  glsl  3068 words, fnv1a ea07fed36d89f70a
+  spirv 4265 words, fnv1a 237507fa9aae4344
+  glsl  3084 words, fnv1a c21476f1c48c2207
 SolidVariant { kinds: Gradients, filters: false, tint_blends: true, destination: Sampled }
-  spirv 4314 words, fnv1a 000e786b4d865ffa
-  glsl  3141 words, fnv1a ef310c8c1a9867b7
+  spirv 4322 words, fnv1a 83a2a27b0bb2f782
+  glsl  3157 words, fnv1a ba861b6380d4ad28
 SolidVariant { kinds: Gradients, filters: true, tint_blends: false, destination: Sampled }
-  spirv 5034 words, fnv1a 3de27fc65299505f
-  glsl  3704 words, fnv1a 8ebb84360c97eda6
+  spirv 5042 words, fnv1a f69e9452283841cb
+  glsl  3719 words, fnv1a 12a630d89b2f428f
 SolidVariant { kinds: Gradients, filters: true, tint_blends: true, destination: Sampled }
-  spirv 5091 words, fnv1a 95e31c7e2ba0c06d
-  glsl  3777 words, fnv1a f5a20b0631ce5b31
+  spirv 5099 words, fnv1a 82224c0ac29f3f49
+  glsl  3792 words, fnv1a 5354b2e281654d42
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: false, destination: None }
-  spirv 1657 words, fnv1a e54613457632f73f
-  glsl  837 words, fnv1a b50ea0226f027062
+  spirv 1665 words, fnv1a 991cec619f1f2975
+  glsl  851 words, fnv1a e7c04f821a42d0c1
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: true, destination: None }
-  spirv 3669 words, fnv1a 65fe29facb387615
-  glsl  2567 words, fnv1a 02e810de92231dd9
+  spirv 3677 words, fnv1a 1aafcbe085296f3b
+  glsl  2581 words, fnv1a 8b46be0d928557ec
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: false, destination: None }
-  spirv 4405 words, fnv1a 436f8b79e2723fde
-  glsl  3128 words, fnv1a fb764aa903100915
+  spirv 4413 words, fnv1a 88abbd0669e2b7c4
+  glsl  3142 words, fnv1a a108d9922c1b2c08
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: true, destination: None }
-  spirv 4462 words, fnv1a 69d66ac4faca9193
-  glsl  3199 words, fnv1a db2a6daadd8a77e0
+  spirv 4470 words, fnv1a 4cab307a19eb4a15
+  glsl  3212 words, fnv1a 4e45dbc704d487e7
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: false, destination: Fetched }
-  spirv 3748 words, fnv1a 2e474bf3b52aaff2
-  glsl  2639 words, fnv1a 359d2d54b2211e22
+  spirv 3756 words, fnv1a a3d40d48af840724
+  glsl  2653 words, fnv1a 03ee6236f098f2b9
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: true, destination: Fetched }
-  spirv 3805 words, fnv1a 9cc70e28c3b6b560
-  glsl  2709 words, fnv1a 2301d665ed70b2af
+  spirv 3813 words, fnv1a 3f38bbb203de18ce
+  glsl  2723 words, fnv1a 2bb4ae099f939d02
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: false, destination: Fetched }
-  spirv 4537 words, fnv1a 146a64853bdacadc
-  glsl  3270 words, fnv1a 813953fa9beda9fb
+  spirv 4545 words, fnv1a 1fc89bd7f2bd4446
+  glsl  3284 words, fnv1a b084e2e987f4d78a
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: true, destination: Fetched }
-  spirv 4594 words, fnv1a 6efaf37d44b02a14
-  glsl  3341 words, fnv1a 2b9012224dd5cc20
+  spirv 4602 words, fnv1a 3b87525a7359faee
+  glsl  3354 words, fnv1a 9ed598da90ea5ba3
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: false, destination: Sampled }
-  spirv 3882 words, fnv1a b63e569b22a543a5
-  glsl  2754 words, fnv1a 3b4c17f94c6026ce
+  spirv 3890 words, fnv1a 3e0353c833e02c8b
+  glsl  2768 words, fnv1a bbcf3a7fb9faf7ad
 SolidVariant { kinds: PlainImages, filters: false, tint_blends: true, destination: Sampled }
-  spirv 3939 words, fnv1a a5628bfc953d9028
-  glsl  2825 words, fnv1a df3466c619e0440d
+  spirv 3947 words, fnv1a 6eef832db7989346
+  glsl  2839 words, fnv1a 6a5e1595330fd61c
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: false, destination: Sampled }
-  spirv 4671 words, fnv1a 3bf2c39b8ac6608a
-  glsl  3385 words, fnv1a a24eb18d6b0118f9
+  spirv 4679 words, fnv1a a2ce0db235ef5114
+  glsl  3399 words, fnv1a 706781ffdc846adc
 SolidVariant { kinds: PlainImages, filters: true, tint_blends: true, destination: Sampled }
-  spirv 4728 words, fnv1a 4d02fbd31282ee1d
-  glsl  3458 words, fnv1a 68a4b4eda7355400
+  spirv 4736 words, fnv1a 8e636d8d4f760143
+  glsl  3471 words, fnv1a 3b1dd214d2162837
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: false, destination: None }
+  spirv 3630 words, fnv1a f3a1ae6ac47a05c9
+  glsl  2721 words, fnv1a edcd797f99a93eb9
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: true, destination: None }
+  spirv 5634 words, fnv1a 0167d93bcd1d47a9
+  glsl  4454 words, fnv1a 16ea2849f2b8aa9b
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: false, destination: None }
+  spirv 6350 words, fnv1a d5f422b209535202
+  glsl  5028 words, fnv1a 3ae480bf2f4a6066
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: true, destination: None }
+  spirv 6407 words, fnv1a 1457e36e63f672ef
+  glsl  5099 words, fnv1a 2822472ccdf0b0a1
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: false, destination: Fetched }
+  spirv 5709 words, fnv1a b09d33f268a68e54
+  glsl  4526 words, fnv1a f03ca5bd70b51cea
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: true, destination: Fetched }
+  spirv 5766 words, fnv1a 1fd1d9fa1b573cf2
+  glsl  4596 words, fnv1a 82ab24e9a320b551
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: false, destination: Fetched }
+  spirv 6478 words, fnv1a cb878d088e155df3
+  glsl  5170 words, fnv1a de4555ffd6212a38
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: true, destination: Fetched }
+  spirv 6535 words, fnv1a a8df8b8379977a9e
+  glsl  5241 words, fnv1a e7e9364bd1b7b1d7
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: false, destination: Sampled }
+  spirv 5847 words, fnv1a b7cb771c1ae6132d
+  glsl  4641 words, fnv1a e505cc18e496a530
+SolidVariant { kinds: PlacedCore, filters: false, tint_blends: true, destination: Sampled }
+  spirv 5904 words, fnv1a c405115a968f7b2b
+  glsl  4714 words, fnv1a 227700901079a3f5
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: false, destination: Sampled }
+  spirv 6616 words, fnv1a b7194fd427e5bae8
+  glsl  5285 words, fnv1a 1ae8f04afb34b75e
+SolidVariant { kinds: PlacedCore, filters: true, tint_blends: true, destination: Sampled }
+  spirv 6673 words, fnv1a 55e92b5f09fa4210
+  glsl  5358 words, fnv1a 3dc3d55293ba093f
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: false, destination: None }
+  spirv 2077 words, fnv1a f537658e23e594b6
+  glsl  1185 words, fnv1a 4dc962e34cb36d3c
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: true, destination: None }
+  spirv 4085 words, fnv1a 8d948d013735577c
+  glsl  2915 words, fnv1a 8ba7dc0fd885df07
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: false, destination: None }
+  spirv 4809 words, fnv1a 3b537bbd86fbf206
+  glsl  3480 words, fnv1a 71fef20bd65e5166
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: true, destination: None }
+  spirv 4866 words, fnv1a 7b783c24eb2c81a8
+  glsl  3550 words, fnv1a 57883a0ddadf7d29
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: false, destination: Fetched }
+  spirv 4164 words, fnv1a 590545673ce82bd9
+  glsl  2987 words, fnv1a c827cc3cc2d68d48
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: true, destination: Fetched }
+  spirv 4221 words, fnv1a 69f6f707c4700f30
+  glsl  3057 words, fnv1a ec48a799f029cd9d
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: false, destination: Fetched }
+  spirv 4941 words, fnv1a 3468d312ea773aa9
+  glsl  3622 words, fnv1a 64a59d58150a0c06
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: true, destination: Fetched }
+  spirv 4998 words, fnv1a cd0c743b650e95bd
+  glsl  3692 words, fnv1a 615c7f1bf7b50967
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: false, destination: Sampled }
+  spirv 4301 words, fnv1a b79b2f3294254af4
+  glsl  3102 words, fnv1a 76e4dbb9b500049e
+SolidVariant { kinds: PlacedGradients, filters: false, tint_blends: true, destination: Sampled }
+  spirv 4358 words, fnv1a ccfcab2be609a82a
+  glsl  3175 words, fnv1a 386c4fd7eec6b467
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: false, destination: Sampled }
+  spirv 5078 words, fnv1a f7267bfc1d4ca70e
+  glsl  3738 words, fnv1a d816168fc5bfa492
+SolidVariant { kinds: PlacedGradients, filters: true, tint_blends: true, destination: Sampled }
+  spirv 5135 words, fnv1a 86761e1541fdcb95
+  glsl  3811 words, fnv1a b4ff7b17e9fc30a7

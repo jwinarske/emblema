@@ -1364,13 +1364,8 @@ fn points_one_at_a_time(
     let points: Vec<_> = which
         .iter()
         // The second sixteen pixels from the first, which is twice the
-        // dither's period: a layer around either starts on the same phase
-        // of it. And a fourth that is nowhere, for a call of two points that
-        // draws one.
-        // And placed so that the first point's box starts on the tile, six
-        // pixels up and left of it: the layer of one call starts on the
-        // tile wherever its points are, and a layer a caller opens starts
-        // where its content does, so only there do the two dither alike.
+        // dither's period. And a fourth that is nowhere, for a call of two
+        // points that draws one.
         .map(|&i| glam::Vec2::new([6.0, 22.0, 10.0, f32::NAN][i], 14.0))
         .collect();
     canvas
@@ -1528,11 +1523,11 @@ where
                 emblema_core::render_offscreen_into::<H>(ctx, &recording, &images, format)
                     .expect("drawn")
             };
-            // A gradient is dithered by where a pixel is in its pass, and in
-            // the shader these points are drawn in a layer when the call has
-            // two and on the target when it has one. So one alone is drawn
-            // with a point that is nowhere, to be in a layer too: the dither
-            // then falls the same, and what is left to differ is the blend.
+            // In the shader these points are drawn in a layer when the call
+            // has two and on the target when it has one, and a gradient is
+            // dithered before the blend in the one and after it in the other.
+            // So one alone is drawn with a point that is nowhere, to be in a
+            // layer too, and what is left to differ is the blend.
             let nowhere: &[usize] = match in_shader && kind == "points in a gradient" {
                 true => &[3],
                 false => &[],

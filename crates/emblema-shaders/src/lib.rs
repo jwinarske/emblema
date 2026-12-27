@@ -267,9 +267,10 @@ mod tests {
     /// not through a copy, a select, a phi or a pointer parameter, because
     /// naga emits none of those for `f(in.member)`. It reads the built SPIR-V
     /// rather than the WGSL, because what matters is what naga emitted.
-    /// The two image variants and the gradients one leave `shade`, and the core
-    /// with it, out of their fragment stage, which is the point of them; every other
-    /// variant keeps it. That the whole shader does too is `sources.rs`'s to hold.
+    /// The two image variants and the two for the commonest gradients leave
+    /// `shade`, and the core with it, out of their fragment stage, which is the
+    /// point of them; every other variant keeps it. That the whole shader does
+    /// too is `sources.rs`'s to hold.
     #[test]
     fn only_the_image_and_gradient_variants_leave_shade_out() {
         for variant in super::SolidVariant::every() {
@@ -278,6 +279,7 @@ mod tests {
                 super::SolidKinds::Images
                     | super::SolidKinds::PlainImages
                     | super::SolidKinds::Gradients
+                    | super::SolidKinds::PlacedGradients
             );
             assert_eq!(
                 variant.fragment_glsl().contains("shade("),
@@ -397,7 +399,7 @@ mod tests {
     fn each_variant_carries_only_the_parts_it_names() {
         use super::{SolidKinds, SolidVariant};
         type Wanted = fn(SolidVariant) -> bool;
-        let parts: [(&str, Wanted); 9] = [
+        let parts: [(&str, Wanted); 11] = [
             ("vec4 sample_image(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Images
             }),
@@ -414,7 +416,23 @@ mod tests {
                 v.kinds == SolidKinds::Passes
             }),
             ("vec4 simple_gradient(", |v: SolidVariant| {
-                v.kinds == SolidKinds::Gradients
+                matches!(v.kinds, SolidKinds::Gradients | SolidKinds::PlacedGradients)
+            }),
+            // A gradient that starts on the dither's tile pays for no other.
+            ("vec4 dithered_placed(", |v: SolidVariant| {
+                matches!(
+                    v.kinds,
+                    SolidKinds::PlacedCore | SolidKinds::PlacedGradients
+                )
+            }),
+            ("vec4 dithered(", |v: SolidVariant| {
+                !matches!(
+                    v.kinds,
+                    SolidKinds::Gradients
+                        | SolidKinds::PlainImages
+                        | SolidKinds::PlacedCore
+                        | SolidKinds::PlacedGradients
+                )
             }),
             ("vec4 dithered_gradient(", |v: SolidVariant| {
                 v.kinds == SolidKinds::Gradients

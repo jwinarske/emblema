@@ -993,13 +993,14 @@ eight-bit surface and a float one, so this could not have been decided any
 earlier. A float target gets an amplitude of zero: half has no fixed quantum to
 bridge, its precision being relative, so there is no step to straddle.
 
-The pattern is keyed to the fragment's position in the target rather than in the
-frame, which upstream does too and which has one visible consequence: a layer
-whose origin is not a multiple of eight meets the tile at a different phase than
-the same content drawn straight onto the frame, and a few pixels round the other
-way. Anchoring to the frame would remove it and would cost the pass its position
-in the frame, which nothing carries. It is bounded and tested rather than left
-to be rediscovered.
+The pattern is keyed to the fragment's position in the frame. A shader knows its
+position in the pass, and a layer's pass starts at its content, so by that alone
+the pattern of a gradient in a layer moves with whatever else the layer holds.
+Upstream has it so (`docs/non-parity.md` 22). Here each draw carries where its
+pass starts, and a gradient in one that starts off a multiple of eight is drawn
+by shaders that add it (`ShaderVariant::places_dither`). They are apart because
+the additions cost every fragment: 2.4% of a gradient over the whole of
+1920x1080 on a Raspberry Pi 5, which one on the tile is spared.
 
 **Upload is the exact inverse of readback**, in the same tightly packed
 top-row-first layout, so a round trip through the pair is the identity on both
@@ -2254,14 +2255,16 @@ a driver checks them itself is not one to test with a crash inside it.
 
 The shader variant is which parts of `solid.wgsl` a pipeline is built with
 (`ShaderVariant`, from `BatchDraw::shader_variant`): the core — a solid color,
-the gradients and glyphs — alone or with one of meshes, shapes or the
-blur and morphology passes; or images alone; or the commonest images alone
-(clamped and read once, as every composited layer is); or the commonest
-gradients alone (linear and radial, two to four stops, clamped). And whether the draw filters
-its color, blends its tint by a mode other than `Modulate`, and reads what is
-under it. Each part is behind an `override` in the source, and the build step
-emits a translation for each set (`SolidVariant::COUNT`) with the parts it
-turns off taken out, branches and the
+the gradients and glyphs — alone or with one of meshes, shapes or the blur and
+morphology passes; or images alone; or the commonest images alone (clamped and
+read once, as every composited layer is); or the commonest gradients alone
+(linear and radial, two to four stops, clamped). The core and the commonest
+gradients each come a second time, for a gradient in a pass that starts off the
+dither's tile, as most layers do; `prepare_pipelines` builds neither of those.
+And whether the draw filters its color, blends its tint by a mode other than
+`Modulate`, and reads what is under it. Each part is behind an `override` in
+the source, and the build step emits a translation for each set
+(`SolidVariant::COUNT`) with the parts it turns off taken out, branches and the
 functions only they reached, so a driver compiles what a pipeline can run and
 nothing else. The GLES backend links a program per variant the same way, on
 first use, and a second form of one for an advanced blend.
@@ -2710,9 +2713,11 @@ canvas.restore();
 - A backdrop filter's region is given as a clip around its layer, not as the
   layer's bounds. Bounds that lie wholly off the rectangle being repainted are
   taken for none, and the filter then covers all of it.
-- The rectangle is on whole pixels, its left and top on multiples of eight.
-  The dither of a gradient repeats every eight pixels from the layer's corner,
-  and shows a seam of a level or two anywhere else.
+- The rectangle is on whole pixels. It once had to start on multiples of
+  eight too, the dither of a gradient repeating every eight pixels from the
+  layer's corner. A layer's draws are now told where on the frame it starts
+  (`Batch::set_dither_from`), so a gradient in it, or in a layer within it, has
+  the pattern it has in the whole frame.
 - On a target of ten bits a channel the repainted part has eight. A layer is
   `Rgba8Unorm` for every target that is not a float one
   (`PixelFormat::intermediate`), while a whole frame is drawn into the image

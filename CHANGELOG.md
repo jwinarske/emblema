@@ -71,6 +71,20 @@ scissor or a shaped clip in force, is now left out first. Not in a layer, not
 on a frame that was never cleared, and not for a blurred or filtered paint,
 points, glyphs, sprites or meshes, which still make the copy.
 
+**A gradient in a layer is dithered by where it is on the frame.** The dither
+repeats every eight pixels from the corner of the pass, and a layer's pass
+starts at its content or its stated bounds, so the pattern moved with whatever
+else the layer held: it shimmered as content moved, and a frame drawn in part
+differed from the same frame drawn whole. Each draw now carries where its pass
+starts (`BatchDraw::dither_from`, a new field). Upstream does not do this. A
+layer moved by a matrix, or a recording drawn into another somewhere else,
+still takes its pattern along.
+
+A gradient whose pass starts off a multiple of eight, as most layers do, has
+shaders of its own for this (`ShaderVariant::places_dither`, a new field), and
+every other gradient the shader it had. So the first one compiles a pipeline,
+unless `prepare_variant` was asked for it ahead of time.
+
 **Images made to be kept no longer leave a quarter of each memory block
 unused.** On Vulkan an image was given memory of its own only above half a
 block, and with the 32 MiB default an image of a third to a half of one fits
@@ -631,9 +645,9 @@ each of those draws cut the pass to read what was under it, a copy of the
 target for every point of the call. Such a call now takes the layer above
 whether or not its points overlap, which is one cut: 24 points in a gradient
 were 25 passes and are 3. In a blend unit a draw each costs no pass, and
-points that are apart are drawn as before. A gradient is dithered by where a
-pixel is in its pass, so through the layer its dither falls otherwise than it
-did: by a few levels, six under `Hue`.
+points that are apart are drawn as before. A gradient drawn through the layer
+is dithered before it is blended, where one drawn without it is dithered
+after, and comes out a few levels apart: six under `Hue`.
 
 **A layer keeps its edges in a multisampled pass on GLES.** On GLES, with an
 advanced blend mode done by the blend unit, a layer composited by such a mode
@@ -737,20 +751,6 @@ with them. The kept buffers age by finished submissions only, so an
 application that loaded a large image and then stopped drawing held them
 for as long as it was idle. `Context::release_upload_buffers` is the same,
 and does nothing on GLES (#563).
-
-**A gradient in one call's layer keeps its dither as the call moves.** The
-layer that points, sprites and glyphs of one call are drawn in under an
-advanced mode started at the corner of its content, and a gradient's dither
-is placed by where a pixel is in its pass. So the same gradient points a few
-pixels along were dithered otherwise, by up to four levels under `Multiply`,
-and a third point added to a call changed the pixels of the other two. The
-layer now starts a whole number of the dither's eight-pixel tiles from where
-its parent does, so its dither stays where it is on the target as the pieces
-move: it is up to seven pixels larger on the left and on the top. A gradient
-drawn through the layer and one drawn without it still differ by a few
-levels, the one being dithered before it is blended and the other after. A
-layer a caller asks for is still exactly its content's size, as an image
-filter needs and as upstream sizes a subpass.
 
 **`create_texture` refuses more mip levels than the size has.** A
 `TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
