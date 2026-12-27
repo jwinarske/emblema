@@ -62,8 +62,9 @@ application. A name that does not exist is an error, not ignored.
 | `refuse-vertex-reads-of-targets` | refuses a vertex stage that reads a texture made to be drawn into | Vulkan, `gpu` module | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
 | `sample-destination` | samples what is under an advanced blend done in the shader, rather than fetching it | Vulkan | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
 | `refuse-draws-into-imports` | refuses to draw into an imported dma-buf | Vulkan | VeriSilicon's driver on a GC7000UL, up to 6.4.11 |
-| `keep-uniform-arrays` | keeps every array in a runtime program's uniform block in use; refuses a program whose source it can't rewrite, such as one using names that begin `emblema_` | GLES | Vivante's drivers |
+| `keep-uniform-arrays` | keeps every array in a runtime program's uniform block in use; refuses a program whose source it can't rewrite, such as one using names that begin `emblema_`; and draws one color with the core shader | GLES | Vivante's drivers |
 | `avoid-mixed-blend-factors` | reports that `SrcATop`, `DstATop`, `Xor`, and `Multiply` over an opaque target, are not for the blend unit; a canvas made `with_mixed_blend_factors(false)` blends them in the shader | both | Vulkan on Mesa's PanVK on a Mali-G52 |
+| `shade-stencil-masks` | gives the draw of a clip's mask a fragment stage it has no use for | Vulkan | VeriSilicon's drivers, Mesa's KosmicKrisp |
 
 `avoid-mixed-blend-factors` needs the application's help, since a canvas does not
 know its device. Give it what the device reports:
@@ -74,9 +75,9 @@ let canvas = Canvas::new(extent)
     .with_mixed_blend_factors(ctx.capabilities().mixed_blend_factors);
 ```
 
-Two of them keep a driver from going wrong in memory. **With
-`refuse-vertex-reads-of-targets` or `keep-uniform-arrays` off on a driver that
-needs it, the process can crash.** emblema does as it is told.
+Three of them keep a driver from going wrong in memory. **With
+`refuse-vertex-reads-of-targets`, `keep-uniform-arrays` or `shade-stencil-masks`
+off on a driver that needs it, the process can crash.** emblema does as it is told.
 
 With either of the two about stencil write masks off, emblema does not take the
 fault for granted, and still measures the device the first time a draw needs the

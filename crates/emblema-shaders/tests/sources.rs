@@ -772,7 +772,8 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         let want = match material.variant() {
             // `shade` draws these in its core too, for the tile modes and
             // ramps the gradients variant leaves to it.
-            MaterialVariant::Core | MaterialVariant::Gradient => None,
+            // And one color, which the one-color variant draws without it.
+            MaterialVariant::Core | MaterialVariant::Gradient | MaterialVariant::OneColor => None,
             // `shade` draws a plain image too, behind the same part.
             MaterialVariant::Image | MaterialVariant::PlainImage => Some("IMAGES"),
             MaterialVariant::Mesh => Some("MESHES"),
@@ -849,6 +850,19 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         ],
         "`fs_main` takes a gradients shortcut where a draw may be of another kind"
     );
+    // One kind alone asks for the one-color variant, which draws every
+    // fragment as one, and the whole shader never takes its shortcut.
+    let color_kinds: std::collections::HashSet<i32> = materials
+        .iter()
+        .filter(|material| material.variant() == MaterialVariant::OneColor)
+        .map(|material| material.to_uniform()[layout::PARAMS + 1].round() as i32)
+        .collect();
+    assert_eq!(
+        color_kinds,
+        [material::kind::SOLID.round() as i32].into(),
+        "the one-color variant draws a solid color and nothing else"
+    );
+    assert!(solid.1.contains("override ONE_COLOR: bool = false;"));
     // And of the dither by where a pass starts, which reads as that what an
     // image or a shape keeps for itself.
     assert!(

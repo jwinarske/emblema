@@ -76,10 +76,41 @@ pub(crate) struct PipelineKey {
     pub(crate) shader: ShaderVariant,
 }
 
+/// The variant a draw's pipeline is kept by: `shader`, but for a draw that
+/// only steps the stencil, which has no fragment stage to be a variant of.
+fn shader_of(role: ClipRole, shader: ShaderVariant) -> ShaderVariant {
+    if role.writes_color() {
+        shader
+    } else {
+        ShaderVariant::ONE_COLOR
+    }
+}
+
+/// The variant whose fragment stage a built-in draw has, or `None` for no
+/// fragment stage: a clip's mask steps the stencil where it covers and writes no
+/// color, and a tiling GPU then shades nothing for it.
+///
+/// Under [`Workaround::ShadeStencilMasks`] a mask has the core's, as every one
+/// had once. The driver that needs one crashes on the one-color stage too, of
+/// which a mask keeps nothing.
+///
+/// [`Workaround::ShadeStencilMasks`]: emblema_hal::workarounds::Workaround::ShadeStencilMasks
+fn built_in_stage(
+    role: ClipRole,
+    shader: ShaderVariant,
+    shades_masks: bool,
+) -> Option<ShaderVariant> {
+    match (role.writes_color(), shades_masks) {
+        (true, _) => Some(shader),
+        (false, true) => Some(ShaderVariant::CORE),
+        (false, false) => None,
+    }
+}
+
 /// The translation of the built-in shader that carries a variant's parts.
 ///
 /// A caller's program keeps only the vertex stage, which every variant shares,
-/// so it takes the smallest. `samples_destination` is the device's; see
+/// so which one is of no account. `samples_destination` is the device's; see
 /// `Workaround::SampleDestination`.
 pub(crate) fn solid_variant(
     variant: ShaderVariant,
@@ -97,6 +128,7 @@ pub(crate) fn solid_variant(
         MaterialVariant::Pass => SolidKinds::Passes,
         MaterialVariant::Gradient => SolidKinds::Gradients,
         MaterialVariant::PlainImage => SolidKinds::PlainImages,
+        MaterialVariant::OneColor => SolidKinds::OneColor,
     };
     emblema_shaders::SolidVariant {
         kinds,
@@ -177,9 +209,10 @@ impl VulkanContext {
     /// the rest of its startup runs -- as upstream builds its pipelines when
     /// its context is created.
     ///
-    /// What is built is the source-over pipeline with the core shader variant
-    /// ([`ShaderVariant::CORE`]: solid colors, gradients and glyphs) and with
-    /// the one that draws the commonest gradients
+    /// What is built is the source-over pipeline with the shader variant for
+    /// one color ([`ShaderVariant::ONE_COLOR`]), with the core one
+    /// ([`ShaderVariant::CORE`]: glyphs and the rarer gradients) and with the
+    /// one that draws the commonest gradients
     /// ([`MaterialVariant::Gradient`]), each at one
     /// sample and at `samples`, with no stencil and with one, and the two
     /// pipelines a clip's mask is drawn with, as a canvas draws it
@@ -198,7 +231,8 @@ impl VulkanContext {
     /// would be.
     pub fn prepare_pipelines(&mut self, format: PixelFormat, samples: u32) -> Result<()> {
         self.alive()?;
-        self.prepare(format, samples, ShaderVariant::CORE, true)?;
+        self.prepare(format, samples, ShaderVariant::ONE_COLOR, true)?;
+        self.prepare(format, samples, ShaderVariant::CORE, false)?;
         let gradient = ShaderVariant {
             material: MaterialVariant::Gradient,
             ..ShaderVariant::CORE
@@ -213,8 +247,8 @@ impl VulkanContext {
     /// use those, and glyphs, sprites, circles and the like the source-over
     /// ones (`BatchDraw::pieces`), whatever their advanced mode.
     ///
-    /// [`VulkanContext::prepare_pipelines`] builds the core and gradient
-    /// variants alone, which are what nearly every frame needs. What else an
+    /// [`VulkanContext::prepare_pipelines`] builds the one-color, core and
+    /// gradient variants alone, which are what nearly every frame needs. What else an
     /// application draws is its own to know: one whose first screen has rounded rectangles and shadows
     /// names [`MaterialVariant::Shape`], one that composites layers or draws
     /// images [`MaterialVariant::PlainImage`], and one whose images are tiled,
@@ -353,7 +387,7 @@ impl VulkanContext {
                     stencil,
                     program: None,
                     role,
-                    shader,
+                    shader: shader_of(role, shader),
                 },
                 render_pass,
             )?;
@@ -815,7 +849,7 @@ impl VulkanContext {
                 program: draw.material.program(),
                 blend: draw.unit_blend(),
                 onto_opaque: draw.onto_opaque,
-                shader: draw.shader_variant(),
+                shader: shader_of(draw.stencil.role, draw.shader_variant()),
                 samples: pass.samples,
                 stencil: stencil_format,
                 role: draw.stencil.role,
@@ -1042,7 +1076,8 @@ impl VulkanContext {
             Some(id) => Some(self.runtime_program(id)?.to_vec()),
             None => None,
         };
-        let built_in = solid_variant(key.shader, self.samples_destination).spirv();
+        let built_in = built_in_stage(key.role, key.shader, self.shades_masks)
+            .map(|shader| solid_variant(shader, self.samples_destination).spirv());
         let cache = self.driver_cache()?;
         // A 32-bit float target the device cannot blend is written instead,
         // as `Capabilities::writes_without_blending` says for both backends.
@@ -1058,7 +1093,9 @@ impl VulkanContext {
             key,
             render_pass,
             layout,
-            fragment.as_deref().unwrap_or(built_in),
+            // A caller's program shapes what it draws by what it discards, a
+            // mask as well.
+            fragment.as_deref().or(built_in),
             blends,
         )?;
         self.pipeline_cache_mut().pipelines.insert(key, pipeline);
@@ -1460,7 +1497,7 @@ fn build_pipeline(
     key: PipelineKey,
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
-    fragment: &[u32],
+    fragment: Option<&[u32]>,
     blends: bool,
 ) -> Result<vk::Pipeline> {
     // The vertex stage is always this renderer's own: a runtime effect
@@ -1479,7 +1516,8 @@ fn build_pipeline(
             .map_err(|e| backend_err("create_shader_module", e))
     };
     let vs_module = create(emblema_shaders::SOLID_VS_SPV)?;
-    let fs_module = match create(fragment) {
+    // With no fragment stage, the null handle, which may be destroyed.
+    let fs_module = match fragment.map_or(Ok(vk::ShaderModule::null()), create) {
         Ok(module) => module,
         Err(e) => {
             unsafe { device.destroy_shader_module(vs_module, None) };
@@ -1499,6 +1537,10 @@ fn build_pipeline(
             .module(fs_module)
             .name(fs_name),
     ];
+    let stages = match fragment {
+        Some(_) => &stages[..],
+        None => &stages[..1],
+    };
 
     let bindings = [vk::VertexInputBindingDescription::default()
         .binding(0)
@@ -1649,7 +1691,7 @@ fn build_pipeline(
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
     let info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
+        .stages(stages)
         .vertex_input_state(&vertex_input)
         .input_assembly_state(&assembly)
         .viewport_state(&viewport_state)
@@ -1896,4 +1938,32 @@ pub(crate) fn cast_bytes<T>(slice: &[T]) -> &[u8] {
     // byte of it is initialized, and the returned slice borrows the same memory
     // for a shorter-or-equal lifetime.
     unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A draw that writes color has its variant's stage. A mask has none, and
+    /// under the workaround the core's: the one-color stage crashes the driver
+    /// that needs it.
+    #[test]
+    fn a_mask_is_shaded_only_where_a_driver_needs_it() {
+        let shape = ShaderVariant {
+            material: MaterialVariant::Shape,
+            ..ShaderVariant::CORE
+        };
+        for shades in [false, true] {
+            for shader in [ShaderVariant::ONE_COLOR, shape] {
+                let stage = built_in_stage(ClipRole::Content, shader, shades);
+                assert_eq!(stage, Some(shader));
+            }
+            for role in [ClipRole::Narrow, ClipRole::Widen] {
+                let key = shader_of(role, shape);
+                assert_eq!(key, shader_of(role, ShaderVariant::CORE), "one for all");
+                let stage = built_in_stage(role, key, shades);
+                assert_eq!(stage, shades.then_some(ShaderVariant::CORE));
+            }
+        }
+    }
 }

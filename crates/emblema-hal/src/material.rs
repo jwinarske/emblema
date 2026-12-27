@@ -1912,8 +1912,8 @@ impl Material {
                 tile: TileMode::Clamp,
                 ..
             } if stops.len() >= 2 => MaterialVariant::Gradient,
-            Self::Solid(_)
-            | Self::VertexGradient
+            Self::Solid(_) => MaterialVariant::OneColor,
+            Self::VertexGradient
             | Self::LinearGradient { .. }
             | Self::RadialGradient { .. }
             | Self::SweepGradient { .. }
@@ -1941,8 +1941,9 @@ impl Material {
 /// Which arm of the built-in shader a material is drawn by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaterialVariant {
-    /// A solid color, a gradient or a glyph: what every variant carries but
-    /// the image and gradient ones, which draw those alone.
+    /// A glyph, or a gradient that [`MaterialVariant::Gradient`] does not
+    /// draw: what every variant carries but the image, gradient and one-color
+    /// ones, which draw those alone.
     Core,
     /// An image drawn any other way than [`MaterialVariant::PlainImage`]'s:
     /// repeated, mirrored or decaled past its edges, or read by another
@@ -1963,6 +1964,9 @@ pub enum MaterialVariant {
     /// [`Sampling::Nearest`], as a composited layer is: the commonest, in a
     /// shader of its own that costs less a pixel.
     PlainImage,
+    /// One color ([`Material::Solid`]), the commonest
+    /// draw there is, in a shader of its own that does nothing else.
+    OneColor,
     /// A caller's program, which replaces the built-in fragment stage.
     Runtime,
 }
@@ -1995,10 +1999,16 @@ pub struct ShaderVariant {
 }
 
 impl ShaderVariant {
-    /// A solid color, a glyph, or a gradient that
-    /// [`MaterialVariant::Gradient`] does not draw, unfiltered and tinted by
-    /// `Modulate`: what most of a frame draws with, and, with the gradient
-    /// variant, what a backend prepares ahead of the first frame.
+    /// One color, unfiltered and tinted by `Modulate`: what most of a frame
+    /// draws with. With [`ShaderVariant::CORE`] and the gradient variant, what
+    /// a backend prepares ahead of the first frame.
+    pub const ONE_COLOR: ShaderVariant = ShaderVariant {
+        material: MaterialVariant::OneColor,
+        ..ShaderVariant::CORE
+    };
+
+    /// A glyph, or a gradient that [`MaterialVariant::Gradient`] does not draw,
+    /// unfiltered and tinted by `Modulate`.
     pub const CORE: ShaderVariant = ShaderVariant {
         material: MaterialVariant::Core,
         filters: false,
@@ -2404,6 +2414,9 @@ mod tests {
             ramp: None,
         };
         assert_eq!(sweep.variant(), MaterialVariant::Core);
-        assert_eq!(Material::solid([0.0; 4]).variant(), MaterialVariant::Core);
+        assert_eq!(
+            Material::solid([0.0; 4]).variant(),
+            MaterialVariant::OneColor
+        );
     }
 }

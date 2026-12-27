@@ -35,6 +35,8 @@ const BROADCOM: u32 = 0x14e4;
 const MESA: u32 = 0x10005;
 /// Qualcomm's PCI vendor id.
 const QUALCOMM: u32 = 0x5143;
+/// `VK_DRIVER_ID_MESA_KOSMICKRISP`, which `ash` has no name for yet.
+const KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
 /// VeriSilicon's vendor id, from Khronos's registry rather than PCI's.
 const VERISILICON: u32 = 0x10002;
 
@@ -59,6 +61,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::SampleDestination,
     Workaround::RefuseDrawsIntoImports,
     Workaround::AvoidMixedBlendFactors,
+    Workaround::ShadeStencilMasks,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -186,6 +189,39 @@ const RULES: &[Rule<Driver>] = &[
         driver: GC7000UL,
         applies: gc7000ul,
         versions: Versions::UpTo([6, 4, 11]),
+    },
+    // Whether making a graphics pipeline with no fragment stage crashes this
+    // driver.
+    //
+    // VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
+    // 6.4.11.p4.1190909: `vkCreateGraphicsPipelines` for a pipeline that only
+    // steps the stencil, with a vertex stage alone, segfaults inside the
+    // driver. So does one whose fragment stage gives one color, under a color
+    // write mask of zero. With the core shader's stage it is made and draws
+    // right.
+    //
+    // Every device of theirs and every version, though one was measured: where
+    // it is not needed this costs what each mask cost before, and where it is
+    // needed and missing, the process crashes at its first clip.
+    Rule {
+        workaround: Workaround::ShadeStencilMasks,
+        driver: "VeriSilicon's driver",
+        applies: |d| d.vendor == VERISILICON,
+        versions: Versions::All,
+    },
+    // Whether a mask drawn with no fragment stage leaves the stencil wrong.
+    //
+    // Mesa's KosmicKrisp, of the 1.4.363.1 SDK, on an Apple M5 Pro: pixels
+    // stayed clipped after the clip was undone, 2645 of one path's in
+    // `clip_undo`. It gives such a pipeline an empty stage of its own, since
+    // Metal needs one; why the stencil then comes out wrong was not found. Every
+    // version, since it costs what a mask cost before and the fault is a wrong
+    // picture.
+    Rule {
+        workaround: Workaround::ShadeStencilMasks,
+        driver: "Mesa's KosmicKrisp",
+        applies: |d| d.id == Some(KOSMICKRISP),
+        versions: Versions::All,
     },
     // Whether what this driver draws into an imported dma-buf never reaches the
     // buffer's memory.
@@ -346,11 +382,12 @@ mod tests {
             RefuseVertexReadsOfTargets,
             SampleDestination,
             RefuseDrawsIntoImports,
+            ShadeStencilMasks,
         ];
         assert_eq!(vsi(0x7000_6204, [6, 4, 11]), faults);
         assert_eq!(vsi(0x7000_6204, [6, 4, 3]), faults);
-        assert_eq!(vsi(0x7000_6204, [6, 4, 12]), []);
-        assert_eq!(vsi(0x8000_6204, [6, 4, 11]), []);
+        assert_eq!(vsi(0x7000_6204, [6, 4, 12]), [ShadeStencilMasks]);
+        assert_eq!(vsi(0x8000_6204, [6, 4, 11]), [ShadeStencilMasks]);
 
         let adreno = |device, version| {
             let id = Some(vk::DriverId::QUALCOMM_PROPRIETARY);
@@ -388,6 +425,19 @@ mod tests {
         // Arm's own driver for the same GPU, which was not measured.
         let arm = Some(vk::DriverId::ARM_PROPRIETARY);
         assert_eq!(mali("Mali-G52", arm), []);
+
+        // By the driver alone: MoltenVK drives the same GPU.
+        let apple = |id| {
+            needs(
+                (0x106b, 1),
+                INTEGRATED,
+                "Apple M5 Pro",
+                Some(id),
+                [26, 2, 99],
+            )
+        };
+        assert_eq!(apple(KOSMICKRISP), [ShadeStencilMasks]);
+        assert_eq!(apple(vk::DriverId::MOLTENVK), []);
 
         // By the driver's id where it can be asked, and by name where not.
         let powervr = |id| needs((0x1010, 1), INTEGRATED, "PowerVR A-Series", id, [26, 0, 8]);

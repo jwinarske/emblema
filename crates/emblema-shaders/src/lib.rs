@@ -267,8 +267,8 @@ mod tests {
     /// not through a copy, a select, a phi or a pointer parameter, because
     /// naga emits none of those for `f(in.member)`. It reads the built SPIR-V
     /// rather than the WGSL, because what matters is what naga emitted.
-    /// The two image variants and the two for the commonest gradients leave
-    /// `shade`, and the core with it, out of their fragment stage, which is the
+    /// The two image variants, the two for the commonest gradients and the one
+    /// for one color leave `shade`, and the core with it, out of their fragment stage, which is the
     /// point of them; every other variant keeps it. That the whole shader does
     /// too is `sources.rs`'s to hold.
     #[test]
@@ -280,6 +280,7 @@ mod tests {
                     | super::SolidKinds::PlainImages
                     | super::SolidKinds::Gradients
                     | super::SolidKinds::PlacedGradients
+                    | super::SolidKinds::OneColor
             );
             assert_eq!(
                 variant.fragment_glsl().contains("shade("),
@@ -430,6 +431,7 @@ mod tests {
                     v.kinds,
                     SolidKinds::Gradients
                         | SolidKinds::PlainImages
+                        | SolidKinds::OneColor
                         | SolidKinds::PlacedCore
                         | SolidKinds::PlacedGradients
                 )

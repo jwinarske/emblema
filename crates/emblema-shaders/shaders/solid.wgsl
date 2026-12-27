@@ -130,6 +130,9 @@ override GRADIENTS: bool = true;
 // The commonest images, on their own (`plain_image`), and nothing else: off in
 // the whole shader, whose `shade` draws every image.
 override PLAIN_IMAGES: bool = false;
+// One color, on its own, and nothing else: off in the whole shader, whose
+// `shade` draws it first.
+override ONE_COLOR: bool = false;
 // A gradient's dither by where the pixel is on the frame, for a pass that does
 // not start on its tile (`layout::DITHER_FROM`).
 override PLACED: bool = true;
@@ -1600,7 +1603,7 @@ fn dithered(color: vec4<f32>, frag: vec2<f32>) -> vec4<f32> {
 /// `ordered_dither` interleaves three bits of `x` with three of `y ^ x`, and
 /// this moves both sets at once, held eight bits apart in one word. On a
 /// Raspberry Pi 5 that saves half a millisecond over 1280x1440 pixels. It is
-/// not in the core pipeline, which every solid fill runs: V3D compiled the
+/// not in the core pipeline, which every solid fill ran then: V3D compiled the
 /// core with it so that a solid fill cost a fifth more.
 ///
 /// Without the test for a zero amplitude: adding nothing is cheaper than the
@@ -1671,8 +1674,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // A pipeline built for gradients alone leaves `shade` out the same way;
     // see `simple_gradient`.
     // And one built for plain images alone; see `plain_image`.
+    //
+    // And one built for one color, which has the least to do of all and is most
+    // of what a frame of paths covers its target with. Through `shade` it cost
+    // a Raspberry Pi 4 about 5 ms for each time 1280x1440 pixels were covered.
     var shaded: vec4<f32>;
-    if (PLAIN_IMAGES) {
+    if (ONE_COLOR) {
+        let color = paint.stops[0];
+        shaded = vec4<f32>(color.rgb * color.a, color.a);
+    } else if (PLAIN_IMAGES) {
         var plain_clip = in.clip;
         shaded = plain_image(plain_clip);
     } else if (IMAGES && !GRADIENTS && !MESHES && !SHAPES && !PASSES) {
@@ -1787,8 +1797,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         tinted = dithered_placed(tinted, position.xy);
     } else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {
         tinted = dithered_gradient(tinted, position.xy);
-    } else if (!PLAIN_IMAGES) {
-        // An image is never dithered (`Material::dithers`).
+    } else if (!PLAIN_IMAGES && !ONE_COLOR) {
+        // Neither an image nor one color is ever dithered
+        // (`Material::dithers`).
         tinted = dithered(tinted, position.xy);
     }
     return tinted;

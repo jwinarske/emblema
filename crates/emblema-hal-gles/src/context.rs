@@ -178,7 +178,7 @@ pub struct GlesContext {
     /// Whether a caller's program has its uniform-block arrays kept live
     /// before it is compiled; see [`Workaround::KeepUniformArrays`] and
     /// [`crate::live_arrays`].
-    keep_block_arrays_live: bool,
+    pub(crate) keep_block_arrays_live: bool,
     /// See [`Self::driver_version`].
     driver_version: Option<[u32; 3]>,
     /// See [`Self::workarounds`].
