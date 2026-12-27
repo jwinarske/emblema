@@ -270,6 +270,8 @@ impl Validated {
     ///
     /// Panics where `EMBLEMA_WORKAROUNDS` can't be read. A test takes an error
     /// here for a missing device and skips, and a misspelled name would pass.
+    /// The error is also reported on standard error, and is a panic where
+    /// `EMBLEMA_REQUIRE_GLES=1` says there must be a device.
     pub fn new(target: crate::DisplayTarget) -> emblema_hal::Result<Self> {
         Self::with_config(crate::GlesConfig {
             target,
@@ -285,6 +287,7 @@ impl Validated {
             debug: true,
             ..config
         })
+        .inspect_err(|e| report_missing(config.target, e))
         .map(|ctx| Self(std::mem::ManuallyDrop::new(ctx)))
     }
 
@@ -302,6 +305,34 @@ impl Validated {
             withheld: withheld.into(),
             ..Default::default()
         })
+    }
+}
+
+/// Say that a test's GLES half did not run, where a passing run shows it.
+///
+/// A test takes the error for a machine with no GLES and passes, and the test
+/// harness keeps what a passing test prints to itself. So the line goes to
+/// standard error directly, once a process, and `EMBLEMA_REQUIRE_GLES=1` makes
+/// it a failure for a run that is meant to have GLES. Only tests of GBM itself
+/// ask for a GBM display, and its absence says nothing of the others.
+fn report_missing(target: crate::DisplayTarget, error: &emblema_hal::Error) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if target == crate::DisplayTarget::Gbm {
+        return;
+    }
+    let required = std::env::var_os("EMBLEMA_REQUIRE_GLES").is_some_and(|v| v == "1");
+    assert!(
+        !required,
+        "EMBLEMA_REQUIRE_GLES is set and there is no GLES context on {target:?}: {error}"
+    );
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "GLES NOT TESTED: no context on {target:?} ({error})"
+        );
     }
 }
 

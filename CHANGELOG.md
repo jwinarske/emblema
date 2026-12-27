@@ -25,6 +25,16 @@ the submission. One kept past its context therefore keeps the device until it
 and its waiters are dropped, and its fence is destroyed with it, where the
 validation layer used to report a fence left on a destroyed device.
 
+**GLES opens on Android, and a test run without GLES says so.**
+`DisplayTarget::DefaultDisplay` is Android's default EGL display, and what
+`DisplayTarget::Surfaceless` falls back to there. Android has neither of the
+other two, so no GLES context could be made. It is refused on other
+platforms.
+
+`emblema_hal_gles::Validated`, which tests use, prints `GLES NOT TESTED` when
+there is no context, where the test harness does not hide it, and panics
+where `EMBLEMA_REQUIRE_GLES=1`.
+
 **A target says how old the picture in an image is.**
 `PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
 how many presents ago the image was last presented, and zero where what it

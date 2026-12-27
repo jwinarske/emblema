@@ -171,9 +171,8 @@ fn contexts_can_be_created_and_dropped_repeatedly() {
 #[test]
 fn a_deferred_submission_hands_back_a_fence_that_signals() {
     use emblema_hal::{HalContext, HalFence, PassDescriptor, PixelFormat, TextureDescriptor};
-    use emblema_hal_gles::{DisplayTarget, GlesContext};
 
-    let Ok(mut ctx) = GlesContext::new(DisplayTarget::Surfaceless) else {
+    let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) else {
         eprintln!("skipping: no GLES context");
         return;
     };
@@ -471,4 +470,50 @@ fn gbm_contexts_share_one_device_and_one_display() {
     let pixels = again.read_texture(&mut target).expect("readback");
     assert_eq!(&pixels[..4], &[0, 255, 0, 255]);
     again.destroy_texture(target);
+}
+
+/// A library that leaves something to run as a thread ends, and is unloaded with
+/// the context before then, takes the process down.
+#[test]
+fn a_thread_that_had_a_context_can_end() {
+    for _ in 0..4 {
+        let made = std::thread::spawn(|| GlesValidated::new(DisplayTarget::Surfaceless).is_ok());
+        made.join().expect("the thread ends");
+    }
+}
+
+/// Asks for a display this platform refuses, where the test below runs it in a
+/// process of its own.
+#[cfg(not(target_os = "android"))]
+#[test]
+fn ask_for_a_display_that_is_refused() {
+    if std::env::var_os("EMBLEMA_TEST_REFUSED_DISPLAY").is_none() {
+        return;
+    }
+    assert!(GlesValidated::new(DisplayTarget::DefaultDisplay).is_err());
+}
+
+/// A test with no GLES passes, and the harness hides what a passing test
+/// prints, so the run has to show it some other way.
+#[cfg(not(target_os = "android"))]
+#[test]
+fn a_missing_context_is_said_and_can_be_a_failure() {
+    let run = |required: Option<&str>| {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this test"));
+        child.args(["--exact", "ask_for_a_display_that_is_refused"]);
+        child.env("EMBLEMA_TEST_REFUSED_DISPLAY", "1");
+        child.env_remove("EMBLEMA_REQUIRE_GLES");
+        if let Some(value) = required {
+            child.env("EMBLEMA_REQUIRE_GLES", value);
+        }
+        child.output().expect("this test again")
+    };
+    let said = run(None);
+    assert!(said.status.success(), "{said:?}");
+    let stderr = String::from_utf8_lossy(&said.stderr);
+    assert!(
+        stderr.contains("GLES NOT TESTED: no context on DefaultDisplay"),
+        "{stderr}"
+    );
+    assert!(!run(Some("1")).status.success());
 }

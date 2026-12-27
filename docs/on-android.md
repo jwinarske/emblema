@@ -3,8 +3,8 @@
 emblema builds and links for Android with the NDK. Its suites run on the
 Android emulator, in CI as well as by hand, and on a Mali tablet, and a
 NativeActivity presents to an Android window on the emulator and the tablet
-(#423). The GLES backend has no display it can open
-there.
+(#423). The GLES backend opens Android's default display, and its suites run
+offscreen on the tablet.
 
 The emulator figures below were measured on 2026-12-09 with NDK r28c
 (28.2.13676358), against an API 34 x86-64 emulator image
@@ -98,8 +98,9 @@ vulkan:0 (vulkan)
 The host offers 1.4.354; gfxstream offers the guest 1.3. dma-buf import and
 export are absent, as #423 expected of Android drivers. The suites that need
 them say `skipping: this device cannot allocate exportable images` and count
-as passed, as on any device without them. There is no `gles` entry: see
-below.
+as passed, as on any device without them. There was no `gles`
+entry when this was run: see
+[GLES, and a run without it](#gles-and-a-run-without-it).
 
 ### What the suite says
 
@@ -232,12 +233,9 @@ started in any orientation it is right. Not yet looked into.
 
 ## What is not done
 
-- **GLES.** The backend opens a display through
-  `EGL_MESA_platform_surfaceless` or GBM, and Android has neither: Mesa's
-  surfaceless platform is not Android's EGL, and an application has no libgbm
-  and no render node. The GLES backend's `gbm` feature is refused on Android
-  for that reason. Offscreen GLES there needs a third display target on the
-  default display.
+- **GLES in an application.** The backend opens Android's default display
+  (`DisplayTarget::DefaultDisplay`) and the suites run on it offscreen. A
+  window through GLES has not been tried there.
 - **Other GPUs.** One Mali on Arm's driver is measured. Adreno, PowerVR,
   and Mesa's Turnip and PanVK on Android are not.
 - **`AHardwareBuffer`**, Android's own buffer sharing
@@ -254,6 +252,27 @@ SDK manager, then for `aarch64-linux-android` and `x86_64-linux-android`:
 - runs clippy with warnings refused;
 - reads `libimpeller.so` and fails unless every `LOAD` segment is aligned to
   16 KB, its soname is `libimpeller.so`, and it exports `ImpellerGetVersion`.
+
+### GLES, and a run without it
+
+Android's EGL has neither Mesa's surfaceless platform nor GBM, so until the
+default display was a target every GLES test there skipped and passed. A test
+that finds no context still passes, but where it asks through
+`emblema_hal_gles::Validated`, as most do, its process now prints `GLES NOT
+TESTED` with the reason, past the harness's capture, and
+`EMBLEMA_REQUIRE_GLES=1` makes it fail. The facade's own tests ask through the
+facade and still skip quietly; `cargo xtask report` says whether there is a
+GLES device at all. The `verify` job and the emulator job
+set it. On a board, set it for any run meant to cover GLES.
+
+On the Fire Max 11 (Mali-G57 MC2, Arm's driver, OpenGL ES 3.2) with it set,
+2026-12-26, the test kit's and the GLES backend's 42 binaries ran and two tests
+failed. `the_pieces_of_one_call_do_not_erase_each_other` is #605.
+`the_shader_blends_them_as_the_unit_does` compares two ways of blending; they
+agree to one level inside a shape and differ by up to 13 on some pixels at
+an edge, alike on Vulkan and GLES. Only a device with the
+`avoid-mixed-blend-factors` workaround takes the second way, and this one
+does not.
 
 ### The suites in the emulator
 

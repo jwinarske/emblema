@@ -152,6 +152,8 @@ jobs:
           echo "using $icd"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           echo "LIBGL_ALWAYS_SOFTWARE=1" >> "$GITHUB_ENV"
+          # Most tests that find no GLES context pass; here they must not.
+          echo "EMBLEMA_REQUIRE_GLES=1" >> "$GITHUB_ENV"
 
       - name: Report devices
         run: |
@@ -528,6 +530,8 @@ jobs:
           echo "$report"
           grep -q 'device *SwiftShader' <<< "$report" \
             || { echo "the guest's Vulkan device is not SwiftShader" >&2; exit 1; }
+          grep -q '^gles' <<< "$report" \
+            || { echo "the guest has no GLES device" >&2; exit 1; }
       # Each binary's output is printed in a group of its own, and the step
       # fails at the end if any binary did, so one failure does not hide the
       # rest. A binary gets fifteen minutes; a hang fails it, not the job.
@@ -542,6 +546,7 @@ jobs:
           "$adb" push suites "$dir" > /dev/null
           "$adb" shell "chmod 755 $dir/bin/*"
           env="TMPDIR=/data/local/tmp \
+            EMBLEMA_REQUIRE_GLES=1 \
             EMBLEMA_SHADER_SNAPSHOTS=$dir/tree/shader-snapshots \
             EMBLEMA_GOLDEN_IMAGES=$dir/tree/golden \
             EMBLEMA_COST_BASELINE=$dir/tree/cost-baseline.txt"
