@@ -356,8 +356,8 @@ where
             read += parts(&part);
             let (a, b) = (render::<H>(ctx, &part), render::<H>(ctx, &cut));
             // With hard edges the two are one picture, but for a gradient
-            // in a layer: its dither falls elsewhere, by a level or two that
-            // a mode like the color dodge makes more of. An edge pixel can
+            // drawn again, which rounds a level or two apart, and a mode
+            // like the color dodge makes more of that. An edge pixel can
             // be drawn in one and not in the other. A smoothed edge is
             // blended sample by sample where the pass was not cut, and from
             // its resolved pixel where it was, and differs there.

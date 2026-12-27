@@ -1519,3 +1519,21 @@ a hundred: 6.23 ms became 1.92.
 So the forty per cent this entry opened with is no longer the number to beat, and `occludes`
 is still unconsumed by any reordering -- which remains unbuilt and now has little left to
 win.
+
+## 22. A gradient in a layer is dithered by where it is on the frame
+
+**What differs.** The dither repeats every eight pixels. Upstream places it by the
+fragment's position in its render target, and a layer's target starts where its content
+does, so the same gradient in the same place takes another pattern when something beside it
+in the layer moves. Here the pattern is placed by the frame, wherever the layer starts.
+
+**Why.** A gradient in a layer shimmered as the layer's content moved, and a frame of which
+only a part is drawn again came out up to three levels of 255 from the same frame drawn
+whole, along thin lines in a gradient.
+
+**Impact.** Two more forms of the gradient shaders, 0.84 MB in a program that embeds
+them all, and a pipeline to compile for the first such gradient. A gradient outside a layer
+is drawn by the shader it had. Pictures of a layer differ from upstream's by the dither, a
+level or two, as they do wherever the two size a layer differently.
+
+A layer that a matrix moves still takes its pattern along, being an image by then.

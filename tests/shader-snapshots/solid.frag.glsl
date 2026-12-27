@@ -30,6 +30,7 @@ const bool SHAPES = true;
 const bool PASSES = true;
 const bool GRADIENTS = true;
 const bool PLAIN_IMAGES = false;
+const bool PLACED = true;
 const bool FILTERS = true;
 const bool TINT_BLENDS = true;
 const bool DST_READ = true;
@@ -213,9 +214,9 @@ vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
         }
     }
     float _e59 = total.w;
-    float alpha_2 = clamp(_e59, 0.0, 1.0);
+    float alpha_3 = clamp(_e59, 0.0, 1.0);
     vec4 _e63 = total;
-    return vec4(clamp(_e63.xyz, vec3(0.0), vec3(alpha_2)), alpha_2);
+    return vec4(clamp(_e63.xyz, vec3(0.0), vec3(alpha_3)), alpha_3);
 }
 
 float level_of(vec2 texels) {
@@ -865,10 +866,10 @@ vec4 filtered(vec4 premultiplied) {
     color = premultiplied;
     if (straight) {
         float _e26 = color.w;
-        float alpha_3 = max(_e26, 1e-6);
+        float alpha_4 = max(_e26, 1e-6);
         vec4 _e29 = color;
         float _e34 = color.w;
-        color = vec4((_e29.xyz / vec3(alpha_3)), _e34);
+        color = vec4((_e29.xyz / vec3(alpha_4)), _e34);
     }
     if ((kind > 2.5)) {
         if ((kind < 3.5)) {
@@ -901,9 +902,9 @@ vec4 filtered(vec4 premultiplied) {
         return vec4((_e93.xyz * a_2), a_2);
     }
     float _e98 = out_2.w;
-    float alpha_4 = clamp(_e98, 0.0, 1.0);
+    float alpha_5 = clamp(_e98, 0.0, 1.0);
     vec4 _e102 = out_2;
-    return vec4(((alpha_4 <= 0.0) ? vec3(0.0) : _e102.xyz), alpha_4);
+    return vec4(((alpha_5 <= 0.0) ? vec3(0.0) : _e102.xyz), alpha_5);
 }
 
 float ordered_dither(vec2 frag) {
@@ -937,6 +938,21 @@ vec4 dithered_gradient(vec4 color_2, vec2 frag_2) {
     alpha_1 = color_2.w;
     float _e48 = alpha_1;
     return vec4((color_2.xyz + vec3(offset_3)), _e48);
+}
+
+vec4 dithered_placed(vec4 color_3, vec2 frag_3) {
+    float alpha_2 = 0.0;
+    vec4 _e4 = _group_1_binding_0_fs.geometry;
+    uvec2 start = floatBitsToUint(_e4.xy);
+    uint x_5 = (uint(frag_3.x) + start.x);
+    uint both_2 = ((x_5 & 7u) | ((((uint(frag_3.y) + start.y) ^ x_5) & 7u) << 8u));
+    uint spread_2 = ((((both_2 & 257u) << 4u) | ((both_2 & 514u) << 1u)) | ((both_2 >> 2u) & 257u));
+    uint m_4 = ((spread_2 & 255u) | (spread_2 >> 7u));
+    float _e50 = _group_1_binding_0_fs.filter_params.z;
+    float offset_4 = (((float(m_4) * 0.015625) - 0.4921875) * _e50);
+    alpha_2 = color_3.w;
+    float _e57 = alpha_2;
+    return vec4((color_3.xyz + vec3(offset_4)), _e57);
 }
 
 vec4 plain_image(vec3 clip_8) {
@@ -994,23 +1010,23 @@ vec4 simple_gradient(vec3 clip_9) {
     float local_1 = clamp(((t_6 - _e66) / max((_e69 - _e71), 1e-6)), 0.0, 1.0);
     vec4 _e79 = lower;
     vec4 _e80 = upper;
-    vec4 color_4 = mix(_e79, _e80, local_1);
-    return vec4((color_4.xyz * color_4.w), color_4.w);
+    vec4 color_5 = mix(_e79, _e80, local_1);
+    return vec4((color_5.xyz * color_5.w), color_5.w);
 }
 
 vec4 shade(VertexOutput in_3, inout float covers_1) {
-    vec4 color_3 = vec4(0.0);
+    vec4 color_4 = vec4(0.0);
     float t_4 = 0.0;
     bool covered = false;
     vec3 clip_10 = vec3(0.0);
     vec2 uv_9 = vec2(0.0);
     vec4 _e5 = _group_1_binding_0_fs.stops[0];
-    color_3 = _e5;
+    color_4 = _e5;
     float kind_1 = _group_1_binding_0_fs.params.y;
     if ((kind_1 < 0.5)) {
-        vec4 _e13 = color_3;
-        float _e16 = color_3.w;
-        float _e19 = color_3.w;
+        vec4 _e13 = color_4;
+        float _e16 = color_4.w;
+        float _e19 = color_4.w;
         return vec4((_e13.xyz * _e16), _e19);
     }
     float _e24 = _group_1_binding_0_fs.params.x;
@@ -1024,14 +1040,14 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         float _e44 = _group_1_binding_0_fs.params.z;
         vec2 _e45 = tile_gradient(t_7, _e44);
         vec4 _e47 = gradient_color(_e45.x, count_2);
-        color_3 = (_e47 * _e45.y);
+        color_4 = (_e47 * _e45.y);
     } else {
         if (((kind_1 > 1.5) && (kind_1 < 2.5))) {
             vec2 _e55 = gradient_space(in_3);
             float _e60 = _group_1_binding_0_fs.params.z;
             vec2 _e61 = tile_gradient(length(_e55), _e60);
             vec4 _e63 = gradient_color(_e61.x, count_2);
-            color_3 = (_e63 * _e61.y);
+            color_4 = (_e63 * _e61.y);
         } else {
             if (((kind_1 > 2.5) && (kind_1 < 3.5))) {
                 vec2 _e71 = gradient_space(in_3);
@@ -1042,7 +1058,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
                 float _e97 = _group_1_binding_0_fs.params.z;
                 vec2 _e98 = tile_gradient(((angle - start_angle) / sweep), _e97);
                 vec4 _e100 = gradient_color(_e98.x, count_2);
-                color_3 = (_e100 * _e98.y);
+                color_4 = (_e100 * _e98.y);
             } else {
                 if (((kind_1 > 8.5) && (kind_1 < 9.5))) {
                     vec2 _e108 = gradient_space(in_3);
@@ -1083,7 +1099,7 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
                     vec2 _e184 = tile_gradient(_e179, _e183);
                     vec4 _e186 = gradient_color(_e184.x, count_2);
                     bool _e191 = covered;
-                    color_3 = ((_e186 * _e184.y) * (_e191 ? 1.0 : 0.0));
+                    color_4 = ((_e186 * _e184.y) * (_e191 ? 1.0 : 0.0));
                 }
             }
         }
@@ -1184,9 +1200,9 @@ vec4 shade(VertexOutput in_3, inout float covers_1) {
         vec4 _e244 = uncovered();
         return _e244;
     }
-    vec4 _e245 = color_3;
-    float _e248 = color_3.w;
-    float _e251 = color_3.w;
+    vec4 _e245 = color_4;
+    float _e248 = color_4.w;
+    float _e251 = color_4.w;
     return vec4((_e245.xyz * _e248), _e251);
 }
 
@@ -1285,18 +1301,25 @@ void main() {
     if (false) {
         vec4 _e184 = tinted;
         vec4 _e185 = position_1;
-        vec4 _e187 = dithered_gradient(_e184, _e185.xy);
+        vec4 _e187 = dithered_placed(_e184, _e185.xy);
         tinted = _e187;
     } else {
-        if (true) {
-            vec4 _e191 = tinted;
-            vec4 _e192 = position_1;
-            vec4 _e194 = dithered(_e191, _e192.xy);
-            tinted = _e194;
+        if (false) {
+            vec4 _e206 = tinted;
+            vec4 _e207 = position_1;
+            vec4 _e209 = dithered_gradient(_e206, _e207.xy);
+            tinted = _e209;
+        } else {
+            if (true) {
+                vec4 _e213 = tinted;
+                vec4 _e214 = position_1;
+                vec4 _e216 = dithered(_e213, _e214.xy);
+                tinted = _e216;
+            }
         }
     }
-    vec4 _e195 = tinted;
-    _fs2p_location0 = _e195;
+    vec4 _e217 = tinted;
+    _fs2p_location0 = _e217;
     return;
 }
 

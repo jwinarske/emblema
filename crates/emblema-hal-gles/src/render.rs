@@ -1157,6 +1157,8 @@ impl GlesContext {
 /// stage, so no variant of it is linked for one.
 fn solid_variant(variant: ShaderVariant) -> SolidVariant {
     let kinds = match variant.material {
+        MaterialVariant::Core if variant.places_dither => SolidKinds::PlacedCore,
+        MaterialVariant::Gradient if variant.places_dither => SolidKinds::PlacedGradients,
         MaterialVariant::Core | MaterialVariant::Runtime => SolidKinds::Core,
         MaterialVariant::Image => SolidKinds::Images,
         MaterialVariant::Mesh => SolidKinds::Meshes,

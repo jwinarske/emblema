@@ -57,6 +57,18 @@ pub mod layout {
     pub const OFFSETS: usize = 16;
     /// Endpoints, or center plus angles.
     pub const GEOMETRY: usize = 20;
+    /// For a gradient only: where on the dither's tile its pass starts, across
+    /// and in the next float down, as `BatchDraw::dither_from` has it. In
+    /// `GEOMETRY`, whose first two floats no gradient has a use for, but for
+    /// the flag in the first that a mesh's is read at its coordinates.
+    ///
+    /// Whole numbers, in the last three bits of a quarter, or of the one that
+    /// is the flag: numbers a driver carries as they are, where one that is
+    /// all but zero may be taken for zero. The shader adds the bits to a
+    /// pixel's place and keeps the last three. Written only where the pass
+    /// starts off the tile, for the shader that reads it
+    /// (`ShaderVariant::places_dither`).
+    pub const DITHER_FROM: usize = GEOMETRY;
     /// Clip space to the paint's own space: three columns of a three-by-three,
     /// in column order, each padded to four floats.
     ///
@@ -1973,6 +1985,13 @@ pub struct ShaderVariant {
     /// (`BatchDraw::destination`), for an advanced mode the device's blend
     /// unit cannot do.
     pub reads_destination: bool,
+    /// Dithers a gradient by where it is on the frame, in a pass that starts
+    /// off the dither's tile (`BatchDraw::dither_from`). Apart, so that every
+    /// other gradient is spared what it costs. Only with
+    /// [`MaterialVariant::Core`] and [`MaterialVariant::Gradient`]: the others
+    /// are never dithered, and a backend asked to prepare one with this
+    /// prepares it without.
+    pub places_dither: bool,
 }
 
 impl ShaderVariant {
@@ -1985,6 +2004,7 @@ impl ShaderVariant {
         filters: false,
         tint_blends: false,
         reads_destination: false,
+        places_dither: false,
     };
 }
 

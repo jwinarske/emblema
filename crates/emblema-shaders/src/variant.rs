@@ -7,7 +7,8 @@
 /// core: a solid color, the gradients, and glyphs. Every variant has the core
 /// but [`SolidKinds::Images`], which draws images and nothing else,
 /// [`SolidKinds::PlainImages`], which draws the commonest of them, and
-/// [`SolidKinds::Gradients`], which draws the commonest gradients.
+/// [`SolidKinds::Gradients`] and [`SolidKinds::PlacedGradients`], which draw the
+/// commonest gradients.
 ///
 /// One at most, because a draw has one material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,11 +30,18 @@ pub enum SolidKinds {
     /// An image or a layer clamped at its edges and read once, linearly or at
     /// the nearest texel. [`SolidKinds::Images`] draws every other image, and these too.
     PlainImages,
+    /// The core, for a gradient in a pass that does not start on the dither's
+    /// tile: it adds where the pass starts to a pixel's place. Apart from
+    /// [`SolidKinds::Core`], every other gradient being spared the additions,
+    /// a fortieth of one on a Raspberry Pi 5.
+    PlacedCore,
+    /// [`SolidKinds::Gradients`], in such a pass.
+    PlacedGradients,
 }
 
 impl SolidKinds {
     /// Every value, in the order the variants are laid out.
-    pub const ALL: [SolidKinds; 7] = [
+    pub const ALL: [SolidKinds; 9] = [
         SolidKinds::Core,
         SolidKinds::Images,
         SolidKinds::Meshes,
@@ -41,6 +49,8 @@ impl SolidKinds {
         SolidKinds::Passes,
         SolidKinds::Gradients,
         SolidKinds::PlainImages,
+        SolidKinds::PlacedCore,
+        SolidKinds::PlacedGradients,
     ];
 }
 
@@ -121,6 +131,8 @@ impl SolidVariant {
             SolidKinds::Passes => 4,
             SolidKinds::Gradients => 5,
             SolidKinds::PlainImages => 6,
+            SolidKinds::PlacedCore => 7,
+            SolidKinds::PlacedGradients => 8,
         };
         let destination = match self.destination {
             Destination::None => 0,
@@ -150,13 +162,26 @@ impl SolidVariant {
     }
 
     /// The value of each of `solid.wgsl`'s overrides for this variant.
-    pub fn overrides(self) -> [(&'static str, bool); 10] {
+    pub fn overrides(self) -> [(&'static str, bool); 11] {
         [
             ("IMAGES", self.kinds == SolidKinds::Images),
             ("MESHES", self.kinds == SolidKinds::Meshes),
             ("SHAPES", self.kinds == SolidKinds::Shapes),
             ("PASSES", self.kinds == SolidKinds::Passes),
-            ("GRADIENTS", self.kinds == SolidKinds::Gradients),
+            (
+                "GRADIENTS",
+                matches!(
+                    self.kinds,
+                    SolidKinds::Gradients | SolidKinds::PlacedGradients
+                ),
+            ),
+            (
+                "PLACED",
+                matches!(
+                    self.kinds,
+                    SolidKinds::PlacedCore | SolidKinds::PlacedGradients
+                ),
+            ),
             ("PLAIN_IMAGES", self.kinds == SolidKinds::PlainImages),
             ("FILTERS", self.filters),
             ("TINT_BLENDS", self.tint_blends),

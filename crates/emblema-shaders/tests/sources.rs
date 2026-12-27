@@ -451,6 +451,25 @@ fn every_shader_declares_the_paint_block_the_renderer_packs() {
             );
             continue;
         }
+        // In slots a gradient leaves free.
+        if name == "DITHER_FROM" {
+            assert_eq!(layout::DITHER_FROM, layout::GEOMETRY);
+            let (_, solid) = crate::sources()
+                .into_iter()
+                .find(|(name, _)| name == "solid.wgsl")
+                .expect("solid.wgsl");
+            let body = solid
+                .split_once("fn dithered_placed(")
+                .and_then(|(_, rest)| rest.split_once("\n}"))
+                .expect("solid.wgsl has the dither")
+                .0;
+            assert!(
+                body.contains("let start = bitcast<vec2<u32>>(paint.geometry.xy);"),
+                "`dithered_placed` does not read `geometry.xy`, where \
+                 `layout::DITHER_FROM` is"
+            );
+            continue;
+        }
         if name == "TEXTURE_SIZE" {
             let (_, solid) = crate::sources()
                 .into_iter()
@@ -826,9 +845,15 @@ fn every_material_asks_for_the_variant_that_carries_its_arm() {
         guards,
         [
             "} else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {",
-            "if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {",
+            "} else if (GRADIENTS && !IMAGES && !MESHES && !SHAPES && !PASSES) {",
         ],
         "`fs_main` takes a gradients shortcut where a draw may be of another kind"
+    );
+    // And of the dither by where a pass starts, which reads as that what an
+    // image or a shape keeps for itself.
+    assert!(
+        main.contains("if (PLACED && !IMAGES && !MESHES && !SHAPES && !PASSES) {"),
+        "`fs_main` places the dither where a draw may be of another kind"
     );
     // One material for every kind the renderer has, so a kind added without a
     // material above fails here rather than going unchecked.

@@ -88,6 +88,8 @@ pub(crate) fn solid_variant(
     use emblema_shaders::Destination;
     use emblema_shaders::SolidKinds;
     let kinds = match variant.material {
+        MaterialVariant::Core if variant.places_dither => SolidKinds::PlacedCore,
+        MaterialVariant::Gradient if variant.places_dither => SolidKinds::PlacedGradients,
         MaterialVariant::Core | MaterialVariant::Runtime => SolidKinds::Core,
         MaterialVariant::Image => SolidKinds::Images,
         MaterialVariant::Mesh => SolidKinds::Meshes,
@@ -305,9 +307,14 @@ impl VulkanContext {
         format: PixelFormat,
         samples: u32,
         clipped: bool,
-        shader: ShaderVariant,
+        mut shader: ShaderVariant,
         masks: bool,
     ) -> Result<()> {
+        // As a draw has it, whose variant the pipeline is looked up by.
+        shader.places_dither &= matches!(
+            shader.material,
+            MaterialVariant::Core | MaterialVariant::Gradient
+        );
         let format = vk_format(format);
         let stencil = if clipped {
             Some(crate::stencil::stencil_format(self)?)
