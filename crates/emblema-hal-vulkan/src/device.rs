@@ -2806,13 +2806,13 @@ impl VulkanContext {
     /// Free the multisample and stencil buffers and the upload buffers kept
     /// between submissions, and the descriptor pools.
     ///
-    /// A context keeps those the last frame used, up to seven of each, since a
+    /// A context keeps those the last frame used, up to nine of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60
-    /// submissions have finished without over at least a second. Where the device has no lazily allocated
-    /// memory for them they are the largest allocations a context holds, so
-    /// a caller that has stopped drawing for a while, or is about to
-    /// draw at another size, can give them back; the next multisampled or
-    /// clipped submission allocates its own again.
+    /// submissions have finished without over at least a second. Where the
+    /// device has no lazily allocated memory for them they are the largest
+    /// allocations a context holds, so a caller that has stopped drawing for a
+    /// while, or is about to draw at another size, can give them back; the next
+    /// multisampled or clipped submission allocates its own again.
     ///
     /// One a deferred submission still uses is freed when its fence retires.
     pub fn release_pass_buffers(&mut self) {

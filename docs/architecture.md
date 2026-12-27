@@ -2199,7 +2199,7 @@ A pass's multisample color buffer and its stencil buffer are the exception:
 transient in what they hold, and **kept between submissions** in what they are.
 A context keeps one of each by extent, format and sample count, shared by
 every submission using it, and keeps what a frame used for the next, up to
-seven of each. Making one of a new size frees the least recently used where
+nine of each. Making one of a new size frees the least recently used where
 more than two are idle, and one that 60 submissions have finished without over
 at least a second is freed; `VulkanContext::release_pass_buffers`
 gives them all back, those in use when their fences retire. They were allocated

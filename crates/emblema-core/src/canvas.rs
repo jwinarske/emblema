@@ -505,6 +505,15 @@ fn stop_bits(stops: &[GradientStop]) -> Vec<u32> {
 /// The sides of the textures [`Canvas::read_part_under`] draws into.
 const PART_SIDES: [u32; 2] = [128, 512];
 
+/// The other side of one as long as the target, for what is read in a strip
+/// across it or down it: a line of light, a divider, a progress bar.
+const PART_STRIP: u32 = 128;
+
+/// The most passes of strips between two cuts. Each is cleared, filled and
+/// resolved over the length of the target, and one cut serves every later read
+/// that nothing is drawn over, so many strips apart are cheaper cut.
+const STRIPS_MOST: u32 = 2;
+
 /// A pass holding parts of the target being drawn into, and the room left in
 /// it for more: see [`Canvas::read_part_under`].
 ///
@@ -513,17 +522,17 @@ const PART_SIDES: [u32; 2] = [128, 512];
 struct SharedPart {
     /// Its place in [`Canvas::finished`].
     pass: usize,
-    side: u32,
+    extent: Extent2D,
     /// Where the next box in the row goes, and how high the row is.
     next: [u32; 2],
     row: u32,
 }
 
 impl SharedPart {
-    fn new(pass: usize, side: u32) -> Self {
+    fn new(pass: usize, extent: Extent2D) -> Self {
         Self {
             pass,
-            side,
+            extent,
             next: [0, 0],
             row: 0,
         }
@@ -533,11 +542,11 @@ impl SharedPart {
     fn take(&mut self, size: [u32; 2]) -> Option<[u32; 2]> {
         let [width, height] = size;
         let (mut next, mut row) = (self.next, self.row);
-        if next[0] + width > self.side {
+        if next[0] + width > self.extent.width {
             next = [0, next[1] + row];
             row = 0;
         }
-        if next[0] + width > self.side || next[1] + height > self.side {
+        if next[0] + width > self.extent.width || next[1] + height > self.extent.height {
             return None;
         }
         self.next = [next[0] + width, next[1]];
@@ -1341,6 +1350,8 @@ pub struct Canvas {
     /// What the parts of this target drawn again since it was last cut took; see
     /// [`PARTS_MOST`].
     parts: Replay,
+    /// The passes of strips among them; see [`STRIPS_MOST`].
+    strips: u32,
     /// The passes parts of this target were drawn into since it was last cut,
     /// oldest first.
     shared_parts: Vec<SharedPart>,
@@ -1444,6 +1455,7 @@ impl Canvas {
             keep_hidden_draws: false,
             cut_for_every_read: false,
             parts: Replay::default(),
+            strips: 0,
             shared_parts: Vec::new(),
             background_drawn_over: false,
             unseen: false,
@@ -1690,7 +1702,8 @@ impl Canvas {
     /// Give the draws of a call that keeps to `area`, a box in clip space,
     /// what is under them from a small pass of its own: this target's draws
     /// so far, those of them that show there, drawn again into a texture
-    /// the size of the box. Whether it could.
+    /// that holds the box: a square, or for a long thin one a strip as long
+    /// as the target. Whether it could.
     ///
     /// A cut costs a pass over the whole target however little is read, and
     /// a picture of many small shapes in advanced modes among others, as a
@@ -1727,13 +1740,28 @@ impl Canvas {
         let (top, bottom) = span(-area[3], -area[1], h);
         // One of a few sizes: the multisample buffer a pass needs is kept by
         // its size, and one more size than are kept waits for the device.
-        let needed = (right - left).max(bottom - top) as u32;
-        let Some(side) = PART_SIDES.into_iter().find(|side| *side >= needed) else {
+        // Two are the same for every target and two are the frame's own.
+        let size = [(right - left) as u32, (bottom - top) as u32];
+        // So no strips in a layer, whose own size would bring two more.
+        let strips = [
+            Extent2D::new(target.width, PART_STRIP),
+            Extent2D::new(PART_STRIP, target.height),
+        ]
+        .into_iter()
+        .filter(|_| !self.in_layer());
+        let Some(extent) = PART_SIDES
+            .into_iter()
+            .map(|side| Extent2D::new(side, side))
+            .chain(strips)
+            .find(|part| {
+                part.width >= size[0]
+                    && part.height >= size[1]
+                    && part.width.max(part.height) <= DestinationRegion::MAX_SIDE
+                    && 4 * part.area() <= target.area()
+            })
+        else {
             return false;
         };
-        if 4 * u64::from(side) * u64::from(side) > target.area() {
-            return false;
-        }
         // What shows in the part's box and not in `area` alone: no more is
         // read, but the bound is then on whole pixels.
         let shown = [
@@ -1751,12 +1779,13 @@ impl Canvas {
         let Some((batch, took)) = self.batch.within(shown, most) else {
             return false;
         };
+        let corner = [left as u32, top as u32];
+        let Some((pass, at)) = self.draw_part(batch, clear, corner, size, extent) else {
+            return false;
+        };
         self.parts.indices += took.indices;
         self.parts.fill += took.fill;
         self.background_drawn_over |= !self.in_layer();
-        let corner = [left as u32, top as u32];
-        let size = [(right - left) as u32, (bottom - top) as u32];
-        let (pass, at) = self.draw_part(batch, clear, corner, size, side);
         let slot = self.slot_for(TextureSource::Layer(pass));
         let region = DestinationRegion {
             origin: [
@@ -1771,7 +1800,8 @@ impl Canvas {
 
     /// Draw `batch`, the box of this target at `corner` of `size` pixels, into
     /// a pass that holds other parts of it, or where none can into a new one
-    /// with sides of `side`. The pass, and the box's corner in it.
+    /// of `extent`. The pass, and the box's corner in it; `None` where that
+    /// would be one pass of strips more than [`STRIPS_MOST`].
     ///
     /// A pass costs a part of a millisecond whatever is drawn in it, and small
     /// shapes in advanced modes come many together: a picture of fifty specks
@@ -1784,8 +1814,8 @@ impl Canvas {
         clear: [f32; 4],
         corner: [u32; 2],
         size: [u32; 2],
-        side: u32,
-    ) -> (usize, [u32; 2]) {
+        extent: Extent2D,
+    ) -> Option<(usize, [u32; 2])> {
         let slots = batch.texture_slots();
         // The first pass that comes after every one this part reads.
         let after = slots
@@ -1799,20 +1829,35 @@ impl Canvas {
         let samples = self.pass_samples();
         // On whole tiles of the dither, as the box itself is.
         let tile = DITHER_TILE as u32;
-        let room = size.map(|side| side.next_multiple_of(tile));
+        // A strip as long as the target is not a whole number of tiles where
+        // the target is not, and the last tile is then what is left of one.
+        let room = |within: Extent2D| {
+            let along = |side: u32, most: u32| match side <= most {
+                true => side.next_multiple_of(tile).min(most),
+                false => side,
+            };
+            [along(size[0], within.width), along(size[1], within.height)]
+        };
         let finished = &self.finished;
         let shared = self.shared_parts.iter_mut().find_map(|shared| {
             let descriptor = &finished[shared.pass].descriptor;
             let serves = shared.pass >= after
                 && descriptor.samples == samples
                 && descriptor.clear == Some(clear);
-            let at = serves.then(|| shared.take(room)).flatten()?;
+            let at = serves.then(|| shared.take(room(shared.extent))).flatten()?;
             Some((shared.pass, at))
         });
+        let strip = extent.width != extent.height;
+        if shared.is_none() && strip {
+            if self.strips == STRIPS_MOST {
+                return None;
+            }
+            self.strips += 1;
+        }
         let (pass, at) = shared.unwrap_or_else(|| {
             let pass = self.finished.len();
-            let mut part = SharedPart::new(pass, side);
-            let at = part.take(room).unwrap_or_default();
+            let mut part = SharedPart::new(pass, extent);
+            let at = part.take(room(extent)).unwrap_or_default();
             self.shared_parts.push(part);
             self.finished.push(Pass {
                 batch: Batch::new(),
@@ -1825,7 +1870,7 @@ impl Canvas {
                     }),
                 },
                 sources: Vec::new(),
-                extent: Extent2D::new(side, side),
+                extent,
             });
             (pass, at)
         });
@@ -1844,7 +1889,7 @@ impl Canvas {
                     source => *source,
                 }));
         }
-        (pass, at)
+        Some((pass, at))
     }
 
     /// The pass holding what is under `reads` of this target: the one the
@@ -2864,6 +2909,10 @@ impl Canvas {
     /// ask [`Self::copy_under`] and come here only through it.
     fn cut_pass(&mut self) -> usize {
         self.parts = Replay::default();
+        // The frame's alone, there being none in a layer.
+        if !self.in_layer() {
+            self.strips = 0;
+        }
         // What is in them names slots of the table given away below.
         self.shared_parts.clear();
         let target = self.target;

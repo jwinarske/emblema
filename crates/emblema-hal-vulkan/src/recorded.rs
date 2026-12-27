@@ -21,10 +21,11 @@ use emblema_hal::{Error, Result};
 /// passes may hold before another size has to wait for them.
 ///
 /// Layers of one size share a buffer, so this counts sizes and not layers.
-/// Four sizes of layer and the root are one submission together with the two
+/// Four sizes of layer and the root are one submission together with the four
 /// the canvas draws parts of a target again in (`Canvas::read_part_under`),
-/// which are small: 512 pixels a side is 4 MiB at four samples.
-pub(crate) const SIZES_RECORDED: usize = 7;
+/// which are small: 512 pixels a side is 4 MiB at four samples, and a strip
+/// across a 1920x1080 frame just under that.
+pub(crate) const SIZES_RECORDED: usize = 9;
 
 /// How much memory of textures destroyed while something recorded uses them is
 /// held for it, before destroying one more submits and waits instead.
