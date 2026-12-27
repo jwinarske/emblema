@@ -71,9 +71,19 @@ const BXE_4_32: &str = "PowerVR B-Series BXE-4-32";
 /// and "WARNING: S:L: ", word for word: it stops there.
 const BXE_4_32_INTERFACE_BLOCK: &str = "Interface block type in this shader";
 
+/// What begins ANGLE's renderer string, before the device it runs on.
+const ANGLE: &str = "ANGLE (";
+
+/// What ANGLE says when pixels are read back, word for word.
+const ANGLE_READ_PIXELS: &str = "GPU stall due to ReadPixels";
+
+/// What ANGLE adds to a performance note it has given a few times already.
+const ANGLE_LAST_TIME: &str = " (this message will no longer repeat)";
+
 /// The renderers with a message excused, read once per context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Renderer {
+    Angle,
     Adreno640,
     Bxe432,
     Other,
@@ -84,6 +94,7 @@ impl Renderer {
         match name {
             ADRENO_640 => Self::Adreno640,
             BXE_4_32 => Self::Bxe432,
+            _ if name.starts_with(ANGLE) => Self::Angle,
             _ => Self::Other,
         }
     }
@@ -118,7 +129,7 @@ const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
 
 /// A driver message as it is kept.
 ///
-/// As the driver gave it, but for one. Qualcomm's GLES driver on the Adreno
+/// As the driver gave it, but for three. Qualcomm's GLES driver on the Adreno
 /// 640 (measured on an SA8155P, compiler E031.40.08.02, whose `GL_VERSION`
 /// is "OpenGL ES 3.2 " and names no driver version) reports "Packing
 /// allocations for resource %p" at high severity, from
@@ -139,6 +150,12 @@ const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
 /// fails to compile. The shader compiles, and `frame_loop`'s pixel checks
 /// pass with it there. It is kept, as a warning whose text begins with
 /// [`EXCUSED`].
+///
+/// ANGLE on Vulkan (measured in the Android emulator, "ANGLE
+/// 2.1.24303") reports "GPU stall due to ReadPixels" at high severity with
+/// `GL_DEBUG_TYPE_PERFORMANCE` whenever pixels are read back, which a test does
+/// to look at its picture. It is a note on speed, and the pictures were right.
+/// It is kept, as a warning whose text begins with [`EXCUSED`].
 ///
 /// Only there: the renderer must be that one exactly, so no other Adreno
 /// or PowerVR is taken to have it without having been measured, and the
@@ -178,6 +195,17 @@ fn kept(
             message: format!(
                 "{EXCUSED}a performance note the Adreno 640's driver files at high severity] {text}"
             ),
+        };
+    }
+    if renderer == Renderer::Angle
+        && kind == glow::DEBUG_TYPE_PERFORMANCE
+        && severity == glow::DEBUG_SEVERITY_HIGH
+        && text.strip_suffix(ANGLE_LAST_TIME).unwrap_or(text) == ANGLE_READ_PIXELS
+    {
+        return DebugMessage {
+            severity: DebugSeverity::Warning,
+            id,
+            message: format!("{EXCUSED}a performance note ANGLE files at high severity] {text}"),
         };
     }
     DebugMessage {
@@ -391,6 +419,37 @@ impl Drop for Validated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_angle_s_note_on_reading_pixels_is_excused_and_only_there() {
+        let (api, perf, high) = (
+            glow::DEBUG_SOURCE_API,
+            glow::DEBUG_TYPE_PERFORMANCE,
+            glow::DEBUG_SEVERITY_HIGH,
+        );
+        let angle = Renderer::of("ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))");
+        assert_eq!(angle, Renderer::Angle);
+        let last = format!("{ANGLE_READ_PIXELS}{ANGLE_LAST_TIME}");
+        for text in [ANGLE_READ_PIXELS, &last] {
+            let excused = kept(angle, api, perf, 0, high, text);
+            assert_eq!(excused.severity, DebugSeverity::Warning);
+            assert!(excused.message.starts_with(EXCUSED) && excused.message.ends_with(text));
+        }
+        // Anywhere else, or anything else, is what the driver said.
+        for (renderer, kind, text) in [
+            (Renderer::Other, perf, ANGLE_READ_PIXELS),
+            (Renderer::Adreno640, perf, ANGLE_READ_PIXELS),
+            (angle, glow::DEBUG_TYPE_ERROR, ANGLE_READ_PIXELS),
+            (angle, perf, "GPU stall due to something else"),
+        ] {
+            let message = kept(renderer, api, kind, 0, high, text);
+            assert_eq!(
+                message.severity,
+                DebugSeverity::Error,
+                "{renderer:?} {text}"
+            );
+        }
+    }
 
     #[test]
     fn only_the_adreno_640_s_packing_note_is_excused_and_only_there() {

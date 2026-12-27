@@ -265,6 +265,11 @@ facade and still skip quietly; `cargo xtask report` says whether there is a
 GLES device at all. The `verify` job and the emulator job
 set it. On a board, set it for any run meant to cover GLES.
 
+The emulator job asks for ANGLE in the guest (`-feature GuestAngle`), over the
+same SwiftShader. Without it the guest made no GLES context. ANGLE files a note
+that reading pixels stalls the GPU at high severity, which the driver-message
+check would count as an error; that note alone is excused, on ANGLE alone.
+
 On the Fire Max 11 (Mali-G57 MC2, Arm's driver, OpenGL ES 3.2) with it set,
 2026-12-26, the test kit's and the GLES backend's 42 binaries ran and two tests
 failed. `the_pieces_of_one_call_do_not_erase_each_other` is #605.
