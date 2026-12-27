@@ -1,5 +1,5 @@
 //! A small draw in an advanced blend mode reads what is under it from a small
-//! pass of its own, and comes out as it did reading a copy of the target.
+//! texture, and comes out as it did reading a copy of the target.
 //!
 //! The canvas draws again, into a texture the size of what the draw covers,
 //! the draws so far that show there. Whatever that leaves out or puts in
@@ -8,8 +8,8 @@
 //! the pass for each (`Canvas::cut_for_every_read`), on both backends.
 
 use emblema_core::{
-    Affine2, BlendMode, Canvas, Color, Extent2D, GradientStop, Layer, Paint, Path, PathBuilder,
-    Recording, Rect, Transform2D, Vec2,
+    Affine2, BlendMode, Canvas, Color, Extent2D, GradientStop, Layer, Paint, Pass, Path,
+    PathBuilder, Recording, Rect, TextureSource, Transform2D, Vec2,
 };
 use emblema_hal::{Hal, HalContext, PixelFormat};
 use emblema_hal_gles::Validated as GlesValidated;
@@ -191,8 +191,8 @@ fn scene(size: Extent2D, seed: u64, smooth: bool, cut: bool) -> Recording {
     canvas.finish()
 }
 
-/// The passes a recording has that are a part of a target drawn again.
-fn parts(recording: &Recording) -> usize {
+/// The passes a recording has that hold parts of a target drawn again.
+fn part_passes(recording: &Recording) -> Vec<&Pass> {
     recording
         .passes
         .iter()
@@ -201,6 +201,17 @@ fn parts(recording: &Recording) -> usize {
                 .map(|side| Extent2D::new(side, side))
                 .contains(&pass.extent)
         })
+        .collect()
+}
+
+/// The draws that read one, but for those drawn again in another.
+fn parts(recording: &Recording) -> usize {
+    recording
+        .passes
+        .iter()
+        .filter(|pass| ![128, 512].contains(&pass.extent.width))
+        .flat_map(|pass| pass.batch.draws())
+        .filter(|draw| draw.destination.is_some() && draw.destination_region.is_some())
         .count()
 }
 
@@ -253,6 +264,80 @@ where
         .all(|(at, (a, b))| a == b || (at / 420 >= 332 && at % 420 < 8))
 }
 
+/// Specks in heaps of `deep`, the heaps apart, over a gradient and a clip that
+/// some lie across, with a layer opened and closed halfway.
+fn dust(heaps: usize, deep: usize, layer: bool, cut: bool) -> Recording {
+    let mut canvas = ground(cut);
+    let gradient = Paint::linear_gradient(
+        Vec2::ZERO,
+        Vec2::new(420.0, 340.0),
+        vec![
+            GradientStop::new(Color::srgb(0.9, 0.2, 0.1, 1.0), 0.0),
+            GradientStop::new(Color::srgb(0.1, 0.4, 0.9, 1.0), 1.0),
+        ],
+    );
+    canvas
+        .draw_rect(Rect::new(0.0, 0.0, 420.0, 340.0), &gradient)
+        .expect("a rect");
+    canvas.save();
+    canvas
+        .clip_path(&blob(Vec2::new(210.0, 170.0), 190.0))
+        .expect("a clip");
+    let mut dice = Dice(9);
+    for level in 0..deep {
+        for heap in 0..heaps {
+            let at = Vec2::new((heap % 10) as f32, (heap / 10) as f32) * 41.0;
+            let at = at + Vec2::splat(8.0 + 2.5 * level as f32);
+            let color = Color::srgb(dice.next(), dice.next(), dice.next(), 0.7);
+            let paint = Paint::fill(color).with_blend(BlendMode::Overlay);
+            canvas
+                .draw_rect(Rect::new(at.x, at.y, at.x + 11.0, at.y + 9.0), &paint)
+                .expect("a rect");
+        }
+        if layer && level == deep / 2 {
+            canvas.save_layer(Layer::default());
+            canvas
+                .draw_rect(
+                    Rect::new(30.0, 30.0, 90.0, 90.0),
+                    &Paint::fill(Color::BLACK),
+                )
+                .expect("a rect");
+            canvas.restore();
+        }
+    }
+    canvas.restore();
+    canvas.finish()
+}
+
+/// Shapes that lie apart have what is under them drawn in one pass, one lying
+/// over another in a later pass, and the picture is that of a cut for each.
+fn dust_shares_passes<H: Hal>(ctx: &mut H::Context, backend: &str, exact: bool)
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let most = if exact { 2 } else { 24 };
+    for (heaps, deep, layer, passes) in [(12, 1, false, 1), (12, 4, false, 4), (60, 3, true, 9)] {
+        let recording = dust(heaps, deep, layer, false);
+        assert_eq!(parts(&recording), heaps * deep, "{heaps} by {deep}");
+        let shared = part_passes(&recording);
+        assert!(shared.len() <= passes, "{} for {passes}", shared.len());
+        for (index, pass) in recording.passes.iter().enumerate() {
+            let later =
+                |source: &TextureSource| matches!(source, TextureSource::Layer(i) if *i >= index);
+            assert!(!pass.sources.iter().any(later), "pass {index} reads ahead");
+        }
+        let one = render::<H>(ctx, &recording);
+        let other = render::<H>(ctx, &dust(heaps, deep, layer, true));
+        let apart = one
+            .iter()
+            .zip(&other)
+            .filter(|(a, b)| a.abs_diff(**b) > most)
+            .count();
+        // A few on the clip's edge, which is smoothed: see `cases`.
+        assert!(apart <= 80, "{backend}: {apart} for {heaps} by {deep}");
+    }
+}
+
 fn cases<H: Hal>(ctx: &mut H::Context, backend: &str)
 where
     H::Context: HalContext<Hal = H>,
@@ -287,6 +372,8 @@ where
         }
     }
     assert!(read > 300, "{backend}: only {read} parts were drawn");
+
+    dust_shares_passes::<H>(ctx, backend, exact);
 
     // One straight after another over the same place, with nothing else
     // between: each blends with what the one before it left.
@@ -368,4 +455,104 @@ fn many_blends_come_to_a_cut() {
         canvas.finish().root().descriptor.clear
     };
     assert_eq!(cleared(true), cleared(false));
+}
+
+/// A speck in an advanced mode, which reads what is under it.
+fn speck(canvas: &mut Canvas, x: f32, y: f32, smooth: bool) {
+    let paint = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6))
+        .with_blend(BlendMode::Overlay)
+        .with_anti_alias(smooth);
+    canvas
+        .draw_path(&blob(Vec2::new(x, y), 5.0), &paint)
+        .expect("a speck");
+}
+
+/// A pass has one sample count, so what was drawn before anything asked for
+/// smooth edges does not share one with what comes after.
+#[test]
+fn parts_share_a_pass_of_their_own_sample_count() {
+    let mut canvas = ground(false);
+    for (at, smooth) in [(20.0, false), (60.0, false), (100.0, true), (140.0, true)] {
+        // Under the speck, so that a part has something of its kind to draw.
+        let plain = Paint::fill(Color::BLACK).with_anti_alias(smooth);
+        canvas
+            .draw_path(&blob(Vec2::new(at, 20.0), 9.0), &plain)
+            .expect("a shape");
+        speck(&mut canvas, at, 20.0, smooth);
+    }
+    let recording = canvas.finish();
+    let samples: Vec<_> = part_passes(&recording)
+        .iter()
+        .map(|pass| pass.descriptor.samples)
+        .collect();
+    assert_eq!(samples, [1, 4]);
+}
+
+/// Parts of one layer do not go in a pass of another's, whose slots are its
+/// own, though both clear to nothing.
+#[test]
+fn parts_of_a_layer_keep_to_it() {
+    let ramp = |colors: usize| {
+        let stop = |i: usize| {
+            let at = i as f32 / (colors - 1) as f32;
+            GradientStop::new(Color::srgb(at, 1.0 - at, 1.0 / colors as f32, 1.0), at)
+        };
+        Paint::linear_gradient(Vec2::ZERO, Vec2::X * 400.0, (0..colors).map(stop).collect())
+    };
+    let mut canvas = ground(false);
+    canvas.save_layer(Layer::default());
+    let whole = Rect::new(0.0, 0.0, 420.0, 340.0);
+    canvas.draw_rect(whole, &ramp(9)).expect("a rect");
+    speck(&mut canvas, 20.0, 20.0, true);
+    canvas.save_layer(Layer::default());
+    canvas.draw_rect(whole, &ramp(12)).expect("a rect");
+    speck(&mut canvas, 60.0, 20.0, true);
+    canvas.restore();
+    speck(&mut canvas, 100.0, 20.0, true);
+    canvas.restore();
+    let recording = canvas.finish();
+    let passes = part_passes(&recording);
+    assert_eq!(passes.len(), 3);
+    let ramps = passes.iter().map(|pass| pass.sources[0]);
+    let own = [0, 1, 0].map(TextureSource::Ramp);
+    assert_eq!(ramps.collect::<Vec<_>>(), own);
+}
+
+/// A pass with room is given a part that reads a slot past one since taken by
+/// a later pass. It lists neither that pass nor itself.
+#[test]
+fn a_shared_pass_lists_no_later_one() {
+    let mut canvas = ground(false);
+    // Smooth from here, so that all the parts have one sample count.
+    let smooth = Paint::fill(Color::BLACK).with_anti_alias(true);
+    canvas
+        .draw_path(&blob(Vec2::new(300.0, 300.0), 9.0), &smooth)
+        .expect("a shape");
+    speck(&mut canvas, 20.0, 20.0, true);
+    // Over the first, so in a later pass.
+    speck(&mut canvas, 22.0, 20.0, true);
+    let stop =
+        |i: usize| GradientStop::new(Color::srgb(0.1 * i as f32, 0.5, 0.5, 1.0), 0.1 * i as f32);
+    let ramp = Paint::linear_gradient(Vec2::ZERO, Vec2::X * 400.0, (0..=10).map(stop).collect());
+    canvas
+        .draw_rect(Rect::new(80.0, 10.0, 120.0, 40.0), &ramp)
+        .expect("a rect");
+    speck(&mut canvas, 100.0, 20.0, true);
+    let recording = canvas.finish();
+    assert_eq!(part_passes(&recording).len(), 2);
+    for (index, pass) in recording.passes.iter().enumerate() {
+        for source in &pass.sources {
+            assert!(
+                !matches!(source, TextureSource::Layer(of) if *of >= index),
+                "{index}"
+            );
+        }
+        for slot in pass.batch.texture_slots() {
+            assert!((slot as usize) < pass.sources.len(), "{index}: {slot}");
+        }
+    }
+    assert_eq!(
+        recording.passes[0].sources.last(),
+        Some(&TextureSource::Ramp(0))
+    );
 }

@@ -505,6 +505,47 @@ fn stop_bits(stops: &[GradientStop]) -> Vec<u32> {
 /// The sides of the textures [`Canvas::read_part_under`] draws into.
 const PART_SIDES: [u32; 2] = [128, 512];
 
+/// A pass holding parts of the target being drawn into, and the room left in
+/// it for more: see [`Canvas::read_part_under`].
+///
+/// Filled in rows, each as high as its highest box.
+#[derive(Debug, Clone, Copy)]
+struct SharedPart {
+    /// Its place in [`Canvas::finished`].
+    pass: usize,
+    side: u32,
+    /// Where the next box in the row goes, and how high the row is.
+    next: [u32; 2],
+    row: u32,
+}
+
+impl SharedPart {
+    fn new(pass: usize, side: u32) -> Self {
+        Self {
+            pass,
+            side,
+            next: [0, 0],
+            row: 0,
+        }
+    }
+
+    /// The corner of a box of `size` in the room left, taking it.
+    fn take(&mut self, size: [u32; 2]) -> Option<[u32; 2]> {
+        let [width, height] = size;
+        let (mut next, mut row) = (self.next, self.row);
+        if next[0] + width > self.side {
+            next = [0, next[1] + row];
+            row = 0;
+        }
+        if next[0] + width > self.side || next[1] + height > self.side {
+            return None;
+        }
+        self.next = [next[0] + width, next[1]];
+        self.row = row.max(height);
+        Some(next)
+    }
+}
+
 /// The most one of them may take, past which the pass is cut instead: half
 /// the target drawn over once, and as many indices as are looked through in
 /// a fraction of a millisecond.
@@ -1294,6 +1335,9 @@ pub struct Canvas {
     /// What the parts of this target drawn again since it was last cut took; see
     /// [`PARTS_MOST`].
     parts: Replay,
+    /// The passes parts of this target were drawn into since it was last cut,
+    /// oldest first.
+    shared_parts: Vec<SharedPart>,
     samples: u32,
     /// Gradients tabulated because their stops did not fit in a material.
     ///
@@ -1394,6 +1438,7 @@ impl Canvas {
             keep_hidden_draws: false,
             cut_for_every_read: false,
             parts: Replay::default(),
+            shared_parts: Vec::new(),
             background_drawn_over: false,
             opacity: Opacity::default(),
             samples: 4,
@@ -1584,8 +1629,7 @@ impl Canvas {
         if 4 * u64::from(side) * u64::from(side) > target.area() {
             return false;
         }
-        let extent = Extent2D::new(side, side);
-        // What shows in the texture and not in `area` alone: no more is
+        // What shows in the part's box and not in `area` alone: no more is
         // read, but the bound is then on whole pixels.
         let shown = [
             left / w * 2.0 - 1.0,
@@ -1599,33 +1643,103 @@ impl Canvas {
                 .min(PARTS_MOST.indices - self.parts.indices),
             fill: PART_MOST.fill.min(PARTS_MOST.fill - self.parts.fill),
         };
-        let Some((mut batch, took)) = self.batch.within(shown, most) else {
+        let Some((batch, took)) = self.batch.within(shown, most) else {
             return false;
         };
         self.parts.indices += took.indices;
         self.parts.fill += took.fill;
         self.background_drawn_over |= !self.in_layer();
-        batch.rebase_scissors(left as u32, top as u32, extent);
-        self.finished.push(Pass {
-            batch,
-            descriptor: PassDescriptor {
-                clear: Some(clear),
-                samples: self.pass_samples(),
-                viewport: Some(PassViewport {
-                    offset: [-left, -top],
-                    extent: target,
-                }),
-            },
-            sources: self.sources.clone(),
-            extent,
-        });
-        let slot = self.slot_for(TextureSource::Layer(self.finished.len() - 1));
+        let corner = [left as u32, top as u32];
+        let size = [(right - left) as u32, (bottom - top) as u32];
+        let (pass, at) = self.draw_part(batch, clear, corner, size, side);
+        let slot = self.slot_for(TextureSource::Layer(pass));
         let region = DestinationRegion {
-            origin: [left as i32, top as i32],
-            extent,
+            origin: [
+                corner[0] as i32 - at[0] as i32,
+                corner[1] as i32 - at[1] as i32,
+            ],
+            extent: self.finished[pass].extent,
         };
         self.batch.read_destination_region(slot, region, area);
         true
+    }
+
+    /// Draw `batch`, the box of this target at `corner` of `size` pixels, into
+    /// a pass that holds other parts of it, or where none can into a new one
+    /// with sides of `side`. The pass, and the box's corner in it.
+    ///
+    /// A pass costs a part of a millisecond whatever is drawn in it, and small
+    /// shapes in advanced modes come many together: a picture of fifty specks
+    /// of dust was as many passes. Specks that lie apart read nothing of one
+    /// another, so theirs can be one. One lying over another reads what the
+    /// first was blended with, and its part goes in a later pass than that.
+    fn draw_part(
+        &mut self,
+        mut batch: Batch,
+        clear: [f32; 4],
+        corner: [u32; 2],
+        size: [u32; 2],
+        side: u32,
+    ) -> (usize, [u32; 2]) {
+        let slots = batch.texture_slots();
+        // The first pass that comes after every one this part reads.
+        let after = slots
+            .iter()
+            .filter_map(|slot| match self.sources.get(*slot as usize) {
+                Some(TextureSource::Layer(pass)) => Some(pass + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let samples = self.pass_samples();
+        // On whole tiles of the dither, as the box itself is.
+        let tile = DITHER_TILE as u32;
+        let room = size.map(|side| side.next_multiple_of(tile));
+        let finished = &self.finished;
+        let shared = self.shared_parts.iter_mut().find_map(|shared| {
+            let descriptor = &finished[shared.pass].descriptor;
+            let serves = shared.pass >= after
+                && descriptor.samples == samples
+                && descriptor.clear == Some(clear);
+            let at = serves.then(|| shared.take(room)).flatten()?;
+            Some((shared.pass, at))
+        });
+        let (pass, at) = shared.unwrap_or_else(|| {
+            let pass = self.finished.len();
+            let mut part = SharedPart::new(pass, side);
+            let at = part.take(room).unwrap_or_default();
+            self.shared_parts.push(part);
+            self.finished.push(Pass {
+                batch: Batch::new(),
+                descriptor: PassDescriptor {
+                    clear: Some(clear),
+                    samples,
+                    viewport: Some(PassViewport {
+                        offset: [0.0; 2],
+                        extent: self.target.extent,
+                    }),
+                },
+                sources: Vec::new(),
+                extent: Extent2D::new(side, side),
+            });
+            (pass, at)
+        });
+        batch.place(corner, Scissor::new(at[0], at[1], size[0], size[1]));
+        let into = &mut self.finished[pass];
+        into.batch.append(&batch);
+        // The table as far as this part reads it. A slot may since have been
+        // given to a pass after this one, which nothing in here reads and a
+        // backend would look for: another's source stands in its place.
+        let last = slots.last().map_or(0, |slot| *slot as usize);
+        if let Some(read) = self.sources.get(last).filter(|_| !slots.is_empty()) {
+            let more = self.sources.get(into.sources.len()..=last);
+            into.sources
+                .extend(more.unwrap_or_default().iter().map(|source| match source {
+                    TextureSource::Layer(later) if *later >= pass => *read,
+                    source => *source,
+                }));
+        }
+        (pass, at)
     }
 
     /// The pass holding what is under `reads` of this target: the one the
@@ -2605,6 +2719,8 @@ impl Canvas {
     /// ask [`Self::copy_under`] and come here only through it.
     fn cut_pass(&mut self) -> usize {
         self.parts = Replay::default();
+        // What is in them names slots of the table given away below.
+        self.shared_parts.clear();
         let target = self.target;
         let mut batch = std::mem::take(&mut self.batch);
         let sources = std::mem::take(&mut self.sources);
@@ -2790,6 +2906,7 @@ impl Canvas {
     }
 
     fn push_layer_frame(&mut self, layer: Layer, filter: Option<ImageFilter>) {
+        self.shared_parts.clear();
         self.stack.push(SavedState {
             transform: self.transform,
             clip: self.clip,
@@ -7081,6 +7198,7 @@ impl Canvas {
         let (filter, paint) = (frame.filter.clone(), frame.paint);
         let mut batch = std::mem::replace(&mut self.batch, frame.batch);
         let sources = std::mem::replace(&mut self.sources, frame.sources);
+        self.shared_parts.clear();
 
         // A layer clears to transparent rather than to the frame's background:
         // it is composited over what is already there, so anywhere it drew

@@ -22,6 +22,8 @@
 //! should not have, so a recording is also checked for that alone, which
 //! needs no device and holds with antialiasing on.
 
+use std::collections::HashSet;
+
 use emblema_core::{
     BlendMode, Canvas, Color, Extent2D, ImageFilter, Layer, Paint, PathBuilder, Recording, Rect,
     Style,
@@ -427,6 +429,22 @@ where
     );
 }
 
+/// How many copies of what is under a draw the target's draws read: each a
+/// texture, or a place of its own in one.
+fn copies(recording: &Recording) -> usize {
+    let mut read = HashSet::new();
+    for (index, pass) in recording.passes.iter().enumerate() {
+        // Not the draws made again in a part, which read what they did.
+        for draw in pass.batch.draws().iter().filter(|d| d.offset.is_none()) {
+            if let Some(slot) = draw.destination {
+                let place = draw.destination_region.map(|region| region.origin);
+                read.insert((index, slot, place));
+            }
+        }
+    }
+    read.len()
+}
+
 #[test]
 fn a_copy_read_again_is_the_picture_a_copy_for_each_read_is() {
     let blends = [blends(false), blends(true)];
@@ -452,9 +470,10 @@ fn a_copy_read_again_is_the_picture_a_copy_for_each_read_is() {
         // Some reads lie over a draw and cut, and others lie clear of all
         // of them and do not. A panel's own passes are there either way.
         assert!(few > 2, "{scene}: nothing cut the pass");
-        // The reads of `awkward` each lie over a draw, and all of them cut.
+        // The reads of `awkward` each lie over a draw, and all of them have a
+        // copy made, though small ones that lie apart share a pass for it.
         match scene {
-            "reach" => assert_eq!(few, many, "{scene}"),
+            "reach" => assert_eq!(copies(reused), copies(every), "{scene}"),
             _ => assert!(few < many, "{scene}: {few} passes of {many}"),
         }
     }

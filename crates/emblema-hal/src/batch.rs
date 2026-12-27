@@ -288,6 +288,12 @@ pub struct BatchDraw {
     /// this draw has ([`Batch::set_onto_opaque`]). Only ever set where the
     /// mode has no others and the draw reads no destination.
     pub onto_opaque: bool,
+    /// Where the space this draw was recorded against has its origin, in the
+    /// target's pixels, in place of the offset of the pass's own viewport
+    /// ([`crate::PassDescriptor::viewport`]); the extent is the pass's. For a
+    /// target that several pictures share, each in a place of its own
+    /// ([`Batch::place`]). `None` is where the pass puts it.
+    pub offset: Option<[i32; 2]>,
 }
 
 impl BatchDraw {
@@ -1360,6 +1366,10 @@ impl Batch {
             }
         }
         let destination_region = destination.and(self.part).map(|part| part.region);
+        // The first draw to read a part. Not joined to one that read another,
+        // though two in one texture can lie alike in it: `within` would then
+        // look through both wherever either shows.
+        let of_new_part = destination_region.is_some() && self.part.is_some_and(|p| p.fresh);
         if let Some(part) = self.part.as_mut() {
             part.fresh &= !stencil.role.writes_color();
         }
@@ -1405,6 +1415,8 @@ impl Batch {
                 && last.destination == destination
                 && last.destination_region == destination_region
                 && last.onto_opaque == onto_opaque
+                && last.offset.is_none()
+                && !of_new_part
             {
                 last.index_count += indices.len() as u32;
                 last.pieces |= pieces;
@@ -1430,6 +1442,7 @@ impl Batch {
             destination_region,
             pieces,
             onto_opaque,
+            offset: None,
         });
         self.reaches.push(reach);
         Ok(())
@@ -1601,6 +1614,52 @@ impl Batch {
                 region.origin[1] -= dy as i32;
             }
         }
+    }
+
+    /// Confine every draw to `into`, a box of the target's pixels, where the
+    /// pixel `from` of the space they were recorded against lands on the
+    /// box's corner.
+    ///
+    /// As [`Self::rebase_scissors`] with the pass's viewport, but said of each
+    /// draw, so that batches placed in boxes that lie apart can be one pass
+    /// ([`Self::append`]).
+    pub fn place(&mut self, from: [u32; 2], into: Scissor) {
+        let size = Extent2D::new(into.width, into.height);
+        self.rebase_scissors(from[0], from[1], size);
+        let corner = [into.x as i32, into.y as i32];
+        for draw in &mut self.draws {
+            draw.clip = Some(match draw.clip {
+                Some(clip) if clip.is_empty() => Scissor::EMPTY,
+                Some(clip) => {
+                    Scissor::new(clip.x + into.x, clip.y + into.y, clip.width, clip.height)
+                }
+                None => into,
+            });
+            if let Some(region) = draw.destination_region.as_mut() {
+                region.origin[0] += corner[0];
+                region.origin[1] += corner[1];
+            }
+            draw.offset = Some([corner[0] - from[0] as i32, corner[1] - from[1] as i32]);
+        }
+    }
+
+    /// Draw everything in `other` after what is here. Both name texture slots
+    /// of one table.
+    pub fn append(&mut self, other: &Self) {
+        let first_vertex = self.vertices.len() as u32;
+        let first_index = self.indices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.indices
+            .extend(other.indices.iter().map(|index| index + first_vertex));
+        self.draws.extend(other.draws.iter().map(|draw| BatchDraw {
+            first_index: draw.first_index + first_index,
+            ..draw.clone()
+        }));
+        self.reaches.extend_from_slice(&other.reaches);
+        // Whatever was named as what is under the next draw is under these.
+        self.forget_destination();
+        self.since_copy = None;
+        self.blended = None;
     }
 
     pub fn vertices(&self) -> &[Vertex] {
@@ -2094,6 +2153,89 @@ mod tests {
         assert_eq!(drawn(true), (BlendMode::SrcOver, false, true));
     }
 
+    /// Batches placed in boxes of one target keep to them, scissor, geometry
+    /// and what they read of a destination alike.
+    #[test]
+    fn placed_batches_are_drawn_as_one() {
+        let gray = Material::Solid([0.5; 4]);
+        let indices = [0, 1, 2];
+        let part = |clip: Option<Scissor>, reads: bool| {
+            let mut batch = Batch::new();
+            let mut blend = BlendMode::SrcOver;
+            if reads {
+                let region = DestinationRegion {
+                    origin: [96, 40],
+                    extent: Extent2D::new(128, 128),
+                };
+                batch.read_destination_region(3, region, [-1.0, -1.0, 1.0, 1.0]);
+                blend = BlendMode::Overlay;
+            }
+            batch
+                .push_clipped(&TRI, &indices, gray.clone(), blend, clip)
+                .expect("push");
+            batch
+        };
+        let mut whole = part(None, false);
+        whole.place([100, 50], Scissor::new(0, 0, 24, 16));
+        let mut second = part(Some(Scissor::new(90, 55, 20, 40)), true);
+        second.place([100, 50], Scissor::new(24, 8, 24, 16));
+        let mut outside = part(Some(Scissor::new(0, 0, 20, 40)), false);
+        outside.place([100, 50], Scissor::new(48, 0, 24, 16));
+        whole.append(&second);
+        whole.append(&outside);
+
+        let draws = whole.draws();
+        assert_eq!(draws.len(), 3);
+        assert_eq!(draws[0].clip, Some(Scissor::new(0, 0, 24, 16)));
+        assert_eq!(draws[0].offset, Some([-100, -50]));
+        assert_eq!(draws[1].clip, Some(Scissor::new(24, 13, 10, 11)));
+        assert_eq!(draws[1].offset, Some([-76, -42]));
+        let region = draws[1].destination_region.expect("a region");
+        assert_eq!(region.origin, [20, -2]);
+        assert!(draws[2].clip.expect("a scissor").is_empty());
+        assert_eq!(
+            draws.iter().map(|d| d.first_index).collect::<Vec<_>>(),
+            [0, 3, 6]
+        );
+        assert_eq!(whole.indices(), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(whole.vertices().len(), 9);
+
+        // One more like the last, scissor and all, is not joined to it, since
+        // the last has a place of its own.
+        let into = Scissor::new(72, 0, 24, 16);
+        let mut last = part(None, false);
+        last.place([100, 50], into);
+        whole.append(&last);
+        whole
+            .push_clipped(&TRI, &indices, gray, BlendMode::SrcOver, Some(into))
+            .expect("push");
+        assert_eq!(whole.draws().len(), 5);
+        assert_eq!(whole.draws()[4].offset, None);
+    }
+
+    /// Two parts can lie at one place in one texture, being at places of the
+    /// target as far apart. The draws reading them stay two, so that a later
+    /// part under one does not look through the other.
+    #[test]
+    fn draws_that_read_two_parts_are_not_joined() {
+        let mut batch = Batch::new();
+        let region = DestinationRegion {
+            origin: [0, 0],
+            extent: Extent2D::new(128, 128),
+        };
+        for reads_anew in [true, false, true] {
+            if reads_anew {
+                batch.read_destination_region(3, region, [-1.0, -1.0, 1.0, 1.0]);
+            }
+            let gray = Material::Solid([0.5; 4]);
+            batch
+                .push(&TRI, &[0, 1, 2], gray, BlendMode::Overlay)
+                .expect("push");
+        }
+        let counts: Vec<_> = batch.draws().iter().map(|draw| draw.index_count).collect();
+        assert_eq!(counts, [6, 3]);
+    }
+
     /// Two draws sent as one are pieces if either is.
     #[test]
     fn a_fill_joined_by_a_mesh_is_one_of_pieces() {
@@ -2136,6 +2278,7 @@ mod tests {
             destination_region: None,
             pieces: false,
             onto_opaque: false,
+            offset: None,
         }
     }
 

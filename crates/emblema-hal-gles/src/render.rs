@@ -487,6 +487,7 @@ impl GlesContext {
             // `None` means the scissor test is off, which is how the pass
             // started and what an unclipped draw wants.
             let mut scissor: Option<Scissor> = None;
+            let mut offset = v_off.map(|at| at as i32);
             // Which program is bound, tracked like the blend and the scissor:
             // a run of draws sharing one costs a single call, and switching is
             // the direct analog of binding a different pipeline.
@@ -572,6 +573,15 @@ impl GlesContext {
                         None => gl.disable(glow::SCISSOR_TEST),
                     }
                     scissor = wanted;
+                }
+                let wanted = match draw.offset {
+                    Some(offset) => offset,
+                    None => v_off.map(|at| at as i32),
+                };
+                if offset != wanted {
+                    let (width, height) = (v_size.width as i32, v_size.height as i32);
+                    gl.viewport(wanted[0], wanted[1], width, height);
+                    offset = wanted;
                 }
                 // Bound for every draw, not only the ones that sample. A GLES
                 // sampler left pointing at whatever unit a previous frame used
