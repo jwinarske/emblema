@@ -219,6 +219,18 @@ much as the whole target, the pass is cut as before. `BatchDraw` has `destinatio
 part of the target the texture under a draw holds, and a backend outside this
 workspace that packs its own uniforms has it to pass on.
 
+**Small draws in advanced blend modes share the passes that read what is under
+them.** Each had a small pass of its own, most of whose texture was empty. The
+parts of shapes that lie apart are now drawn in one, and a shape over another
+has its part in a later one: 48 specks in twelve heaps of four are 4 passes
+where they were 48, for the same picture. On a Raspberry Pi 5 at 1280x1440 two
+Rive animations drawn by a Flutter engine on this renderer went from 40.1 to
+44.2 and from 56.5 to 60.0 frames a second, the second being the display's rate.
+`BatchDraw` has a new field, `offset`, and `Batch` new methods `place` and
+`append`. Breaking for a caller that builds a `BatchDraw` field by field, and
+for a backend outside this workspace, which has to put the draw where `offset`
+says.
+
 **A backdrop filter or an advanced blend mode reads the last copy of the
 target where it still can.** Both read what is under them from a copy, which
 the canvas makes by ending its pass and drawing the whole target again into a

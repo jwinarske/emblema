@@ -977,10 +977,11 @@ impl VulkanContext {
                     cmd,
                     layout,
                     area,
+                    viewport,
                     bindings,
                     materials,
                 };
-                let mut state = RecordedState::at_pass_start(area);
+                let mut state = RecordedState::at_pass_start(area, viewport);
                 for (index, (draw, pipeline)) in batch.draws().iter().zip(&pipelines).enumerate() {
                     record_draw(&recording, draw, index, *pipeline, &mut state);
                 }
@@ -1675,6 +1676,8 @@ struct PassRecording<'a> {
     layout: vk::PipelineLayout,
     /// The whole render area, which is also what an unclipped draw scissors to.
     area: vk::Rect2D,
+    /// Where the pass puts a draw with no place of its own.
+    viewport: vk::Viewport,
     bindings: &'a crate::sampling::Bindings,
     materials: &'a crate::materials::Materials,
 }
@@ -1687,19 +1690,22 @@ struct RecordedState {
     pipeline: Option<vk::Pipeline>,
     descriptor_set: Option<vk::DescriptorSet>,
     scissor: vk::Rect2D,
+    /// The corner of the viewport, whose extent is the pass's throughout.
+    offset: [f32; 2],
     /// `None` until the first draw sets it, since a pass begins with the
     /// reference undefined rather than at any particular value.
     stencil_reference: Option<u32>,
 }
 
 impl RecordedState {
-    /// The state a pass begins in, having just set the scissor to the whole
-    /// render area.
-    fn at_pass_start(area: vk::Rect2D) -> Self {
+    /// The state a pass begins in, having just set its viewport, and the
+    /// scissor to the whole render area.
+    fn at_pass_start(area: vk::Rect2D, viewport: vk::Viewport) -> Self {
         Self {
             pipeline: None,
             descriptor_set: None,
             scissor: area,
+            offset: [viewport.x, viewport.y],
             stencil_reference: None,
         }
     }
@@ -1728,6 +1734,7 @@ unsafe fn record_draw(
         cmd,
         layout,
         area,
+        viewport,
         bindings,
         materials,
     } = *pass;
@@ -1773,6 +1780,15 @@ unsafe fn record_draw(
         if state.scissor != wanted {
             device.cmd_set_scissor(cmd, 0, &[wanted]);
             state.scissor = wanted;
+        }
+
+        let [x, y] = match draw.offset {
+            Some(offset) => offset.map(|at| at as f32),
+            None => [viewport.x, viewport.y],
+        };
+        if state.offset != [x, y] {
+            device.cmd_set_viewport(cmd, 0, &[vk::Viewport { x, y, ..viewport }]);
+            state.offset = [x, y];
         }
 
         // Bound for every draw, not only the ones that sample: the shader

@@ -1412,10 +1412,22 @@ pass is cut after all where a part would draw over half as much as the target
 holds, or all the parts since the last cut over six times that (`PART_MOST`,
 `PARTS_MOST`): a cut leaves the target flat, where a part of what lies under
 many large shapes draws them all again for each, and its copy can serve many
-reads. It is cut too where the frame starts from what its target held. `small_blends.rs` compares it with a
-cut for every read. With hard edges the two are one picture. A smoothed edge
-under such a draw is blended sample by sample now that its pass goes on, where
-after a cut it was blended from the resolved pixel.
+reads. It is cut too where the frame starts from what its target held.
+`small_blends.rs` compares it with a cut for every read. With hard edges the two
+are one picture. A smoothed edge under such a draw is blended sample by sample
+now that its pass goes on, where after a cut it was blended from the resolved
+pixel.
+
+**Small parts share passes.** A pass costs a part of a millisecond on a tiler
+whatever is drawn in it, and most parts fill a corner of their texture. So a
+part goes in the room left in a pass that already holds others of the same
+target (`Canvas::draw_part`), each draw with a scissor and a viewport offset of
+its own (`Batch::place`, `BatchDraw::offset`). It may where that pass comes
+after every pass the part reads: the parts of shapes that lie apart are one
+pass, and one over another takes a later one. Fifty specks in heaps of four are
+about four passes, not fifty. No texture is larger for it, and none is made
+that was not before. A cut, and a layer opened or closed, starts afresh, the
+table of textures being another from there.
 
 That price is why the bounds of such a layer stop being an optimization. For
 every other layer they say only where the content is and the picture is the same
