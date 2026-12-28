@@ -12,6 +12,16 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
 `BlendFactor` each have new values, which a `match` naming every one has to handle.
 
+**A swapchain that could not be made again does not stay broken.** The old one
+is retired by the attempt, and `SwapchainTarget` went on naming it, so every
+later attempt could fail too. It is destroyed now, and the next acquisition
+makes another, at the size asked for. `reconfigure` with a frame acquired and
+not drawn gives that frame up without leaving its semaphore signaled for a
+later one. And a rebuild waits 5 seconds at most for the frames in flight, then
+answers `Error::Timeout` and can be tried again, where a GPU that hung held it,
+and `try_acquire`, for ever. `destroy` still waits for as long as it takes
+(#615).
+
 **`Hue` drawn in the shader is right on a PowerVR through GLES.** A draw
 transparent somewhere came out wrong there, by up to 204 levels, on a BXE-4-32
 (VisionFive 2): its compiler does not seem to keep to the branch that led a

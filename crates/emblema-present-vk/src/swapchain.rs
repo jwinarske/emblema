@@ -125,6 +125,18 @@ pub struct SwapchainTarget {
     /// one signal.
     rendered: Vec<vk::Semaphore>,
     slots: Vec<FrameSlot>,
+    /// Signaled once the queue is done with everything given to it before a
+    /// wait that ran out of time; see [`Self::settle`].
+    unsettled: Option<vk::Fence>,
+    /// How long a rebuild waits for the frames in flight: always
+    /// [`FRAME_WAIT_TIMEOUT`] but in a test.
+    rebuild_limit: std::time::Duration,
+    /// The size last asked for, until there is a swapchain made for it.
+    wanted: Option<Extent2D>,
+    /// Whether the next swapchain is refused after it is made, as a driver
+    /// that fails to make one retires the old one all the same.
+    #[cfg(test)]
+    refuse_next: bool,
     /// The device the swapchain, its loader and its semaphores were made on.
     ///
     /// Compared with the context's on every use, since a context recovered
@@ -245,6 +257,11 @@ impl SwapchainTarget {
             images: Vec::new(),
             rendered: Vec::new(),
             slots,
+            unsettled: None,
+            rebuild_limit: FRAME_WAIT_TIMEOUT,
+            wanted: None,
+            #[cfg(test)]
+            refuse_next: false,
             device: ctx.device_token(),
             slot: 0,
             acquired: None,
@@ -451,8 +468,8 @@ impl SwapchainTarget {
     /// The swapchain is rebuilt here whenever the setting changes, turned
     /// display or not, so it is set once, after making the target and
     /// before the first frame. Refused while a frame is acquired: a rebuild
-    /// would drop an image whose acquisition nothing has waited for. If the
-    /// rebuild fails the setting is as it was.
+    /// would drop that frame. If the rebuild fails the setting is as it was,
+    /// and the next acquisition makes the swapchain again.
     pub fn set_pre_rotation(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
         if self.pre_rotate == on {
             return Ok(());
@@ -464,7 +481,8 @@ impl SwapchainTarget {
             ));
         }
         self.pre_rotate = on;
-        let rebuilt = self.rebuild(ctx, None);
+        let size = self.wanted.unwrap_or(self.shown);
+        let rebuilt = self.rebuild(ctx, Some(size));
         if rebuilt.is_err() {
             self.pre_rotate = !on;
             // What there is may have been made for the other setting.
@@ -486,7 +504,7 @@ impl SwapchainTarget {
     ///
     /// The swapchain is rebuilt here when the setting changes, so it is set
     /// once, before the first frame. Refused while a frame is acquired, and
-    /// as it was if the rebuild fails, as [`Self::set_pre_rotation`] is.
+    /// as it was if the rebuild fails, both as for [`Self::set_pre_rotation`].
     pub fn set_keep_contents(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
         if self.keep_contents == on {
             return Ok(());
@@ -498,7 +516,8 @@ impl SwapchainTarget {
             ));
         }
         self.keep_contents = on;
-        let rebuilt = self.rebuild(ctx, None);
+        let size = self.wanted.unwrap_or(self.shown);
+        let rebuilt = self.rebuild(ctx, Some(size));
         if rebuilt.is_err() {
             self.keep_contents = !on;
             // What there is may have been made for the other setting.
@@ -538,6 +557,11 @@ impl SwapchainTarget {
 
     /// Rebuild the swapchain, keeping the old one alive during the transition.
     ///
+    /// A failure to learn what the surface wants changes nothing. From the
+    /// wait for the frames in flight on, a frame that is acquired is given up,
+    /// and a failure has the next acquisition make the swapchain, at the size
+    /// asked for here.
+    ///
     /// `requested` is the extent to ask for, or `None` to take whatever the
     /// surface reports. A surface that dictates its size — every windowed one
     /// does — ignores the request, which is why the extent is read back
@@ -574,7 +598,7 @@ impl SwapchainTarget {
 
         let (extent, image_extent, transform) = geometry(
             &capabilities,
-            requested.unwrap_or(self.shown),
+            requested.or(self.wanted).unwrap_or(self.shown),
             self.pre_rotate,
         );
         if extent.width == 0 || extent.height == 0 {
@@ -600,8 +624,22 @@ impl SwapchainTarget {
         // does, and a frame presented a moment earlier may still be drawing
         // into one, which loses the device on a Mali. A full stall is
         // unavoidable here: the alternative is freeing an image the GPU is
-        // drawing into.
-        self.drain_in_flight(ctx);
+        // drawing into. With a limit: a GPU that hangs is the caller's to
+        // hear of. A first swapchain has nothing to wait for.
+        self.wanted = requested.or(self.wanted);
+        if self.swapchain != vk::SwapchainKHR::null() {
+            if let Err(e) = self.settle(ctx, self.rebuild_limit) {
+                self.stale = true;
+                // Drawn, it goes as one not drawn does, so that a caller
+                // acquires again after a timeout whichever it was. Not drawn
+                // and still here, its semaphore was not waited on.
+                if self.acquired.as_ref().is_some_and(|frame| frame.submitted) {
+                    self.acquired = None;
+                }
+                return Err(e);
+            }
+            self.drain_in_flight(ctx);
+        }
         // The wait may be what finds the device lost, and nothing can be made
         // on it then.
         self.answerable(ctx)?;
@@ -640,16 +678,21 @@ impl SwapchainTarget {
             .clipped(!self.keep_contents)
             .old_swapchain(self.swapchain);
 
-        let swapchain = unsafe { self.loader.create_swapchain(&info, None) }
-            .map_err(|e| driver_err(ctx, "create_swapchain", e))?;
+        let created = unsafe { self.loader.create_swapchain(&info, None) };
+        #[cfg(test)]
+        let created = self.refused(created);
 
-        // The old swapchain is retired by creating the new one but still has to
-        // be destroyed. Nothing is using its images: the wait above saw to it,
-        // and no frame has been submitted since.
+        // The old swapchain is retired by asking for the new one, whether or
+        // not there is one, and still has to be destroyed. Kept after a
+        // failure it could not be drawn with, nor be named as the old one
+        // again. Nothing is using its images: the wait above saw to it, and
+        // no frame has been submitted since.
         self.release_images(ctx);
-        if self.swapchain != vk::SwapchainKHR::null() {
-            unsafe { self.loader.destroy_swapchain(self.swapchain, None) };
+        let old = std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null());
+        if old != vk::SwapchainKHR::null() {
+            unsafe { self.loader.destroy_swapchain(old, None) };
         }
+        let swapchain = created.map_err(|e| driver_err(ctx, "create_swapchain", e))?;
         self.swapchain = swapchain;
 
         let images = unsafe { self.loader.get_swapchain_images(swapchain) }
@@ -678,6 +721,7 @@ impl SwapchainTarget {
         self.vk_format = vk_format;
         self.color_space = color_space;
         self.transform = transform;
+        self.wanted = None;
         self.stale = false;
         Ok(())
     }
@@ -753,6 +797,98 @@ impl SwapchainTarget {
         self.acquired = None;
     }
 
+    /// Wait up to `limit` for the queue to finish everything given to it, and
+    /// take the signal of an acquisition nothing was drawn for.
+    ///
+    /// Ahead of [`Self::drain_in_flight`] in a rebuild, whose own waits have
+    /// no limit and have nothing left to wait for after this.
+    ///
+    /// An acquired frame that was not drawn is given up here: its semaphore
+    /// is signaled with nothing to wait on it, and the slot's next acquisition
+    /// may not be given it like that. So this waits on it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] past the limit, with the frames in flight still
+    /// held. The next call goes on with the same wait.
+    fn settle(&mut self, ctx: &VulkanContext, limit: std::time::Duration) -> Result<()> {
+        let started = std::time::Instant::now();
+        let device = ctx.raw_device();
+        // Twice where the last call ran out of time: for what it waited for,
+        // and then for anything submitted since.
+        loop {
+            let again = self.unsettled.is_some();
+            let fence = match self.unsettled {
+                Some(fence) => fence,
+                None => {
+                    let fence =
+                        unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+                            .map_err(|e| driver_err(ctx, "create_fence", e))?;
+                    let undrawn = self.acquired.as_ref().filter(|frame| !frame.submitted);
+                    let wait: Vec<_> = undrawn
+                        .map(|frame| self.slots[frame.slot].acquired)
+                        .into_iter()
+                        .collect();
+                    let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+                    let batch = vk::SubmitInfo::default()
+                        .wait_semaphores(&wait)
+                        .wait_dst_stage_mask(&stages[..wait.len()]);
+                    // SAFETY: no other thread submits to this queue, and the
+                    // semaphore is waited on by nothing else: the frame was
+                    // not drawn.
+                    let submitted =
+                        unsafe { device.queue_submit(ctx.raw_queue(), &[batch], fence) };
+                    if let Err(e) = submitted {
+                        // SAFETY: the submission that would use it failed.
+                        unsafe { device.destroy_fence(fence, None) };
+                        return Err(driver_err(ctx, "queue_submit", e));
+                    }
+                    self.unsettled = Some(fence);
+                    if !wait.is_empty() {
+                        // Its image stays the old swapchain's until there is
+                        // another.
+                        self.acquired = None;
+                        self.stale = true;
+                    }
+                    fence
+                }
+            };
+            let left = limit.saturating_sub(started.elapsed());
+            let nanos = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+            match unsafe { device.wait_for_fences(&[fence], true, nanos) } {
+                Ok(()) => {
+                    self.unsettled = None;
+                    // SAFETY: signaled, so nothing is using it.
+                    unsafe { device.destroy_fence(fence, None) };
+                }
+                Err(vk::Result::TIMEOUT) => {
+                    return Err(Error::Timeout {
+                        what: "the frames in flight to finish, to rebuild the swapchain",
+                    })
+                }
+                Err(e) => return Err(driver_err(ctx, "wait_for_fences", e)),
+            }
+            if !again {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The new swapchain, or what a driver that could not make it leaves: an
+    /// error, and the old one retired.
+    #[cfg(test)]
+    fn refused(
+        &mut self,
+        created: std::result::Result<vk::SwapchainKHR, vk::Result>,
+    ) -> std::result::Result<vk::SwapchainKHR, vk::Result> {
+        if !std::mem::take(&mut self.refuse_next) {
+            return created;
+        }
+        // SAFETY: made a moment ago, and nothing has used it.
+        unsafe { self.loader.destroy_swapchain(created?, None) };
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    }
+
     /// Wait for everything still referring to this target's objects.
     ///
     /// Called before anything a submission or a presentation might still be
@@ -765,6 +901,10 @@ impl SwapchainTarget {
     /// presentation is a separate queue operation that consumes the
     /// render-finished semaphore, and nothing tells us when it has. Idling the
     /// queue is what covers both.
+    ///
+    /// Without a limit, which a rebuild sets beforehand with
+    /// [`Self::settle`]. Shutting down has no way to come back later, and
+    /// waits for as long as it takes.
     fn drain_in_flight(&mut self, ctx: &mut VulkanContext) {
         for index in 0..self.slots.len() {
             if let Some((_, fence)) = self.slots[index].in_flight.take() {
@@ -799,6 +939,11 @@ impl SwapchainTarget {
             // SAFETY: nothing is waiting on these; every submission that used
             // one has completed.
             unsafe { device.destroy_semaphore(slot.acquired, None) };
+        }
+        if let Some(fence) = self.unsettled.take() {
+            // SAFETY: the queue is idle, so the submission it was given to is
+            // over.
+            unsafe { device.destroy_fence(fence, None) };
         }
     }
 
@@ -952,7 +1097,8 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     /// platform's swapchain does with that timeout is its own; a driver
     /// that waits regardless makes this wait too. A swapchain that has to
     /// be rebuilt first is, and that waits for the frames in flight as it
-    /// does in [`Self::acquire`]; the answer after it may still be `None`.
+    /// does in [`Self::acquire`], with the same limit; the answer after it
+    /// may still be `None`.
     fn try_acquire(&mut self, ctx: &mut VulkanContext) -> Result<Option<&mut VulkanTexture>> {
         Ok(self
             .acquire_within(ctx, None)?
@@ -1036,6 +1182,13 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
         }
     }
 
+    /// A frame that is acquired is given up, drawn or not, and another is
+    /// acquired after. [`Error::Timeout`] if the frames in flight do not
+    /// finish within the standard frame-loop wait; the frame is given up all
+    /// the same. After that, or a swapchain that could not be made, call this
+    /// again or acquire: either makes the swapchain at the size asked for,
+    /// and [`Self::extent`] is the old size until one has. A surface that has
+    /// no area, or cannot be asked, is an error that changes nothing.
     fn reconfigure(&mut self, ctx: &mut VulkanContext, extent: Extent2D) -> Result<()> {
         self.usable(ctx)?;
         self.rebuild(ctx, Some(extent))
@@ -1109,8 +1262,10 @@ impl SwapchainTarget {
             ));
         }
         if self.stale {
+            // Finishing what a caller asked for is not the engine's doing.
+            let asked = self.wanted.is_some();
             self.rebuild(ctx, None)?;
-            self.engine_rebuilds += 1;
+            self.engine_rebuilds += u64::from(!asked);
         }
 
         // Before reusing this slot's semaphores, the frame that last used them
@@ -1802,6 +1957,251 @@ mod tests {
             .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
             .collect();
         assert!(errors.is_empty(), "validation errors: {errors:?}");
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use emblema_hal::{Batch, PassDescriptor};
+    use std::time::Duration;
+
+    const SIZE: Extent2D = Extent2D::new(16, 16);
+
+    /// Runs `body` with a target on a headless surface, and requires that the
+    /// validation layer has no error to report after.
+    fn with_target(body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget)) {
+        let config = emblema_hal_vulkan::ContextConfig {
+            validation: true,
+            ..Default::default()
+        };
+        let Ok(mut ctx) = VulkanContext::with_config(config) else {
+            eprintln!("no Vulkan device; not run");
+            return;
+        };
+        let Ok(surface) = crate::create_headless_surface(&ctx) else {
+            eprintln!("no headless surface; not run");
+            return;
+        };
+        match SwapchainTarget::new(&mut ctx, surface, SIZE, PresentMode::Fifo) {
+            Ok(mut target) => {
+                // Destroyed after a failure too: a device let go while it
+                // still draws can end the process before the test is named.
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    body(&mut ctx, &mut target)
+                }));
+                target.destroy(&mut ctx);
+                if let Err(failure) = ran {
+                    std::panic::resume_unwind(failure);
+                }
+            }
+            Err(e) => eprintln!("no swapchain ({e}); not run"),
+        }
+        // SAFETY: the swapchain built on it has been destroyed.
+        unsafe { crate::destroy_surface(&ctx, surface) };
+        let errors: Vec<_> = ctx
+            .validation_messages()
+            .into_iter()
+            .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+            .collect();
+        assert!(errors.is_empty(), "validation errors: {errors:?}");
+    }
+
+    fn draw(ctx: &mut VulkanContext, target: &mut SwapchainTarget) {
+        target
+            .submit(ctx, &Batch::new(), PassDescriptor::clear([0.0; 4]))
+            .expect("submit");
+    }
+
+    /// More frames than there are slots and images, so that each is used again.
+    fn present_some(ctx: &mut VulkanContext, target: &mut SwapchainTarget) {
+        for _ in 0..6 {
+            target.acquire(ctx).expect("acquire");
+            draw(ctx, target);
+            target.present(ctx).expect("present");
+        }
+    }
+
+    /// The old swapchain is retired by the attempt, so naming it again, or
+    /// drawing with it, is an error of the caller's.
+    #[test]
+    fn a_swapchain_that_could_not_be_made_is_made_by_the_next_frame() {
+        with_target(|ctx, target| {
+            present_some(ctx, target);
+            target.refuse_next = true;
+            let wider = Extent2D::new(32, 16);
+            target.reconfigure(ctx, wider).expect_err("refused");
+            assert_eq!(target.swapchain, vk::SwapchainKHR::null());
+            assert_eq!(target.extent(), SIZE);
+            assert!(target.present(ctx).is_err(), "nothing is acquired");
+            present_some(ctx, target);
+            assert_eq!(target.extent(), wider, "the size asked for");
+            assert!(target.wanted.is_none(), "and it is asked for once");
+
+            // Twice in a row, the second time from an acquisition.
+            target.refuse_next = true;
+            target.set_keep_contents(ctx, true).expect_err("refused");
+            assert!(!target.keep_contents, "the setting is as it was");
+            target.refuse_next = true;
+            target.acquire(ctx).map(|_| ()).expect_err("refused");
+            present_some(ctx, target);
+            assert_eq!(target.stale_rebuilds(), 0, "all of it was asked for");
+            assert_eq!(target.presented_frames(), 18);
+
+            // And with a frame acquired, which goes with its swapchain.
+            target.acquire(ctx).expect("acquire");
+            target.refuse_next = true;
+            target.reconfigure(ctx, SIZE).expect_err("refused");
+            present_some(ctx, target);
+
+            // Destroyed with no swapchain.
+            target.refuse_next = true;
+            target.reconfigure(ctx, SIZE).expect_err("refused");
+        });
+    }
+
+    /// An acquisition signals a semaphore, which has to be waited on before it
+    /// is given to another.
+    #[test]
+    fn a_frame_acquired_and_not_drawn_can_be_reconfigured_away() {
+        with_target(|ctx, target| {
+            for drawn in [false, true, false, false, true, true] {
+                target.acquire(ctx).expect("acquire");
+                if drawn {
+                    draw(ctx, target);
+                }
+                target.reconfigure(ctx, SIZE).expect("reconfigure");
+                assert!(target.present(ctx).is_err(), "the frame is given up");
+            }
+            present_some(ctx, target);
+        });
+    }
+
+    /// `layers` triangles over all of a target.
+    fn heavy(layers: usize) -> Batch {
+        let mut batch = Batch::new();
+        for _ in 0..layers {
+            let (corners, faces) = ([[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]], [0, 1, 2]);
+            let shade = emblema_hal::Material::solid([0.1; 4]);
+            batch
+                .push(&corners, &faces, shade, emblema_hal::BlendMode::SrcOver)
+                .expect("push");
+        }
+        batch
+    }
+
+    fn draw_heavy(ctx: &mut VulkanContext, target: &mut SwapchainTarget, layers: usize) {
+        target
+            .submit(ctx, &heavy(layers), PassDescriptor::clear([0.0; 4]))
+            .expect("submit");
+    }
+
+    /// Runs `body` with a target whose rebuilds wait for nothing, and a number
+    /// of layers that keeps the GPU drawing for some time: a frame still
+    /// drawing when the limit is over stands in for a GPU that hangs.
+    fn with_slow_frames(body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget, usize)) {
+        with_target(|ctx, target| {
+            target.reconfigure(ctx, LARGE).expect("reconfigure");
+            let mut layers = 16;
+            while layers <= 4096 {
+                target.acquire(ctx).expect("acquire");
+                draw_heavy(ctx, target, layers);
+                let started = std::time::Instant::now();
+                target
+                    .wait_for_serial(ctx, target.last_serial())
+                    .expect("wait");
+                let took = started.elapsed();
+                target.present(ctx).expect("present");
+                if took > Duration::from_millis(20) {
+                    target.rebuild_limit = Duration::ZERO;
+                    body(ctx, target, layers);
+                    return;
+                }
+                layers *= 2;
+            }
+            eprintln!("no frame takes long enough; not run");
+        });
+    }
+
+    const LARGE: Extent2D = Extent2D::new(1024, 1024);
+
+    fn timed_out(result: Result<()>) {
+        assert!(matches!(result, Err(Error::Timeout { .. })), "{result:?}");
+    }
+
+    /// The frame goes, the swapchain stays, and the next acquisition makes
+    /// the one that was asked for.
+    #[test]
+    fn a_rebuild_past_its_limit_is_a_timeout_that_can_be_tried_again() {
+        with_slow_frames(|ctx, target, layers| {
+            for again_by_acquiring in [false, true] {
+                target.acquire(ctx).expect("acquire");
+                draw_heavy(ctx, target, layers);
+                let swapchain = target.swapchain;
+                let rebuilds = target.stale_rebuilds();
+                timed_out(target.reconfigure(ctx, SIZE));
+                assert!(target.unsettled.is_some());
+                assert_eq!(target.swapchain, swapchain, "nothing is torn down");
+                assert!(target.in_flight().count() > 0);
+                assert_eq!(target.extent(), LARGE);
+                assert!(target.acquired.is_none(), "the frame is given up");
+
+                target.rebuild_limit = FRAME_WAIT_TIMEOUT;
+                if !again_by_acquiring {
+                    target.reconfigure(ctx, SIZE).expect("reconfigure");
+                }
+                present_some(ctx, target);
+                assert!(target.unsettled.is_none());
+                assert_eq!(target.surface_extent(), SIZE);
+                assert_eq!(target.stale_rebuilds(), rebuilds, "it was asked for");
+                target.reconfigure(ctx, LARGE).expect("reconfigure");
+                target.rebuild_limit = Duration::ZERO;
+            }
+            // Destroyed with the wait not over.
+            target.acquire(ctx).expect("acquire");
+            draw_heavy(ctx, target, layers);
+            timed_out(target.reconfigure(ctx, SIZE));
+        });
+    }
+
+    /// Its semaphore is being waited on from then, so neither the frame nor
+    /// the semaphore may be used until that is over.
+    #[test]
+    fn an_undrawn_frame_is_given_up_by_a_rebuild_that_times_out() {
+        with_slow_frames(|ctx, target, layers| {
+            target.acquire(ctx).expect("acquire");
+            // Beside the swapchain: presenting a frame may wait for it.
+            let desc = emblema_hal::TextureDescriptor::offscreen(LARGE, PixelFormat::Rgba8Unorm);
+            let mut beside = ctx.create_texture(&desc).expect("texture");
+            let clear = PassDescriptor::clear([0.0; 4]);
+            let fence = ctx
+                .submit_batch_deferred(&mut beside, &heavy(layers), clear)
+                .expect("submit");
+            timed_out(target.reconfigure(ctx, LARGE));
+            assert!(target.acquired.is_none());
+            assert!(target.stale, "no acquisition before a rebuild");
+            target.rebuild_limit = FRAME_WAIT_TIMEOUT;
+            present_some(ctx, target);
+            ctx.retire_fence(fence);
+            ctx.destroy_texture(beside);
+        });
+    }
+
+    /// The wait taken up again covers what was submitted since.
+    #[test]
+    fn a_wait_taken_up_again_is_for_later_frames_too() {
+        with_slow_frames(|ctx, target, layers| {
+            target.acquire(ctx).expect("acquire");
+            draw_heavy(ctx, target, layers);
+            timed_out(target.settle(ctx, Duration::ZERO));
+            target.present(ctx).expect("present");
+            target.acquire(ctx).expect("acquire");
+            draw_heavy(ctx, target, layers * 2);
+            target.settle(ctx, FRAME_WAIT_TIMEOUT).expect("settle");
+            let done = target.completed_serial(ctx).expect("completed");
+            assert_eq!(done, target.last_serial());
+            target.present(ctx).expect("present");
+        });
     }
 }
 
