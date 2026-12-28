@@ -389,9 +389,33 @@ pub struct PathBuilder {
     rounded_rect: Option<(Rect, f32)>,
 }
 
+/// The most verbs, and the most points, [`PathBuilder::with_capacity`] sets
+/// aside. A path past this has grown a few times by its end, which is nothing
+/// beside filling it.
+const MAX_RESERVED: usize = 4096;
+
 impl PathBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A builder with room for `verbs` verbs and `points` points, which spares
+    /// a caller that knows them the growing as they are added.
+    ///
+    /// Only a hint. A path may outgrow it, and no more than 4096 of either is
+    /// reserved however many are asked for, so a wrong count from a file costs
+    /// at most 36 KiB. The built path keeps what was reserved.
+    ///
+    /// A move, a line and a close are a verb each, with one, one and no
+    /// points; a quadratic is a verb and two points, a cubic a verb and three.
+    /// A path not begun by a move has one added. A
+    /// [conic](Self::conic_to) becomes quadratics, four for a quarter circle.
+    pub fn with_capacity(verbs: usize, points: usize) -> Self {
+        Self {
+            verbs: Vec::with_capacity(verbs.min(MAX_RESERVED)),
+            points: Vec::with_capacity(points.min(MAX_RESERVED)),
+            ..Self::default()
+        }
     }
 
     pub fn with_fill_rule(mut self, rule: FillRule) -> Self {
@@ -707,6 +731,44 @@ impl PathBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closed outline of `curves` cubics.
+    fn outline(mut b: PathBuilder, curves: usize) -> PathBuilder {
+        b.move_to(Vec2::ZERO);
+        for i in 0..curves {
+            let x = i as f32;
+            b.cubic_to(Vec2::new(x, 1.0), Vec2::new(x, 2.0), Vec2::new(x, 3.0));
+        }
+        b.close();
+        b
+    }
+
+    #[test]
+    fn a_builder_sized_ahead_does_not_grow() {
+        let b = PathBuilder::with_capacity(12, 31);
+        let reserved = (b.verbs.capacity(), b.points.capacity());
+        assert!(reserved.0 >= 12 && reserved.0 < 24, "{reserved:?}");
+        assert!(reserved.1 >= 31 && reserved.1 < 62, "{reserved:?}");
+        let path = outline(b, 10).build();
+        assert_eq!((path.verbs.len(), path.points.len()), (12, 31));
+        // By capacity: a block can grow where it is, and keep its address.
+        assert_eq!((path.verbs.capacity(), path.points.capacity()), reserved);
+    }
+
+    #[test]
+    fn a_wrong_size_changes_nothing() {
+        let expected = outline(PathBuilder::new(), 10).build();
+        for (verbs, points) in [(0, 0), (1, 2), (usize::MAX, usize::MAX), (12, usize::MAX)] {
+            let b = PathBuilder::with_capacity(verbs, points);
+            let most = 2 * MAX_RESERVED;
+            assert!(b.verbs.capacity() < most && b.points.capacity() < most);
+            assert_eq!(
+                outline(b, 10).build(),
+                expected,
+                "{verbs} verbs, {points} points"
+            );
+        }
+    }
 
     #[test]
     fn verb_point_counts_match_what_the_builder_pushes() {
