@@ -1383,12 +1383,12 @@ fn sat(c: vec3<f32>) -> f32 {
 fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
     let low = min(c.r, min(c.g, c.b));
     let high = max(c.r, max(c.g, c.b));
-    if (high <= low) {
-        // A flat color has no saturation to scale, so it stays flat at zero
-        // rather than being given one arbitrarily.
-        return vec3<f32>(0.0);
-    }
-    return (c - vec3<f32>(low)) * s / (high - low);
+    // A flat color has no saturation to scale and stays flat at zero: nothing
+    // over the floor below. Not a branch around a division by zero, which the
+    // BXE-4-32's GLES compiler (1.19@6345021) does not seem to keep to: with
+    // one, a draw came out wrong where it was transparent, by up to 204 levels
+    // in `Hue`.
+    return (c - vec3<f32>(low)) * s / max(high - low, 1e-8);
 }
 
 /// The non-separable blend functions, which mix the channels.

@@ -177,10 +177,7 @@ float sat(vec3 c_2) {
 vec3 set_sat(vec3 c_3, float s) {
     float low_4 = min(c_3.x, min(c_3.y, c_3.z));
     float high_4 = max(c_3.x, max(c_3.y, c_3.z));
-    if ((high_4 <= low_4)) {
-        return vec3(0.0);
-    }
-    return (((c_3 - vec3(low_4)) * s) / vec3((high_4 - low_4)));
+    return (((c_3 - vec3(low_4)) * s) / vec3(max((high_4 - low_4), 1e-8)));
 }
 
 float lum(vec3 c_4) {
