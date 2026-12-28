@@ -143,9 +143,9 @@ pub struct Vertex {
     pub uv: [f32; 2],
     /// A color multiplied into whatever the material produced, **premultiplied**.
     ///
-    /// Opaque white for everything but a mesh a caller colored, and white is
-    /// the identity, so a fill pays for this in bandwidth rather than in a
-    /// second path. Sixteen bytes per vertex: at fifty thousand vertices a
+    /// A plain fill's own color, so that fills of different colors are one
+    /// draw ([`Batch::join_draws`]); a caller's for a mesh; and otherwise
+    /// opaque white, the identity. Sixteen bytes per vertex: at fifty thousand vertices a
     /// frame, which is a great deal of two-dimensional geometry, that is under
     /// fifty megabytes a second against a tiler already spending ten times
     /// that on the framebuffer alone. A second vertex layout and a second
@@ -204,6 +204,9 @@ const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 pub struct BatchDraw {
     pub first_index: u32,
     pub index_count: u32,
+    /// What the draw is filled with, before its vertices' colors multiply it:
+    /// for most plain fills opaque white, their color being on them (see
+    /// [`Batch::push_mesh_tinted`] for which).
     pub material: Material,
     /// A function applied to the material's color before the blend.
     ///
@@ -332,16 +335,15 @@ impl BatchDraw {
     ///   reordered away.
     /// - **No color filter.** A matrix or a blend filter can take alpha below
     ///   one after the material produced it.
-    /// - **`Modulate` tinting.** It is the identity against the white a solid
-    ///   fill carries; another mode is a second color this cannot see.
-    /// - **Every vertex carrying white.** A vertex color multiplies the
-    ///   material, so a translucent one makes a translucent draw out of an
-    ///   opaque material -- and `Material::Solid` is exactly the pairing
-    ///   `draw_vertices` produces for a caller's mesh. This is why the vertex
+    /// - **`Modulate` tinting.** Its alpha is the product of the material's
+    ///   and the vertices'; another mode is a second color this cannot see.
+    /// - **Every vertex opaque.** A vertex color multiplies the material, so a
+    ///   translucent one makes a translucent draw out of an opaque material
+    ///   -- and `Material::Solid` is exactly the pairing `draw_vertices`
+    ///   produces for a caller's mesh, and a plain fill's own color is on its
+    ///   vertices too ([`Batch::push_mesh_tinted`]). This is why the vertex
     ///   buffer is a parameter: the material cannot answer it, and the draw
-    ///   does not hold it. Refused for any non-white color rather than only a
-    ///   translucent one, since a colored-but-opaque vertex still has to be
-    ///   read to know that, and it costs nothing to say no.
+    ///   does not hold it.
     /// - **Unclipped.** A `Narrow` or `Widen` draw writes the stencil rather
     ///   than color and is sequencing, not content. A clipped `Content` draw
     ///   writes color but depends on stencil state that the draws around it
@@ -398,20 +400,13 @@ impl BatchDraw {
             }
         }
         // Two shared vertices, which is what sharing an edge means.
-        let shared: Vec<u32> = left.iter().copied().filter(|i| right.contains(i)).collect();
-        if shared.len() != 2 {
+        let mut both = left.iter().filter(|i| right.contains(i));
+        let (Some(&one), Some(&two), None) = (both.next(), both.next(), both.next()) else {
             return None;
-        }
-
-        let mut distinct: Vec<u32> = Vec::with_capacity(4);
-        for &i in six {
-            if !distinct.contains(&i) {
-                distinct.push(i);
-            }
-        }
-        if distinct.len() != 4 {
-            return None;
-        }
+        };
+        // So the right one has a single corner that the left has not.
+        let other = right.iter().find(|i| !left.contains(i))?;
+        let distinct = [left[0], left[1], left[2], *other];
 
         let at = |index: u32| -> Option<[f32; 2]> {
             let v = vertices.get(index as usize)?;
@@ -460,8 +455,8 @@ impl BatchDraw {
 
         // The shared pair must be opposite corners. Sharing a side leaves both triangles
         // on one half of the quad.
-        let a = quadrant(at(shared[0])?)?;
-        let b = quadrant(at(shared[1])?)?;
+        let a = quadrant(at(one)?)?;
+        let b = quadrant(at(two)?)?;
         if a + b != 3 {
             return None;
         }
@@ -508,6 +503,10 @@ impl BatchDraw {
         {
             return false;
         }
+        // Written twice, the same; and a plain fill's alpha is on its vertices.
+        if self.blend == BlendMode::Src {
+            return true;
+        }
         // Premultiplied, and interpolated across the triangle -- so a single translucent
         // corner makes part of the draw translucent however opaque its material is.
         let first = self.first_index as usize;
@@ -522,7 +521,6 @@ impl BatchDraw {
             }
         }
         match self.blend {
-            BlendMode::Src => true,
             // `VertexGradient` shades opaque white, and the tint above is
             // `Modulate`, so the result's alpha *is* the vertex alpha -- which
             // the loop has just checked. `Material::is_opaque` cannot say so:
@@ -538,6 +536,12 @@ impl BatchDraw {
     }
 
     pub fn occludes(&self, vertices: &[Vertex], indices: &[u32]) -> bool {
+        // Last, because it is the only test here that reads a buffer.
+        self.may_occlude() && self.vertices_are_opaque(vertices, indices)
+    }
+
+    /// [`Self::occludes`] but for the vertices' colors.
+    fn may_occlude(&self) -> bool {
         self.stencil == ClipState::UNCLIPPED
             && matches!(self.blend, BlendMode::Src | BlendMode::SrcOver)
             && self.filter == ColorFilter::None
@@ -545,17 +549,15 @@ impl BatchDraw {
             && self.opacity >= 1.0
             && !self.paint_at_texture_coords
             && matches!(self.material, Material::Solid(color) if color[3] >= 1.0)
-            // Last, because it is the only test here that reads a buffer.
-            && self.vertices_are_white(vertices, indices)
     }
 
-    /// Whether every vertex this draw names carries white, the identity for a
-    /// color that multiplies the material.
+    /// Whether every vertex this draw names is opaque, so that an opaque
+    /// material multiplied by their colors is as well.
     ///
     /// A draw naming a vertex or an index that is not there answers no. That
     /// cannot happen in a batch this crate built, and a predicate whose wrong
     /// answer is a wrong picture does not get to assume it.
-    fn vertices_are_white(&self, vertices: &[Vertex], indices: &[u32]) -> bool {
+    fn vertices_are_opaque(&self, vertices: &[Vertex], indices: &[u32]) -> bool {
         let first = self.first_index as usize;
         let Some(end) = first.checked_add(self.index_count as usize) else {
             return false;
@@ -565,7 +567,28 @@ impl BatchDraw {
         };
         range
             .iter()
-            .all(|&i| vertices.get(i as usize).is_some_and(|v| v.color == WHITE))
+            .all(|&i| vertices.get(i as usize).is_some_and(|v| v.color[3] >= 1.0))
+    }
+
+    /// Whether `next` is the rest of this draw: its triangles come right
+    /// after, and nothing else differs. See [`Batch::join_draws`].
+    fn goes_on_in(&self, next: &Self) -> bool {
+        self.first_index.checked_add(self.index_count) == Some(next.first_index)
+            && self.destination.is_none()
+            && next.destination.is_none()
+            && (self.onto_opaque || !self.blend.needs_advanced_equation())
+            && self.blend == next.blend
+            && self.clip == next.clip
+            && self.stencil == next.stencil
+            && self.filter == next.filter
+            && self.tint_blend == next.tint_blend
+            && self.opacity == next.opacity
+            && self.paint_at_texture_coords == next.paint_at_texture_coords
+            && self.onto_opaque == next.onto_opaque
+            && self.offset == next.offset
+            && self.dither_from == next.dither_from
+            // Last, as the one that can be long to compare.
+            && self.material == next.material
     }
 
     /// Whether the draw is dithered and its pass starts off the dither's tile.
@@ -860,6 +883,11 @@ pub struct Batch {
     blended: Option<[f32; 4]>,
     /// See [`Self::set_onto_opaque`].
     onto_opaque: bool,
+    /// The color the last draw's vertices were given for it, where they were;
+    /// see [`Self::push_mesh_tinted`].
+    last_color: Option<[f32; 4]>,
+    /// See [`Self::keep_colors_in_materials`].
+    colors_in_materials: bool,
 }
 
 /// What [`Batch::within`] takes, or may.
@@ -1023,6 +1051,17 @@ pub struct EffectBlock {
 impl Batch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Leave a plain fill's color in its material, where every other kind of
+    /// draw has its paint, in place of moving it to its vertices.
+    ///
+    /// The two are claimed to be the same picture, and rendering both is the
+    /// way to check it, which needs a way to turn it off. Hidden because no
+    /// frame wants it.
+    #[doc(hidden)]
+    pub fn keep_colors_in_materials(&mut self) {
+        self.colors_in_materials = true;
     }
 
     /// Name the slot holding what is under the draws to come: each of them
@@ -1302,6 +1341,13 @@ impl Batch {
     /// Append a mesh, saying how its vertex colors combine with the material,
     /// and what the result is faded by: see [`BatchDraw::opacity`].
     ///
+    /// A [`Material::Solid`] over white vertices is kept the other way about,
+    /// the color on the vertices and the material white, which is what lets
+    /// [`Self::join_draws`] make one draw of many colors. Not where the draw
+    /// has a color filter or another tint blend, writes no color, reads the
+    /// destination, in the shader or through the device's advanced blend, or
+    /// has a color that is not finite.
+    ///
     /// Separate from [`Self::push_mesh`] rather than an extra parameter on it,
     /// for the reason [`Self::push_clipped`] is separate: the mode is
     /// `Modulate` for everything that does not ask, white being the identity
@@ -1349,7 +1395,6 @@ impl Batch {
         })?;
         let first_index = self.indices.len() as u32;
 
-        self.vertices.extend_from_slice(vertices);
         self.indices.extend(indices.iter().map(|i| i + base));
 
         // A draw that differs from the one before it in nothing a backend can
@@ -1432,6 +1477,41 @@ impl Batch {
             // a draw at most.
             self.blended = both.map(|(last, own)| around(last, own)).or(own);
         }
+        // A plain fill's color goes on its vertices, which are white, and its
+        // material is white in place of them: the product is the same, and
+        // fills of different colors are then draws that differ in nothing.
+        // Here and not once the pass is finished, since the vertices of a
+        // drawing of many small shapes are too much memory to go over again.
+        //
+        // Not joined here all the same, but once the pass is finished; see
+        // `join_draws`.
+        let mut material = material;
+        let color = match material {
+            Material::Solid([r, g, b, a])
+                if !self.colors_in_materials
+                    && filter == ColorFilter::None
+                    && tint_blend == BlendMode::Modulate
+                    && stencil.role.writes_color()
+                    && destination.is_none()
+                    && (onto_opaque || !blend.needs_advanced_equation())
+                    && vertices.iter().all(|v| v.color == WHITE) =>
+            {
+                // An infinite one is a number only until it is interpolated.
+                Some([r * a, g * a, b * a, a]).filter(|c| c.iter().all(|v| v.is_finite()))
+            }
+            _ => None,
+        };
+        // Copied and then colored, the few vertices of a shape being in the
+        // cache still: storing them once, a field at a time, was slower.
+        self.vertices.extend_from_slice(vertices);
+        if let Some(color) = color {
+            material = Material::Solid(WHITE);
+            for vertex in &mut self.vertices[base as usize..] {
+                vertex.color = color;
+            }
+        }
+        joins &= std::mem::replace(&mut self.last_color, color) == color;
+
         if let Some(last) = self.draws.last_mut().filter(|_| joins) {
             if last.first_index + last.index_count == first_index
                 && last.material == material
@@ -1512,6 +1592,7 @@ impl Batch {
         self.draws.clear();
         self.reaches.clear();
         self.blended = None;
+        self.last_color = None;
         self.onto_opaque = false;
         self.forget_destination();
         self.since_copy = None;
@@ -1692,6 +1773,48 @@ impl Batch {
         }
     }
 
+    /// Join each draw to the one before it where they differ in nothing a
+    /// backend sets. How many draws went.
+    ///
+    /// Plain fills of different colors do not differ, their colors being on
+    /// their vertices, and a drawing of many small ones is mostly runs of
+    /// them: a frame of 14,000 draws became 256, with one material block, one
+    /// binding and one draw call for each.
+    ///
+    /// For a finished pass, after [`Self::cull_occluded`], which is why
+    /// pushing them did not join them: a rectangle joined to its neighbors
+    /// hides nothing that culling can tell, and [`Self::within`] passes over
+    /// whole draws by where they lie.
+    ///
+    /// The order of the triangles is untouched, so the blend unit sees what it
+    /// did before. Left alone are draws that read their destination, in the
+    /// shader or through the device's advanced blend, since which of those may
+    /// join depends on where they lie.
+    pub fn join_draws(&mut self) -> usize {
+        let count = self.draws.len();
+        let mut reaches = std::mem::take(&mut self.reaches);
+        let mut kept = 0;
+        for index in 1..count {
+            let (before, after) = self.draws.split_at_mut(index);
+            let (onto, draw) = (&mut before[kept], &after[0]);
+            if onto.goes_on_in(draw) {
+                onto.index_count += draw.index_count;
+                reaches[kept] = reaches[kept].zip(reaches[index]).map(|(a, b)| around(a, b));
+            } else {
+                kept += 1;
+                if kept != index {
+                    self.draws.swap(kept, index);
+                    reaches.swap(kept, index);
+                }
+            }
+        }
+        self.draws.truncate(kept + 1);
+        reaches.truncate(kept + 1);
+        self.reaches = reaches;
+        self.last_color = None;
+        count - self.draws.len()
+    }
+
     /// Draw everything in `other` after what is here. Both name texture slots
     /// of one table.
     pub fn append(&mut self, other: &Self) {
@@ -1709,6 +1832,7 @@ impl Batch {
         self.forget_destination();
         self.since_copy = None;
         self.blended = None;
+        self.last_color = None;
     }
 
     pub fn vertices(&self) -> &[Vertex] {
@@ -1848,6 +1972,23 @@ impl Batch {
             return 0;
         }
         let whole = Scissor::covering(extent);
+        // What a draw covers, where it hides what is under it. Asked of every
+        // draw, so what reads its buffers comes last, and what reads all of
+        // its vertices after what tells a rectangle by its length.
+        let hides = |batch: &Self, draw: &BatchDraw| {
+            if !draw.may_occlude() {
+                return None;
+            }
+            draw.covered(&batch.vertices, &batch.indices, extent)
+                .filter(|_| draw.occludes(&batch.vertices, &batch.indices))
+        };
+        // Most often none does, and then there is nothing to rewrite.
+        if !self.draws[1..]
+            .iter()
+            .any(|draw| hides(self, draw).is_some())
+        {
+            return 0;
+        }
 
         let mut blockers: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
         let mut near: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
@@ -1859,10 +2000,7 @@ impl Batch {
 
         for index in (0..self.draws.len()).rev() {
             let draw = self.draws[index].clone();
-            let covered = draw
-                .occludes(&self.vertices, &self.indices)
-                .then(|| draw.covered(&self.vertices, &self.indices, extent))
-                .flatten();
+            let covered = hides(self, &draw);
 
             // A draw that writes the stencil is sequencing rather than content: its
             // effect is not confined to the pixels it colors, so narrowing its scissor
@@ -2021,6 +2159,240 @@ mod tests {
         assert_eq!(batch.copy_serving(None), Some(9));
         batch.clear();
         assert_eq!(batch.copy_serving(None), None);
+    }
+
+    /// A square of `color` at `at`, clipped to `clip`.
+    fn colored(batch: &mut Batch, at: f32, color: [f32; 4], blend: BlendMode, clip: ClipState) {
+        batch
+            .push_with(
+                &square([at, 0.0], 0.25),
+                &[0, 1, 2],
+                Material::Solid(color),
+                ColorFilter::None,
+                blend,
+                None,
+                clip,
+            )
+            .expect("push");
+    }
+
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const FAINT: [f32; 4] = [0.5, 1.0, 0.0, 0.5];
+    const TINT: ColorFilter = ColorFilter::Blend {
+        color: FAINT,
+        mode: BlendMode::SrcATop,
+    };
+
+    #[test]
+    fn plain_colors_become_one_draw_and_keep_their_colors() {
+        let mut batch = Batch::new();
+        for (at, color) in [(-1.0, RED), (-0.5, FAINT), (0.0, WHITE), (0.5, FAINT)] {
+            colored(
+                &mut batch,
+                at,
+                color,
+                BlendMode::SrcOver,
+                ClipState::UNCLIPPED,
+            );
+        }
+        assert_eq!(batch.draws().len(), 4);
+        assert_eq!(batch.join_draws(), 3);
+        let draw = &batch.draws()[0];
+        assert_eq!((draw.first_index, draw.index_count), (0, 12));
+        assert_eq!(draw.material, Material::Solid(WHITE));
+        let premultiplied = [0.25, 0.5, 0.0, 0.5];
+        let colors: Vec<_> = batch.vertices().iter().map(|v| v.color).collect();
+        for (of, want) in colors
+            .chunks(3)
+            .zip([RED, premultiplied, WHITE, premultiplied])
+        {
+            assert_eq!(of, [want; 3]);
+        }
+        // Around all of them, for whoever asks where the draw lies.
+        assert_eq!(batch.reaches, [Some([-1.0, 0.0, 0.75, 0.25])]);
+        // Done once, there is nothing left to do.
+        assert_eq!(batch.join_draws(), 0);
+    }
+
+    /// A draw between two of a kind, and one with nothing to join, is as it
+    /// was, down to its material.
+    #[test]
+    fn what_differs_in_more_than_color_is_left_alone() {
+        let over = BlendMode::SrcOver;
+        let plain = ClipState::UNCLIPPED;
+        let shaped = ClipState::content(1);
+        for (blend, clip) in [
+            (BlendMode::Plus, plain),
+            (over, shaped),
+            // Which of two the device may blend in one draw is for `push` to
+            // say, by where they lie.
+            (BlendMode::Overlay, plain),
+        ] {
+            let mut batch = Batch::new();
+            colored(&mut batch, -1.0, RED, over, plain);
+            colored(&mut batch, -0.5, FAINT, blend, clip);
+            colored(&mut batch, 0.0, RED, over, plain);
+            let before = batch.clone();
+            assert_eq!(batch.join_draws(), 0, "{blend:?}");
+            assert_eq!(batch.vertices(), before.vertices());
+            for (now, then) in batch.draws().iter().zip(before.draws()) {
+                assert_eq!(now.material, then.material);
+            }
+        }
+    }
+
+    /// Two meshes of one shape and place, alike but for what `change` does to
+    /// the second, and how many draws they are joined.
+    fn joined(change: impl Fn(&mut BatchDraw)) -> usize {
+        let mut batch = Batch::new();
+        for _ in 0..2 {
+            let clip = ClipState::UNCLIPPED;
+            colored(&mut batch, 0.0, RED, BlendMode::SrcOver, clip);
+            // As drawn from two calls that `push` had a reason to keep apart.
+            batch.last_color = None;
+        }
+        assert_eq!(batch.draws.len(), 2);
+        change(&mut batch.draws[1]);
+        batch.join_draws();
+        batch.draws.len()
+    }
+
+    #[test]
+    fn draws_are_joined_only_where_everything_else_agrees() {
+        assert_eq!(joined(|_| {}), 1, "the ones below differ from this");
+        assert_eq!(joined(|d| d.first_index += 3), 2, "not the next indices");
+        assert_eq!(joined(|d| d.blend = BlendMode::Plus), 2);
+        assert_eq!(joined(|d| d.clip = Some(Scissor::new(0, 0, 4, 4))), 2);
+        assert_eq!(joined(|d| d.stencil = ClipState::content(1)), 2);
+        assert_eq!(joined(|d| d.filter = TINT), 2);
+        assert_eq!(joined(|d| d.tint_blend = BlendMode::Plus), 2);
+        assert_eq!(joined(|d| d.opacity = 0.5), 2);
+        assert_eq!(joined(|d| d.paint_at_texture_coords = true), 2);
+        assert_eq!(joined(|d| d.onto_opaque = true), 2);
+        assert_eq!(joined(|d| d.offset = Some([8, 0])), 2);
+        assert_eq!(joined(|d| d.dither_from = [1, 0]), 2);
+        assert_eq!(joined(|d| d.material = Material::Solid(RED)), 2);
+        assert_eq!(joined(|d| d.destination = Some(0)), 2);
+    }
+
+    /// A device's advanced blend may need a barrier between two draws that
+    /// overlap, which `push` keeps apart for it. Joining must not undo that,
+    /// and does not where the mode is left to the factors for an opaque target.
+    #[test]
+    fn overlapping_advanced_blends_stay_apart() {
+        for (opaque, blend, draws) in [
+            (false, BlendMode::Overlay, 2),
+            (false, BlendMode::Multiply, 2),
+            (true, BlendMode::Multiply, 1),
+        ] {
+            let mut batch = Batch::new();
+            batch.set_onto_opaque(opaque);
+            for _ in 0..2 {
+                colored(&mut batch, 0.0, RED, blend, ClipState::UNCLIPPED);
+            }
+            batch.join_draws();
+            assert_eq!(batch.draws().len(), draws, "{blend:?}, {opaque}");
+        }
+    }
+
+    /// Where a color stays in the material.
+    #[test]
+    fn a_color_that_cannot_move_stays_in_its_material() {
+        let stays = |color, filter, tint_blend| {
+            let mut batch = Batch::new();
+            let vertices = TRI.map(|at| Vertex::new(at, [0.0; 2]));
+            batch
+                .push_mesh_tinted(
+                    &vertices,
+                    &[0, 1, 2],
+                    Material::Solid(color),
+                    filter,
+                    BlendMode::SrcOver,
+                    None,
+                    ClipState::UNCLIPPED,
+                    tint_blend,
+                    1.0,
+                    false,
+                )
+                .expect("push");
+            let white = batch.vertices().iter().all(|v| v.color == WHITE);
+            let own = matches!(batch.draws()[0].material, Material::Solid(c) if c == color);
+            assert_eq!(white, own, "in one place and not in two");
+            own
+        };
+        let (none, modulate) = (ColorFilter::None, BlendMode::Modulate);
+        assert!(!stays(RED, none, modulate));
+        assert!(stays(RED, TINT, modulate));
+        // The operands of any other are not to trade places.
+        assert!(stays(RED, none, BlendMode::SrcOver));
+        // Interpolated, an infinity is not a number.
+        assert!(stays([f32::INFINITY, 0.0, 0.0, 1.0], none, modulate));
+        assert!(stays([0.5, 0.0, 0.0, f32::INFINITY], none, modulate));
+        assert!(stays([f32::MAX, 0.0, 0.0, 2.0], none, modulate));
+    }
+
+    /// Replacing is the same done twice, whatever the alpha.
+    #[test]
+    fn a_translucent_replacement_splits() {
+        for (blend, splits) in [(BlendMode::Src, true), (BlendMode::SrcOver, false)] {
+            let mut batch = Batch::new();
+            colored(&mut batch, 0.0, FAINT, blend, ClipState::UNCLIPPED);
+            let draw = &batch.draws()[0];
+            assert_eq!(
+                draw.splits_safely(batch.vertices(), batch.indices()),
+                splits
+            );
+        }
+    }
+
+    /// A mesh's own colors multiply its material, and are not written over.
+    #[test]
+    fn a_mesh_with_colors_of_its_own_keeps_them() {
+        let mut batch = Batch::new();
+        let plain = ClipState::UNCLIPPED;
+        colored(&mut batch, -1.0, RED, BlendMode::SrcOver, plain);
+        let mesh = TRI.map(|at| Vertex::new(at, [0.0; 2]).with_color(FAINT));
+        batch
+            .push_mesh(
+                &mesh,
+                &[0, 1, 2],
+                Material::Solid(FAINT),
+                ColorFilter::None,
+                BlendMode::SrcOver,
+                None,
+                plain,
+            )
+            .expect("push");
+        assert_eq!(batch.join_draws(), 0);
+        assert_eq!(batch.vertices()[3].color, FAINT);
+    }
+
+    /// The pieces culling cuts a draw into read the same indices, and only the
+    /// one that a neighbor goes on from is joined to it.
+    #[test]
+    fn a_piece_of_a_draw_is_not_joined_to_another() {
+        let mut batch = Batch::new();
+        let plain = ClipState::UNCLIPPED;
+        colored(&mut batch, -0.5, FAINT, BlendMode::SrcOver, plain);
+        colored(&mut batch, 0.0, RED, BlendMode::SrcOver, plain);
+        batch.draws.insert(0, batch.draws[0].clone());
+        batch.reaches.insert(0, batch.reaches[0]);
+        assert_eq!(batch.join_draws(), 1);
+        let ranges = batch.draws().iter().map(|d| (d.first_index, d.index_count));
+        assert_eq!(ranges.collect::<Vec<_>>(), [(0, 3), (0, 6)]);
+    }
+
+    /// Joining waits for the pass to be finished: until then each is a draw
+    /// that can hide another, or be left out of a part of the pass.
+    #[test]
+    fn colors_are_draws_of_their_own_until_joined() {
+        let mut batch = Batch::new();
+        let plain = ClipState::UNCLIPPED;
+        for (at, color) in [(-1.0, RED), (-0.5, RED), (0.0, FAINT), (0.5, RED)] {
+            colored(&mut batch, at, color, BlendMode::SrcOver, plain);
+        }
+        let counts: Vec<_> = batch.draws().iter().map(|d| d.index_count).collect();
+        assert_eq!(counts, [6, 3, 3]);
     }
 
     /// What lies off the target is noted at its edge, a draw across all of
@@ -2961,12 +3333,15 @@ mod occlusion {
             "a translucent vertex color was called an occluder"
         );
 
-        // Opaque but colored is refused too: knowing it is opaque means reading
-        // it, and the predicate says no to anything it has to reason about.
+        // One corner is enough, the alpha being interpolated.
+        let mut corner = opaque;
+        corner[2] = corner[2].with_color([1.0, 0.0, 0.0, 0.25]);
+        assert!(!draw.occludes(&corner, &WHITE_TRI_INDICES));
+
         let tinted = vec![Vertex::at([0.0, 0.0]).with_color([1.0, 0.0, 0.0, 1.0]); 3];
         assert!(
-            !draw.occludes(&tinted, &WHITE_TRI_INDICES),
-            "a colored vertex was called an occluder"
+            draw.occludes(&tinted, &WHITE_TRI_INDICES),
+            "an opaque color on the vertices is as opaque as one in the material"
         );
     }
 
@@ -3475,13 +3850,19 @@ mod occlusion {
     #[test]
     fn nothing_the_predicate_cannot_prove_occludes() {
         // Translucent: the destination shows through, which is the whole
-        // question.
-        assert!(
-            !one(Material::solid([1.0, 1.0, 1.0, 0.5]), BlendMode::SrcOver)
-                .occludes(&white_tri(), &WHITE_TRI_INDICES)
-        );
-        assert!(!one(Material::solid([0.0; 4]), BlendMode::SrcOver)
-            .occludes(&white_tri(), &WHITE_TRI_INDICES));
+        // question. Of the draw as pushed, whose color is on its vertices.
+        for color in [[1.0, 1.0, 1.0, 0.5], [0.0; 4]] {
+            let mut batch = Batch::new();
+            let solid = Material::solid(color);
+            batch
+                .push(&TRI, &[0, 1, 2], solid, BlendMode::SrcOver)
+                .unwrap();
+            assert!(!batch.draws()[0].occludes(batch.vertices(), batch.indices()));
+        }
+        // And of one whose material has it.
+        let mut faint = one(Material::solid([1.0; 4]), BlendMode::SrcOver);
+        faint.material = Material::solid([1.0, 1.0, 1.0, 0.5]);
+        assert!(!faint.occludes(&white_tri(), &WHITE_TRI_INDICES));
 
         // A mode that reads the destination cannot have the destination moved
         // out from under it.
