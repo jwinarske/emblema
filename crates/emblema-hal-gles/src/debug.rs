@@ -67,9 +67,13 @@ const ADRENO_640: &str = "Adreno (TM) 640";
 /// The VisionFive 2's GPU, as Imagination's driver names it, all of it.
 const BXE_4_32: &str = "PowerVR B-Series BXE-4-32";
 
-/// What the shader compiler on the BXE-4-32 says, after its "For Shader N, "
-/// and "WARNING: S:L: ", word for word: it stops there.
-const BXE_4_32_INTERFACE_BLOCK: &str = "Interface block type in this shader";
+/// What the shader compiler on the BXE-4-32 says that is no error here, after
+/// its "For Shader N, " and "WARNING: S:L: ", word for word: it stops there.
+const BXE_4_32_WARNINGS: [&str; 2] = [
+    "Interface block type in this shader",
+    "Calls to any function that may require a gradient calculation inside a \
+     conditional block may return undefined results",
+];
 
 /// What begins ANGLE's renderer string, before the device it runs on.
 const ANGLE: &str = "ANGLE (";
@@ -100,10 +104,10 @@ impl Renderer {
     }
 }
 
-/// Whether `text` is the BXE-4-32 compiler's warning about an interface
-/// block, in the form it takes: "For Shader N, WARNING: S:L: " and the words,
-/// with or without the newline it ends with there.
-fn is_bxe_4_32_interface_warning(text: &str) -> bool {
+/// Whether `text` is one of the BXE-4-32 compiler's [`BXE_4_32_WARNINGS`], in
+/// the form they take: "For Shader N, WARNING: S:L: " and the words, with or
+/// without the newline they end with there.
+fn is_bxe_4_32_warning(text: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let Some(rest) = text.strip_prefix("For Shader ") else {
         return false;
@@ -120,7 +124,7 @@ fn is_bxe_4_32_interface_warning(text: &str) -> bool {
     digits(shader)
         && digits(string)
         && digits(line)
-        && words.strip_suffix('\n').unwrap_or(words) == BXE_4_32_INTERFACE_BLOCK
+        && BXE_4_32_WARNINGS.contains(&words.strip_suffix('\n').unwrap_or(words))
 }
 
 /// The one message Qualcomm's driver on the Adreno 640 files as an error
@@ -129,14 +133,14 @@ const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
 
 /// A driver message as it is kept.
 ///
-/// As the driver gave it, but for three. Qualcomm's GLES driver on the Adreno
-/// 640 (measured on an SA8155P, compiler E031.40.08.02, whose `GL_VERSION`
-/// is "OpenGL ES 3.2 " and names no driver version) reports "Packing
-/// allocations for resource %p" at high severity, from
+/// As the driver gave it, but for four, of three drivers. Qualcomm's GLES
+/// driver on the Adreno 640 (measured on an SA8155P, compiler E031.40.08.02,
+/// whose `GL_VERSION` is "OpenGL ES 3.2 " and names no driver version)
+/// reports "Packing allocations for resource %p" at high severity, from
 /// `GL_DEBUG_SOURCE_OTHER` with `GL_DEBUG_TYPE_PERFORMANCE`. A performance
 /// note is not an API error or undefined behavior, which is what high
-/// severity is for; every catalog scene drawn there drew right with it. It
-/// is kept, as a warning whose text begins with [`EXCUSED`].
+/// severity is for; every catalog scene drawn there drew right with it. It is
+/// kept, as a warning whose text begins with [`EXCUSED`].
 ///
 /// Imagination's GLES driver on the VisionFive 2's BXE-4-32 (`GL_VERSION`
 /// "OpenGL ES 3.2 build 1.19@6345021", the newest in StarFive's driver
@@ -150,6 +154,18 @@ const ADRENO_640_PACKING: &str = "Packing allocations for resource %p";
 /// fails to compile. The shader compiles, and `frame_loop`'s pixel checks
 /// pass with it there. It is kept, as a warning whose text begins with
 /// [`EXCUSED`].
+///
+/// The same compiler warns the same way that a "gradient calculation inside a
+/// conditional block may return undefined results" (#621). It names the two
+/// derivatives `sampled` in `solid.wgsl` takes under its test of the sampling
+/// mode, in the image and mesh variants. They would be undefined where the
+/// condition differed between the fragments of a draw, and it is read from
+/// the paint, which does not: naga's uniformity analysis, which naga leaves
+/// off for fragment shaders, passes the shader when it is turned on and made
+/// to look at calls as well (2026-12-27). It says nothing for a shader changed
+/// since, nor for a caller's own effect, which this driver compiles too: where
+/// one has a derivative under a condition that does differ, the warning is
+/// right, and excused all the same. Kept as the other is.
 ///
 /// ANGLE on Vulkan (measured in the Android emulator, "ANGLE
 /// 2.1.24303") reports "GPU stall due to ReadPixels" at high severity with
@@ -173,7 +189,7 @@ fn kept(
         && source == glow::DEBUG_SOURCE_SHADER_COMPILER
         && kind == glow::DEBUG_TYPE_OTHER
         && severity == glow::DEBUG_SEVERITY_HIGH
-        && is_bxe_4_32_interface_warning(text)
+        && is_bxe_4_32_warning(text)
     {
         return DebugMessage {
             severity: DebugSeverity::Warning,
@@ -489,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bxe_4_32_s_interface_block_warning_is_excused_and_only_there() {
+    fn only_two_warnings_of_the_bxe_4_32_s_are_excused_and_only_there() {
         let (compiler, other, high) = (
             glow::DEBUG_SOURCE_SHADER_COMPILER,
             glow::DEBUG_TYPE_OTHER,
@@ -500,6 +516,8 @@ mod tests {
         for text in [
             "For Shader 6, WARNING: 0:3: Interface block type in this shader\n",
             "For Shader 36, WARNING: 0:4: Interface block type in this shader",
+            "For Shader 51, WARNING: 0:222: Calls to any function that may require a \
+             gradient calculation inside a conditional block may return undefined results\n",
         ] {
             let excused = kept(bxe, compiler, other, 0, high, text);
             assert_eq!(excused.severity, DebugSeverity::Warning, "{text}");
@@ -538,6 +556,20 @@ mod tests {
                 "For Shader 6, WARNING: 0:3: something else",
             ),
             (bxe, compiler, other, "Interface block type in this shader"),
+            (
+                Renderer::Other,
+                compiler,
+                other,
+                "For Shader 51, WARNING: 0:222: Calls to any function that may require a \
+                 gradient calculation inside a conditional block may return undefined results\n",
+            ),
+            (
+                bxe,
+                compiler,
+                other,
+                "For Shader 51, WARNING: 0:222: Calls to any function that may require a \
+                 gradient calculation inside a conditional block\n",
+            ),
             (
                 bxe,
                 compiler,

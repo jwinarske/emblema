@@ -20,6 +20,13 @@ where the texture for it is no more than a quarter of the target. Two such
 textures at most between cuts, each holding what strips fit in it, and none in
 a layer.
 
+**A GLES framebuffer that comes out incomplete says why.** The error names what
+the driver had recorded since the last check, "out of memory" where it was
+that, with the size and the sample count. On the PowerVR BXE-4-32 (VisionFive 2) a second warning of the
+shader compiler is kept as a warning in a checked context, the one on a
+"gradient calculation inside a conditional block" (#621): the condition is the
+same for every fragment of a draw.
+
 **An image or a mesh read at the nearest texel is read through a nearest
 sampler.** So is a layer at its own size, and what a cut pass held when it is
 drawn back. They went through the linear sampler at a texel's center, which on
