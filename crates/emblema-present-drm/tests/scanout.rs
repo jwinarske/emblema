@@ -75,6 +75,9 @@ struct Recording {
     flips_to_withhold: usize,
     /// Flips a test has land, given to the target when it next asks.
     landed: Vec<FbHandle>,
+    /// How many more buffers the display takes before it declines the rest,
+    /// until this is `None` again. Here for the same reason.
+    imports_left: Option<usize>,
 }
 
 /// A display that records what it was asked to do and flips on demand.
@@ -179,6 +182,15 @@ impl ScanoutOutput for FakeOutput {
             return Err(emblema_hal::Error::Unsupported(
                 "this stand-in declines the memory",
             ));
+        }
+        match &mut log.imports_left {
+            Some(0) => {
+                return Err(emblema_hal::Error::Unsupported(
+                    "this stand-in declines the memory for now",
+                ));
+            }
+            Some(left) => *left -= 1,
+            None => {}
         }
         let fb = FbHandle(self.next_fb);
         self.next_fb += 1;
@@ -997,6 +1009,185 @@ fn a_size_no_mode_offers_is_refused_and_the_target_survives() {
     frame(&mut ctx, &mut target, &batch).expect("a frame after a refused resize");
 
     target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// A resize whose ring cannot be made leaves no ring, wherever in the ring it
+/// failed, and the next one that can be made is whole.
+///
+/// It used to leave the buffers made before the failure. The target was at
+/// the new size by then, so asking for that size again answered that there was
+/// nothing to do, and frames went on with a ring too short to turn over: the
+/// one after it ran out waited out the whole timeout for a slot.
+#[test]
+fn a_resize_that_fails_part_way_can_be_asked_for_again() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let batch = scene();
+    // How the ring is asked for after the failure: the same size again, the
+    // size it came from, a third, or by recovering the target.
+    let ways = [Some(MODES[1]), Some(MODES[0]), Some(MODES[2]), None];
+    let cases = (0..3)
+        .flat_map(|made| ways.map(|way| (made, way)))
+        .flat_map(|(made, way)| [false, true].map(|line| (made, way, line)));
+    for (made, way, line) in cases {
+        let what = format!("{made} buffers made, then {way:?}, a frame in line: {line}");
+        let (mut output, log) = FakeOutput::new(display_formats(&ctx));
+        output.ahead = 2;
+        let mut target =
+            DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("target");
+        target.set_frame_in_line(line).expect("the line");
+        for _ in 0..4 {
+            frame(&mut ctx, &mut target, &batch).expect("a frame before the resize");
+        }
+        // One more, whose flip lands only after all of this.
+        log.lock().unwrap().flips_to_withhold = 1;
+        frame(&mut ctx, &mut target, &batch).expect("a frame whose flip is late");
+        let late = log.lock().unwrap().commits.last().unwrap().fb;
+
+        // Twice, so that failing again is as good as failing once.
+        for _ in 0..2 {
+            log.lock().unwrap().imports_left = Some(made);
+            assert!(
+                target.reconfigure(&mut ctx, MODES[1].extent).is_err(),
+                "{what}: a resize went through though the display declined its ring"
+            );
+            assert_eq!(target.ring_depth(), 0, "{what}: part of a ring was left");
+            let recorded = log.lock().unwrap();
+            assert_eq!(
+                recorded.released.len(),
+                recorded.imported.len(),
+                "{what}: the part-built ring leaked"
+            );
+        }
+        let started = std::time::Instant::now();
+        assert!(
+            matches!(
+                target.acquire(&mut ctx),
+                Err(emblema_hal::Error::Unsupported(_))
+            ),
+            "{what}: a frame was not refused"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{what}: acquire waited"
+        );
+
+        log.lock().unwrap().imports_left = None;
+        let shown = log.lock().unwrap().commits.len();
+        match way {
+            Some(mode) => target.reconfigure(&mut ctx, mode.extent),
+            None => target.recover(&mut ctx),
+        }
+        .unwrap_or_else(|e| panic!("{what}: the ring was not made again: {e}"));
+        assert_eq!(target.ring_depth(), 3, "{what}: the ring came back short");
+        let wanted = way.unwrap_or(MODES[1]);
+        assert_eq!(target.extent(), wanted.extent, "{what}");
+        assert_eq!(target.output().mode(), wanted, "{what}");
+        log.lock().unwrap().landed.push(late);
+        // More frames than the ring has buffers, so that each is used again.
+        for _ in 0..7 {
+            frame(&mut ctx, &mut target, &batch)
+                .unwrap_or_else(|e| panic!("{what}: a frame after it: {e}"));
+        }
+        // The first of them sets the mode the failed resize asked for.
+        let modesets: Vec<bool> = log.lock().unwrap().commits[shown..]
+            .iter()
+            .map(|commit| commit.allow_modeset)
+            .collect();
+        assert_eq!(
+            modesets,
+            [true, false, false, false, false, false, false],
+            "{what}"
+        );
+
+        target.destroy(&mut ctx);
+        let recorded = log.lock().unwrap();
+        assert_eq!(
+            recorded.released.len(),
+            recorded.imported.len(),
+            "{what}: framebuffers leaked"
+        );
+    }
+    // The device is destroyed here, and the validation layer names every
+    // image of a part-built ring that is still alive on it.
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+    assert_eq!(ctx.retired_devices(), 0, "the lost device is still held");
+    assert_validation_clean(&ctx);
+}
+
+/// A resize on a lost context is refused before it touches anything, so the
+/// screen keeps the last frame, and recovering then goes as it would have.
+#[test]
+fn a_resize_on_a_lost_context_leaves_the_frame_on_the_screen() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (output, log) = FakeOutput::new(display_formats(&ctx));
+    let mut target = DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("target");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("a frame before the loss");
+    ctx.mark_lost();
+
+    is_lost(
+        target.reconfigure(&mut ctx, MODES[1].extent),
+        "a resize on a lost context",
+    );
+    assert_eq!(target.extent(), MODES[0].extent);
+    assert_eq!(target.output().mode(), MODES[0], "the mode moved anyway");
+    assert!(
+        log.lock().unwrap().released.is_empty(),
+        "the frame on the screen was let go"
+    );
+
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+    assert_eq!(target.held_framebuffers(), 1);
+    target
+        .reconfigure(&mut ctx, MODES[1].extent)
+        .expect("a resize after recovering");
+    frame(&mut ctx, &mut target, &batch).expect("a frame at the new size");
+    recover_destroy_and_check(ctx, target, &log);
+}
+
+/// A ring made again by a resize to the size it is already keeps the refresh
+/// rate, where the display offers that size at more than one, and where the
+/// one it is in is not among those it lists. The stand-in fails the test if it
+/// is asked for a mode that it does not list.
+#[test]
+fn a_ring_made_again_at_its_size_keeps_the_refresh_rate() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let slower = Mode {
+        refresh_mhz: 30_000,
+        ..MODES[0]
+    };
+    for listed in [true, false] {
+        let (mut output, log) = FakeOutput::new(display_formats(&ctx));
+        if listed {
+            output.modes.push(slower);
+        }
+        output.mode = slower;
+        let mut target =
+            DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 3).expect("target");
+
+        log.lock().unwrap().imports_left = Some(1);
+        assert!(target.recover(&mut ctx).is_err(), "the ring was declined");
+        log.lock().unwrap().imports_left = None;
+        target
+            .reconfigure(&mut ctx, slower.extent)
+            .expect("the ring made again");
+        assert_eq!(target.output().mode(), slower, "the refresh rate changed");
+        assert_eq!(target.ring_depth(), 3);
+        frame(&mut ctx, &mut target, &scene()).expect("a frame");
+        target.destroy(&mut ctx);
+    }
     assert_validation_clean(&ctx);
 }
 
