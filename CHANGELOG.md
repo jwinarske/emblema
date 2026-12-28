@@ -87,9 +87,10 @@ types below are reached through it too.
 - **A canvas that blends in the shader**, on a float target that holds colors
   outside zero to one, or a 32-bit float one the device cannot blend, has to be
   given `Canvas::with_advanced_blend_factors(false)`.
-- **`Error::Timeout` from a window.** `SwapchainTarget::reconfigure`, and an
-  acquisition that has to rebuild, answer it when the frames in flight take more
-  than 5 seconds, and can be called again. `acquire` answers it, where it was
+- **`Error::Timeout` from a window.** `SwapchainTarget::reconfigure`,
+  `set_pre_rotation`, `set_keep_contents`, and an acquisition that has to
+  rebuild, answer it when the frames in flight take more than 5 seconds, and can
+  be called again. `acquire` answers it, where it was
   `Error::Backend`, when the display gives back no image in time.
 - **`draw_points`** follows Impeller in four things that show, among them that a
   butt cap draws a square and a width of zero draws nothing.
