@@ -12,6 +12,10 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
 `BlendFactor` each have new values, which a `match` naming every one has to handle.
 
+**A path can be sized ahead.** `PathBuilder::with_capacity(verbs, points)`
+reserves room for a caller that knows how much is coming. It is a hint: a path
+may outgrow it, and no more than 4096 of either is reserved.
+
 **A strip blended in an advanced mode no longer costs a pass over the whole
 target.** What is under a small shape is drawn again into a small texture in
 place of cutting the pass, and a shape longer than 512 pixels was never small.
