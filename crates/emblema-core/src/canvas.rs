@@ -1331,6 +1331,10 @@ pub struct Canvas {
     /// is to render the same scene both ways and compare. Nothing but a test should want
     /// this, which is why it is reachable only through a hidden method.
     keep_hidden_draws: bool,
+    /// See [`Self::keep_draws_apart`].
+    keep_draws_apart: bool,
+    /// See [`Self::keep_colors_in_materials`].
+    colors_in_materials: bool,
     /// Cut the pass for every read of what is under a draw, whether or not
     /// the last cut's copy would serve; see [`Canvas::cut_for_every_read`].
     cut_for_every_read: bool,
@@ -1449,6 +1453,8 @@ impl Canvas {
             anti_alias: false,
             seeded_by_redraw: false,
             keep_hidden_draws: false,
+            keep_draws_apart: false,
+            colors_in_materials: false,
             cut_for_every_read: false,
             parts: Replay::default(),
             strips: 0,
@@ -2903,7 +2909,8 @@ impl Canvas {
         // What is in them names slots of the table given away below.
         self.shared_parts.clear();
         let target = self.target;
-        let mut batch = std::mem::take(&mut self.batch);
+        let next = self.next_batch();
+        let mut batch = std::mem::replace(&mut self.batch, next);
         let sources = std::mem::take(&mut self.sources);
         // Known from here by itself: the background is given away below, and
         // one set after this is under the redraw, where it says nothing.
@@ -2929,6 +2936,9 @@ impl Canvas {
         // finished pass rather than of either API.
         if !self.keep_hidden_draws {
             batch.cull_occluded(target.extent);
+        }
+        if !self.keep_draws_apart {
+            batch.join_draws();
         }
         batch.set_dither_from(target.origin.to_array());
         self.finished.push(Pass {
@@ -3096,6 +3106,7 @@ impl Canvas {
 
     fn push_layer_frame(&mut self, layer: Layer, filter: Option<ImageFilter>) {
         self.shared_parts.clear();
+        let next = self.next_batch();
         self.stack.push(SavedState {
             transform: self.transform,
             clip: self.clip,
@@ -3103,7 +3114,7 @@ impl Canvas {
             depth: self.depth,
             clips: self.clips.len(),
             layer: Some(LayerFrame {
-                batch: std::mem::take(&mut self.batch),
+                batch: std::mem::replace(&mut self.batch, next),
                 sources: std::mem::take(&mut self.sources),
                 clips: std::mem::take(&mut self.clips),
                 paint: layer,
@@ -7454,6 +7465,10 @@ impl Canvas {
             .map(|v| -v),
             extent: opened.extent,
         });
+        // After the narrowing, which reads each draw's own bounds.
+        if !self.keep_draws_apart {
+            batch.join_draws();
+        }
         batch.set_dither_from(layer.origin.to_array());
         self.aim_at(frame.parent);
 
@@ -8158,6 +8173,38 @@ impl Canvas {
         self
     }
 
+    /// Leave draws that could be joined once the pass is finished as they are.
+    ///
+    /// [`emblema_hal::Batch::join_draws`] is claimed to give the same picture.
+    /// As with [`Self::keep_hidden_draws`], the way to check that is to render
+    /// with it and without it, which needs a way to turn it off; hidden for
+    /// the same reason.
+    #[doc(hidden)]
+    pub fn keep_draws_apart(&mut self) -> &mut Self {
+        self.keep_draws_apart = true;
+        self
+    }
+
+    /// Leave a plain fill's color in its material, from here on, rather than
+    /// on its vertices; fills of different colors are then never joined.
+    ///
+    /// For the same check, of [`emblema_hal::Batch::push_mesh_tinted`].
+    #[doc(hidden)]
+    pub fn keep_colors_in_materials(&mut self) -> &mut Self {
+        self.colors_in_materials = true;
+        self.batch.keep_colors_in_materials();
+        self
+    }
+
+    /// An empty batch for the pass that follows this one.
+    fn next_batch(&self) -> Batch {
+        let mut batch = Batch::new();
+        if self.colors_in_materials {
+            batch.keep_colors_in_materials();
+        }
+        batch
+    }
+
     /// Cut the pass for every backdrop filter and every draw blended in the
     /// shader that has anything drawn since the last cut, wherever it lies,
     /// and read the copy an earlier cut made only where nothing has.
@@ -8186,6 +8233,9 @@ impl Canvas {
         if !self.keep_hidden_draws {
             let extent = self.extent;
             self.batch.cull_occluded(extent);
+        }
+        if !self.keep_draws_apart {
+            self.batch.join_draws();
         }
         let root = Pass {
             batch: self.batch,

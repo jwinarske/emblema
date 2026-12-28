@@ -444,9 +444,13 @@ pub(super) const STACKED_STAGES: [Stacked; 3] = [Stacked::Wash, Stacked::Panels,
 /// a draw can be -- an occluder that carried a gradient or a blur would answer a
 /// different question and answer it less clearly.
 pub(super) fn stacked(stage: Stacked) -> Recording {
+    stacked_on(Canvas::new(extent()), stage)
+}
+
+/// [`stacked`] recorded into `canvas`, which a test may have set otherwise.
+pub(super) fn stacked_on(mut canvas: Canvas, stage: Stacked) -> Recording {
     let (w, h) = (extent().width as f32, extent().height as f32);
     let (bar_h, side_w, inset) = (BAR_H, SIDE_W, INSET);
-    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::srgb(0.04, 0.05, 0.07, 1.0));
 
     // A vertical wash over the whole target. Axis-aligned with its endpoints on
@@ -542,8 +546,12 @@ pub(super) fn stacked(stage: Stacked) -> Recording {
 /// Static, at one instant of that scene rather than a moving one: a benchmark
 /// that changed its own content between runs would report the content.
 pub(super) fn frame(stage: Frame) -> Recording {
+    frame_on(Canvas::new(extent()), stage)
+}
+
+/// [`frame`] recorded into `canvas`, which a test may have set otherwise.
+pub(super) fn frame_on(mut canvas: Canvas, stage: Frame) -> Recording {
     let (w, h) = (extent().width as f32, extent().height as f32);
-    let mut canvas = Canvas::new(extent());
     canvas.clear(Color::srgb(0.05, 0.06, 0.09, 1.0));
 
     // A wash behind everything. A gradient rather than a flat fill because it

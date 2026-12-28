@@ -27,6 +27,14 @@ shader compiler is kept as a warning in a checked context, the one on a
 "gradient calculation inside a conditional block" (#621): the condition is the
 same for every fragment of a draw.
 
+**Plain fills of different colors are one draw.** A fill's color goes on its
+vertices, and draws that follow one another and differ in nothing else are
+joined once the pass is finished (`Batch::join_draws`). On a Raspberry Pi 5 the
+Rive file tiger went from 14,000 draws a frame to 256, from 28 to 21 ms of GPU
+time, and from 6.7 to 7.2 frames a second. What reads a plain fill's color from
+`BatchDraw::material` now finds white there for most, and the color,
+premultiplied, in `Vertex::color`.
+
 **An image or a mesh read at the nearest texel is read through a nearest
 sampler.** So is a layer at its own size, and what a cut pass held when it is
 drawn back. They went through the linear sampler at a texel's center, which on

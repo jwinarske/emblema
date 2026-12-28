@@ -663,6 +663,11 @@ impl Blending {
 /// only what nothing can see. A predicate that admits a draw it should not makes
 /// the two differ, which is how a translucent mesh treated as an occluder was
 /// found -- see `occludes` in `emblema-hal`.
+///
+/// `Kept` also leaves each plain fill's color in its material, so that fills
+/// of different colors stay draws of their own. Otherwise their colors are on
+/// their vertices and they are joined after culling, which is claimed to
+/// change no pixel either (`Batch::join_draws`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Culling {
     Applied,
@@ -685,7 +690,7 @@ pub fn record_scene_with(scene: &Scene, culling: Culling) -> Result<Recording> {
 pub fn record_scene_for(scene: &Scene, culling: Culling, blending: Blending) -> Result<Recording> {
     let mut canvas = blending.told_to(Canvas::new(scene.size).with_samples(scene.samples));
     if culling == Culling::Kept {
-        canvas.keep_hidden_draws();
+        canvas.keep_hidden_draws().keep_colors_in_materials();
     }
     canvas.clear(color_of(scene.background));
     let anti_alias = scene.samples > 1;

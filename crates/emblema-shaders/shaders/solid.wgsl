@@ -155,8 +155,8 @@ struct VertexOutput {
     // samples nothing, which costs an interpolation nobody looks at.
     @location(1) uv: vec2<f32>,
     // A premultiplied color multiplied into whatever the material produced.
-    // Opaque white for everything a caller did not color per vertex, and white
-    // is the identity.
+    // A plain fill's own color, or one a caller gave the vertex; opaque white,
+    // the identity, for everything else.
     @location(2) tint: vec4<f32>,
     // For a caller's program only: this point in the space the draw's geometry
     // was placed from, before the transform -- what upstream's

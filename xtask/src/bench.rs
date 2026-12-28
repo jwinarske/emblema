@@ -1150,6 +1150,7 @@ pub fn drift_line() -> Option<String> {
 mod tests {
     use super::frames::shapes;
     use super::*;
+    use emblema_core::Canvas;
 
     /// A timing with unremarkable numbers, for the tests that are about the
     /// report rather than about what was measured.
@@ -1217,6 +1218,14 @@ mod tests {
         );
     }
 
+    /// A canvas that leaves its draws as culling left them. What culling makes
+    /// of a frame is told by them, and joined they say only how few there are.
+    fn unjoined() -> Canvas {
+        let mut canvas = Canvas::new(frames::extent());
+        canvas.keep_draws_apart();
+        canvas
+    }
+
     /// **Most of the stacked frame's draws occlude; none of the mixed frame's do.**
     ///
     /// Thirty-five of forty, which is eleven opaque rectangles and a gradient
@@ -1266,14 +1275,14 @@ mod tests {
         };
 
         assert_eq!(
-            occluding(&frames::stacked(frames::Stacked::All)),
+            occluding(&frames::stacked_on(unjoined(), frames::Stacked::All)),
             (35, 40),
             "the eleven tessellated rectangles, the ones under another split into \
              pieces by culling, against the gradient wash's own five; if the first \
              number falls to zero the rectangle fill left the tessellated route"
         );
         assert_eq!(
-            occluding(&frames::frame(frames::Frame::All)),
+            occluding(&frames::frame_on(unjoined(), frames::Frame::All)),
             (3, 13),
             "the mixed frame's three opaque cards, which are tessellated over a \
              multisampled ground and so occlude; the rest is a gradient, shadows \
@@ -1383,13 +1392,16 @@ mod tests {
         // because the vertex alphas it carries are opaque -- so culling confines
         // it exactly as it confined the per-fragment wash. Were it refused, this
         // would read four fewer and the wash would paint every pixel the panels cover.
-        let draws = |stage| frames::stacked(stage).draw_count();
+        let draws = |stage| frames::stacked_on(unjoined(), stage).draw_count();
         assert_eq!(draws(frames::Stacked::Wash), 1, "nothing to cull against");
         // Fifteen and a hundred and thirty-one until a draw was cut only
         // around the occluders lying over where its geometry reaches (#525):
         // the rows used to be cut around each other, apart as they are.
         assert_eq!(draws(frames::Stacked::Panels), 8);
         assert_eq!(draws(frames::Stacked::All), 40);
+        // What is sent of them: the pieces in one scissor are one draw, whatever
+        // their colors.
+        assert_eq!(frames::stacked(frames::Stacked::All).draw_count(), 32);
 
         // No layer anywhere in it, which is what keeps the frame a fill
         // measurement. A blur or a group would make the deltas answer a different
@@ -1415,7 +1427,7 @@ mod tests {
     /// frame while adding rows would move a number nobody asked to move.
     #[test]
     fn each_frame_stage_adds_one_element_and_the_last_is_the_whole_frame() {
-        let draws = |stage| frames::frame(stage).draw_count();
+        let draws = |stage| frames::frame_on(unjoined(), stage).draw_count();
         let ground = draws(frames::Frame::Ground);
         let cards = draws(frames::Frame::Cards);
         let shadows = draws(frames::Frame::Shadows);
@@ -1435,6 +1447,11 @@ mod tests {
              were recorded: its blur of twenty-four was halved once, and is \
              halved twice since a blur is reduced above a deviation of eight"
         );
+        // As sent, the cards are one draw where nothing is drawn between them,
+        // and in the whole frame their shadows are.
+        let sent = |stage| frames::frame(stage).draw_count();
+        assert_eq!(sent(frames::Frame::Cards), ground + 1);
+        assert_eq!(sent(frames::Frame::All), all);
         assert_eq!(
             frames::Frame::All.name(),
             frames::FRAME,
