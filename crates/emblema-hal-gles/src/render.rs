@@ -275,8 +275,8 @@ impl GlesContext {
         // caller clipped away and look like nothing at all.
         batch.check_clip_depth()?;
         let placeholder = self.placeholder_texture()?;
-        // Only made for a batch with a draw that asks for it, which only a
-        // caller's program can: see `Material::binds_nearest_sampler`.
+        // Only made for a batch with a draw that asks for it: see
+        // `Material::binds_nearest_sampler`.
         let nearest_sampler = if batch
             .draws()
             .iter()
@@ -607,9 +607,11 @@ impl GlesContext {
                     bound_texture = Some(wanted);
                 }
                 // The nearest sampler over every unit the layout has, or none,
-                // which leaves each texture reading through its own filter.
+                // which leaves each texture reading through its own filter. A
+                // draw that reads no texture takes what is bound.
                 let wanted = draw.material.binds_nearest_sampler();
-                if bound_sampler != Some(wanted) {
+                let reads = draw.texture_slots().iter().any(Option::is_some);
+                if reads && bound_sampler != Some(wanted) {
                     let sampler = if wanted { nearest_sampler } else { None };
                     for unit in 0..emblema_hal::MAX_EFFECT_TEXTURES as u32 {
                         gl.bind_sampler(unit, sampler);

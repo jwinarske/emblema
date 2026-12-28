@@ -190,8 +190,8 @@ pub struct GlesContext {
     /// rather than transparent so that binding it in place of a real texture
     /// shows up as a blank shape rather than as nothing at all.
     placeholder: Option<glow::Texture>,
-    /// A sampler object reading the nearest texel, bound over a caller's
-    /// program that asked for nearest reads of its textures.
+    /// A sampler object reading the nearest texel, bound for a draw that asked
+    /// for nearest reads of its textures.
     ///
     /// A sampler object rather than the textures' own parameters, because a
     /// bound sampler overrides those for as long as it is bound and leaves

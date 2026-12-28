@@ -20,6 +20,16 @@ where the texture for it is no more than a quarter of the target. Two such
 textures at most between cuts, each holding what strips fit in it, and none in
 a layer.
 
+**An image or a mesh read at the nearest texel is read through a nearest
+sampler.** So is a layer at its own size, and what a cut pass held when it is
+drawn back. They went through the linear sampler at a texel's center, which on
+Imagination's BXE-4-32 mixes in up to a level of the neighbor: a layer spilled
+over its edge, and a frame of many cuts was up to 13 levels off.
+`Material::binds_nearest_sampler` now answers true for them, and a backend
+outside this workspace has to follow it, since the shader no longer snaps the
+coordinate. The Rive file hunter_x_v2 takes 3% less GPU time on a Raspberry
+Pi 4 and 2% less on a Pi 5; hero and rewards take the same.
+
 **A deferred submission can be waited for from another thread.**
 `Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
 `Clone`, and whose `wait` asks the device what `VulkanContext::gpu_wait` asks,

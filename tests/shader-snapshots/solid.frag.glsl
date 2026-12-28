@@ -143,16 +143,6 @@ vec2 texture_size() {
     return _e3.xy;
 }
 
-vec2 snapped(vec2 coord) {
-    float _e4 = _group_1_binding_0_fs.params.z;
-    float _e10 = _group_1_binding_0_fs.params.z;
-    if (((_e4 < 0.5) || (_e10 > 1.5))) {
-        return coord;
-    }
-    vec2 _e14 = texture_size();
-    return ((floor((coord * _e14)) + vec2(0.5)) / _e14);
-}
-
 float cubic_weight(float x) {
     float t_5 = abs(x);
     if ((t_5 < 1.0)) {
@@ -164,12 +154,12 @@ float cubic_weight(float x) {
     return 0.0;
 }
 
-vec4 cubic(vec2 coord_1, vec2 low, vec2 high) {
+vec4 cubic(vec2 coord, vec2 low, vec2 high) {
     vec4 total = vec4(0.0);
     int j = -1;
     int i_1 = 0;
     vec2 _e3 = texture_size();
-    vec2 position_2 = ((coord_1 * _e3) - vec2(0.5));
+    vec2 position_2 = ((coord * _e3) - vec2(0.5));
     vec2 base = floor(position_2);
     vec2 offset_1 = (position_2 - base);
     bool loop_init_1 = true;
@@ -227,7 +217,7 @@ float level_of(vec2 texels) {
     return max(log2(max(per_pixel_1, 1e-6)), 0.0);
 }
 
-vec4 sampled(vec2 coord_2, vec2 texels_1, vec2 low_1, vec2 high_1) {
+vec4 sampled(vec2 coord_1, vec2 texels_1, vec2 low_1, vec2 high_1) {
     float _e7 = _group_1_binding_0_fs.params.z;
     if ((_e7 > 3.5)) {
         vec2 _e10 = dFdx(texels_1);
@@ -236,8 +226,8 @@ vec4 sampled(vec2 coord_2, vec2 texels_1, vec2 low_1, vec2 high_1) {
         vec2 apart = clamp(((per_pixel_2 - vec2(1.0)) * 0.5), vec2(0.0), vec2(0.5));
         vec2 _e31 = texture_size();
         vec2 half_ = (mix(vec2(0.0), apart, greaterThan(per_pixel_2, vec2(1.0625))) / _e31);
-        vec2 a = clamp((coord_2 - half_), low_1, high_1);
-        vec2 b = clamp((coord_2 + half_), low_1, high_1);
+        vec2 a = clamp((coord_1 - half_), low_1, high_1);
+        vec2 b = clamp((coord_1 + half_), low_1, high_1);
         vec4 _e40 = textureLod(_group_0_binding_0_fs, vec2(a), 0.0);
         vec4 _e47 = textureLod(_group_0_binding_0_fs, vec2(vec2(b.x, a.y)), 0.0);
         vec4 _e55 = textureLod(_group_0_binding_0_fs, vec2(vec2(a.x, b.y)), 0.0);
@@ -247,17 +237,16 @@ vec4 sampled(vec2 coord_2, vec2 texels_1, vec2 low_1, vec2 high_1) {
     float _e67 = _group_1_binding_0_fs.params.z;
     if ((_e67 > 2.5)) {
         float _e72 = level_of(texels_1);
-        vec4 _e73 = textureLod(_group_0_binding_0_fs, vec2(coord_2), _e72);
+        vec4 _e73 = textureLod(_group_0_binding_0_fs, vec2(coord_1), _e72);
         return _e73;
     }
     float _e77 = _group_1_binding_0_fs.params.z;
     if ((_e77 > 1.5)) {
-        vec4 _e80 = cubic(coord_2, low_1, high_1);
+        vec4 _e80 = cubic(coord_1, low_1, high_1);
         return _e80;
     }
-    vec2 _e83 = snapped(coord_2);
-    vec4 _e85 = textureLod(_group_0_binding_0_fs, vec2(_e83), 0.0);
-    return _e85;
+    vec4 _e84 = textureLod(_group_0_binding_0_fs, vec2(coord_1), 0.0);
+    return _e84;
 }
 
 float tile_axis(float t_3, float tile_1) {
@@ -302,25 +291,25 @@ vec4 sample_mesh(vec2 uv_5) {
 }
 
 vec4 sample_image(vec3 clip_2) {
-    vec2 coord_3 = vec2(0.0);
+    vec2 coord_2 = vec2(0.0);
     vec4 texel_1 = vec4(0.0);
     vec2 _e1 = to_gradient_space(clip_2);
     vec4 _e4 = _group_1_binding_0_fs.geometry;
     vec2 tile_5 = _e4.wy;
     vec2 _e6 = tile_uv(_e1, tile_5);
-    coord_3 = _e6;
+    coord_2 = _e6;
     vec4 source_1 = _group_1_binding_0_fs.stops[0];
-    vec2 _e13 = coord_3;
-    coord_3 = (source_1.xy + (_e13 * (source_1.zw - source_1.xy)));
+    vec2 _e13 = coord_2;
+    coord_2 = (source_1.xy + (_e13 * (source_1.zw - source_1.xy)));
     vec2 _e19 = texture_size();
     vec2 half_texel = (vec2(0.5) / _e19);
     vec2 low_2 = min((source_1.xy + half_texel), (source_1.zw - half_texel));
     vec2 high_2 = max((source_1.xy + half_texel), (source_1.zw - half_texel));
-    vec2 _e33 = coord_3;
-    coord_3 = clamp(_e33, low_2, high_2);
+    vec2 _e33 = coord_2;
+    coord_2 = clamp(_e33, low_2, high_2);
     vec2 _e35 = texture_size();
     vec2 texels_2 = ((source_1.xy + (_e1 * (source_1.zw - source_1.xy))) * _e35);
-    vec2 _e43 = coord_3;
+    vec2 _e43 = coord_2;
     vec4 _e44 = sampled(_e43, texels_2, low_2, high_2);
     texel_1 = _e44;
     bool _e46 = decaled(_e1, tile_5);
@@ -957,22 +946,14 @@ vec4 dithered_placed(vec4 color_3, vec2 frag_3) {
 }
 
 vec4 plain_image(vec3 clip_8) {
-    vec2 coord_4 = vec2(0.0);
     vec2 _e1 = to_gradient_space(clip_8);
     vec4 source_2 = _group_1_binding_0_fs.stops[0];
     vec4 bounds = _group_1_binding_0_fs.offsets;
-    coord_4 = clamp((source_2.xy + (_e1 * (source_2.zw - source_2.xy))), bounds.xy, bounds.zw);
-    float _e22 = _group_1_binding_0_fs.params.z;
-    if ((_e22 > 0.5)) {
-        vec2 _e25 = texture_size();
-        vec2 _e26 = coord_4;
-        coord_4 = ((floor((_e26 * _e25)) + vec2(0.5)) / _e25);
-    }
-    vec2 _e35 = coord_4;
-    vec4 texel_3 = textureLod(_group_0_binding_0_fs, vec2(_e35), 0.0);
+    vec2 coord_3 = clamp((source_2.xy + (_e1 * (source_2.zw - source_2.xy))), bounds.xy, bounds.zw);
+    vec4 texel_3 = textureLod(_group_0_binding_0_fs, vec2(coord_3), 0.0);
     vec4 tint_5 = _group_1_binding_0_fs.stops[1];
-    float _e51 = _group_1_binding_0_fs.geometry.z;
-    return ((texel_3 * vec4((tint_5.xyz * tint_5.w), tint_5.w)) * _e51);
+    float _e35 = _group_1_binding_0_fs.geometry.z;
+    return ((texel_3 * vec4((tint_5.xyz * tint_5.w), tint_5.w)) * _e35);
 }
 
 vec4 simple_gradient(vec3 clip_9) {

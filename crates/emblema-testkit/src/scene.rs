@@ -1725,7 +1725,8 @@ impl Scene {
     /// identical between v3d and llvmpipe through `Sampling::Nearest` and reaches
     /// a delta of three across seventy-two per cent of the frame through
     /// `Sampling::Linear`. Same geometry, same shader, same upload, same blend --
-    /// so the filter is the mechanism.
+    /// so the filter is the mechanism. A nearest read on the boundary of two
+    /// texels is the exception: which it takes is the device's sampler's.
     ///
     /// Its own term because a filter is not a store. The per-store rule counts
     /// arithmetic on a value that was written down; a filter forms a weighted sum
