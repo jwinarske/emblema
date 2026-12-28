@@ -958,45 +958,47 @@ where
     ///
     /// The mode is resolved and switched before anything is released, so a
     /// refusal leaves the target exactly as it was rather than without a ring.
+    ///
+    /// Making the new ring can still fail, for want of memory or because the
+    /// display declines a buffer. By then the old ring is gone, so the target
+    /// is left with none, at the new size, and every frame is refused at once.
+    /// The frame on the screen is released with it, unlike in a recovery.
+    /// Resizing again, to that size or to another, makes the ring at its full
+    /// depth, and so does [`DrmScanoutTarget::recover`].
+    ///
+    /// On a context known to be lost, a resize to another size is refused with
+    /// [`Error::DeviceLost`] before anything is touched: recover first.
     fn reconfigure(&mut self, ctx: &mut H::Context, extent: Extent2D) -> Result<()> {
         if extent == self.extent && !self.slots.is_empty() {
             return Ok(());
         }
-        let wanted = self
-            .output
-            .modes()
-            .into_iter()
+        // No ring can be made on a lost device, and finding that out below
+        // would take the last frame off the screen first.
+        if ctx.is_lost() {
+            return Err(Error::DeviceLost);
+        }
+        // The mode it is in where that is the size asked for, which it is when
+        // the ring is made again after a failure: another mode of that size
+        // may have another refresh rate.
+        let current = self.output.mode();
+        let wanted = std::iter::once(current)
+            .chain(self.output.modes())
             .find(|mode| mode.extent == extent)
             .ok_or(Error::Unsupported(
                 "no mode at that size; an output can only be resized to a mode it offers",
             ))?;
-        self.output.set_mode(wanted)?;
+        // Not for the mode it is in: there is nothing to switch, and an output
+        // may be in one that it does not list, and so refuse it.
+        if wanted != current {
+            self.output.set_mode(wanted)?;
+        }
 
-        let depth = self.depth;
-        // The layout negotiated at the start, not linear: the display and the
-        // renderer agreed on it for this format, and a new size changes
-        // neither.
-        let modifiers = [self.modifier];
         // Everything is rebuilt: a new mode means new buffer dimensions, and a
         // framebuffer built for the old one cannot be scanned out.
         self.release(ctx);
         self.extent = extent;
         self.mode_set = false;
-        // A GBM ring rebuilds through GBM. Calling the renderer-allocated path
-        // here would ask a device that cannot allocate scanout buffers to do
-        // exactly that, and the resize would fail at the call after the one
-        // that asked -- which is the shape of the defect writing the resize
-        // storm found in the first place.
-        #[cfg(feature = "gbm")]
-        if self.gbm.is_some() {
-            self.build_ring_from_gbm(ctx, depth)?;
-            self.made_at = ctx.recoveries();
-            return Ok(());
-        }
-        self.build_ring(ctx, depth, &modifiers)?;
-        // Made now, so on the context's device now, whatever it was before.
-        self.made_at = ctx.recoveries();
-        Ok(())
+        self.rebuild_ring(ctx)
     }
 
     fn destroy(mut self, ctx: &mut H::Context) {
@@ -1042,7 +1044,8 @@ where
     /// context is no longer lost, until this has made them again. This destroys
     /// them, through the lost device, and makes as many again on the new one,
     /// at the same size, format and layout. The output is not touched: its
-    /// mode stays set, and the next frame is an ordinary flip.
+    /// mode stays set, and the next frame is an ordinary flip, unless a resize
+    /// before this had yet to show a frame in its new mode.
     ///
     /// The buffer the display is showing is the exception. Its framebuffer is
     /// kept, holding its memory for the display alone, so the screen keeps
@@ -1059,16 +1062,12 @@ where
     /// [`Error::DeviceLost`] if the context is still lost: recover it first.
     /// Whatever making the ring reports otherwise, which leaves the target
     /// with no ring and the last frame still held. A frame is refused until
-    /// recovering again succeeds, at the depth the ring had; destroying the
-    /// target releases what is held.
+    /// recovering again or a resize succeeds, at the depth the ring had; a
+    /// resize and destroying the target release what is held.
     pub fn recover(&mut self, ctx: &mut H::Context) -> Result<()> {
         if ctx.is_lost() {
             return Err(Error::DeviceLost);
         }
-        // Whether the context's device was replaced since the ring was made,
-        // so that whatever the ring submitted ran on a device now gone.
-        let replaced = self.made_at != ctx.recoveries();
-        let depth = self.depth;
         for mut slot in self.slots.drain(..) {
             // The lost device was waited idle when it was marked lost, so
             // this does not block. A target recovered on a context that never
@@ -1095,13 +1094,28 @@ where
         }
         self.acquired = None;
         self.ages.reset();
+        self.rebuild_ring(ctx)
+    }
+
+    /// Make the ring again at the depth it had, once its slots are gone.
+    ///
+    /// All of it or none: a build that fails part-way gives back what it
+    /// made. A shorter ring left in place would pass for a whole one, and one
+    /// too short waits for a slot that never comes free.
+    fn rebuild_ring(&mut self, ctx: &mut H::Context) -> Result<()> {
         // A submission retired unfinished on a device since replaced is not
         // running any more: the device it ran on is gone.
-        if replaced {
+        if self.made_at != ctx.recoveries() {
             self.retired_unfinished = None;
         }
-
+        let depth = self.depth;
+        // The layout negotiated at the start, not linear: the display and the
+        // renderer agreed on it for this format, and neither a new size nor a
+        // new device changes that.
         let modifiers = [self.modifier];
+        // A GBM ring rebuilds through GBM. The renderer-allocated path would
+        // ask a device that cannot allocate scanout buffers to do exactly
+        // that.
         #[cfg(feature = "gbm")]
         let built = if self.gbm.is_some() {
             self.build_ring_from_gbm(ctx, depth)
@@ -1119,6 +1133,7 @@ where
             }
             return Err(e);
         }
+        // Made now, so on the context's device now, whatever it was before.
         self.made_at = ctx.recoveries();
         Ok(())
     }
@@ -1137,7 +1152,7 @@ where
         // both empty and from before, and empty is what says what happened.
         if self.slots.is_empty() {
             return Err(Error::Unsupported(
-                "this target has no ring, since a rebuild failed; recover it again or destroy it",
+                "this target has no ring, since a rebuild failed; resize it, recover it or destroy it",
             ));
         }
         if self.made_at != ctx.recoveries() {
@@ -1676,5 +1691,113 @@ mod serial_tests {
         );
         assert!(pairs(&submissions).is_empty());
         assert!(submissions.take_all().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::*;
+    use crate::output::Mode;
+    use emblema_hal::FormatModifierSet;
+    use emblema_hal_vulkan::{ContextConfig, VulkanContext, VulkanHal};
+
+    /// A display that takes every buffer and shows none.
+    struct Taker {
+        mode: Mode,
+        formats: Vec<FormatModifierSet>,
+        next: u64,
+    }
+
+    impl ScanoutOutput for Taker {
+        fn mode(&self) -> Mode {
+            self.mode
+        }
+
+        fn modes(&self) -> Vec<Mode> {
+            [64, 32]
+                .map(|side| Mode {
+                    extent: Extent2D::new(side, side),
+                    ..self.mode
+                })
+                .to_vec()
+        }
+
+        fn set_mode(&mut self, mode: Mode) -> Result<()> {
+            self.mode = mode;
+            Ok(())
+        }
+
+        fn supported_formats(&self) -> &[FormatModifierSet] {
+            &self.formats
+        }
+
+        fn import_dmabuf(&mut self, _buffer: DmaBufPlanes) -> Result<FbHandle> {
+            self.next += 1;
+            Ok(FbHandle(self.next))
+        }
+
+        fn release_framebuffer(&mut self, _fb: FbHandle) {}
+
+        fn commit(&mut self, _request: CommitRequest) -> Result<()> {
+            Ok(())
+        }
+
+        fn poll_events(&mut self) -> Vec<OutputEvent> {
+            Vec::new()
+        }
+
+        fn wait_for_event(&mut self, _timeout_nanos: u64) -> Result<Vec<OutputEvent>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A submission given up on holds back what is said to have finished for
+    /// as long as its device lives, and no longer, whether the ring is made
+    /// again by a resize or by a recovery.
+    ///
+    /// Here rather than with the scanout tests because the mark is set by
+    /// hand: what sets it is a GPU that hangs through a whole wait.
+    #[test]
+    fn work_given_up_on_goes_with_the_device_it_ran_on() {
+        let Ok(mut ctx) = VulkanContext::with_config(ContextConfig::default()) else {
+            eprintln!("skipping: no usable Vulkan device");
+            return;
+        };
+        if !ctx.capabilities().dma_buf.can_allocate_scanout() {
+            eprintln!("skipping: this device cannot allocate scanout buffers");
+            return;
+        }
+        for resize in [true, false] {
+            let output = Taker {
+                mode: Mode {
+                    extent: Extent2D::new(64, 64),
+                    refresh_mhz: 60_000,
+                },
+                formats: ctx.capabilities().render_formats.clone(),
+                next: 0,
+            };
+            let mut target =
+                DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("target");
+            let again = |target: &mut DrmScanoutTarget<_, _>, ctx: &mut _, side| {
+                match resize {
+                    true => target.reconfigure(ctx, Extent2D::new(side, side)),
+                    false => target.recover(ctx),
+                }
+                .expect("the ring made again");
+            };
+            target.last_serial = 5;
+            target.retired_unfinished = Some(3);
+
+            again(&mut target, &mut ctx, 32);
+            let done = target.completed_serial(&ctx).expect("what has finished");
+            assert_eq!(done, FrameSerial::new(2), "resize: {resize}, same device");
+
+            ctx.mark_lost();
+            ctx.recover().expect("recover the context");
+            again(&mut target, &mut ctx, 64);
+            let done = target.completed_serial(&ctx).expect("what has finished");
+            assert_eq!(done, FrameSerial::new(5), "resize: {resize}, new device");
+            target.destroy(&mut ctx);
+        }
     }
 }
