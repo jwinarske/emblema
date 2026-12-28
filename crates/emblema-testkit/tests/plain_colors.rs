@@ -10,7 +10,9 @@
 //! colored twice or one left white shows, and put between them everything
 //! that is not to be joined.
 //!
-//! Exact without antialiasing or with it: the triangles are the same.
+//! Exact without antialiasing or with it, the triangles being the same, but
+//! for one level on SwiftShader: the build in the Android emulator rounds what
+//! it interpolates, though the three corners agree. A later build does not.
 
 use emblema_core::{
     BlendMode, Canvas, Color, ColorFilter, Extent2D, GradientStop, Layer, Paint, Path, PathBuilder,
@@ -165,6 +167,8 @@ fn compare<H: Hal>(ctx: &mut H::Context, backend: &str)
 where
     H::Context: HalContext<Hal = H>,
 {
+    let rounds = ctx.capabilities().device_name.contains("SwiftShader");
+    let allowed = u8::from(rounds);
     for samples in [1, 4] {
         for ((scene, joined), (_, apart)) in
             scenes(false, samples).iter().zip(&scenes(true, samples))
@@ -190,10 +194,9 @@ where
                 .fold((0, 0), |(n, most), (a, b)| {
                     (n + 1, most.max(a.abs_diff(*b)))
                 });
-            assert_eq!(
-                (count, most),
-                (0, 0),
-                "{backend}, {scene}, {samples} samples: values that differ, and by how much"
+            assert!(
+                most <= allowed,
+                "{backend}, {scene}, {samples} samples: {count} values differ, by up to {most}"
             );
         }
     }
