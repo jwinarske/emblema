@@ -7,6 +7,25 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
+## Unreleased
+
+**A second frame can wait in line for the display.** `DrmScanoutTarget` gives
+the display one frame at a time, and waits until it is shown before it gives the
+next, so one that takes too long holds up the one after.
+`DrmScanoutTarget::set_frame_in_line` lets a second wait behind the first. It is
+off unless turned on, since each frame is then shown up to one frame later: good
+for an animation, and not for what follows a finger. fl-engine measured an
+earlier form of it on a Raspberry Pi 4 at 1280x1440 with a ring of four, on Rive
+files: 38.8 frames a second where there were 35.7, and 43.0 where there were
+39.7, with the median time from submission to screen up from 59 to 76 ms, and
+from 53 to 70. Where the GPU was the limit it gained nothing, 27.5 both ways, and
+that time went from 95 to 129 ms.
+
+It needs an output that says it takes two, by the new
+`ScanoutOutput::commits_ahead`. That answers one unless an output says
+otherwise, so an output outside this workspace goes on as it was. `KmsOutput`
+takes one, and turning this on is refused there.
+
 ## 0.10.0 — 2026-12-28
 
 Eighty-eight pull requests past 0.9.2, #487 to #628. Most of them make a frame

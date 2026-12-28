@@ -154,6 +154,42 @@ pub trait ScanoutOutput {
     /// Release a framebuffer.
     fn release_framebuffer(&mut self, fb: FbHandle);
 
+    /// How many commits this output takes at once: those not yet shown, the
+    /// one the display controller has included.
+    ///
+    /// One, which is what a display controller takes, unless the output keeps
+    /// a second itself and gives it to the controller as soon as the flip
+    /// before it lands. A target asks for that only once its caller has
+    /// turned it on, with `DrmScanoutTarget::set_frame_in_line`, so
+    /// answering two changes nothing by itself.
+    ///
+    /// An output that answers more than one:
+    /// - reports one [`OutputEvent::FlipComplete`] for each commit it accepted,
+    ///   in the order they were made, by the framebuffer it was made with. The
+    ///   target counts by them, so one left out is a place in line lost;
+    /// - reports it for a commit whose framebuffer is released before it is
+    ///   shown, too: at its landing if the controller has it, and otherwise,
+    ///   dropping it from the line, once those before it are reported. A
+    ///   resize releases every framebuffer, after [`Self::set_mode`];
+    /// - keeps each commit whole, its fence and whether it sets the mode
+    ///   included, since the one that sets it can be the one in line;
+    /// - gives the next one over without waiting to be called, from a thread
+    ///   that reads the card's events. One given over at the caller's next
+    ///   call may miss the frame it was to be in time for;
+    /// - keeps one the controller refuses, and tries it again. One it gives up
+    ///   on it reports as [`OutputEvent::Reconfigured`], not as a flip, which
+    ///   would free the buffer still on the screen, and it need report no flip
+    ///   from then on. The target cannot be used after that, resized or not:
+    ///   the caller destroys it and makes another, on another output. Any
+    ///   other `Reconfigured`, as for a new mode, leaves every flip still to
+    ///   be reported;
+    /// - refuses a commit beyond that number with an error.
+    ///
+    /// The answer is the same for as long as the output lives.
+    fn commits_ahead(&self) -> usize {
+        1
+    }
+
     /// Submit an atomic commit. Does not block.
     fn commit(&mut self, request: CommitRequest) -> Result<()>;
 
