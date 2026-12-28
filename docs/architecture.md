@@ -146,6 +146,15 @@ queued. The wait sits immediately before the commit, not in `acquire`, because
 putting it there would stop the renderer working ahead — which is what the ring
 is for.
 
+An output may take a second commit and keep it in line itself, giving it to the
+controller as the flip before lands (`ScanoutOutput::commits_ahead`). A target
+uses that only where its caller turned it on
+(`DrmScanoutTarget::set_frame_in_line`), as each frame is then shown up to one
+frame later. Every commit is reported once, a dropped one too: the target
+cannot see which of the two the controller has, so it counts by the reports.
+`KmsOutput` takes one: it hears of a flip when it is called and not before, and
+a frame given over then may be late.
+
 Reading events from a **blocking** device fd waits until one arrives, so a
 `poll_events` documented not to block would block forever the first time
 nothing had happened. The device is opened non-blocking for that one caller.
@@ -4163,7 +4172,7 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-seventy-four tests in all: twelve taking DRM master, thirty against the
+eighty-two tests in all: twelve taking DRM master, thirty-eight against the
 stand-in, five over the `IN_FORMATS` parser and twenty-seven unit. That is what
 it has, which is a different claim from what a board ran -- the figures for
 that are dated, in `docs/on-a-board.md`. They skip
@@ -4227,8 +4236,8 @@ arrived over, and are never compared with an `Instant`, which shares no epoch.
 
 **What the number cannot tell you is whether there was headroom.** The loop waits for
 the flip it committed before committing again, so one commit is outstanding whatever
-the ring depth; depth buys work-ahead on the render side. A deep ring therefore hides
-a slow frame instead of missing a blank, and zero misses at depth three is consistent
+the ring depth (two with `set_frame_in_line`, which `KmsOutput` does not take); depth
+buys work-ahead on the render side. A deep ring therefore hides a slow frame instead of missing a blank, and zero misses at depth three is consistent
 with a frame taking a tenth of the period or nearly all of it. Two things separate
 those, which is why a miss count is reported beside the ring depth and never on its
 own: the offscreen figure `cargo xtask bench` produces, and the same run at depth two,

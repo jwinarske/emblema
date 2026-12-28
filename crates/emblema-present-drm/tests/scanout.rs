@@ -73,6 +73,8 @@ struct Recording {
     /// How many of the next commits the display takes and does not flip to,
     /// as one that has stopped does. Here for the same reason.
     flips_to_withhold: usize,
+    /// Flips a test has land, given to the target when it next asks.
+    landed: Vec<FbHandle>,
 }
 
 /// A display that records what it was asked to do and flips on demand.
@@ -94,6 +96,8 @@ struct FakeOutput {
     /// that cannot scan out the renderer's memory declines them. `None`
     /// declines none.
     imports_before_declining: Option<usize>,
+    /// How many commits it says it takes at once.
+    ahead: usize,
 }
 
 impl FakeOutput {
@@ -109,9 +113,22 @@ impl FakeOutput {
                 pending: Vec::new(),
                 auto_flip: true,
                 imports_before_declining: None,
+                ahead: 1,
             },
             log,
         )
+    }
+
+    /// What there is to report, those a test had land after its own.
+    fn events(&mut self) -> Vec<OutputEvent> {
+        let landed = std::mem::take(&mut self.log.lock().unwrap().landed);
+        let mut events = std::mem::take(&mut self.pending);
+        events.extend(
+            landed
+                .into_iter()
+                .map(|fb| OutputEvent::FlipComplete { fb }),
+        );
+        events
     }
 }
 
@@ -204,13 +221,17 @@ impl ScanoutOutput for FakeOutput {
         Ok(())
     }
 
+    fn commits_ahead(&self) -> usize {
+        self.ahead
+    }
+
     fn poll_events(&mut self) -> Vec<OutputEvent> {
-        std::mem::take(&mut self.pending)
+        self.events()
     }
 
     fn wait_for_event(&mut self, _timeout_nanos: u64) -> Result<Vec<OutputEvent>> {
         self.log.lock().unwrap().waits += 1;
-        Ok(std::mem::take(&mut self.pending))
+        Ok(self.events())
     }
 }
 
@@ -1956,5 +1977,518 @@ fn a_buffer_given_out_again_has_no_age() {
     assert_eq!(target.buffer_age(), 0, "told of the drawing");
     target.present(&mut ctx).expect("present");
     target.destroy(&mut ctx);
+    assert_validation_clean(&ctx);
+}
+
+/// A target on a display that takes `ahead` commits and flips to one only when
+/// the test has it land.
+fn by_hand(
+    ctx: &mut VulkanContext,
+    ahead: usize,
+    depth: usize,
+) -> (
+    DrmScanoutTarget<VulkanHal, FakeOutput>,
+    Arc<Mutex<Recording>>,
+) {
+    let (mut output, log) = FakeOutput::new(display_formats(ctx));
+    output.ahead = ahead;
+    output.auto_flip = false;
+    let mut target =
+        DrmScanoutTarget::<VulkanHal, _>::new(ctx, output, depth).expect("scanout target");
+    // Long enough for the GPU to finish a frame this size, since a wait for a
+    // free buffer answers to the same clock.
+    target.set_flip_timeout(std::time::Duration::from_millis(200));
+    (target, log)
+}
+
+/// The framebuffer of each commit so far.
+fn committed(log: &Mutex<Recording>) -> Vec<FbHandle> {
+    log.lock().unwrap().commits.iter().map(|c| c.fb).collect()
+}
+
+fn land(log: &Mutex<Recording>, fb: FbHandle) {
+    log.lock().unwrap().landed.push(fb);
+}
+
+fn times_out(result: Result<()>, what: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(emblema_hal::Error::Timeout {
+                what: "a committed flip to reach the display"
+            })
+        ),
+        "{what}: expected a timeout, got {result:?}"
+    );
+}
+
+fn destroy_and_check(
+    mut ctx: VulkanContext,
+    target: DrmScanoutTarget<VulkanHal, FakeOutput>,
+    log: &Mutex<Recording>,
+) {
+    target.destroy(&mut ctx);
+    let recorded = log.lock().unwrap();
+    let (mut released, mut imported) = (recorded.released.clone(), recorded.imported.clone());
+    released.sort_by_key(|fb| fb.0);
+    imported.sort_by_key(|fb| fb.0);
+    assert_eq!(released, imported, "each framebuffer goes once");
+    drop(recorded);
+    assert_validation_clean(&ctx);
+}
+
+/// An output that could take a second frame is not given one until the caller
+/// asks for it, and never a third.
+#[test]
+fn a_second_frame_waits_in_line_only_when_asked_for() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 2, 4);
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("the first frame");
+    times_out(
+        frame(&mut ctx, &mut target, &batch),
+        "a second frame, not asked for",
+    );
+    assert_eq!(committed(&log).len(), 1);
+
+    target
+        .set_frame_in_line(true)
+        .expect("the output takes two");
+    // The frame refused above is still acquired, and goes out now.
+    target.present(&mut ctx).expect("a second frame");
+    assert_eq!(committed(&log).len(), 2);
+    times_out(frame(&mut ctx, &mut target, &batch), "a third frame");
+    assert_eq!(committed(&log).len(), 2);
+
+    // Off again with two waiting: the next goes out once both have landed.
+    target.set_frame_in_line(false).expect("off");
+    let shown = committed(&log);
+    land(&log, shown[0]);
+    times_out(target.present(&mut ctx), "one still waiting");
+    land(&log, shown[1]);
+    target.present(&mut ctx).expect("both have landed");
+    assert_eq!(committed(&log).len(), 3);
+    destroy_and_check(ctx, target, &log);
+}
+
+#[test]
+fn an_output_that_takes_one_commit_refuses_a_frame_in_line() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 1, 4);
+    let batch = scene();
+    assert!(matches!(
+        target.set_frame_in_line(true),
+        Err(emblema_hal::Error::Unsupported(_))
+    ));
+    target.set_frame_in_line(false).expect("off is what it is");
+    frame(&mut ctx, &mut target, &batch).expect("the first frame");
+    times_out(frame(&mut ctx, &mut target, &batch), "a second frame");
+    destroy_and_check(ctx, target, &log);
+}
+
+/// The buffer on the screen and the ones waiting are never drawn into, in
+/// whatever rhythm the display takes them.
+#[test]
+fn a_frame_in_line_is_not_drawn_into_before_it_is_shown() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 2, 4);
+    target
+        .set_frame_in_line(true)
+        .expect("the output takes two");
+    let batch = scene();
+    let mut showing = None;
+    let mut waiting = std::collections::VecDeque::new();
+    let mut most = 0;
+    for turn in 0..40 {
+        // One lands on most turns, two on some and none on others.
+        let landing = [1, 0, 2, 1, 1, 0, 1][turn % 7];
+        for _ in 0..landing.max(usize::from(waiting.len() == 2)) {
+            if let Some(fb) = waiting.pop_front() {
+                land(&log, fb);
+                showing = Some(fb);
+            }
+        }
+        frame(&mut ctx, &mut target, &batch).expect("frame");
+        let fb = *committed(&log).last().expect("committed");
+        assert_ne!(Some(fb), showing, "turn {turn}: drew into the frame shown");
+        assert!(!waiting.contains(&fb), "turn {turn}: drew into one in line");
+        waiting.push_back(fb);
+        most = most.max(waiting.len());
+    }
+    assert_eq!(most, 2, "no frame ever waited behind another");
+    destroy_and_check(ctx, target, &log);
+}
+
+/// A flip of a buffer that is no longer the target's, as one released by a
+/// resize is, frees no frame that is still waiting.
+#[test]
+fn a_flip_of_an_unknown_buffer_frees_no_frame_in_line() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 2, 4);
+    target
+        .set_frame_in_line(true)
+        .expect("the output takes two");
+    let batch = scene();
+    for _ in 0..2 {
+        frame(&mut ctx, &mut target, &batch).expect("frame");
+    }
+    land(&log, FbHandle(u64::MAX));
+    times_out(frame(&mut ctx, &mut target, &batch), "both still wait");
+    let shown = committed(&log);
+    land(&log, shown[0]);
+    target.present(&mut ctx).expect("the first has landed");
+    // Nor with the line turned off, while they wait.
+    target.set_frame_in_line(false).expect("off");
+    land(&log, FbHandle(u64::MAX));
+    times_out(frame(&mut ctx, &mut target, &batch), "two still wait");
+    destroy_and_check(ctx, target, &log);
+}
+
+/// Both frames the display has yet to show outlive a lost device, and each
+/// goes when the one after it is shown.
+#[test]
+fn a_recovery_keeps_a_frame_in_line_until_it_has_been_shown() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 2, 4);
+    target
+        .set_frame_in_line(true)
+        .expect("the output takes two");
+    let batch = scene();
+    frame(&mut ctx, &mut target, &batch).expect("frame");
+    let first = committed(&log)[0];
+    land(&log, first);
+    for _ in 0..2 {
+        frame(&mut ctx, &mut target, &batch).expect("frame");
+    }
+    let shown = committed(&log);
+
+    ctx.mark_lost();
+    ctx.recover().expect("recover the context");
+    target.recover(&mut ctx).expect("recover the target");
+    assert_eq!(target.held_framebuffers(), 3, "one shown and two waiting");
+    times_out(frame(&mut ctx, &mut target, &batch), "both still wait");
+
+    land(&log, shown[1]);
+    target.present(&mut ctx).expect("one place is free");
+    assert_eq!(target.held_framebuffers(), 2);
+    assert!(log.lock().unwrap().released.contains(&shown[0]));
+    land(&log, shown[2]);
+    frame(&mut ctx, &mut target, &batch).expect("frame");
+    assert_eq!(target.held_framebuffers(), 1);
+    let after = committed(&log)[3];
+    land(&log, after);
+    frame(&mut ctx, &mut target, &batch).expect("frame");
+    assert_eq!(target.held_framebuffers(), 0);
+    destroy_and_check(ctx, target, &log);
+}
+
+/// A resize waits for the report of each frame the display was given before it,
+/// the one it dropped too.
+#[test]
+fn a_resize_counts_the_frames_the_display_was_given_before_it() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let (mut target, log) = by_hand(&mut ctx, 3, 4);
+    target
+        .set_frame_in_line(true)
+        .expect("the output takes three");
+    let batch = scene();
+    for _ in 0..2 {
+        frame(&mut ctx, &mut target, &batch).expect("frame");
+    }
+    let old = committed(&log);
+    target
+        .reconfigure(&mut ctx, MODES[1].extent)
+        .expect("resize");
+
+    // Two at the most, whatever the output could take.
+    times_out(frame(&mut ctx, &mut target, &batch), "both old ones wait");
+    land(&log, old[0]);
+    target.present(&mut ctx).expect("one place is free");
+    times_out(frame(&mut ctx, &mut target, &batch), "one old one waits");
+    land(&log, old[1]);
+    target.present(&mut ctx).expect("and the other");
+    times_out(frame(&mut ctx, &mut target, &batch), "both new ones wait");
+    destroy_and_check(ctx, target, &log);
+}
+
+/// One framebuffer of a [`LineOutput`]: its handle, which a later one may have
+/// again, and a number no other has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Buffer {
+    fb: FbHandle,
+    unique: u64,
+}
+
+/// What a display that keeps a second commit in line has, as
+/// [`ScanoutOutput::commits_ahead`] asks of one.
+#[derive(Default)]
+struct Line {
+    live: Vec<Buffer>,
+    made: u64,
+    showing: Option<Buffer>,
+    controller: Option<Buffer>,
+    /// In line, each with whether its framebuffer has been released.
+    line: std::collections::VecDeque<(Buffer, bool)>,
+    events: Vec<OutputEvent>,
+    /// How many times the controller refuses the next one given over.
+    refuse: usize,
+    /// What the display had when the target last looked for a free buffer.
+    busy: Vec<Buffer>,
+    most: usize,
+    commits: usize,
+}
+
+impl Line {
+    /// Give the controller the next one, once it has none.
+    fn hand_over(&mut self) {
+        while self.controller.is_none() {
+            match self.line.front().copied() {
+                Some((buffer, true)) => {
+                    self.line.pop_front();
+                    self.events
+                        .push(OutputEvent::FlipComplete { fb: buffer.fb });
+                }
+                Some(_) if self.refuse > 0 => {
+                    self.refuse -= 1;
+                    return;
+                }
+                Some((buffer, false)) => {
+                    self.line.pop_front();
+                    self.controller = Some(buffer);
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// A vertical blank, which comes whether or not the target is looking.
+    fn blank(&mut self) {
+        if let Some(buffer) = self.controller.take() {
+            self.showing = Some(buffer);
+            self.events
+                .push(OutputEvent::FlipComplete { fb: buffer.fb });
+        }
+        self.hand_over();
+    }
+}
+
+struct LineOutput {
+    mode: Mode,
+    formats: Vec<FormatModifierSet>,
+    state: Arc<Mutex<Line>>,
+}
+
+impl ScanoutOutput for LineOutput {
+    fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    fn modes(&self) -> Vec<Mode> {
+        MODES.to_vec()
+    }
+
+    fn set_mode(&mut self, mode: Mode) -> Result<()> {
+        self.mode = mode;
+        Ok(())
+    }
+
+    fn supported_formats(&self) -> &[FormatModifierSet] {
+        &self.formats
+    }
+
+    fn import_dmabuf(&mut self, _buffer: DmaBufPlanes) -> Result<FbHandle> {
+        let mut state = self.state.lock().unwrap();
+        // The lowest handle not in use, as a kernel gives them out: one just
+        // released comes back while a flip of it may still be reported.
+        let mut fb = FbHandle(1);
+        while state.live.iter().any(|b| b.fb == fb) {
+            fb.0 += 1;
+        }
+        state.made += 1;
+        let unique = state.made;
+        state.live.push(Buffer { fb, unique });
+        Ok(fb)
+    }
+
+    fn release_framebuffer(&mut self, fb: FbHandle) {
+        let mut state = self.state.lock().unwrap();
+        let at = state.live.iter().position(|b| b.fb == fb);
+        let buffer = state.live.remove(at.expect("released twice"));
+        for (waiting, dropped) in &mut state.line {
+            *dropped |= *waiting == buffer;
+        }
+        state.hand_over();
+    }
+
+    fn commits_ahead(&self) -> usize {
+        2
+    }
+
+    fn commit(&mut self, request: CommitRequest) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let live = state.live.iter().find(|b| b.fb == request.fb);
+        let buffer = *live.expect("committed a buffer it released");
+        assert!(
+            !state.busy.contains(&buffer),
+            "drew into a buffer the display had"
+        );
+        state.line.push_back((buffer, false));
+        let waiting = state.line.len() + usize::from(state.controller.is_some());
+        assert!(waiting <= 2, "{waiting} commits given to a display of two");
+        state.most = state.most.max(waiting);
+        state.commits += 1;
+        state.hand_over();
+        Ok(())
+    }
+
+    fn poll_events(&mut self) -> Vec<OutputEvent> {
+        // Asked by an acquire, right before it looks for a free buffer. What
+        // the display has from here on is some of what it has now.
+        let mut state = self.state.lock().unwrap();
+        let line: Vec<Buffer> = state.line.iter().map(|(buffer, _)| *buffer).collect();
+        state.busy = line;
+        let (showing, controller) = (state.showing, state.controller);
+        state.busy.extend(showing);
+        state.busy.extend(controller);
+        std::mem::take(&mut state.events)
+    }
+
+    fn wait_for_event(&mut self, _timeout_nanos: u64) -> Result<Vec<OutputEvent>> {
+        let mut state = self.state.lock().unwrap();
+        if state.events.is_empty() {
+            state.blank();
+        }
+        Ok(std::mem::take(&mut state.events))
+    }
+}
+
+fn line_frame(
+    ctx: &mut VulkanContext,
+    target: &mut DrmScanoutTarget<VulkanHal, LineOutput>,
+    batch: &Batch,
+) -> Result<()> {
+    let image = target.acquire(ctx)?;
+    let fence = ctx.submit_batch_deferred(image, batch, PassDescriptor::clear([0.0; 4]))?;
+    target.set_frame_fence(fence)?;
+    target.present(ctx)
+}
+
+fn line_target(
+    ctx: &mut VulkanContext,
+    depth: usize,
+) -> (DrmScanoutTarget<VulkanHal, LineOutput>, Arc<Mutex<Line>>) {
+    let state = Arc::new(Mutex::new(Line::default()));
+    let output = LineOutput {
+        mode: MODES[0],
+        formats: display_formats(ctx),
+        state: Arc::clone(&state),
+    };
+    let target = DrmScanoutTarget::<VulkanHal, _>::new(ctx, output, depth).expect("scanout target");
+    (target, state)
+}
+
+/// The display gives the second frame to its controller between the target's
+/// last look and a resize, so the flip of it comes after the resize, by when
+/// the caller may have turned the line off.
+#[test]
+fn a_flip_from_before_a_resize_frees_no_new_frame() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let batch = scene();
+    for on_after in [false, true] {
+        for blanks in 0..3 {
+            let (mut target, state) = line_target(&mut ctx, 4);
+            target.set_frame_in_line(true).expect("on");
+            for _ in 0..2 {
+                line_frame(&mut ctx, &mut target, &batch).expect("frame");
+            }
+            for _ in 0..blanks {
+                state.lock().unwrap().blank();
+            }
+            target
+                .reconfigure(&mut ctx, MODES[1].extent)
+                .expect("resize");
+            target.set_frame_in_line(on_after).expect("switch");
+            for _ in 0..8 {
+                line_frame(&mut ctx, &mut target, &batch).expect("a frame after");
+                state.lock().unwrap().blank();
+            }
+            target.destroy(&mut ctx);
+            assert!(state.lock().unwrap().live.is_empty(), "leaked");
+        }
+    }
+    assert_validation_clean(&ctx);
+}
+
+/// Frames, blanks, refusals, resizes, recoveries and the switch in any order:
+/// no buffer the display has is drawn into, no more than two commits wait, and
+/// no frame fails to go out on a display that works.
+#[test]
+fn a_frame_in_line_survives_any_order_of_things() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let batch = scene();
+    let mut most = 0;
+    for seed in 1..=24u32 {
+        let mut random = seed.wrapping_mul(2_654_435_769);
+        let mut next = |below: u32| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random % below
+        };
+        let (mut target, state) = line_target(&mut ctx, 2 + (seed as usize % 3));
+        target.set_frame_in_line(true).expect("on");
+        let mut frames = 0;
+        for step in 0..40 {
+            match next(20) {
+                0..=10 => {
+                    line_frame(&mut ctx, &mut target, &batch)
+                        .unwrap_or_else(|e| unreachable!("seed {seed} step {step}: {e}"));
+                    frames += 1;
+                }
+                11..=14 => state.lock().unwrap().blank(),
+                15 => state.lock().unwrap().refuse = 1 + next(3) as usize,
+                16 | 17 => {
+                    let mode = MODES[next(MODES.len() as u32) as usize];
+                    target.reconfigure(&mut ctx, mode.extent).expect("resize");
+                }
+                18 if step % 4 == 0 => {
+                    ctx.mark_lost();
+                    ctx.recover().expect("recover the context");
+                    target.recover(&mut ctx).expect("recover the target");
+                }
+                _ => target.set_frame_in_line(next(3) != 0).expect("switch"),
+            }
+        }
+        target.destroy(&mut ctx);
+        let state = state.lock().unwrap();
+        assert_eq!(state.commits, frames, "seed {seed}");
+        assert!(state.live.is_empty(), "seed {seed}: leaked");
+        most = most.max(state.most);
+    }
+    assert_eq!(most, 2, "no frame ever waited behind another");
     assert_validation_clean(&ctx);
 }

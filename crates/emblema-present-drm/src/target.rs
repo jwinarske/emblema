@@ -6,6 +6,7 @@ use emblema_hal::{
 };
 pub use emblema_present::FrameSerial;
 use emblema_present::{completed_through, negotiate, BufferAges, PresentTarget, PREFERRED_FORMATS};
+use std::collections::VecDeque;
 
 /// How many buffers the ring holds by default.
 ///
@@ -13,6 +14,10 @@ use emblema_present::{completed_through, negotiate, BufferAges, PresentTarget, P
 /// screen. Three lets rendering start on the next frame immediately, at the
 /// cost of one more buffer and one frame of latency.
 pub const DEFAULT_RING_DEPTH: usize = 3;
+
+/// What a call says that finds [`OutputEvent::Reconfigured`].
+const OUTPUT_RECONFIGURED: &str =
+    "output reconfigured; rebuild the ring, or with a frame in line make the target again";
 
 /// One buffer in the ring, and what is currently true of it.
 struct Slot<H: Hal> {
@@ -200,13 +205,17 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     extent: Extent2D,
     /// Set once the first commit has established the mode.
     mode_set: bool,
-    /// Whether a commit is waiting for its flip.
+    /// The commits waiting for their flips, oldest first: one at the most, or
+    /// two with a frame in line.
     ///
     /// A display controller takes one at a time, which is a smaller number
     /// than the ring depth and a different thing from it: the ring bounds
     /// buffers in flight so the renderer can work ahead, and this bounds
     /// commits so the kernel does not refuse one.
-    flip_pending: bool,
+    flips_pending: VecDeque<FbHandle>,
+    /// Whether a second commit may wait behind the first; see
+    /// [`Self::set_frame_in_line`].
+    frame_in_line: bool,
     /// Commits made without a sync_file attached; see [`Self::cpu_waits`].
     cpu_waits: u64,
     /// What a GBM-allocated ring needs to rebuild itself.
@@ -279,7 +288,8 @@ where
             modifier: chosen.modifier,
             extent,
             mode_set: false,
-            flip_pending: false,
+            flips_pending: VecDeque::new(),
+            frame_in_line: false,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
             held: Vec::new(),
@@ -355,7 +365,8 @@ where
             modifier: chosen.modifier,
             extent,
             mode_set: false,
-            flip_pending: false,
+            flips_pending: VecDeque::new(),
+            frame_in_line: false,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
             held: Vec::new(),
@@ -537,9 +548,19 @@ where
                 OutputEvent::FlipComplete { fb } => {
                     // The buffer that was on screen before this one is now
                     // free. Marking only the one that just landed would leak
-                    // the ring: nothing would ever be released.
+                    // the ring: nothing would ever be released. One committed
+                    // after it is still to be shown, and stays.
+                    match self.flips_pending.iter().position(|p| *p == fb) {
+                        Some(at) => drop(self.flips_pending.drain(..=at)),
+                        // An output that takes several says which landed, and
+                        // a flip of none of these frees none. One that takes
+                        // one can only mean that one, whatever it calls it.
+                        None if self.output.commits_ahead() > 1 => {}
+                        None => self.flips_pending.clear(),
+                    }
+                    let pending = &self.flips_pending;
                     for slot in &mut self.slots {
-                        if slot.fb != fb {
+                        if slot.fb != fb && !pending.contains(&slot.fb) {
                             slot.on_screen = false;
                         }
                     }
@@ -548,13 +569,12 @@ where
                     // them, stays until the next flip.
                     let output = &mut self.output;
                     self.held.retain(|held| {
-                        let showing = held.fb == fb;
+                        let showing = held.fb == fb || pending.contains(&held.fb);
                         if !showing {
                             output.release_framebuffer(held.fb);
                         }
                         showing
                     });
-                    self.flip_pending = false;
                 }
                 OutputEvent::Reconfigured => reconfigured = true,
             }
@@ -562,12 +582,19 @@ where
         reconfigured
     }
 
-    /// Block until the flip already committed has landed.
+    /// How many commits may wait for their flips: one, or two with
+    /// [`Self::set_frame_in_line`] on.
+    fn commits_allowed(&self) -> usize {
+        1 + usize::from(self.frame_in_line)
+    }
+
+    /// Block until the display can be given another commit.
     ///
     /// Returns immediately where none is outstanding, which is every frame on a
     /// target whose display keeps up.
     fn await_pending_flip(&mut self) -> Result<()> {
-        if !self.flip_pending {
+        let allowed = self.commits_allowed();
+        if self.flips_pending.len() < allowed {
             return Ok(());
         }
         // Polled once per frame, so the wait wakes with the display rather
@@ -575,14 +602,14 @@ where
         let budget = self.output.mode().frame_nanos().max(1);
         // Given up on at the point [`Self::set_flip_timeout`] describes.
         let deadline = std::time::Instant::now() + self.flip_timeout;
-        while self.flip_pending {
+        while self.flips_pending.len() >= allowed {
             let events = self.output.wait_for_event(budget)?;
             let reconfigured = self.drain_events(events);
             if reconfigured {
-                return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
+                return Err(Error::Unsupported(OUTPUT_RECONFIGURED));
             }
 
-            if self.flip_pending && std::time::Instant::now() >= deadline {
+            if self.flips_pending.len() >= allowed && std::time::Instant::now() >= deadline {
                 // The display has stopped. Blocking forever would hide that,
                 // and committing anyway would be refused.
                 return Err(Error::Timeout {
@@ -718,7 +745,7 @@ where
         }
         let events = self.output.poll_events();
         if self.drain_events(events) {
-            return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
+            return Err(Error::Unsupported(OUTPUT_RECONFIGURED));
         }
         match self.free_slot(ctx)? {
             Some(index) => {
@@ -752,7 +779,7 @@ where
         loop {
             let events = self.output.poll_events();
             if self.drain_events(events) {
-                return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
+                return Err(Error::Unsupported(OUTPUT_RECONFIGURED));
             }
             if let Some(index) = self.free_slot(ctx)? {
                 self.acquired = Some(index);
@@ -788,7 +815,7 @@ where
             }
             let events = self.output.wait_for_event(budget)?;
             if self.drain_events(events) {
-                return Err(Error::Unsupported("output reconfigured; rebuild the ring"));
+                return Err(Error::Unsupported(OUTPUT_RECONFIGURED));
             }
         }
     }
@@ -911,7 +938,7 @@ where
         if cpu_waited {
             self.cpu_waits += 1;
         }
-        self.flip_pending = true;
+        self.flips_pending.push_back(self.slots[index].fb);
         self.mode_set = true;
         self.slots[index].on_screen = true;
         self.slots[index].submissions.restore_latest(fence);
@@ -1000,6 +1027,8 @@ where
         for held in self.held.drain(..) {
             self.output.release_framebuffer(held.fb);
         }
+        // `flips_pending` stays: the output still reports each one, landed or
+        // dropped with its framebuffer, and until then its place is taken.
         self.acquired = None;
         self.ages.reset();
     }
@@ -1137,6 +1166,44 @@ where
     /// spend the whole default proving what it set up.
     pub fn set_flip_timeout(&mut self, timeout: std::time::Duration) {
         self.flip_timeout = timeout;
+    }
+
+    /// Let a second frame wait in line behind the one the display has yet to
+    /// flip to. Off by default.
+    ///
+    /// Off, [`PresentTarget::present`] waits until the frame before has been
+    /// flipped to, and a frame that takes longer than the display's period
+    /// holds up the next. On, one more may be committed meanwhile, so that
+    /// frames which take longer now and then, or a little longer each, are
+    /// shown at a steadier rate. The price is delay: a frame waits for the one
+    /// ahead of it, so what it shows is later by up to one frame. It suits an
+    /// animation, and not what follows a finger or a pointer.
+    ///
+    /// The ring needs a buffer more: one on the screen, two waiting and one to
+    /// draw into is a depth of four. With fewer the acquire waits instead.
+    ///
+    /// It can be changed between any two frames. Turned off with two waiting,
+    /// the next present waits for both. A resize drops a frame still in line, and
+    /// the next frames wait until the output has reported it.
+    ///
+    /// With it on, a call that says the output was reconfigured is answered by
+    /// destroying this target and making another, with a new output: the
+    /// output may have given up on a frame, and a resize would wait for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] if `on` and the output takes one commit at a time
+    /// ([`ScanoutOutput::commits_ahead`]), as [`crate::KmsOutput`] does: it
+    /// hears of a flip only when it is called, too late to give the display
+    /// the next frame in time.
+    pub fn set_frame_in_line(&mut self, on: bool) -> Result<()> {
+        if on && self.output.commits_ahead() < 2 {
+            return Err(Error::Unsupported(
+                "this output takes one commit at a time, so no frame can wait in line",
+            ));
+        }
+        self.frame_in_line = on;
+        Ok(())
     }
 
     /// Record the fence for the frame currently being rendered.
