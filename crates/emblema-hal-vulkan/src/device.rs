@@ -2116,7 +2116,7 @@ impl VulkanContext {
     /// How many submissions this context has made to its queue.
     ///
     /// For a caller counting what a frame costs: one with layers is one, unless
-    /// they are multisampled or clipped and of more than six sizes.
+    /// they are multisampled or clipped and of more than nine sizes.
     pub fn submissions(&self) -> u64 {
         self.submitted.get()
     }
