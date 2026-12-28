@@ -849,8 +849,8 @@ pub struct VulkanContext {
     /// float image the device cannot filter: made on first use, as the
     /// linear one is.
     nearest_sampler: Option<vk::Sampler>,
-    /// The base-level nearest sampler: what a caller's program asking for
-    /// nearest reads binds, and what every set binds for the destination read
+    /// The base-level nearest sampler: what a draw asking for nearest reads
+    /// binds, and what every set binds for the destination read
     /// (`sampling::DESTINATION_SAMPLER_BINDING`). See
     /// `sampling::create_base_nearest_sampler`. Made with the placeholder set,
     /// so in practice with the first draw.

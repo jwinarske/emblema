@@ -43,7 +43,9 @@ fn gradient() -> Paint {
 
 fn canvas() -> Canvas {
     let mut canvas = Canvas::new(SIZE);
-    canvas.clear(Color::srgb(0.8, 0.7, 0.6, 1.0));
+    // None of it half way between two levels, which a pass that blends nothing
+    // over it may round the other way: 0.7 is 178.5, and did on a BXE-4-32.
+    canvas.clear(Color::srgb(0.8, 0.71, 0.6, 1.0));
     canvas
 }
 

@@ -410,28 +410,6 @@ fn texture_size() -> vec2<f32> {
     return paint.stops[3].xy;
 }
 
-/// Snap a coordinate to the center of the texel it falls in, if this paint
-/// asked for nearest sampling.
-///
-/// The sampler stays linear for every draw -- see the note on tile modes for
-/// why one sampler is worth keeping -- and a linear read taken exactly at a
-/// texel's center has all its weight on that texel. So nearest sampling is a
-/// coordinate adjustment rather than a second binding.
-///
-/// Sized from the texture the backend bound, which the recorder that built
-/// this material has never seen; see `texture_size`.
-fn snapped(coord: vec2<f32>) -> vec2<f32> {
-    // Bounded on both sides. Written as `>= 0.5` it would be correct only
-    // because the cubic path returns before reaching here, and the next
-    // quality added would silently be snapped as well -- which is the mistake
-    // the material kinds in this file already made once.
-    if (paint.params.z < 0.5 || paint.params.z > 1.5) {
-        return coord;
-    }
-    let size = texture_size();
-    return (floor(coord * size) + vec2<f32>(0.5)) / size;
-}
-
 /// One axis of the Mitchell-Netravali curve, `x` texels from the sample.
 ///
 /// The family is stated with its two parameters rather than folded into
@@ -584,10 +562,9 @@ fn sampled(coord: vec2<f32>, texels: vec2<f32>, low: vec2<f32>, high: vec2<f32>)
     if (paint.params.z > 1.5) {
         return cubic(coord, low, high);
     }
-    // Linear and nearest are one read between them: the sampler stays linear,
-    // and nearest is the coordinate snapped to a texel center, where a linear
-    // filter has all its weight on one texel.
-    return textureSampleLevel(image_texture, image_sampler, snapped(coord), 0.0);
+    // Linear and nearest are one read between them: which it is, is the
+    // sampler the backend binds (`Material::binds_nearest_sampler`).
+    return textureSampleLevel(image_texture, image_sampler, coord, 0.0);
 }
 
 /// One coordinate folded into the image by one axis's mode.
@@ -1824,13 +1801,7 @@ fn plain_image(clip: vec3<f32>) -> vec4<f32> {
     let uv = to_gradient_space(clip);
     let source = paint.stops[0];
     let bounds = paint.offsets;
-    var coord = clamp(source.xy + uv * (source.zw - source.xy), bounds.xy, bounds.zw);
-    // Nearest: the texel's center, as `snapped` has it. A layer at its own
-    // size is read so.
-    if (paint.params.z > 0.5) {
-        let size = texture_size();
-        coord = (floor(coord * size) + vec2<f32>(0.5)) / size;
-    }
+    let coord = clamp(source.xy + uv * (source.zw - source.xy), bounds.xy, bounds.zw);
     let texel = textureSampleLevel(image_texture, image_sampler, coord, 0.0);
     let tint = paint.stops[1];
     return texel * vec4<f32>(tint.rgb * tint.a, tint.a) * paint.geometry.z;

@@ -3047,10 +3047,17 @@ impl Canvas {
             } else {
                 TileMode::Clamp
             }; 2],
-            // A layer is composited at its own size, so a texel lands on a
-            // pixel and the filter has nothing to blend. Linear anyway, which
-            // is what a target scaled by a resize would want.
-            sampling: Sampling::Linear,
+            // A pass of its target's own size has a texel to a pixel, on the
+            // same grid, and the nearest is it. A linear filter gives the
+            // same only where the device weighs a read at a texel's center
+            // exactly: Imagination's BXE-4-32 mixes in a level of the
+            // neighbor, and a frame cut many times came out 13 levels off, a
+            // cut at a time. Moved by a matrix, or scaled up from a wide
+            // blur's smaller pass, it is between texels.
+            sampling: match moved_by {
+                None if self.finished[pass].extent == source.extent => Sampling::Nearest,
+                _ => Sampling::Linear,
+            },
             source: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 1.0],
         };
@@ -9748,6 +9755,31 @@ mod tests {
             [Extent2D::new(128, 128)],
             "a composition holding a program runs it over the frame too"
         );
+    }
+
+    /// What a cut pass held is drawn back a texel to a pixel. Filtered, each
+    /// cut of a frame would add what the device's filter is off by.
+    #[test]
+    fn what_a_cut_pass_held_is_drawn_back_at_the_nearest_texel() {
+        let mut canvas = canvas().with_advanced_blends_in_shader(true);
+        canvas.clear(Color::srgb(0.2, 0.3, 0.4, 1.0));
+        for _ in 0..3 {
+            let paint = Paint::fill(Color::srgb(0.9, 0.4, 0.2, 0.7))
+                .with_blend(BlendMode::Overlay)
+                .with_anti_alias(false);
+            canvas
+                .draw_rect(Rect::new(0.0, 0.0, 128.0, 128.0), &paint)
+                .expect("a rect");
+        }
+        let recording = canvas.finish();
+        let back: Vec<_> = recording
+            .passes
+            .iter()
+            .flat_map(|pass| pass.batch.draws())
+            .filter_map(|draw| draw.material.sampling())
+            .collect();
+        assert!(back.len() > 1, "cut {} times", back.len());
+        assert!(back.iter().all(|s| *s == Sampling::Nearest), "{back:?}");
     }
 
     /// And it draws what stating the clip as the layer's bounds would.

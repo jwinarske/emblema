@@ -280,13 +280,14 @@ const _: () = assert!(
 
 /// How a texture is read between its texels.
 ///
-/// Not two samplers. The same argument that keeps tile modes in the shader
-/// keeps this there: a sampler baked with a filter would mean one sampler per
-/// combination and a descriptor set per draw that used a different one. A
-/// linear sampler read exactly at a texel's center returns that texel and
-/// nothing else, so nearest sampling is the coordinate snapped to the nearest
-/// center before the read, which is one multiply-floor-divide and no bindings
-/// at all.
+/// Two samplers, one linear and one nearest, and the rest in the shader: a
+/// sampler for each quality and tile mode would mean a descriptor set per draw
+/// that used a different one.
+///
+/// Nearest was the linear sampler once, with the coordinate snapped to a
+/// texel's center in the shader, where a linear read has all its weight on
+/// that texel. Not on every device: Imagination's BXE-4-32 mixes in up to a
+/// level of the neighbor there, and what is copied many times drifts by it.
 ///
 /// `dart:ui` offers four qualities, and the first four here are those.
 /// [`Sampling::Halving`] is this renderer's own.
@@ -1221,7 +1222,7 @@ impl Material {
     ///
     /// `None` for a material that samples nothing, which is not the same answer
     /// as [`Sampling::Nearest`]: one says there is no texture and the other says
-    /// there is and it is read at a texel's center.
+    /// there is and one texel of it is read.
     ///
     /// Here because a caller above the HAL may need to know whether a draw
     /// interpolates between texels, and only this type knows. The test harness
@@ -1266,7 +1267,8 @@ impl Material {
     /// first. Measured on a Raspberry Pi 5, one scene rendered twice differing
     /// only in this: nearest is byte for byte identical between v3d and llvmpipe
     /// over the whole frame, and linear reaches a delta of three across seventy
-    /// per cent of it.
+    /// per cent of it. But for a coordinate on the boundary of two texels, where
+    /// the device's sampler takes one or the other.
     /// Whether this material reads its texture at offsets it computes, rather
     /// than at the coordinate it was handed.
     ///
@@ -1400,15 +1402,22 @@ impl Material {
     /// Whether a backend binds the nearest sampler for this draw's textures
     /// rather than the linear one.
     ///
-    /// Only for a caller's program asking for [`Sampling::Nearest`]. Every
-    /// material of this renderer's own reads through the linear sampler and
-    /// does its nearest, bicubic and mipmapped reads in the shader, and a
-    /// backend binds the nearest sampler regardless for a format it cannot
-    /// filter ([`crate::Capabilities::samples_nearest`]).
+    /// For an image, a mesh or a caller's program asking for
+    /// [`Sampling::Nearest`]. Every other quality reads through the linear
+    /// sampler, the shader doing what that does not, and a backend binds a
+    /// nearest sampler regardless for a format it cannot filter
+    /// ([`crate::Capabilities::samples_nearest`]). **A backend that does not
+    /// bind it draws these smoothed**: the shader does nothing to stop that.
     pub fn binds_nearest_sampler(&self) -> bool {
         matches!(
             self,
-            Self::Runtime {
+            Self::Image {
+                sampling: Sampling::Nearest,
+                ..
+            } | Self::Mesh {
+                sampling: Sampling::Nearest,
+                ..
+            } | Self::Runtime {
                 sampling: Sampling::Nearest,
                 ..
             }
@@ -2418,5 +2427,39 @@ mod tests {
             Material::solid([0.0; 4]).variant(),
             MaterialVariant::OneColor
         );
+    }
+
+    /// The shader leaves nearest to the sampler, so a draw that asks for it
+    /// has to bind that, and none of another quality may.
+    #[test]
+    fn what_is_read_at_the_nearest_texel_binds_the_nearest_sampler() {
+        for sampling in [
+            Sampling::Nearest,
+            Sampling::Linear,
+            Sampling::Cubic,
+            Sampling::Mipmap,
+            Sampling::Halving,
+        ] {
+            let image = Material::Image {
+                to_local: [0.0; 12],
+                slot: 0,
+                alpha: 1.0,
+                tile: [TileMode::Clamp; 2],
+                sampling,
+                source: [0.0, 0.0, 1.0, 1.0],
+                tint: [1.0; 4],
+            };
+            let nearest = sampling == Sampling::Nearest;
+            assert_eq!(image.binds_nearest_sampler(), nearest, "{sampling:?}");
+            let mesh = Material::Mesh {
+                slot: 0,
+                alpha: 1.0,
+                tint: [1.0; 4],
+                tile: [TileMode::Clamp; 2],
+                sampling,
+            };
+            assert_eq!(mesh.binds_nearest_sampler(), nearest, "{sampling:?}");
+        }
+        assert!(!Material::solid([1.0; 4]).binds_nearest_sampler());
     }
 }

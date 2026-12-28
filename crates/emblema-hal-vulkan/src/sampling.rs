@@ -19,9 +19,10 @@
 //! sampler stays fixed at clamp-to-edge, which also keeps repeat and decal from
 //! depending on filtering behavior at the seam.
 //!
-//! Every set carries a second sampler as well, the base level's nearest, for
-//! the one read that must not filter: the destination's, where it is sampled
-//! (`DESTINATION_SAMPLER_BINDING`).
+//! There are two, one linear and one the base level's nearest, which a set
+//! holds for the draws that ask for it (`Material::binds_nearest_sampler`).
+//! Every set carries the nearest one a second time, for the destination's read
+//! where that is sampled (`DESTINATION_SAMPLER_BINDING`).
 
 use crate::device::VulkanContext;
 use crate::resource::{backend_err, VulkanTexture};
@@ -100,16 +101,16 @@ pub fn image_binding(index: usize) -> u32 {
     }
 }
 
-/// The one sampler every image draw uses.
-/// A sampler filtering by `filter`: linear for every draw but one sampling
-/// an image the device cannot filter, which gets nearest throughout.
+/// A sampler filtering by `filter`, over every level: linear, or nearest for
+/// an image the device cannot filter. A draw that asks for the nearest texel
+/// has [`create_base_nearest_sampler`]'s.
 pub fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sampler> {
     create_sampler_to(device, filter, vk::LOD_CLAMP_NONE)
 }
 
-/// The sampler a caller's program asking for nearest reads binds, and the
-/// built-in shader's sampled destination read: the nearest texel of the base
-/// level, and no other level.
+/// The sampler a draw asking for nearest reads binds, and the built-in
+/// shader's sampled destination read: the nearest texel of the base level, and
+/// no other level.
 ///
 /// Impeller's nearest (`MipFilter::kBase`), and what the GLES backend's
 /// sampler object does with a minifying filter of `NEAREST`. The context's
@@ -173,7 +174,7 @@ pub struct Bindings {
     /// have one-element tuples, so this is the same table it was with one more
     /// dimension nobody but a runtime program uses.
     ///
-    /// Keyed on the sampler as well, since the set holds that too: a program
+    /// Keyed on the sampler as well, since the set holds that too: a draw
     /// asking for nearest reads its textures through a different set from a
     /// draw naming the same ones through the linear sampler.
     sets: Vec<(SetKey, vk::DescriptorSet)>,
@@ -329,7 +330,7 @@ pub fn create_placeholder_binding(
 }
 
 /// What a descriptor set answers to: the images it holds, and whether the
-/// sampler beside them is the nearest one a caller's program asked for.
+/// sampler beside them is the nearest one, which the draw asked for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SetKey {
     slots: [Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES],
@@ -379,8 +380,8 @@ pub fn build(
     // linear one is not. The images it shares the set with are read at the
     // nearest texel too, which a program sampling data alongside them wants.
     //
-    // And where a caller's program asked for nearest reads, which is the one
-    // material that can: see `Material::binds_nearest_sampler`.
+    // And where a draw asked for nearest reads: see
+    // `Material::binds_nearest_sampler`.
     let caps = ctx.capabilities().clone();
     let asked = batch
         .draws()

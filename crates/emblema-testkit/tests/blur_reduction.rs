@@ -205,3 +205,72 @@ fn fine_lines_blur_to_the_same_tone_whether_or_not_the_blur_is_reduced() {
     }
     assert!(ran > 0, "no backend available");
 }
+
+/// The largest step from one pixel to the next along the middle row of a
+/// black and white edge, seen through a backdrop blurred by `sigma`.
+fn steepest(sigma: f32, bounded: bool, render: &mut dyn FnMut(&Recording) -> Vec<u8>) -> u8 {
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::BLACK);
+    let white = Paint::fill(Color::WHITE).with_anti_alias(false);
+    canvas
+        .draw_rect(Rect::new(256.0, 0.0, 512.0, 512.0), &white)
+        .expect("the light half");
+    let layer = Layer::opacity(1.0).with_backdrop_blur(sigma);
+    if bounded {
+        canvas.save_layer_bounds(layer, Rect::new(41.0, 33.0, 470.0, 480.0));
+    } else {
+        canvas.save_layer(layer);
+    }
+    canvas.restore();
+    let pixels = render(&canvas.finish());
+    let row = &pixels[256 * SIZE.width as usize * 4..][..SIZE.width as usize * 4];
+    let level = |x: usize| row[x * 4];
+    // Inside the bounds, whose own edge is a step of its own.
+    let steps = 60..450;
+    steps
+        .map(|x| level(x).abs_diff(level(x + 1)))
+        .max()
+        .unwrap_or(0)
+}
+
+/// A wide blur ends on a pass smaller than its target, and a backdrop drawn
+/// from one is scaled up smoothly. Read at the nearest texel it is in blocks,
+/// whose steps are the slope of the blur times their size: 26 here for the
+/// narrower and 14 for the wider, where they are 7 and 2.
+#[test]
+fn a_wide_backdrop_blur_is_not_in_blocks() {
+    let mut ran = 0;
+    macro_rules! check {
+        ($ctx:expr, $hal:ty, $backend:literal) => {{
+            let mut ctx = $ctx;
+            let mut render = |recording: &Recording| {
+                emblema_core::render_offscreen_into::<$hal>(
+                    &mut ctx,
+                    recording,
+                    &[],
+                    PixelFormat::Rgba8Unorm,
+                )
+                .expect("the recording renders")
+            };
+            for (sigma, most) in [(17.0, 10), (64.0, 5)] {
+                for bounded in [false, true] {
+                    let step = steepest(sigma, bounded, &mut render);
+                    assert!(
+                        (1..=most).contains(&step),
+                        "{}: a backdrop blurred by {sigma} steps by {step} levels \
+                         (bounded: {bounded})",
+                        $backend
+                    );
+                }
+            }
+            ran += 1;
+        }};
+    }
+    if let Ok(ctx) = Validated::new(DevicePreference::Auto) {
+        check!(ctx, emblema_hal_vulkan::VulkanHal, "vulkan");
+    }
+    if let Ok(ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
+        check!(ctx, emblema_hal_gles::GlesHal, "gles");
+    }
+    assert!(ran > 0, "no backend available");
+}

@@ -377,9 +377,8 @@ fn a_vertex_color_reaches_the_shader_the_same_way_on_both_backends() {
 
 #[test]
 fn nearest_sampling_steps_between_texels_on_both_backends() {
-    // Nearest is a coordinate snapped to a texel center rather than a second
-    // sampler, and the snap needs the texture's size -- which the two
-    // translations reach differently. So this is a place the two can disagree
+    // Nearest is a sampler each backend binds for itself, and the shader does
+    // nothing where one does not. So this is a place the two can disagree
     // while each looks plausible on its own, which is what this file is for.
     let quadrant = |sampling| Material::Image {
         to_local: across_the_target(1.0),
@@ -390,18 +389,31 @@ fn nearest_sampling_steps_between_texels_on_both_backends() {
         source: [0.0, 0.0, 1.0, 1.0],
         tint: [1.0, 1.0, 1.0, 1.0],
     };
+    let mesh = |sampling| Material::Mesh {
+        slot: 0,
+        alpha: 1.0,
+        tint: [1.0, 1.0, 1.0, 1.0],
+        tile: [TileMode::Clamp; 2],
+        sampling,
+    };
 
     let mut ran = 0;
     if let Ok(mut ctx) = Validated::new(DevicePreference::Auto) {
         let linear = render::<VulkanHal>(&mut ctx, quadrant(Sampling::Linear));
         let nearest = render::<VulkanHal>(&mut ctx, quadrant(Sampling::Nearest));
         assert_steps(&linear, &nearest, "vulkan");
+        let [linear, nearest] = [Sampling::Linear, Sampling::Nearest]
+            .map(|s| render_mesh::<VulkanHal>(&mut ctx, mesh(s)));
+        assert_steps(&linear, &nearest, "vulkan, a mesh");
         ran += 1;
     }
     if let Ok(mut ctx) = GlesValidated::new(DisplayTarget::Surfaceless) {
         let linear = render::<GlesHal>(&mut ctx, quadrant(Sampling::Linear));
         let nearest = render::<GlesHal>(&mut ctx, quadrant(Sampling::Nearest));
         assert_steps(&linear, &nearest, "gles");
+        let [linear, nearest] = [Sampling::Linear, Sampling::Nearest]
+            .map(|s| render_mesh::<GlesHal>(&mut ctx, mesh(s)));
+        assert_steps(&linear, &nearest, "gles, a mesh");
         ran += 1;
     }
     if ran == 0 {

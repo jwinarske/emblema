@@ -727,8 +727,8 @@ without its descriptor pool outliving the fence.
 
 **Tile modes live in the shader, not in samplers.** Address modes are a property
 of the paint, so baking them into samplers would mean one sampler per
-combination and a descriptor set per draw that used a different one. One sampler
-stays fixed at clamp-to-edge and the shader does the wrapping. Both backends
+combination and a descriptor set per draw that used a different one. Every
+sampler stays fixed at clamp-to-edge and the shader does the wrapping. Both backends
 must agree on that clamp: GL textures default to repeating, and the difference
 is invisible until something samples an edge, where a linear filter blends with
 the texel from the opposite side.
@@ -879,14 +879,17 @@ every fragment whose divisor has the wrong sign before any of them consults the
 mapping. That holds only while `z` stays zero. Emit a depth from somewhere and
 the invariant goes with it, silently.
 
-**Sampling quality lives in the shader too, for the same reason tile modes do.**
-A sampler built with a filter would mean one sampler per combination of filter
-and address mode, and a descriptor set per draw that used a different one. A
-linear read taken exactly at a texel's center has all its weight on that texel,
-so nearest sampling is the coordinate snapped to the nearest center before the
-read — one multiply, floor and divide, and no bindings at all. The texture's
-size comes from the shader rather than from the material, because the recorder
-that built the material has never seen the texture.
+**Sampling quality lives in the shader too, but for the nearest texel.** A
+sampler for each combination of filter and address mode would mean a descriptor
+set per draw that used a different one, so there are two, one linear and one
+nearest, and the shader does the rest. Nearest was the linear sampler until
+2026-12-27, read at a coordinate the shader snapped to a texel's center, where a
+linear read should have all its weight on that texel. On Imagination's BXE-4-32
+up to a level of the neighbor comes with it: a layer spilled over its edge by a
+level, and a frame of many cuts, each drawn back over the next pass, was 13
+levels off. The size of a texture, which the other qualities need, comes from
+the backend rather than from the material, because the recorder that built the
+material has never seen the texture.
 
 The bicubic that `FilterQuality.high` means goes in the same place, and there it
 is not a saving but the only place it could go: no sampler reconstructs a cubic,
