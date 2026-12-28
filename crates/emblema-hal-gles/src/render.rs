@@ -202,12 +202,10 @@ impl GlesContext {
 
                 let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
                 if status != glow::FRAMEBUFFER_COMPLETE {
+                    let error = gl.get_error();
                     gl.delete_framebuffer(framebuffer);
                     gl.delete_texture(texture);
-                    return Err(Error::Backend {
-                        backend: "gles",
-                        detail: format!("framebuffer incomplete: {status:#x}"),
-                    });
+                    return Err(incomplete("texture", status, error, desc.extent, 1));
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 Some(framebuffer)
@@ -1032,12 +1030,13 @@ impl GlesContext {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
             if status != glow::FRAMEBUFFER_COMPLETE {
+                // Why, where the driver says: storage it had no memory for is
+                // an incomplete attachment here, and an error only there. Read
+                // on this path alone, since reading it can wait for the driver.
+                let error = gl.get_error();
                 gl.delete_framebuffer(framebuffer);
                 gl.delete_renderbuffer(renderbuffer);
-                return Err(Error::Backend {
-                    backend: "gles",
-                    detail: format!("multisample framebuffer incomplete: {status:#x}"),
-                });
+                return Err(incomplete("multisample", status, error, extent, samples));
             }
             if realized != samples {
                 gl.delete_framebuffer(framebuffer);
@@ -1197,6 +1196,27 @@ fn solid_variant(variant: ShaderVariant, keeps_arrays: bool) -> SolidVariant {
     }
 }
 
+/// A framebuffer that is not complete once `what` was attached to it, with
+/// the first error the driver had recorded: `GL_OUT_OF_MEMORY` is 0x505.
+///
+/// The first since errors were last read, so it can be of an earlier call, and
+/// the text says so: whoever reads it has only that.
+fn incomplete(what: &str, status: u32, error: u32, extent: Extent2D, samples: u32) -> Error {
+    let said = match error {
+        glow::NO_ERROR => "none".to_string(),
+        glow::OUT_OF_MEMORY => "out of memory".to_string(),
+        error => format!("{error:#x}"),
+    };
+    Error::Backend {
+        backend: "gles",
+        detail: format!(
+            "{what} framebuffer incomplete: {status:#x}, at {}x{} and {samples} samples; \
+             first GL error since the last check: {said}",
+            extent.width, extent.height
+        ),
+    }
+}
+
 /// A transient multisample framebuffer, resolved into a target and discarded.
 struct MultisampleTarget {
     framebuffer: glow::Framebuffer,
@@ -1315,6 +1335,7 @@ unsafe fn attach_stencil(
 
         let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
         if status != glow::FRAMEBUFFER_COMPLETE {
+            let error = gl.get_error();
             gl.framebuffer_renderbuffer(
                 glow::FRAMEBUFFER,
                 glow::STENCIL_ATTACHMENT,
@@ -1322,10 +1343,7 @@ unsafe fn attach_stencil(
                 None,
             );
             gl.delete_renderbuffer(renderbuffer);
-            return Err(Error::Backend {
-                backend: "gles",
-                detail: format!("framebuffer incomplete with a stencil attachment: {status:#x}"),
-            });
+            return Err(incomplete("stencil", status, error, extent, samples));
         }
         Ok(renderbuffer)
     }
@@ -1905,14 +1923,13 @@ unsafe fn attach_temporarily(
         );
         let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
         if status != glow::FRAMEBUFFER_COMPLETE {
+            let error = gl.get_error();
             gl.delete_framebuffer(framebuffer);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            return Err(Error::Backend {
-                backend: "gles",
-                detail: format!(
-                    "reading back this format needs an attachment it cannot have: {status:#x}"
-                ),
-            });
+            // Named, since a format the device reads and cannot draw to is one
+            // that has no such framebuffer.
+            let what = format!("temporary {:?}", texture.format);
+            return Err(incomplete(&what, status, error, texture.extent, 1));
         }
         Ok(framebuffer)
     }
@@ -2022,5 +2039,23 @@ mod tests {
         assert_eq!(cast_bytes(&vertices).len(), 16);
         let indices = [0u32, 1, 2];
         assert_eq!(cast_bytes(&indices).len(), 12);
+    }
+
+    #[test]
+    fn an_incomplete_framebuffer_says_what_the_driver_did() {
+        let extent = Extent2D::new(640, 480);
+        let status = glow::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        for (error, said) in [
+            (glow::OUT_OF_MEMORY, "out of memory"),
+            (glow::NO_ERROR, "none"),
+            (glow::INVALID_VALUE, "0x501"),
+        ] {
+            let text = incomplete("multisample", status, error, extent, 4).to_string();
+            let want = format!(
+                "multisample framebuffer incomplete: 0x8cd6, at 640x480 and 4 samples; \
+                 first GL error since the last check: {said}"
+            );
+            assert!(text.ends_with(&want), "{text}");
+        }
     }
 }

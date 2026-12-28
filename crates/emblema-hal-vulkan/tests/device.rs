@@ -311,10 +311,16 @@ fn a_restricted_device_reports_flags_that_match_its_extensions() {
     );
 
     // And the withholding reached nothing it was not asked to reach. A
-    // subtraction that took a dependency with it would show up here.
-    assert!(
-        ctx.has_extension("VK_KHR_swapchain") || is_lavapipe(&caps.device_name),
-        "withholding advanced blending cost the swapchain extension"
+    // subtraction that took a dependency with it would show up here. Against
+    // the same device with nothing withheld, since a driver need not have the
+    // extension.
+    let whole = Validated::new(DevicePreference::Auto)
+        .expect("a device that was just created can be created again");
+    assert_eq!(whole.capabilities().device_name, caps.device_name);
+    assert_eq!(
+        ctx.has_extension("VK_KHR_swapchain"),
+        whole.has_extension("VK_KHR_swapchain"),
+        "withholding advanced blending changed whether there is a swapchain extension"
     );
 }
 
