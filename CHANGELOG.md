@@ -7,93 +7,102 @@ restating what moved.
 
 Dates are the day a version reached crates.io.
 
-## Unreleased
+## 0.10.0 — 2026-12-28
 
-The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
-`BlendFactor` each have new values, which a `match` naming every one has to handle.
+Eighty-eight pull requests past 0.9.2, #487 to #628. Most of them make a frame
+cost less, on a Raspberry Pi above all: flat fills, gradients, layers and blurs
+have cheaper shaders, small blends and path clips cost what they cover and not
+the whole target, and backdrops that lie apart share one copy of it. The rest
+put right pictures that came out wrong, hold less memory, and give a display
+target ways to be asked without waiting.
 
-**A swapchain that could not be made again does not stay broken.** The old one
-is retired by the attempt, and `SwapchainTarget` went on naming it, so every
-later attempt could fail too. It is destroyed now, and the next acquisition
-makes another, at the size asked for. `reconfigure` with a frame acquired and
-not drawn gives that frame up without leaving its semaphore signaled for a
-later one. And a rebuild waits 5 seconds at most for the frames in flight, then
-answers `Error::Timeout` and can be tried again, where a GPU that hung held it,
-and `try_acquire`, for ever. `destroy` still waits for as long as it takes
-(#615).
+It is 0.10.0 because `emblema-hal`, `emblema-shaders`, `emblema-hal-vulkan` and
+`emblema-hal-gles` break a direct dependent, as `cargo semver-checks` finds
+against 0.9.2. In the `emblema` crate itself it finds nothing removed, but the
+types below are reached through it too.
 
-**`Hue` drawn in the shader is right on a PowerVR through GLES.** A draw
-transparent somewhere came out wrong there, by up to 204 levels, on a BXE-4-32
-(VisionFive 2): its compiler does not seem to keep to the branch that led a
-color without saturation around a division by zero. That one is gone.
+### What breaks
 
-**A path can be sized ahead.** `PathBuilder::with_capacity(verbs, points)`
-reserves room for a caller that knows how much is coming. It is a hint: a path
-may outgrow it, and no more than 4096 of either is reserved.
+- `emblema-hal`, new values of enums that a `match` may name in full:
+  `MaterialVariant::Gradient`, `PlainImage` and `OneColor`, `Sampling::Halving`,
+  `BlendFactor::OneMinusSrcColor` and `Capability::MixedBlendFactors`. Where
+  they went in, the values after them have other numbers.
+- `emblema-hal`, new public fields, so a struct literal that names every field
+  stops compiling: `BatchDraw::destination_region`, `dither_from`, `pieces`,
+  `onto_opaque` and `offset`, `ShaderVariant::places_dither`,
+  `TextureDescriptor::lasting` and `Capabilities::mixed_blend_factors`.
+- `emblema-hal`: `HalContext` requires `write_texture_region` and
+  `copy_texture`.
+- `emblema-hal`: `BatchDraw::to_uniform_sampling` takes whether the device
+  blends the target, and its closure answers with a `SampledTexture`, not an
+  extent.
+- `emblema-hal`: `BlendMode::factors` answers for `Screen`, where it gave `None`
+  for every advanced mode. Ask `is_advanced` whether a mode is one.
+  `Capability::ALL` has fifteen values, from fourteen.
+- `execute_layers`, on Vulkan, returns with the layers recorded and not yet
+  submitted. The next submission takes them; a caller that makes none, or that
+  submits to `raw_queue` itself, calls `finish_recorded` first.
+- `emblema-shaders`: `SolidKinds` has ten values, from five: `Gradients`,
+  `PlainImages`, `PlacedCore`, `PlacedGradients` and `OneColor` are new.
+  `SolidVariant::COUNT` is 120, from 60, and `overrides()` has twelve entries,
+  from eight.
+- `emblema-hal-vulkan`: `ContextConfig` has a new field, `workarounds`, and
+  `sample_destination` is gone; set `Workaround::SampleDestination` to
+  `Setting::On`. `sampling::Bindings::destroy` is now `release` and takes the
+  context by `&mut`.
+- `emblema-hal-gles`: `GlesConfig` has a new field, `workarounds`. The
+  environment variable `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND` is gone; use
+  `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off`.
+- A backend outside this workspace has more to follow than the compiler says: it
+  puts a draw where `BatchDraw::offset` says, blends by
+  `BlendMode::factors_on_opaque` where `onto_opaque` is set, draws with the
+  `Placed` shaders where `ShaderVariant::places_dither` is set, and binds a
+  nearest sampler where `Material::binds_nearest_sampler` says yes, which it now
+  does for images and meshes too. One that packs its own uniforms passes on
+  `destination_region` and `dither_from`.
 
-**A strip blended in an advanced mode no longer costs a pass over the whole
-target.** What is under a small shape is drawn again into a small texture in
-place of cutting the pass, and a shape longer than 512 pixels was never small.
-Now one about 115 pixels deep or less can be, across the target or down it,
-where the texture for it is no more than a quarter of the target. Two such
-textures at most between cuts, each holding what strips fit in it, and none in
-a layer.
+`FrameSerial` moved to `emblema-present` and is still found where it was.
 
-**A GLES framebuffer that comes out incomplete says why.** The error names what
-the driver had recorded since the last check, "out of memory" where it was
-that, with the size and the sample count. On the PowerVR BXE-4-32 (VisionFive 2) a second warning of the
-shader compiler is kept as a warning in a checked context, the one on a
-"gradient calculation inside a conditional block" (#621): the condition is the
-same for every fragment of a draw.
+### What to check when upgrading
 
-**Plain fills of different colors are one draw.** A fill's color goes on its
-vertices, and draws that follow one another and differ in nothing else are
-joined once the pass is finished (`Batch::join_draws`). On a Raspberry Pi 5 the
-Rive file tiger went from 14,000 draws a frame to 256, from 28 to 21 ms of GPU
-time, and from 6.7 to 7.2 frames a second. What reads a plain fill's color from
-`BatchDraw::material` now finds white there for most, and the color,
-premultiplied, in `Vertex::color`.
+- **Advanced blend modes through GLES** on Mesa's radeonsi, which is any AMD GPU
+  there, and on Mesa's Panfrost on a Mali-T860 or Mali-G52. The driver's own are
+  wrong, so `advanced_blend` is now false, and a canvas is refused these modes,
+  all but `Screen`, unless it is made
+  `with_advanced_blends_in_shader(!capabilities.advanced_blend)`.
+- **Calls that are now errors.** Drawing twice into one acquired frame of a
+  `SwapchainTarget`; on Vulkan, a pass into a texture made without
+  `usage.render_target`; a texture with more mip levels than its size has, or
+  with both mip levels and samples; a deferred submission with a blend mode the
+  device cannot do; and on an i.MX 8M Plus, importing a dma-buf to draw into and
+  `DrmScanoutTarget::with_gbm`.
+- **Pipelines prepared ahead.** A flat fill is `MaterialVariant::OneColor` where
+  it was `Core`, a plain gradient of two to four stops is `Gradient` where it was
+  `Core`, and a layer or a plain image is `PlainImage` where it was `Image`.
+  `prepare_pipelines` builds the first two itself. A variant left out of a list
+  for `prepare_variant` changes no picture: it compiles in the frame that first
+  needs it.
+- **A Mali-G52 under Mesa's PanVK** needs a call to be right: give each canvas
+  `with_mixed_blend_factors(capabilities.mixed_blend_factors)`.
+- **A canvas that blends in the shader**, on a float target that holds colors
+  outside zero to one, or a 32-bit float one the device cannot blend, has to be
+  given `Canvas::with_advanced_blend_factors(false)`.
+- **`Error::Timeout` from a window.** `SwapchainTarget::reconfigure`, and an
+  acquisition that has to rebuild, answer it when the frames in flight take more
+  than 5 seconds, and can be called again. `acquire` answers it, where it was
+  `Error::Backend`, when the display gives back no image in time.
+- **`draw_points`** follows Impeller in four things that show, among them that a
+  butt cap draws a square and a width of zero draws nothing.
+- **Memory.** The default Vulkan blocks are 32 MiB, down from 256 MiB for the
+  device and 64 MiB for the host. An application that uploads or reads back
+  images of about that size every frame may want larger ones.
+- **A batch read after recording.** For most plain fills the color is on the
+  vertices, premultiplied, and the `Material` is white.
+- **On Windows**, `DevicePreference::Auto` takes a GPU's own driver over Dozen,
+  so it can choose another device than before.
+- **Size.** The built-in shaders are about 1 MB larger for each backend built in.
 
-**An image or a mesh read at the nearest texel is read through a nearest
-sampler.** So is a layer at its own size, and what a cut pass held when it is
-drawn back. They went through the linear sampler at a texel's center, which on
-Imagination's BXE-4-32 mixes in up to a level of the neighbor: a layer spilled
-over its edge, and a frame of many cuts was up to 13 levels off.
-`Material::binds_nearest_sampler` now answers true for them, and a backend
-outside this workspace has to follow it, since the shader no longer snaps the
-coordinate. The Rive file hunter_x_v2 takes 3% less GPU time on a Raspberry
-Pi 4 and 2% less on a Pi 5; hero and rewards take the same.
-
-**A deferred submission can be waited for from another thread.**
-`Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
-`Clone`, and whose `wait` asks the device what `VulkanContext::gpu_wait` asks,
-without the context. An application that keeps its context on one thread
-could only ask from that thread, between whatever else it was doing there. A
-waiter goes on answering after the submission is retired or dropped and after
-the context is gone. Retiring is still the context's.
-
-A submission and its waiters share the device until the context has released
-the submission. One kept past its context therefore keeps the device until it
-and its waiters are dropped, and its fence is destroyed with it, where the
-validation layer used to report a fence left on a destroyed device.
-
-**GLES opens on Android, and a test run without GLES says so.**
-`DisplayTarget::DefaultDisplay` is Android's default EGL display, and what
-`DisplayTarget::Surfaceless` falls back to there. Android has neither of the
-other two, so no GLES context could be made. It is refused on other
-platforms.
-
-`emblema_hal_gles::Validated`, which tests use, prints `GLES NOT TESTED` when
-there is no context, where the test harness does not hide it, and panics
-where `EMBLEMA_REQUIRE_GLES=1`.
-
-**Turning an Android device while frames are drawn no longer loses the
-Vulkan device.** `SwapchainTarget` waited for the frames in flight after it had
-made the new swapchain, and making it may free the old one's images, as
-Android 11 does. A frame still drawing into one lost the device: on a
-Mali-G57 the window went black and stayed so. It now waits first, and says so
-if the wait finds the device lost. A rebuild that fails partway is made again
-by the next acquisition, which could panic before.
+### Drawing that costs less
 
 **One color is drawn by a shader of its own, and a clip's mask by none.** Both
 went through the shader that also draws glyphs and the rarer gradients. V3D runs
@@ -113,25 +122,28 @@ it where you prepared `CORE` for flat fills. `prepare_pipelines` builds it,
 four pipelines more, or two at one sample. The picture is the same, to a
 rounding step through GLES on a target of floats or of ten bits. Text between
 fills is now a change of pipeline each way: nothing measurable through Vulkan,
-and about 10 us each on a Raspberry Pi 4 through GLES. A program that embeds
-the shaders is about 0.3 MB larger. On GLES a mask is drawn by the one-color
+and about 10 us each on a Raspberry Pi 4 through GLES. On GLES a mask is drawn by the one-color
 shader, a program there having to have a fragment stage. Vivante's drivers
 crash with either half of this, and Mesa's KosmicKrisp leaves pixels clipped
 after such a mask is undone: under a new workaround, `shade-stencil-masks`, a
 mask keeps its fragment stage on both, and under `keep-uniform-arrays` GLES
 draws one color as before.
 
-**A target says how old the picture in an image is.**
-`PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
-how many presents ago the image was last presented, and zero where what it
-holds is not known: a frame drawn and never shown, images made again, a
-recovery. A caller that repaints only what changed draws over the image what
-the last so many frames changed, and the whole frame at zero. On a swapchain
-it is zero until `SwapchainTarget::set_keep_contents` is on, which makes the
-swapchain without leave for the window system to drop covered pixels. The
-DRM target needs no setting. The default is zero, so a target written outside
-this workspace goes on as it was. "Repainting only what changed" in
-`docs/architecture.md` has how such a frame is drawn and what it costs.
+**A strip blended in an advanced mode no longer costs a pass over the whole
+target.** What is under a small shape is drawn again into a small texture in
+place of cutting the pass, and a shape longer than 512 pixels was never small.
+Now one about 115 pixels deep or less can be, across the target or down it,
+where the texture for it is no more than a quarter of the target. Two such
+textures at most between cuts, each holding what strips fit in it, and none in
+a layer.
+
+**Plain fills of different colors are one draw.** A fill's color goes on its
+vertices, and draws that follow one another and differ in nothing else are
+joined once the pass is finished (`Batch::join_draws`). On a Raspberry Pi 5 the
+Rive file tiger went from 14,000 draws a frame to 256, from 28 to 21 ms of GPU
+time, and from 6.7 to 7.2 frames a second. What reads a plain fill's color from
+`BatchDraw::material` now finds white there for most, and the color,
+premultiplied, in `Vertex::color`.
 
 **A shape blended where it cannot be seen no longer costs a pass.** Where the
 shader blends an advanced mode, a draw needs a copy of what is under it, which
@@ -140,87 +152,6 @@ draw shows at all. A shape or a line that lies off the target, or outside the
 scissor or a shaped clip in force, is now left out first. Not in a layer, not
 on a frame that was never cleared, and not for a blurred or filtered paint,
 points, glyphs, sprites or meshes, which still make the copy.
-
-**A gradient in a layer is dithered by where it is on the frame.** The dither
-repeats every eight pixels from the corner of the pass, and a layer's pass
-starts at its content or its stated bounds, so the pattern moved with whatever
-else the layer held: it shimmered as content moved, and a frame drawn in part
-differed from the same frame drawn whole. Each draw now carries where its pass
-starts (`BatchDraw::dither_from`, a new field). Upstream does not do this. A
-layer moved by a matrix, or a recording drawn into another somewhere else,
-still takes its pattern along.
-
-A gradient whose pass starts off a multiple of eight, as most layers do, has
-shaders of its own for this (`ShaderVariant::places_dither`, a new field), and
-every other gradient the shader it had. So the first one compiles a pipeline,
-unless `prepare_variant` was asked for it ahead of time.
-
-**Images made to be kept no longer leave a quarter of each memory block
-unused.** On Vulkan an image was given memory of its own only above half a
-block, and with the 32 MiB default an image of a third to a half of one fits
-two to a block. 120 mipmapped images of 1080x1920, 12.1 MiB each on RADV,
-reserved 1952 MiB where the images are 1457 MiB; they now reserve 1489 MiB,
-the images and one block of upload staging. `TextureDescriptor` has a new
-field, `lasting`, which says a texture is made to be kept, and such a texture
-has memory of its own above a quarter of a block. `TextureDescriptor::sampled`
-and `mipmapped` set it, and so do `Context::create_image` and
-`create_mipmapped_image`; `TextureDescriptor::offscreen` does not, since a
-target made for one frame is better placed in a block: a 1920x1080 layer
-target given memory of its own each frame cost 3.5 ms on a Raspberry Pi 5.
-A surface turned into an image, and a Flutter GPU texture, are placed as
-before. Breaking for a caller that builds a `TextureDescriptor` field by
-field (#583).
-
-**A frame for a turned Android display can be drawn turned.** The swapchain
-asks for upright images and leaves the turning to the compositor, which on a
-Fire Max 11 (Mali-G57) in landscape cost a missed refresh: a light frame was
-presented every 21 to 24 ms, against 16.7 in portrait.
-`SwapchainTarget::set_pre_rotation` makes the images the way the panel lies
-and gives them the surface's transform; the caller makes its canvas at
-`extent()`, concatenates `SwapchainTarget::pre_rotation()` first and lays the
-frame out in `SwapchainTarget::surface_extent()`. The same frame is then
-presented every 16.7 ms in every orientation. Off by default, and nothing
-changes for a surface that is not turned. The Android example uses it (#524).
-
-**A layer with nothing on its target is not rendered.** A layer is narrowed
-to what was drawn in it, and one that was empty, or held only what lay
-outside its target, kept the whole size it was opened with: a target cleared
-and composited to no effect. Four such in a 1920x1080 frame made it 10.8 ms
-on RADV; it now takes what the frame does without them, under 1 ms. Left out
-only where an empty layer is nothing: not under a destructive blend mode, a
-filter over the layer or a color filter on the layer, nor where its geometry
-cannot be bounded (#526).
-
-**A layer under a perspective that crosses the vanishing line keeps its
-content.** The bound a layer is narrowed to took a vertex behind the viewer
-for one in front, and came out somewhere nothing is drawn: a rectangle from
-x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
-pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
-keeps the size it was opened with (#526).
-
-**A blur reads its layer about half as often.** Two taps along an axis are
-one read placed between them, and a tap's weight comes from the one before it
-and not from an exponential. On a Raspberry Pi 5 a frame of one 1920x1080
-layer takes about a quarter less at a deviation of 4 and over a third less at
-8, 60 ms to 37 in one session and 76 to 50 in another. A
-pixel is up to 3 levels of 255 from what it was, and nearly all are what they
-were. A blur turned off the target's axes keeps a read to a tap, and so does
-one of a 32-bit float layer where the device cannot filter that. A turned one
-gains about a tenth on that board and is a tenth slower at one deviation of
-the four measured on a GC7000UL (#515).
-
-A backend outside this workspace answers `BatchDraw::to_uniform_sampling` with
-a `SampledTexture`, the texture's extent and whether it is filtered, where it
-gave the extent alone. One that gives no answer for a blur draws it as before.
-
-**A layer off the target overwrites nothing.** A layer whose bounds are
-wholly off its target is given the whole target, so that a wrong bound loses
-no drawing. In a mode that writes where the layer is empty, such as `Src` or
-`DstIn`, or under a color filter or a program over the whole layer, it then
-wrote all of it. A shape with a mask blur or an image filter is drawn in such
-a layer, so one past the edge of the frame could erase the frame. These layers
-are now left out, and so is a recolored layer whose drawing is all off the
-target (#598).
 
 **`Screen` no longer copies what is under it.** Its formula is blend factors
 on premultiplied color, so the blend unit does it on every device: a canvas that
@@ -246,86 +177,6 @@ alpha. Elsewhere, and for strokes and meshes, it reads a copy as before. A
 new field, `onto_opaque`, and `BlendMode` two new questions,
 `factors_on_opaque` and `keeps_opaque`.
 
-**A mask blur under an image filter keeps its halo.** The layer the filter
-works on was sized for the shape without its blur, which cut the halo off
-beside a shape partly off the target. A stroke's miter was cut off the same
-way for a limit under 2 or without end.
-
-**A backdrop filter off the target filters nothing.** A layer that filters
-its backdrop and is given bounds wholly off its target, as a frosted panel
-moved past the edge of the frame is, filtered the whole target. What is drawn
-in such a layer is still kept, unless its blend mode or color filter would
-write past those bounds: then nothing of it is. A panel stated by a clip was
-right already (#595).
-
-**A blur wider than a deviation of eight is run on a smaller copy.** A blur
-pass reads a tap for every texel of its radius, and until now the image was
-only made smaller once the radius outgrew the thirty-two taps a pass may
-take, at a deviation of about nineteen. The blurs just under that were the
-most expensive there were. Now the image is halved, and halved again, until
-the deviation left is eight or less. A full-screen blurred layer at 1920 by
-1080 on a Raspberry Pi 5, Vulkan, in milliseconds: a deviation of twelve
-takes 17 where it took 85, nineteen 11 where 21, twenty-four 11 where 25,
-forty-eight 11 where 14. Eight and under are as they were, 66 at eight and 34
-at four (#515 has more to do there). The picture stays within six levels of
-255 of the same blur at full size, measured on hard edges, on lines a texel
-wide and on single points.
-
-- A recording of a blur between eight and nineteen has one pass more than it
-  had, or two, and the deviation its blur passes carry is the reduced one.
-- **Fixed with it:** the smaller copy lost detail it should have averaged
-  when the layer was an odd number of texels across, which is as often as
-  not. Lines a pixel wide behind a blur of thirty came out as bands near
-  black where they should have been an even gray. The copy is now made with
-  four reads a texel, `Sampling::Halving`, which is also there for an image
-  drawn at about half its size without a mip chain. Along an axis that is
-  not being made smaller it is one read, as `Sampling::Linear` is.
-
-**Leaving a path clip costs the clip's size, not the target's.** A path clip
-is a draw into the stencil, and `restore` undid it with a draw over the whole
-target for each level left. It is now a draw over the box of what the clip
-drew, and none where the clip lay off the target. A hundred draws each under
-its own path clip in a 1920x1080 frame: 25.8 to 2.1 ms on RADV, and 73.5 to
-2.4 ms with three clips each. `clip_out_rect` gains nothing, its shape
-being the target with a hole, and a clip under a perspective that reaches
-the vanishing line is undone over the whole target as before (#526).
-
-**Filled and stroked paths can be kept from frame to frame.** A canvas lasts
-one frame and tessellates everything drawn into it, so a path that never
-changes was flattened and triangulated again every frame. `TessellationCache`
-keeps the triangles: make one, keep it, and give each frame's canvas a clone
-with `Canvas::with_tessellation_cache`. The recording is the same with or without.
-A hundred and sixty concave stars of seventy-two points record in 0.58 ms
-where they took 4.13 on a Raspberry Pi 5, against 1.6 ms to draw them; of
-twelve points, in 0.14 ms where 0.46; a hundred and sixty rounded rectangles
-as paths in 0.22 ms where 0.28 to 0.35. A frame of rectangles, gradients and
-shapes drawn from a distance field gains nothing, having next to nothing to
-tessellate: 0.03 ms either way.
-
-- A stroke is kept by its width, cap, join and miter limit, and by the
-  flattening tolerance. On a desktop, stroking a path of ten cubics takes 4.7
-  us and finding it again 0.3; one that changes every frame costs 1 to 2%
-  more than it did, and a line of two points 12%. 78 strokes drawn 64 times
-  over record in 13 ms where 35 on a Raspberry Pi 5.
-- The key of a fill is the path, point for point, its fill rule, and for a
-  path with curves the flattening tolerance, which follows the scale it is
-  drawn at; a path of straight lines is kept once for every scale. Where it is
-  drawn is not part of it.
-- It holds 4 MiB unless made with `TessellationCache::with_budget`, and past
-  that discards what was used longest ago. The budget counts triangles and
-  keys, not the table that finds them. `stats` reports entries, bytes,
-  hits, misses and evictions.
-- A path is kept the second time it is asked for, so a path that changes
-  every frame costs a hash and pushes nothing out.
-- Where a frame draws more than the budget holds, what is kept stays and the
-  rest is made each frame.
-- Not kept: fills of fewer than seven verbs, all of them straight, which are
-  quicker to make than to find; and one of more than a quarter of the budget.
-- It also remembers how much was recorded with it, and the next canvas given
-  it starts with room for as much, given back where less than half was used.
-
-Without a cache nothing changes.
-
 **A small draw in an advanced blend mode no longer costs a pass over the whole
 target.** Where the canvas blends these modes in the shader it cut its pass
 for nearly every such draw among others, to copy what was under it. For one of
@@ -336,20 +187,6 @@ draws so far that show there. Forty-seven small overlays in a 1920x1080 frame:
 much as the whole target, the pass is cut as before. `BatchDraw` has `destination_region`, which says what
 part of the target the texture under a draw holds, and a backend outside this
 workspace that packs its own uniforms has it to pass on.
-
-**`SrcATop`, `DstATop`, `Xor` and `Multiply` are right on Mesa's PanVK on a
-Mali-G52, for a canvas told of it.** Where a pass is multisampled that driver
-draws a mode wrong, and differently each time, whose two blend factors scale by
-different things. `Capabilities::mixed_blend_factors` is false there, and a
-canvas given it with the new `Canvas::with_mixed_blend_factors` blends those
-modes in the shader. **An application has to make that call**: without it nothing
-changes. It costs what an advanced mode does on a device without the extension,
-and a runtime effect in `DstATop` is left as it was. The new workaround is
-`avoid-mixed-blend-factors`. `SrcATop`, `DstATop` and `Xor` were always given to
-the blend unit; `Multiply` only since a change below that no release has. New
-are `BlendFactors::mixed` and `BlendMode::mixes_factors`. A `Batch` given a
-destination by hand now has those modes read it. Breaking for a caller that
-builds a `Capabilities` field by field or matches every `Capability`.
 
 **Small draws in advanced blend modes share the passes that read what is under
 them.** Each had a small pass of its own, most of whose texture was empty. The
@@ -362,16 +199,6 @@ Rive animations drawn by a Flutter engine on this renderer went from 40.1 to
 `append`. Breaking for a caller that builds a `BatchDraw` field by field, and
 for a backend outside this workspace, which has to put the draw where `offset`
 says.
-
-**Advanced blend modes are right on a Mali-G52 through GLES.** With the equations
-of Mesa's Panfrost there (25.0.7), a shape at four samples had a seam where its
-triangles meet, and a layer composited by one was 5 to 54 levels off, each in 13
-of the 15 modes. `avoid-advanced-blend` is on for that GPU, as for the
-Mali-T860, so `advanced_blend` is false and a canvas made
-`with_advanced_blends_in_shader` draws those modes right, most of them from a
-copy of what is under the draw. One made without it is refused them there now,
-all but `Screen`. Arm's own driver keeps its equations: on a Mali-G57 it has
-neither fault.
 
 **A backdrop filter or an advanced blend mode reads the last copy of the
 target where it still can.** Both read what is under them from a copy, which
@@ -409,12 +236,732 @@ between the copy and the naming, and is refused like one with no slot
 otherwise; name the slot again for each call that reads it. A recorder that
 never calls `note_copy` is treated as before: each naming is of a new copy.
 
+**A layer, and an image drawn plainly, costs less a pixel to draw.** One
+clamped at its edges and read linearly or at the nearest texel, as every
+composited layer is, has a shader of its own, `MaterialVariant::PlainImage`.
+The shader for images holds every tile mode and quality, and V3D runs both
+sides of nearly every branch, so a layer paid for a bicubic it did not use. A
+pass that is cut, for a backdrop filter or for a large draw in an advanced
+blend mode, begins by drawing a layer over its whole target. At 1280x1440 on a
+Raspberry Pi 5 a cut costs 4.6 ms where it cost 6.8, and a frame of eight
+layers of that size takes 55 ms where it took 68; on an i.MX 8M Plus, 29 where
+it was 79, and 475 where it was 866. The pictures are the same to a rounding
+step.
+
+An application that builds its pipelines ahead with `prepare_variant` asks for
+`PlainImage` where it asked for `Image`, and for both if it also draws images
+tiled or read by another quality.
+
+**Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
+gradient of two to four stops, clamped past its ends, now has a shader of its
+own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from
+7.5 ms with two stops, and 10.1 with four, to 3.8. Every other gradient is
+drawn as it was: the other tile modes, more than four stops, sweep, conical,
+and one read at a mesh's coordinates. `prepare_pipelines` builds the new shader
+too, so a first frame with plain gradients still compiles nothing.
+
+An application that names variants for `prepare_variant` should check its list.
+Wherever it names `Core` and draws one of these gradients the same way, with a
+filter, a tint blend or an advanced blend mode done in the shader
+(`reads_destination`, on a canvas made `with_advanced_blends_in_shader`), it now
+needs `Gradient` with the same fields as well. So does one that prepares plain
+`Core` itself and never calls `prepare_pipelines`. A variant left out changes no
+picture: it compiles in the frame that first needs it.
+
 **A gradient of more than four stops is baked once, not once a draw.** Such a
 gradient is tabulated into a ramp, and every draw using it baked the ramp to
 find it was already there. It is now found by its stops. A hundred rectangles
 sharing one gradient of 24 stops: 5.4 to 2.7 ms a frame on a Raspberry Pi 5,
 2.9 to 0.21 ms of it recording. A plain rectangle filled edge to
 edge along its own axis usually takes no ramp and is as it was (#526).
+
+**A blur reads its layer about half as often.** Two taps along an axis are
+one read placed between them, and a tap's weight comes from the one before it
+and not from an exponential. On a Raspberry Pi 5 a frame of one 1920x1080
+layer takes about a quarter less at a deviation of 4 and over a third less at
+8, 60 ms to 37 in one session and 76 to 50 in another. A
+pixel is up to 3 levels of 255 from what it was, and nearly all are what they
+were. A blur turned off the target's axes keeps a read to a tap, and so does
+one of a 32-bit float layer where the device cannot filter that. A turned one
+gains about a tenth on that board and is a tenth slower at one deviation of
+the four measured on a GC7000UL (#515).
+
+A backend outside this workspace answers `BatchDraw::to_uniform_sampling` with
+a `SampledTexture`, the texture's extent and whether it is filtered, where it
+gave the extent alone. One that gives no answer for a blur draws it as before.
+
+**A blur wider than a deviation of eight is run on a smaller copy.** A blur
+pass reads a tap for every texel of its radius, and until now the image was
+only made smaller once the radius outgrew the thirty-two taps a pass may
+take, at a deviation of about nineteen. The blurs just under that were the
+most expensive there were. Now the image is halved, and halved again, until
+the deviation left is eight or less. A full-screen blurred layer at 1920 by
+1080 on a Raspberry Pi 5, Vulkan, in milliseconds: a deviation of twelve
+takes 17 where it took 85, nineteen 11 where 21, twenty-four 11 where 25,
+forty-eight 11 where 14. The picture stays within six levels of
+255 of the same blur at full size, measured on hard edges, on lines a texel
+wide and on single points.
+
+- A recording of a blur between eight and nineteen has one pass more than it
+  had, or two, and the deviation its blur passes carry is the reduced one.
+- **Fixed with it:** the smaller copy lost detail it should have averaged
+  when the layer was an odd number of texels across, which is as often as
+  not. Lines a pixel wide behind a blur of thirty came out as bands near
+  black where they should have been an even gray. The copy is now made with
+  four reads a texel, `Sampling::Halving`, which is also there for an image
+  drawn at about half its size without a mip chain. Along an axis that is
+  not being made smaller it is one read, as `Sampling::Linear` is.
+
+**A layer with nothing on its target is not rendered.** A layer is narrowed
+to what was drawn in it, and one that was empty, or held only what lay
+outside its target, kept the whole size it was opened with: a target cleared
+and composited to no effect. Four such in a 1920x1080 frame made it 10.8 ms
+on RADV; it now takes what the frame does without them, under 1 ms. Left out
+only where an empty layer is nothing: not under a destructive blend mode, a
+filter over the layer or a color filter on the layer, nor where its geometry
+cannot be bounded (#526).
+
+**Leaving a path clip costs the clip's size, not the target's.** A path clip
+is a draw into the stencil, and `restore` undid it with a draw over the whole
+target for each level left. It is now a draw over the box of what the clip
+drew, and none where the clip lay off the target. A hundred draws each under
+its own path clip in a 1920x1080 frame: 25.8 to 2.1 ms on RADV, and 73.5 to
+2.4 ms with three clips each. `clip_out_rect` gains nothing, its shape
+being the target with a hole, and a clip under a perspective that reaches
+the vanishing line is undone over the whole target as before (#526).
+
+**A draw outside the clip is not recorded.** A rectangle, a path, a line, a
+rounded rectangle, a circle or an oval that lies wholly outside the clip
+rectangle in force, or outside the target, was tessellated and submitted all
+the same, and the GPU threw every fragment away: most of a list as it scrolls.
+The canvas now leaves such a draw out, and of a run of glyphs the ones that
+lie outside. It decides from a box around the draw that takes in a stroke's
+drawn width and the reach of its miters, against the scissor or the target,
+which is what the GPU confines the draw to. Left as they were: anything drawn
+inside a layer, whose size follows what is drawn into it; a draw under a
+perspective transform; one with a mask blur or an image filter; meshes and
+sprites; and a shaped clip (`clip_path`) is not used to decide.
+
+**Opaque rectangles that do not overlap no longer multiply a frame's draws.**
+The pass that keeps a draw from writing pixels a later opaque draw covers took
+every draw to reach the whole target, and cut it around every opaque rectangle
+drawn after it, wherever the two were. A hundred opaque squares apart, each its
+own color, were 1762 draws. A draw is now cut only around the rectangles lying
+over the pixels its own geometry reaches, and keeps only the pieces it reaches;
+rectangles that share an edge are not cut around each other either. On a
+Raspberry Pi 5 at 1920x1080 those hundred squares went from 6.23 ms to
+1.92 ms, four hundred from 23 ms to 3.2 ms, and the bench's stacked
+interface from 3.22 ms to 2.89 ms (131 draws to 40). No pixel changes
+(#525).
+
+**Points drawn one at a time cut the pass once.** `draw_points` draws each
+point on its own where the paint is not one color or has a mask blur. Where
+the advanced modes are blended in the shader (`with_advanced_blends_in_shader`)
+each of those draws cut the pass to read what was under it, a copy of the
+target for every point of the call. Such a call is now drawn into a layer,
+as one whose pieces overlap is, whether or not its points do, which is one cut: 24 points in a gradient
+were 25 passes and are 3. In a blend unit a draw each costs no pass, and
+points that are apart are drawn as before. A gradient drawn through the layer
+is dithered before it is blended, where one drawn without it is dithered
+after, and comes out a few levels apart: six under `Hue`.
+
+**Filled and stroked paths can be kept from frame to frame.** A canvas lasts
+one frame and tessellates everything drawn into it, so a path that never
+changes was flattened and triangulated again every frame. `TessellationCache`
+keeps the triangles: make one, keep it, and give each frame's canvas a clone
+with `Canvas::with_tessellation_cache`. The recording is the same with or without.
+A hundred and sixty concave stars of seventy-two points record in 0.58 ms
+where they took 4.13 on a Raspberry Pi 5, against 1.6 ms to draw them; of
+twelve points, in 0.14 ms where 0.46; a hundred and sixty rounded rectangles
+as paths in 0.22 ms where 0.28 to 0.35. A frame of rectangles, gradients and
+shapes drawn from a distance field gains nothing, having next to nothing to
+tessellate: 0.03 ms either way.
+
+- A stroke is kept by its width, cap, join and miter limit, and by the
+  flattening tolerance. On a desktop, stroking a path of ten cubics takes 4.7
+  us and finding it again 0.3; one that changes every frame costs 1 to 2%
+  more than it did, and a line of two points 12%. 78 strokes drawn 64 times
+  over record in 13 ms where 35 on a Raspberry Pi 5.
+- The key of a fill is the path, point for point, its fill rule, and for a
+  path with curves the flattening tolerance, which follows the scale it is
+  drawn at; a path of straight lines is kept once for every scale. Where it is
+  drawn is not part of it.
+- It holds 4 MiB unless made with `TessellationCache::with_budget`, and past
+  that discards what was used longest ago. The budget counts triangles and
+  keys, not the table that finds them. `stats` reports entries, bytes,
+  hits, misses and evictions.
+- A path is kept the second time it is asked for, so a path that changes
+  every frame costs a hash and pushes nothing out.
+- Where a frame draws more than the budget holds, what is kept stays and the
+  rest is made each frame.
+- Not kept: fills of fewer than seven verbs, all of them straight, which are
+  quicker to make than to find; and one of more than a quarter of the budget.
+- It also remembers how much was recorded with it, and the next canvas given
+  it starts with room for as much, given back where less than half was used.
+
+Without a cache nothing changes.
+
+**A path can be sized ahead.** `PathBuilder::with_capacity(verbs, points)`
+reserves room for a caller that knows how much is coming. It is a hint: a path
+may outgrow it, and no more than 4096 of either is reserved.
+
+**A frame with layers is one submission on Vulkan.** Each layer used to be
+submitted and waited for before the next was recorded, with the GPU idle in
+between (#490). `execute`, `execute_deferred` and `SwapchainTarget` now record
+the layers and any gradient texture, and send them with the root in one
+submission, under its one fence. `execute` still returns when the frame is
+done; `execute_deferred` and `SwapchainTarget` no longer wait for the frame's
+layers. GLES is as it was.
+
+A multisampled or clipped pass holds its buffers until the frame is done, where
+each layer's were freed or used again before the next. Layers of one size share
+them. A frame that needs more than nine sizes, its layers', its root's and those of
+the small parts it draws again counted together, is submitted in parts, each
+waited for.
+
+For a caller of the HAL:
+- `execute_layers` returns with the layers recorded. The next submission takes
+  them, a readback included. A caller that makes none calls `finish_recorded`.
+- `HalContext` has `record_batch_textured`, `record_write_texture` and
+  `finish_recorded`, each with a default, so a backend outside this workspace
+  still builds.
+- Destroying a texture while something is recorded doesn't wait. One that nothing
+  recorded uses is freed at once, and one that is used goes when that has run.
+  Where something recorded uses it, it waits still for a texture of the `gpu`
+  module's, one wrapped with `wrap_image`, one whose memory was imported or can
+  be exported, and where 64 textures are being kept, or a
+  thirty-second of the device's memory and at most 64 MiB of them.
+- A caller using `raw_queue` while something is recorded calls `finish_recorded`
+  first.
+- A deferred submission now refuses a blend mode the device can't do, as the
+  waiting one does.
+- `VulkanContext::submissions` counts them.
+
+**A texture keeps its views, and a context its command buffers.** On Vulkan a
+pass made a view of its target, a view of each texture it sampled, a framebuffer
+and a command buffer, and destroyed them when its submission finished. A desktop
+driver does each in a fraction of a microsecond. Vivante's takes 59 for a view
+and 40 for a command buffer, and a Mali-G57 12 and 14. A texture now keeps the view it is rendered into, the view it is
+sampled through, and a framebuffer for each render pass that attaches it alone,
+until it is destroyed; a pass with a multisample or stencil buffer still makes
+its framebuffer. A context keeps up to 64 command buffers that finished
+submissions recorded into, and loads the entry points a completion fence is
+exported through once and not for every submission. An image a texture only
+wraps keeps nothing, since nothing is told when it goes.
+
+Recording a pass that samples two textures, in a frame of twenty layers, took
+235 microseconds on an i.MX 8M Plus and now takes between 52 and 65; on a Fire
+Max 11 it took 89 to 92 and now takes 55 to 58, in two runs of three. A Raspberry
+Pi 5 and a desktop show no change. `VulkanTexture::kept_views` and `VulkanContext::spare_command_buffers`
+say what is kept.
+
+**A frame loop makes no descriptor pools once it has settled.** Every pass made
+one for its materials and another for the images it samples, and destroyed both
+after. They are kept now, as many as were lately in use at once, and their sets
+written again. `release_pass_buffers` gives them back too. Qualcomm's driver on a
+Snapdragon X takes 125 microseconds to make one: 1.9 ms of the 2.2 it took to
+send a frame of 14 passes. `VulkanContext::descriptor_pools_made` counts them.
+
+**A Flutter GPU draw no longer costs more the longer an application runs.**
+Every buffer, texture and program remembers the submissions using it, so
+that one destroyed or written under a submission is kept or copied. The ones
+that had finished were forgotten only when something asked who was using the
+resource: a destroy, and for a buffer a write, a read or a copy. So what a
+scene draws with every frame remembered every frame there had been, and each
+draw looked through all of them for its own: for the program and for every
+vertex buffer, index buffer, uniform range and texture. On a Fire Max 11
+running flutter_scene's car, the part of forty-six draws that holds those
+lookups took 0.5 ms at the start of a ninety-five second run and 2.3 ms at
+its end with the thread held on a fast core, and 2.1 ms growing to 10.3
+where the scheduler put it; everything else a draw does stayed as it was.
+The finished ones are now forgotten whenever a new submission first uses the
+resource, and a draw finds its own submission first. The same run's
+forty-six draws then take 2.7 ms from start to end where they took 4.7 ms
+growing to 13.7, and 0.59 ms on a fast core where 1.1 growing to 2.9; the
+scene holds about 20 frames a second to the end of the run where it fell
+from 16 to under 14. The memory they took,
+eight to twenty-four bytes a resource a submission, no longer grows either.
+
+### Pictures that change, and faults fixed
+
+**`draw_points` draws what Impeller does.** Four things change, each checked
+against Impeller's source at Flutter 3.50.2. `PointMode::Polygon` is a line from
+each point to the next, each with its own caps and no join; it was one path
+through the points, with joins, and a miter reached past each corner. A
+translucent polygon is now darker where two of its lines overlap, and a polygon
+costs what its lines do: under an advanced blend mode or a mask blur that is a
+draw, or a pass, for each segment where it was a few for the whole. A point with
+a butt cap is a square, as with a square cap; it drew nothing. A point of width
+zero is not drawn; it was a point one pixel across. And an image filter on the
+paint filters the points together, once; each point was filtered on its own. A
+caller that wants the joined run draws a path. A mask blur is still applied to
+each point.
+
+**Points, sprites and glyphs of one call are blended once, together.** In an
+advanced blend mode every piece of a `draw_points`, `draw_atlas` or
+`draw_glyphs` call blended with what was under the call on its own, so where a
+later piece was transparent over an earlier one it put back what had been
+under both. A call whose pieces overlap is now drawn into a layer, each piece
+over the last, and the layer is blended with what is under the call by the
+mode, once: what Impeller does with an entity, and one more pass for the call
+however many pieces it has and however they lie, the points drawn one at a
+time for a gradient or a mask blur among them. Under `Multiply` on a
+background of 204 where one point gives 71, two points of one call that
+overlap give 71 there too. A call for each point gives 25. A call whose pieces are apart is one draw as it was, unless it has more
+pieces than are compared to find that out, and so is every call in an
+ordinary mode. `draw_vertices` draws a mesh as given, and sprites
+under an image filter or a mask blur are still filtered together. A call that
+fails, for a glyph its atlas doesn't hold, has drawn nothing.
+
+**Points, sprites and glyphs of one call no longer erase each other in an advanced
+mode.** Where a later one was transparent, over its neighbor's box, it wrote back
+what had been there before the call, and letters lost parts. In the shader
+(`with_advanced_blends_in_shader`) the blend unit adds what shows through such
+a draw now, so it is asked for `SrcOver` there where it was asked for `Src`, and `prepare_variant`
+builds both for a variant that reads its destination, twice the pipelines. A 32-bit float target the
+device can't blend still gets the whole result from the shader. In a GLES driver's own modes without the coherent extension, a
+pixel with no alpha is left out, but not in a caller's own program, and an edge
+that is partly covered can still undo part of a neighbor. `BatchDraw` has a new field, `pieces`, and
+`BatchDraw::to_uniform_sampling` takes whether the device blends the target.
+
+**A shape blends with one of the same paint drawn just before it, in an advanced
+mode.** On a GLES driver without `GL_KHR_blend_equation_advanced_coherent`,
+radeonsi for one, the second of two overlapping shapes blended with what was under
+both, as if the first were not there. They were sent as one draw. Where they may
+overlap each is its own now, as two of different paints were. That costs a draw
+each on Vulkan too, where they were right.
+
+**A runtime effect blends by an advanced mode in the shader.** With
+`with_advanced_blends_in_shader`, a draw filled by a caller's program ignored
+an advanced blend mode: the mode is computed by the built-in fragment shader
+and a program has its own, so the effect replaced what was under it and
+nothing said so. Such a draw now goes into a layer that is composited by the
+mode, a shape and a mesh alike, as a shape already did for a color filter. That is
+a layer for each such draw. Where the device's blend unit has the modes
+nothing changes. The layer such a shape is drawn into, for a color filter or an
+image filter as well, now reaches as far as a mitered corner, a square cap and a mask
+blur do: each was cut off at the layer's edge. And a pass that such a layer is
+composited into is antialiased where the draw asked to be, so a path clip around it
+keeps its smooth edge.
+
+**An image or a mesh read at the nearest texel is read through a nearest
+sampler.** So is a layer at its own size, and what a cut pass held when it is
+drawn back. They went through the linear sampler at a texel's center, which on
+Imagination's BXE-4-32 mixes in up to a level of the neighbor: a layer spilled
+over its edge, and a frame of many cuts was up to 13 levels off.
+`Material::binds_nearest_sampler` now answers true for them, and a backend
+outside this workspace has to follow it, since the shader no longer snaps the
+coordinate. The Rive file hunter_x_v2 takes 3% less GPU time on a Raspberry
+Pi 4 and 2% less on a Pi 5; hero and rewards take the same.
+
+**A gradient in a layer is dithered by where it is on the frame.** The dither
+repeats every eight pixels from the corner of the pass, and a layer's pass
+starts at its content or its stated bounds, so the pattern moved with whatever
+else the layer held: it shimmered as content moved, and a frame drawn in part
+differed from the same frame drawn whole. Each draw now carries where its pass
+starts (`BatchDraw::dither_from`, a new field). Upstream does not do this. A
+layer moved by a matrix, or a recording drawn into another somewhere else,
+still takes its pattern along.
+
+A gradient whose pass starts off a multiple of eight, as most layers do, has
+shaders of its own for this (`ShaderVariant::places_dither`, a new field), and
+every other gradient the shader it had. So the first one compiles a pipeline,
+unless `prepare_variant` was asked for it ahead of time.
+
+**A circle about a pixel across no longer flickers or disappears.** A circle
+or rounded rectangle drawn by the shader took the width of its edge by
+differencing its distance between neighboring pixels, which around a shape
+smaller than they are apart is no slope at all. A circle of radius 0.3 was a
+whole pixel at some places on the pixel grid and nothing at 5 places in 64;
+one of radius 0.5 was nothing at 1 in 64. The width now comes from how fast
+the position changes across a pixel and which way the distance grows, as the
+points of `draw_points` have had it since #547, and such a circle is drawn at
+every place: with 1.3 to 2.8 times its area of ink at radius 0.3, and up to
+1.5 times at radius 0.5. Smaller ones can still miss: radius 0.2 at 1 place
+in 256.
+
+Larger shapes change too. Round ones of about 100 pixels and up are the same
+to within three levels. Corner pixels of square-cornered fills and strokes,
+where the old difference was zero across the corner's diagonal and the edge
+hard, change by up to 127 levels, and circles under a scale that differs
+between the axes by up to 64. Against an eight-by-eight supersampled
+reference the mean error is the same or lower under every transform tried,
+and two devices that disagreed in 4,829 of 5,058 scenes now do in 66. A
+rectangle with square corners a pixel across is drawn as triangles and is as
+it was: nothing where it covers no pixel's center.
+
+**A small point or ellipse is drawn on every pixel corner.** A round point or an
+ellipse about a pixel across, centered on the corner four pixels share, was
+drawn at some such corners and not at others: one in four of a grid of one-pixel
+points on whole coordinates was missing. The edge's width was taken by
+differencing the shape's function across the pixel, and at such a corner the
+difference is zero. It is now taken by the chain rule from how fast the position
+changes, which is the same everywhere. An edge pixel of a larger point or
+ellipse can differ by a few levels, toward the exact coverage.
+
+**A layer keeps its edges in a multisampled pass on GLES.** On GLES, with an
+advanced blend mode done by the blend unit, a layer composited by such a mode
+into a pass that anything had made multisampled came out with its edges a
+pixel soft: by 23 levels under `Multiply` on Mesa's radeonsi (26.3.2), which
+shades such a pass once a sample; the layer was read through a linear filter
+at each sample's place. llvmpipe does not, and never showed it. A layer composited at its own size on the target's pixels is
+now read at the nearest texel, which is the same texel at a pixel's center
+and at its samples. A layer placed by a matrix, or scaled up from the smaller
+pass a wide blur ends on, is filtered as before. Every backend and every mode
+takes the change; in the pictures compared, nothing but those cases moved by
+more than a level.
+
+**A layer under a perspective that crosses the vanishing line keeps its
+content.** The bound a layer is narrowed to took a vertex behind the viewer
+for one in front, and came out somewhere nothing is drawn: a rectangle from
+x = 50 to 200 under `w = 1 - x/100` in a 160x120 frame was narrowed to 100
+pixels of width and lost 5820 pixels a direct draw shows. Such a layer now
+keeps the size it was opened with (#526).
+
+**A layer off the target overwrites nothing.** A layer whose bounds are
+wholly off its target is given the whole target, so that a wrong bound loses
+no drawing. In a mode that writes where the layer is empty, such as `Src` or
+`DstIn`, or under a color filter or a program over the whole layer, it then
+wrote all of it. A shape with a mask blur or an image filter is drawn in such
+a layer, so one past the edge of the frame could erase the frame. These layers
+are now left out, and so is a recolored layer whose drawing is all off the
+target (#598).
+
+**A mask blur under an image filter keeps its halo.** The layer the filter
+works on was sized for the shape without its blur, which cut the halo off
+beside a shape partly off the target. A stroke's miter was cut off the same
+way for a limit under 2 or without end.
+
+**A backdrop filter off the target filters nothing.** A layer that filters
+its backdrop and is given bounds wholly off its target, as a frosted panel
+moved past the edge of the frame is, filtered the whole target. What is drawn
+in such a layer is still kept, unless its blend mode or color filter would
+write past those bounds: then nothing of it is. A panel stated by a clip was
+right already (#595).
+
+**A texture with mip levels can be drawn into between samplings.** A pass that
+clears its target moved the level it renders into to the attachment layout and
+left the other levels where they were, while the backend tracks one layout for
+the image. The next transition, for sampling, then named a layout those levels
+were not in, and Vulkan leaves the contents of such levels undefined. Every
+call succeeded; only the validation layer reported it. A pass into a texture
+with more than one level now moves every level from the layout it is in, and
+the levels it does not draw keep their contents. The pass still draws the
+first level only: the smaller levels are not made again from it. A pass that
+presents is refused for such a texture, with `Error::Unsupported`.
+
+**A texture that cannot be a pass's target is refused as one on Vulkan.** An
+image of a `gpu` texture (`gpu_texture_image`), lent to be sampled, was taken
+as the target of a 2D pass and by `clear_texture`, which changed its layout
+behind the module that tracks it; and a texture made without
+`usage.render_target` was taken too, for a framebuffer over an image never
+made to be drawn into. Each is `Error::Unsupported` now, before anything is
+recorded, as the GLES backend already answered for the second. That includes
+a pass that draws nothing and only clears, which the waiting form took for a
+texture made only to be sampled; `clear_texture` still clears one. An image
+of a `gpu` texture is refused by `transition_for_present` as well. On GLES a
+multisampled pass refused this way no longer leaks its multisample buffer.
+
+**`create_texture` refuses more mip levels than the size has.** A
+`TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
+driver, and Vulkan does not require a driver to handle one: RADV aborted the
+process inside `vkCreateImage` for a 1080x1920 texture asked for 12 levels.
+Both backends now return `Error::LimitExceeded` with the count the size
+allows. More than one level for a texture of several samples, which is the
+same kind of request, is `Error::Unsupported`.
+
+### Windows and displays
+
+**A swapchain that could not be made again does not stay broken.** The old one
+is retired by the attempt, and `SwapchainTarget` went on naming it, so every
+later attempt could fail too. It is destroyed now, and the next acquisition
+makes another, at the size asked for. `reconfigure` with a frame acquired and
+not drawn gives that frame up without leaving its semaphore signaled for a
+later one. And a rebuild waits 5 seconds at most for the frames in flight, then
+answers `Error::Timeout` and can be tried again, where a GPU that hung held it,
+and `try_acquire`, for ever. `destroy` still waits for as long as it takes
+(#615).
+
+**Turning an Android device while frames are drawn no longer loses the
+Vulkan device.** `SwapchainTarget` waited for the frames in flight after it had
+made the new swapchain, and making it may free the old one's images, as
+Android 11 does. A frame still drawing into one lost the device: on a
+Mali-G57 the window went black and stayed so. It now waits first, and says so
+if the wait finds the device lost. A rebuild that fails partway is made again
+by the next acquisition, which could panic before.
+
+**A frame for a turned Android display can be drawn turned.** The swapchain
+asks for upright images and leaves the turning to the compositor, which on a
+Fire Max 11 (Mali-G57) in landscape cost a missed refresh: a light frame was
+presented every 21 to 24 ms, against 16.7 in portrait.
+`SwapchainTarget::set_pre_rotation` makes the images the way the panel lies
+and gives them the surface's transform; the caller makes its canvas at
+`extent()`, concatenates `SwapchainTarget::pre_rotation()` first and lays the
+frame out in `SwapchainTarget::surface_extent()`. The same frame is then
+presented every 16.7 ms in every orientation. Off by default, and nothing
+changes for a surface that is not turned. The Android example uses it (#524).
+
+**A target says how old the picture in an image is.**
+`PresentTarget::buffer_age`, read between acquiring a frame and drawing it, is
+how many presents ago the image was last presented, and zero where what it
+holds is not known: a frame drawn and never shown, images made again, a
+recovery. A caller that repaints only what changed draws over the image what
+the last so many frames changed, and the whole frame at zero. On a swapchain
+it is zero until `SwapchainTarget::set_keep_contents` is on, which makes the
+swapchain without leave for the window system to drop covered pixels. The
+DRM target needs no setting. The default is zero, so a target written outside
+this workspace goes on as it was. "Repainting only what changed" in
+`docs/architecture.md` has how such a frame is drawn and what it costs.
+
+**A frame can be asked for without waiting.** `PresentTarget::try_acquire`
+is `acquire` that answers `None` where `acquire` would wait: for the frame
+that last used a slot to finish, or for the display to give an image back or
+flip away from one. No frame is acquired after a `None`, so a thread with
+other work for the device does some and asks again; `acquire` is still what
+names a frame or a display that never comes back as a timeout. The swapchain target
+looks at the fence and asks the engine with a timeout of zero, and the DRM
+target takes the events that have arrived and waits for none. Other targets
+have the default, which is `acquire`. What a platform's swapchain does with
+a zero timeout is its own, and was not measured on Android.
+
+**A window says which frames the GPU has finished.** `SwapchainTarget` numbers
+each frame submitted with a `FrameSerial`, as `DrmScanoutTarget` does:
+`last_serial()` names the latest, `completed_serial()` gives the newest the GPU
+is done with, without waiting, and `wait_for_serial()` waits for one. An image a
+frame reads can be tagged with the first and freed when the second reaches it.
+`FrameSerial` is now in `emblema-present`; `emblema-present-drm` still exports
+it, and `emblema-present-vk` does too.
+
+Drawing a second time into one acquired frame of a `SwapchainTarget` is now
+refused. It waited on a semaphore nothing would signal again.
+
+**A window can show a frame that draws nothing.** `SwapchainTarget` refused a
+recording with an empty root, so an application with a blank screen had no first
+frame. It now shows its background color, as `DrmScanoutTarget` does, and a
+deferred submission of an empty batch on Vulkan clears and returns a fence.
+
+A frame whose canvas was never cleared changed its window image's layout before
+the display had handed the image over. The change now waits for that.
+
+`SwapchainTarget::acquire` returns `Error::Timeout` where the display gives back
+no image in time, as a compositor may for a window it is not showing. It was
+`Error::Backend`, with only the text to tell it by. When `completed_serial()`
+equals `last_serial()` the GPU has finished, and the display is what holds them.
+
+**A display target retires its finished frames when asked.**
+`PresentTarget::retire_finished_frames` retires the frames the device has
+finished, without waiting and without acquiring another, on the swapchain and
+DRM targets; it does nothing on the others. A target retired a frame only on
+its way to the next, so what the last two or three frames' submissions used,
+an upload buffer among it, stayed with them for as long as an application
+was idle, where `release_upload_buffers` could not reach it. An upload taken
+by an earlier frame was already retired by the frames after it, which is the
+usual case: this is for the ones drawn last. Call it once idle, after the
+device has had time to finish, and before `release_upload_buffers`: a frame just
+presented is usually not finished, and one not finished is left for the next
+call or the next acquire. It returns how many were left. Nothing is retired
+on a lost device. A frame retired this way is not waited for by the acquire
+that reuses its slot, so `throttle_waits` does not count it (#566).
+
+**Displays that take no format modifiers.** `imx-drm`, on the i.MX 8M Plus, is
+one. `KmsOutput` found no formats on such a display, so no target could be made
+for it, and it described every framebuffer with a flag the kernel refuses there.
+It now offers the plane's formats in the linear layout and leaves the flag out.
+A buffer in any other layout, or with none stated, is refused with an error;
+before, one with none stated ended the process.
+
+**Drawing into an imported dma-buf on the i.MX 8M Plus is an error.** NXP's
+Vulkan driver (Vivante GC7000UL, 6.4.11.p4) accepts the import and the draw, but
+nothing drawn reaches the buffer, and a display shows what it held before.
+Reading the image back through Vulkan returns the right picture, so a readback
+does not show the fault. `import_texture` now refuses there, and so does
+`DrmScanoutTarget::with_gbm`, which draws into such imports. Earlier versions of
+the driver are taken to have the same fault. Vulkan still has no way to a
+display on that board without a compositor: the display refuses the memory
+Vulkan allocates itself. No other device refuses anything new.
+
+**GLES opens on Android, and a test run without GLES says so.**
+`DisplayTarget::DefaultDisplay` is Android's default EGL display, and what
+`DisplayTarget::Surfaceless` falls back to there. Android has neither of the
+other two, so no GLES context could be made. It is refused on other
+platforms.
+
+`emblema_hal_gles::Validated`, which tests use, prints `GLES NOT TESTED` when
+there is no context, where the test harness does not hide it, and panics
+where `EMBLEMA_REQUIRE_GLES=1`.
+
+**On Windows a GPU's own driver is taken over Dozen.** Dozen is Mesa's Vulkan on
+Direct3D 12, which can be installed beside the GPU's own driver. Both looked
+alike to `DevicePreference::Auto`, so the order they were listed in decided. On a
+Snapdragon X it chose Dozen, which took about twice as long to send a frame of 14
+passes: 4.3 ms, where Qualcomm's driver takes 2.2. Dozen is still used where
+there is no other driver for that kind of GPU, and `DevicePreference::Index` or
+`Uuid` still names a device outright.
+
+### Memory, uploads and pipelines
+
+**The default memory blocks are 32 MiB, down from 256 MiB and 64 MiB.** A Vulkan
+context holds what it uses rounded up to whole blocks of each kind of memory, and
+keeps the last block of a kind when it empties, so a 256 MiB block left up to
+that much unused. Measured through fl-engine on a Fire Max 11 (Mali-G57) with
+fixed blocks of 16, 32 and 64 MiB, against blocks it sized itself from what an
+earlier run had used, up to the old default: a gallery using 101 MiB reserved
+103, 133 and 165 where it reserved 224; Wonderous, using 290 to 335, reserved
+323 to 348, 399 and 421 where it reserved 448 on a first run and 768 on later
+ones; flutter_scene's Car, using about 255, reserved 262, 254 and 293 to 357
+where it reserved 336 to 488. Median frame times did not change.
+
+What it costs is a block made more often, in the frame that first needs it. The
+longest draw in Wonderous, once or a few times while it loaded, went from 5 ms to
+13 to 20 ms on that tablet with 16 MiB blocks, and on a Raspberry Pi 4, whose
+driver fills a block as it is made, from 15 ms to 57 to 59 ms with 32 MiB ones.
+An image over 16 MiB, or over 8 for one made to be kept, now has memory of its
+own from the driver, where it was placed in a block: about 1 ms to make and free a 3840x2160 one on RADV, where it
+was a microsecond. An upload of up to 32 MiB does not pay for the smaller block,
+since upload buffers are kept: a 3840x2160 write on a Raspberry Pi 5 takes 12 to
+13 ms with 32 MiB blocks as with 256.
+
+Two things do pay, on a device with one kind of memory, where they were placed
+in the 256 MiB block and now take memory from the driver and give it back each
+time. An upload over 32 MiB is not kept: a 4096x4096 write on lavapipe went from
+10 ms to 32 ms. And the buffer a readback goes through is not kept at all: a
+3840x2160 one, 31.6 MiB, no longer fits a block that holds anything else, and
+went from 3.6 ms to 12.6 ms. A device with host memory of its own, RADV, shows
+neither. An embedder that reads back or uploads at those sizes every frame on
+such a device sets larger blocks.
+
+An embedder that passed its own `MemoryBlocks` sees no change; one that relied on
+the default and wants the old sizes passes
+`MemoryBlocks { device: 256 << 20, host: 64 << 20 }`.
+
+**A large texture no longer leaves half a block empty.** On Vulkan, every image
+was placed in one of the allocator's blocks, so two just over half a block could
+not share one and each took a block of its own. A Flutter homescreen whose
+animation holds 120 mipmapped frames of 1080x1920 held 3.05 GB of GPU memory in
+24 MiB blocks, against Impeller's 1.99 GB. An image larger than half the block it
+would go in now has memory of its own, as AMD's Vulkan Memory Allocator does it,
+and fl-engine measured 2.00 GB for the same screen. 120 such textures alone, in
+24 MiB blocks on RADV, reserve 1456 MiB where they reserved 2880. It matters most
+on an application's first run, before its blocks are sized from what it used.
+Once half of the driver's `maxMemoryAllocationCount` are such allocations, and on
+a Vulkan 1.0 device, images go into blocks as before.
+`VulkanContext::dedicated_allocations` says how many there are.
+
+**Images made to be kept no longer leave a quarter of each memory block
+unused.** On Vulkan an image of a third to a half of a block fits two to a block,
+and the rest of the block stays empty. 120 mipmapped images of 1080x1920,
+12.1 MiB each on RADV, reserved 1952 MiB where the images are 1457 MiB; they now reserve 1489 MiB,
+the images and one block of upload staging. `TextureDescriptor` has a new
+field, `lasting`, which says a texture is made to be kept, and such a texture
+has memory of its own above a quarter of a block. `TextureDescriptor::sampled`
+and `mipmapped` set it, and so do `Context::create_image` and
+`create_mipmapped_image`; `TextureDescriptor::offscreen` does not, since a
+target made for one frame is better placed in a block: a 1920x1080 layer
+target given memory of its own each frame cost 3.5 ms on a Raspberry Pi 5.
+A surface turned into an image, and a Flutter GPU texture, are placed as
+before. Breaking for a caller that builds a `TextureDescriptor` field by
+field (#583).
+
+**Upload buffers are kept between submissions.** On Vulkan every pass made a
+buffer each for its vertices, its indices and its materials, and every texture
+write one for its pixels: created, memory allocated and bound, and all of it
+undone when the submission finished. A buffer is now kept when its submission
+finishes and handed to the next upload of its size, sizes being rounded up to one
+of four in each doubling up to 4 MiB and to a multiple of 1 MiB above. What is kept is held
+to 32 MiB. A buffer is freed once 16 submissions have finished without it, when
+`release_pass_buffers` is called, and when an allocation fails, which is then
+tried again. `VulkanContext::kept_upload_bytes` says how much is kept;
+`memory_used` counts it as the host's, where it showed nothing once a write had
+returned.
+
+It matters most where an upload is over half of a memory block on a device with
+one kind of memory, which took a block from the driver and gave it back for each
+upload. Writing a 3840x2160 texture on lavapipe took 3.1 ms with 256 MiB blocks
+and 11.0 ms with 32 MiB ones; it now takes 3.2 ms with either. A 1920x1080 write
+with 16 MiB blocks went from 2.1 ms to 0.3 ms.
+
+**Kept upload buffers can be given back on their own.**
+`VulkanContext::release_upload_buffers` frees the upload buffers kept
+between submissions, up to 32 MiB, and leaves the kept multisample and
+stencil buffers and descriptor pools, which `release_pass_buffers` frees
+with them. The kept buffers age by finished submissions only, so an
+application that loaded a large image and then stopped drawing held them
+for as long as it was idle. `Context::release_upload_buffers` is the same,
+and does nothing on GLES (#563).
+
+**A frame with layers of many sizes keeps its multisample buffers.** On
+Vulkan a pass's multisample and stencil buffers are kept for the next frame,
+by size, but only two of each were once the frame was finished. A frame with
+layers of three sizes or more, drawn once the one before had finished, made
+the others again every time. What a frame used is now kept, up to nine of
+each. At 1920x1080 and four samples, a frame of six large clipped layers of
+six sizes takes 15.1 ms where it took 27.3 on a Raspberry Pi 5, where making
+them again took a block of memory from the driver every frame. Frames of up
+to four such layers take what they did there. An application whose layers
+change size every frame can hold more between frames than it did, for as long
+as it goes on.
+
+A buffer that 60 submissions have finished without, over at least a second,
+is freed, where the last two stayed until another size pushed them out: 28 MiB on that board after one
+1920x1080 frame, however long the application then drew smaller ones. The
+idle ones are also given back when the context's memory blocks cannot grow.
+
+Textures destroyed while recorded work still uses them are held up to a
+thirty-second of the device's memory, and at most the 64 MiB it was.
+
+**A pass's multisample and stencil buffers take lazily allocated memory.**
+Both are cleared when their pass begins and discarded when it ends, so a
+tiling GPU never has to write them out of the tile. On Vulkan they are now
+transient attachments with lazily allocated memory, where the driver lists
+it: memory the driver commits only if it is needed. They were ordinary
+allocations from the context's blocks, and at 2000x1200 and four samples the
+color buffer alone is 36.6 MiB. A device without such memory, as a desktop GPU
+is, places them in the blocks as before. `lazily_allocated_pass_buffer_bytes`
+on the Vulkan context says how much is held this way, and
+`lazily_allocated_pass_buffer_commitment` how much of it the driver says it
+has backed; neither is in `memory_used` or `memory_reserved`.
+
+**Memory blocks can be held from the start.** `VulkanContext::hold_memory_blocks`
+takes a `HeldBlocks` of how many device and host blocks to hold: the missing
+ones are made in that call and kept when nothing is in them, so a later frame
+places its textures, uploads and buffers into blocks already made. With
+small blocks that making was the longest draw as an application loaded (19 to
+21 ms where 3 to 7 was, on a Raspberry Pi 5 with 16 MiB blocks, as fl-engine
+measured). Blocks beyond the count are made and given back as before, asking
+for fewer lets the rest go, and a recovered context holds what the lost one
+did. A held block counts in `memory_reserved`; each has 64 KiB nothing else
+can use. `held_memory_blocks` says how many are held, `Context::hold_memory_blocks`
+is the same for an application that does not name its backend, and `MOST_HELD`
+(64) bounds a count. Some things still take memory from the driver in a frame:
+an image over half a block, or over a quarter for one made to be kept, which
+has memory of its own; an upload within
+64 KiB of a block's size; a readback on a device that keeps what the host
+reads in another memory type, as RADV does; and whatever is beyond the count.
+Whether it removes those milliseconds on a board is not measured here yet
+(#554).
+
+**A context says how many memory blocks it has had.**
+`VulkanContext::memory_blocks_peak` gives the most device and host blocks
+there have been at once, as a `HeldBlocks`: what to pass to
+`hold_memory_blocks` on a later run, which until now nothing reported.
+`memory_blocks` is the count at the moment. Only a block one held could
+stand in for is counted: held blocks are, and memory an image or a buffer has
+to itself is not (an image over half a block, or a quarter for one made to be kept, an upload
+over a whole one), nor
+a block only readbacks are in on a device that reads through other memory
+than it writes (RADV), nor a block the allocator keeps empty. A block is of
+the kind of the first thing placed in it, so where textures and buffers share
+blocks each is counted once. A run that holds what the last one said can say
+one more, since a held block has 64 KiB less room, and the run after holds
+that. `Context` has both,
+`None` on GLES (#562).
+
+**`VulkanContext::memory_reserved` no longer builds a report.** It asked the
+allocator for a report of every live allocation, names copied, to read one sum
+from it. It now sums the blocks' sizes and allocates nothing, so an embedder can
+ask every frame. `VulkanContext::memory_reserved_peak` is the most it has been
+since the context was made or last recovered, kept where memory is allocated, so
+a block made and given back between two frames is counted.
 
 **A new glyph is uploaded as its own rectangle, and an atlas can give memory
 back.** `Atlas` said only that something had changed, and the one texture
@@ -442,51 +989,6 @@ again: 1 to 16 MiB for a few hundred bytes.
 Not measured on a device. The atlas still keeps its texels on the heap, which
 is what it repacks from.
 
-**A frame with layers of many sizes keeps its multisample buffers.** On
-Vulkan a pass's multisample and stencil buffers are kept for the next frame,
-by size, but only two of each were once the frame was finished. A frame with
-layers of three sizes or more, drawn once the one before had finished, made
-the others again every time. What a frame used is now kept, up to seven of
-each. At 1920x1080 and four samples, a frame of six large clipped layers of
-six sizes takes 15.1 ms where it took 27.3 on a Raspberry Pi 5, where making
-them again took a block of memory from the driver every frame. Frames of up
-to four such layers take what they did there. An application whose layers
-change size every frame can hold more between frames than it did, for as long
-as it goes on.
-
-A buffer that 60 submissions have finished without, over at least a second,
-is freed, where the last two stayed until another size pushed them out: 28 MiB on that board after one
-1920x1080 frame, however long the application then drew smaller ones. The
-idle ones are also given back when the context's memory blocks cannot grow.
-
-Textures destroyed while recorded work still uses them are held up to a
-thirty-second of the device's memory, and at most the 64 MiB it was.
-
-**A layer, and an image drawn plainly, costs less a pixel to draw.** One
-clamped at its edges and read linearly or at the nearest texel, as every
-composited layer is, has a shader of its own, `MaterialVariant::PlainImage`.
-The shader for images holds every tile mode and quality, and V3D runs both
-sides of nearly every branch, so a layer paid for a bicubic it did not use. A
-pass that is cut, for a backdrop filter or for a large draw in an advanced
-blend mode, begins by drawing a layer over its whole target. At 1280x1440 on a
-Raspberry Pi 5 a cut costs 4.6 ms where it cost 6.8, and a frame of eight
-layers of that size takes 55 ms where it took 68; on an i.MX 8M Plus, 29 where
-it was 79, and 475 where it was 866. The pictures are the same to a rounding
-step.
-
-An application that builds its pipelines ahead with `prepare_variant` asks for
-`PlainImage` where it asked for `Image`, and for both if it also draws images
-tiled or read by another quality.
-
-**A debug build and a release build embed the same shaders.** The SPIR-V built
-into `emblema-shaders` carried names in a debug build and not in a release
-one, because the translator adds them by default only when it is
-itself built with debug assertions. The shader snapshot tests described the
-debug modules and failed in a release build, and an application shipped
-modules no test had compared. Neither profile carries them now, which is what
-release builds have always had; a capture in a tool such as RenderDoc shows
-ids where a debug build showed names.
-
 **An image can be copied into another on the device.** `Context::copy_image`
 copies one image's pixels into another of the same size and format without
 bringing them back to the host, and where the target was made with
@@ -499,106 +1001,26 @@ submission, behind a write of its source recorded before it;
 `Context::copy_image` submits and waits, as `write_image` does. Breaking for a
 type that implements `HalContext`, which has `copy_texture` to provide.
 
-**A frame can be asked for without waiting.** `PresentTarget::try_acquire`
-is `acquire` that answers `None` where `acquire` would wait: for the frame
-that last used a slot to finish, or for the display to give an image back or
-flip away from one. No frame is acquired after a `None`, so a thread with
-other work for the device does some and asks again; `acquire` is still what
-names a frame or a display that never comes back as a timeout. The swapchain target
-looks at the fence and asks the engine with a timeout of zero, and the DRM
-target takes the events that have arrived and waits for none. Other targets
-have the default, which is `acquire`. What a platform's swapchain does with
-a zero timeout is its own, and was not measured on Android.
+**A deferred submission can be waited for from another thread.**
+`Submission::waiter` gives a `SubmissionWaiter`, which is `Send`, `Sync` and
+`Clone`, and whose `wait` asks the device what `VulkanContext::gpu_wait` asks,
+without the context. An application that keeps its context on one thread
+could only ask from that thread, between whatever else it was doing there. A
+waiter goes on answering after the submission is retired or dropped and after
+the context is gone. Retiring is still the context's.
 
-**Opaque rectangles that do not overlap no longer multiply a frame's draws.**
-The pass that keeps a draw from writing pixels a later opaque draw covers took
-every draw to reach the whole target, and cut it around every opaque rectangle
-drawn after it, wherever the two were. A hundred opaque squares apart, each its
-own color, were 1762 draws. A draw is now cut only around the rectangles lying
-over the pixels its own geometry reaches, and keeps only the pieces it reaches;
-rectangles that share an edge are not cut around each other either. On a
-Raspberry Pi 5 at 1920x1080 those hundred squares went from 6.23 ms to
-1.92 ms, four hundred from 23 ms to 3.2 ms, and the bench's stacked
-interface from 3.22 ms to 2.89 ms (131 draws to 40). No pixel changes
-(#525).
+A submission and its waiters share the device until the context has released
+the submission. One kept past its context therefore keeps the device until it
+and its waiters are dropped, and its fence is destroyed with it, where the
+validation layer used to report a fence left on a destroyed device.
 
-**Gradients cost about half as much on a Raspberry Pi 5.** A linear or a radial
-gradient of two to four stops, clamped past its ends, now has a shader of its
-own (`MaterialVariant::Gradient`). Over 1280x1440 pixels a radial one went from
-7.5 ms with two stops, and 10.1 with four, to 3.8. Every other gradient is
-drawn as it was: the other tile modes, more than four stops, sweep, conical,
-and one read at a mesh's coordinates. `prepare_pipelines` builds the new shader
-too, so a first frame with plain gradients still compiles nothing.
-
-An application that names variants for `prepare_variant` should check its list.
-Wherever it names `Core` and draws one of these gradients the same way, with a
-filter, a tint blend or an advanced blend mode done in the shader
-(`reads_destination`, on a canvas made `with_advanced_blends_in_shader`), it now
-needs `Gradient` with the same fields as well. So does one that prepares plain
-`Core` itself and never calls `prepare_pipelines`. A variant left out changes no
-picture: it compiles in the frame that first needs it.
-
-**A Flutter GPU draw no longer costs more the longer an application runs.**
-Every buffer, texture and program remembers the submissions using it, so
-that one destroyed or written under a submission is kept or copied. The ones
-that had finished were forgotten only when something asked who was using the
-resource: a destroy, and for a buffer a write, a read or a copy. So what a
-scene draws with every frame remembered every frame there had been, and each
-draw looked through all of them for its own: for the program and for every
-vertex buffer, index buffer, uniform range and texture. On a Fire Max 11
-running flutter_scene's car, the part of forty-six draws that holds those
-lookups took 0.5 ms at the start of a ninety-five second run and 2.3 ms at
-its end with the thread held on a fast core, and 2.1 ms growing to 10.3
-where the scheduler put it; everything else a draw does stayed as it was.
-The finished ones are now forgotten whenever a new submission first uses the
-resource, and a draw finds its own submission first. The same run's
-forty-six draws then take 2.7 ms from start to end where they took 4.7 ms
-growing to 13.7, and 0.59 ms on a fast core where 1.1 growing to 2.9; the
-scene holds about 20 frames a second to the end of the run where it fell
-from 16 to under 14. The memory they took,
-eight to twenty-four bytes a resource a submission, no longer grows either.
-
-**A pass's multisample and stencil buffers take lazily allocated memory.**
-Both are cleared when their pass begins and discarded when it ends, so a
-tiling GPU never has to write them out of the tile. On Vulkan they are now
-transient attachments with lazily allocated memory, where the driver lists
-it: memory the driver commits only if it is needed. They were ordinary
-allocations from the context's blocks, and at 2000x1200 and four samples the
-color buffer alone is 36.6 MiB. A device without such memory, as a desktop GPU
-is, places them in the blocks as before. `lazily_allocated_pass_buffer_bytes`
-on the Vulkan context says how much is held this way, and
-`lazily_allocated_pass_buffer_commitment` how much of it the driver says it
-has backed; neither is in `memory_used` or `memory_reserved`.
-
-**A frame with layers is one submission on Vulkan.** Each layer used to be
-submitted and waited for before the next was recorded, with the GPU idle in
-between (#490). `execute`, `execute_deferred` and `SwapchainTarget` now record
-the layers and any gradient texture, and send them with the root in one
-submission, under its one fence. `execute` still returns when the frame is
-done; `execute_deferred` and `SwapchainTarget` no longer wait for the frame's
-layers. GLES is as it was.
-
-A multisampled or clipped pass holds its buffers until the frame is done, where
-each layer's were freed or used again before the next. Layers of one size share
-them. A frame whose layers come in more than four sizes is submitted in parts,
-each waited for, so that it holds no more than seven of each kind.
-
-For a caller of the HAL:
-- `execute_layers` returns with the layers recorded. The next submission takes
-  them, a readback included. A caller that makes none calls `finish_recorded`.
-- `HalContext` has `record_batch_textured`, `record_write_texture` and
-  `finish_recorded`, each with a default, so a backend outside this workspace
-  still builds.
-- Destroying a texture while something is recorded doesn't wait. One that nothing
-  recorded uses is freed at once, and one that is used goes when that has run.
-  Where something recorded uses it, it waits still for a texture of the `gpu`
-  module's, one wrapped with `wrap_image`, one whose memory was imported or can
-  be exported, and where 64 textures or 64 MiB of them are being kept.
-- A caller using `raw_queue` while something is recorded calls `finish_recorded`
-  first.
-- A deferred submission now refuses a blend mode the device can't do, as the
-  waiting one does.
-- `VulkanContext::submissions` counts them.
+**One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
+the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
+pass: at one sample count, with a clip or without. `prepare_pipelines` is still
+what builds the two that draw a clip's mask. It is for a driver that compiles
+every pipeline afresh. One that compiles a shader once spends nearly all of
+`prepare_variant` on the first of its four: Qualcomm's on a Snapdragon X takes 5
+to 44 ms for that one and under half a millisecond for each other.
 
 **Flutter GPU pipelines are built through the saved pipeline cache.** The
 `gpu` module's pipelines, those a `PipelineJob` builds on another thread and
@@ -611,224 +1033,16 @@ does not wait for it: what was loaded becomes the context's cache, the job
 keeps the one it was made with, and the two are merged once the job is done,
 when what it built is kept.
 
-**A texture with mip levels can be drawn into between samplings.** A pass that
-clears its target moved the level it renders into to the attachment layout and
-left the other levels where they were, while the backend tracks one layout for
-the image. The next transition, for sampling, then named a layout those levels
-were not in, and Vulkan leaves the contents of such levels undefined. Every
-call succeeded; only the validation layer reported it. A pass into a texture
-with more than one level now moves every level from the layout it is in, and
-the levels it does not draw keep their contents. The pass still draws the
-first level only: the smaller levels are not made again from it. A pass that
-presents is refused for such a texture, with `Error::Unsupported`.
+**A debug build and a release build embed the same shaders.** The SPIR-V built
+into `emblema-shaders` carried names in a debug build and not in a release
+one, because the translator adds them by default only when it is
+itself built with debug assertions. The shader snapshot tests described the
+debug modules and failed in a release build, and an application shipped
+modules no test had compared. Neither profile carries them now, which is what
+release builds have always had; a capture in a tool such as RenderDoc shows
+ids where a debug build showed names.
 
-**A texture that cannot be a pass's target is refused as one on Vulkan.** An
-image of a `gpu` texture (`gpu_texture_image`), lent to be sampled, was taken
-as the target of a 2D pass and by `clear_texture`, which changed its layout
-behind the module that tracks it; and a texture made without
-`usage.render_target` was taken too, for a framebuffer over an image never
-made to be drawn into. Each is `Error::Unsupported` now, before anything is
-recorded, as the GLES backend already answered for the second. That includes
-a pass that draws nothing and only clears, which the waiting form took for a
-texture made only to be sampled; `clear_texture` still clears one. An image
-of a `gpu` texture is refused by `transition_for_present` as well. On GLES a
-multisampled pass refused this way no longer leaks its multisample buffer.
-
-**`draw_points` draws what Impeller does.** Four things change, each checked
-against Impeller's source at Flutter 3.50.2. `PointMode::Polygon` is a line from
-each point to the next, each with its own caps and no join; it was one path
-through the points, with joins, and a miter reached past each corner. A
-translucent polygon is now darker where two of its lines overlap, and a polygon
-costs what its lines do: under an advanced blend mode or a mask blur that is a
-draw, or a pass, for each segment where it was a few for the whole. A point with
-a butt cap is a square, as with a square cap; it drew nothing. A point of width
-zero is not drawn; it was a point one pixel across. And an image filter on the
-paint filters the points together, once; each point was filtered on its own. A
-caller that wants the joined run draws a path. A mask blur is still applied to
-each point.
-
-**A draw outside the clip is not recorded.** A rectangle, a path, a line, a
-rounded rectangle, a circle or an oval that lies wholly outside the clip
-rectangle in force, or outside the target, was tessellated and submitted all
-the same, and the GPU threw every fragment away: most of a list as it scrolls.
-The canvas now leaves such a draw out, and of a run of glyphs the ones that
-lie outside. It decides from a box around the draw that takes in a stroke's
-drawn width and the reach of its miters, against the scissor or the target,
-which is what the GPU confines the draw to. Left as they were: anything drawn
-inside a layer, whose size follows what is drawn into it; a draw under a
-perspective transform; one with a mask blur or an image filter; meshes and
-sprites; and a shaped clip (`clip_path`) is not used to decide.
-
-**A small point or ellipse is drawn on every pixel corner.** A round point or an
-ellipse about a pixel across, centered on the corner four pixels share, was
-drawn at some such corners and not at others: one in four of a grid of one-pixel
-points on whole coordinates was missing. The edge's width was taken by
-differencing the shape's function across the pixel, and at such a corner the
-difference is zero. It is now taken by the chain rule from how fast the position
-changes, which is the same everywhere. An edge pixel of a larger point or
-ellipse can differ by a few levels, toward the exact coverage. A circle is drawn
-as a rounded rectangle, which still differences, so a circle that small can
-still go missing.
-
-**One pipeline can be prepared at a time.** `Context::prepare_variant_at`, and
-the same on `VulkanContext` and `GlesContext`, builds one variant for one kind of
-pass: at one sample count, with a clip or without. `prepare_pipelines` is still
-what builds the two that draw a clip's mask. It is for a driver that compiles
-every pipeline afresh. One that compiles a shader once spends nearly all of
-`prepare_variant` on the first of its four: Qualcomm's on a Snapdragon X takes 5
-to 44 ms for that one and under half a millisecond for each other.
-
-**A window says which frames the GPU has finished.** `SwapchainTarget` numbers
-each frame submitted with a `FrameSerial`, as `DrmScanoutTarget` does:
-`last_serial()` names the latest, `completed_serial()` gives the newest the GPU
-is done with, without waiting, and `wait_for_serial()` waits for one. An image a
-frame reads can be tagged with the first and freed when the second reaches it.
-`FrameSerial` is now in `emblema-present`; `emblema-present-drm` still exports
-it, and `emblema-present-vk` does too.
-
-Drawing a second time into one acquired frame of a `SwapchainTarget` is now
-refused. It waited on a semaphore nothing would signal again.
-
-**Points, sprites and glyphs of one call are blended once, together.** In an
-advanced blend mode every piece of a `draw_points`, `draw_atlas` or
-`draw_glyphs` call blended with what was under the call on its own, so where a
-later piece was transparent over an earlier one it put back what had been
-under both. A call whose pieces overlap is now drawn into a layer, each piece
-over the last, and the layer is blended with what is under the call by the
-mode, once: what Impeller does with an entity, and one more pass for the call
-however many pieces it has and however they lie, the points drawn one at a
-time for a gradient or a mask blur among them. Under `Multiply` on a
-background of 204 where one point gives 71, two points of one call that
-overlap give 71 there too. A call for each point gives 25, and so did this
-between #545 and here, which drew overlapping pieces a layer of them at a
-time; `SHADER_OVERLAP_LAYERS`, which that added and no release had, is gone
-with it. A call whose pieces are apart is one draw as it was, unless it has more
-pieces than are compared to find that out, and so is every call in an
-ordinary mode. `draw_vertices` draws a mesh as given, and sprites
-under an image filter or a mask blur are still filtered together. A call that
-fails, for a glyph its atlas doesn't hold, has drawn nothing.
-
-**Points drawn one at a time cut the pass once.** `draw_points` draws each
-point on its own where the paint is not one color or has a mask blur. Where
-the advanced modes are blended in the shader (`with_advanced_blends_in_shader`)
-each of those draws cut the pass to read what was under it, a copy of the
-target for every point of the call. Such a call now takes the layer above
-whether or not its points overlap, which is one cut: 24 points in a gradient
-were 25 passes and are 3. In a blend unit a draw each costs no pass, and
-points that are apart are drawn as before. A gradient drawn through the layer
-is dithered before it is blended, where one drawn without it is dithered
-after, and comes out a few levels apart: six under `Hue`.
-
-**A layer keeps its edges in a multisampled pass on GLES.** On GLES, with an
-advanced blend mode done by the blend unit, a layer composited by such a mode
-into a pass that anything had made multisampled came out with its edges a
-pixel soft: by 23 levels under `Multiply` on Mesa's radeonsi (26.3.2), which
-shades such a pass once a sample; the layer was read through a linear filter
-at each sample's place. llvmpipe does not, and never showed it. A layer composited at its own size on the target's pixels is
-now read at the nearest texel, which is the same texel at a pixel's center
-and at its samples. A layer placed by a matrix, or scaled up from the smaller
-pass a wide blur ends on, is filtered as before. Every backend and every mode
-takes the change; in the pictures compared, nothing but those cases moved by
-more than a level.
-
-**A circle about a pixel across no longer flickers or disappears.** A circle
-or rounded rectangle drawn by the shader took the width of its edge by
-differencing its distance between neighboring pixels, which around a shape
-smaller than they are apart is no slope at all. A circle of radius 0.3 was a
-whole pixel at some places on the pixel grid and nothing at 5 places in 64;
-one of radius 0.5 was nothing at 1 in 64. The width now comes from how fast
-the position changes across a pixel and which way the distance grows, as the
-points of `draw_points` have had it since #547, and such a circle is drawn at
-every place: with 1.3 to 2.8 times its area of ink at radius 0.3, and up to
-1.5 times at radius 0.5. Smaller ones can still miss: radius 0.2 at 1 place
-in 256.
-
-Larger shapes change too. Round ones of about 100 pixels and up are the same
-to within three levels. Corner pixels of square-cornered fills and strokes,
-where the old difference was zero across the corner's diagonal and the edge
-hard, change by up to 127 levels, and circles under a scale that differs
-between the axes by up to 64. Against an eight-by-eight supersampled
-reference the mean error is the same or lower under every transform tried,
-and two devices that disagreed in 4,829 of 5,058 scenes now do in 66. A
-rectangle with square corners a pixel across is drawn as triangles and is as
-it was: nothing where it covers no pixel's center.
-
-**GLES on Mesa's radeonsi does without the driver's advanced blend modes.**
-`avoid-advanced-blend` is now on there. A draw blended by one of the driver's
-modes in a multisampled pass was not the same picture from one frame to the
-next: its own edge 15 levels from Vulkan's and llvmpipe's on the first frame a
-context drew and 48 on a frame after one with such a draw, where the
-antialiased edge of whatever was under it was lost as well, by 65. Measured on
-Mesa 26.3.2. A canvas made `with_advanced_blends_in_shader` blends them in the
-shader there now, at the cost of a copy of the target for each such draw, and
-is the same picture on every frame; any other canvas is refused them, as on a
-device without the extension. Set `avoid-advanced-blend=off` to have the
-driver's modes back.
-
-**Memory blocks can be held from the start.** `VulkanContext::hold_memory_blocks`
-takes a `HeldBlocks` of how many device and host blocks to hold: the missing
-ones are made in that call and kept when nothing is in them, so a later frame
-places its textures, uploads and buffers into blocks already made. With
-small blocks that making was the longest draw as an application loaded (19 to
-21 ms where 3 to 7 was, on a Raspberry Pi 5 with 16 MiB blocks, as fl-engine
-measured). Blocks beyond the count are made and given back as before, asking
-for fewer lets the rest go, and a recovered context holds what the lost one
-did. A held block counts in `memory_reserved`; each has 64 KiB nothing else
-can use. `held_memory_blocks` says how many are held, `Context::hold_memory_blocks`
-is the same for an application that does not name its backend, and `MOST_HELD`
-(64) bounds a count. Some things still take memory from the driver in a frame:
-an image over half a block, which has memory of its own; an upload within
-64 KiB of a block's size; a readback on a device that keeps what the host
-reads in another memory type, as RADV does; and whatever is beyond the count.
-Whether it removes those milliseconds on a board is not measured here yet
-(#554).
-
-**A display target retires its finished frames when asked.**
-`PresentTarget::retire_finished_frames` retires the frames the device has
-finished, without waiting and without acquiring another, on the swapchain and
-DRM targets; it does nothing on the others. A target retired a frame only on
-its way to the next, so what the last two or three frames' submissions used,
-an upload buffer among it, stayed with them for as long as an application
-was idle, where `release_upload_buffers` could not reach it. An upload taken
-by an earlier frame was already retired by the frames after it, which is the
-usual case: this is for the ones drawn last. Call it once idle, after the
-device has had time to finish, and before `release_upload_buffers`: a frame just
-presented is usually not finished, and one not finished is left for the next
-call or the next acquire. It returns how many were left. Nothing is retired
-on a lost device. A frame retired this way is not waited for by the acquire
-that reuses its slot, so `throttle_waits` does not count it (#566).
-
-**A context says how many memory blocks it has had.**
-`VulkanContext::memory_blocks_peak` gives the most device and host blocks
-there have been at once, as a `HeldBlocks`: what to pass to
-`hold_memory_blocks` on a later run, which until now nothing reported.
-`memory_blocks` is the count at the moment. Only a block one held could
-stand in for is counted: held blocks are, and memory an image or a buffer has
-to itself is not (an image over half a block, an upload over a whole one), nor
-a block only readbacks are in on a device that reads through other memory
-than it writes (RADV), nor a block the allocator keeps empty. A block is of
-the kind of the first thing placed in it, so where textures and buffers share
-blocks each is counted once. A run that holds what the last one said can say
-one more, since a held block has 64 KiB less room, and the run after holds
-that. `Context` has both,
-`None` on GLES (#562).
-
-**Kept upload buffers can be given back on their own.**
-`VulkanContext::release_upload_buffers` frees the upload buffers kept
-between submissions, up to 32 MiB, and leaves the kept multisample and
-stencil buffers and descriptor pools, which `release_pass_buffers` frees
-with them. The kept buffers age by finished submissions only, so an
-application that loaded a large image and then stopped drawing held them
-for as long as it was idle. `Context::release_upload_buffers` is the same,
-and does nothing on GLES (#563).
-
-**`create_texture` refuses more mip levels than the size has.** A
-`TextureDescriptor::mip_levels` above `mip_levels_for(extent)` went to the
-driver, and Vulkan does not require a driver to handle one: RADV aborted the
-process inside `vkCreateImage` for a 1080x1920 texture asked for 12 levels.
-Both backends now return `Error::LimitExceeded` with the count the size
-allows. More than one level for a texture of several samples, which is the
-same kind of request, is `Error::Unsupported`.
+### Drivers that draw wrong
 
 **Driver workarounds can be turned on and off.** What emblema does differently on
 a driver that draws wrong was fixed in the code, and drivers change. Each such
@@ -838,8 +1052,8 @@ which version. An application overrides it with `Workarounds`, in
 `Workarounds::parse`; `EMBLEMA_WORKAROUNDS` overrides both for a run.
 `Context::workarounds()` says what is on and why, `driver_version()` what the
 versions were compared with, and `cargo xtask report` prints both.
-`docs/driver-workarounds.md` lists them. No driver had anything changed but the one
-below. Breaking:
+`docs/driver-workarounds.md` lists them. What a driver gets is as it was, but where
+an entry here says otherwise. Breaking:
 - The Vulkan backend's `ContextConfig` and `GlesConfig` have a new field,
   `workarounds`, so a struct literal without `..` stops compiling.
 - `ContextConfig::sample_destination` is gone: set `Workaround::SampleDestination`
@@ -847,180 +1061,59 @@ below. Breaking:
 - `EMBLEMA_GLES_KEEP_V3D_ADVANCED_BLEND` is gone: use
   `EMBLEMA_WORKAROUNDS=avoid-advanced-blend=off`.
 
+**`SrcATop`, `DstATop`, `Xor` and `Multiply` are right on Mesa's PanVK on a
+Mali-G52, for a canvas told of it.** Where a pass is multisampled that driver
+draws a mode wrong, and differently each time, whose two blend factors scale by
+different things. `Capabilities::mixed_blend_factors` is false there, and a
+canvas given it with the new `Canvas::with_mixed_blend_factors` blends those
+modes in the shader. **An application has to make that call**: without it nothing
+changes. It costs what an advanced mode does on a device without the extension,
+and a runtime effect in `DstATop` is left as it was. The new workaround is
+`avoid-mixed-blend-factors`. New
+are `BlendFactors::mixed` and `BlendMode::mixes_factors`. A `Batch` given a
+destination by hand now has those modes read it. Breaking for a caller that
+builds a `Capabilities` field by field or matches every `Capability`.
+
+**Advanced blend modes are right on a Mali-G52 through GLES.** With the equations
+of Mesa's Panfrost there (25.0.7), a shape at four samples had a seam where its
+triangles meet, and a layer composited by one was 5 to 54 levels off, each in 13
+of the 15 modes. `avoid-advanced-blend` is on for that GPU, as for the
+Mali-T860, so `advanced_blend` is false and a canvas made
+`with_advanced_blends_in_shader` draws those modes right, most of them from a
+copy of what is under the draw. One made without it is refused them there now,
+all but `Screen`. Arm's own driver keeps its equations: on a Mali-G57 it has
+neither fault.
+
 **Advanced blend modes have no seam on a Mali-T860.** Panfrost's
 `GL_KHR_blend_equation_advanced` there (Mesa 24.0.2) blends some samples twice
 where a shape's two triangles meet, at four samples: a faint diagonal line, up to
 42 levels off. `avoid-advanced-blend` is on for that GPU, so `advanced_blend` is
 false, and a canvas made `with_advanced_blends_in_shader` draws those modes right.
-One made without it is refused them there now.
+One made without it is refused them there now, all but `Screen`.
 
-**A runtime effect blends by an advanced mode in the shader.** With
-`with_advanced_blends_in_shader`, a draw filled by a caller's program ignored
-an advanced blend mode: the mode is computed by the built-in fragment shader
-and a program has its own, so the effect replaced what was under it and
-nothing said so. Such a draw now goes into a layer that is composited by the
-mode, a shape and a mesh alike, as a shape already did for a color filter. That is
-a layer for each such draw. Where the device's blend unit has the modes
-nothing changes. The layer such a shape is drawn into, for a color filter or an
-image filter as well, now reaches as far as a mitered corner, a square cap and a mask
-blur do: each was cut off at the layer's edge. And a pass that such a layer is
-composited into is antialiased where the draw asked to be, so a path clip around it
-keeps its smooth edge.
+**GLES on Mesa's radeonsi does without the driver's advanced blend modes.**
+`avoid-advanced-blend` is now on there. A draw blended by one of the driver's
+modes in a multisampled pass was not the same picture from one frame to the
+next: its own edge 15 levels from Vulkan's and llvmpipe's on the first frame a
+context drew and 48 on a frame after one with such a draw, where the
+antialiased edge of whatever was under it was lost as well, by 65. Measured on
+Mesa 26.3.2. A canvas made `with_advanced_blends_in_shader` blends them in the
+shader there now, at the cost of a copy of the target for each such draw, and
+is the same picture on every frame; any other canvas is refused them, all but
+`Screen`, as on a device without the extension. Set `avoid-advanced-blend=off` to have the
+driver's modes back.
 
-**A shape blends with one of the same paint drawn just before it, in an advanced
-mode.** On a GLES driver without `GL_KHR_blend_equation_advanced_coherent`,
-radeonsi for one, the second of two overlapping shapes blended with what was under
-both, as if the first were not there. They were sent as one draw. Where they may
-overlap each is its own now, as two of different paints were. That costs a draw
-each on Vulkan too, where they were right. What one call draws is still one draw:
-points, sprites or glyphs that overlap in one don't blend with each other.
+**`Hue` drawn in the shader is right on a PowerVR through GLES.** A draw
+transparent somewhere came out wrong there, by up to 204 levels, on a BXE-4-32
+(VisionFive 2): its compiler does not seem to keep to the branch that led a
+color without saturation around a division by zero. That one is gone.
 
-**A texture keeps its views, and a context its command buffers.** On Vulkan a
-pass made a view of its target, a view of each texture it sampled, a framebuffer
-and a command buffer, and destroyed them when its submission finished. A desktop
-driver does each in a fraction of a microsecond. Vivante's takes 59 for a view
-and 40 for a command buffer, and a Mali-G57 12 and 14. A texture now keeps the view it is rendered into, the view it is
-sampled through, and a framebuffer for each render pass that attaches it alone,
-until it is destroyed; a pass with a multisample or stencil buffer still makes
-its framebuffer. A context keeps up to 64 command buffers that finished
-submissions recorded into, and loads the entry points a completion fence is
-exported through once and not for every submission. An image a texture only
-wraps keeps nothing, since nothing is told when it goes.
-
-Recording a pass that samples two textures, in a frame of twenty layers, took
-235 microseconds on an i.MX 8M Plus and now takes between 52 and 65; on a Fire
-Max 11 it took 89 to 92 and now takes 55 to 58, in two runs of three. A Raspberry
-Pi 5 and a desktop show no change. `VulkanTexture::kept_views` and `VulkanContext::spare_command_buffers`
-say what is kept.
-
-**The default memory blocks are 32 MiB, down from 256 MiB and 64 MiB.** A Vulkan
-context holds what it uses rounded up to whole blocks of each kind of memory, and
-keeps the last block of a kind when it empties, so a 256 MiB block left up to
-that much unused. Measured through fl-engine on a Fire Max 11 (Mali-G57) with
-fixed blocks of 16, 32 and 64 MiB, against blocks it sized itself from what an
-earlier run had used, up to the old default: a gallery using 101 MiB reserved
-103, 133 and 165 where it reserved 224; Wonderous, using 290 to 335, reserved
-323 to 348, 399 and 421 where it reserved 448 on a first run and 768 on later
-ones; flutter_scene's Car, using about 255, reserved 262, 254 and 293 to 357
-where it reserved 336 to 488. Median frame times did not change.
-
-What it costs is a block made more often, in the frame that first needs it. The
-longest draw in Wonderous, once or a few times while it loaded, went from 5 ms to
-13 to 20 ms on that tablet with 16 MiB blocks, and on a Raspberry Pi 4, whose
-driver fills a block as it is made, from 15 ms to 57 to 59 ms with 32 MiB ones.
-An image over 16 MiB now has memory of its own from the driver, where it was
-placed in a block: about 1 ms to make and free a 3840x2160 one on RADV, where it
-was a microsecond. An upload of up to 32 MiB does not pay for the smaller block,
-since upload buffers are kept: a 3840x2160 write on a Raspberry Pi 5 takes 12 to
-13 ms with 32 MiB blocks as with 256.
-
-Two things do pay, on a device with one kind of memory, where they were placed
-in the 256 MiB block and now take memory from the driver and give it back each
-time. An upload over 32 MiB is not kept: a 4096x4096 write on lavapipe went from
-10 ms to 32 ms. And the buffer a readback goes through is not kept at all: a
-3840x2160 one, 31.6 MiB, no longer fits a block that holds anything else, and
-went from 3.6 ms to 12.6 ms. A device with host memory of its own, RADV, shows
-neither. An embedder that reads back or uploads at those sizes every frame on
-such a device sets larger blocks.
-
-An embedder that passed its own `MemoryBlocks` sees no change; one that relied on
-the default and wants the old sizes passes
-`MemoryBlocks { device: 256 << 20, host: 64 << 20 }`.
-
-**Upload buffers are kept between submissions.** On Vulkan every pass made a
-buffer each for its vertices, its indices and its materials, and every texture
-write one for its pixels: created, memory allocated and bound, and all of it
-undone when the submission finished. A buffer is now kept when its submission
-finishes and handed to the next upload of its size, sizes being rounded up to one
-of four in each doubling up to 4 MiB and to a multiple of 1 MiB above. What is kept is held
-to 32 MiB. A buffer is freed once 16 submissions have finished without it, when
-`release_pass_buffers` is called, and when an allocation fails, which is then
-tried again. `VulkanContext::kept_upload_bytes` says how much is kept;
-`memory_used` counts it as the host's, where it showed nothing once a write had
-returned.
-
-It matters most where an upload is over half of a memory block on a device with
-one kind of memory, which took a block from the driver and gave it back for each
-upload. Writing a 3840x2160 texture on lavapipe took 3.1 ms with 256 MiB blocks
-and 11.0 ms with 32 MiB ones; it now takes 3.2 ms with either. A 1920x1080 write
-with 16 MiB blocks went from 2.1 ms to 0.3 ms.
-
-**`VulkanContext::memory_reserved` no longer builds a report.** It asked the
-allocator for a report of every live allocation, names copied, to read one sum
-from it. It now sums the blocks' sizes and allocates nothing, so an embedder can
-ask every frame. `VulkanContext::memory_reserved_peak` is the most it has been
-since the context was made or last recovered, kept where memory is allocated, so
-a block made and given back between two frames is counted.
-
-**A large texture no longer leaves half a block empty.** On Vulkan, every image
-was placed in one of the allocator's blocks, so two just over half a block could
-not share one and each took a block of its own. A Flutter homescreen whose
-animation holds 120 mipmapped frames of 1080x1920 held 3.05 GB of GPU memory in
-24 MiB blocks, against Impeller's 1.99 GB. An image larger than half the block it
-would go in now has memory of its own, as AMD's Vulkan Memory Allocator does it,
-and fl-engine measured 2.00 GB for the same screen. 120 such textures alone, in
-24 MiB blocks on RADV, reserve 1456 MiB where they reserved 2880. It matters most
-on an application's first run, before its blocks are sized from what it used.
-Once half of the driver's `maxMemoryAllocationCount` are such allocations, and on
-a Vulkan 1.0 device, images go into blocks as before.
-`VulkanContext::dedicated_allocations` says how many there are.
-
-**Points, sprites and glyphs of one call no longer erase each other in an advanced
-mode.** Where a later one was transparent, over its neighbor's box, it wrote back
-what had been there before the call, and letters lost parts. In the shader
-(`with_advanced_blends_in_shader`) the blend unit adds what shows through such
-a draw now, so it is asked for `SrcOver` there where it was asked for `Src`, and `prepare_variant`
-builds both for a variant that reads its destination, twice the pipelines. A 32-bit float target the
-device can't blend still gets the whole result from the shader, so there they still
-erase each other. In a GLES driver's own modes without the coherent extension, a
-pixel with no alpha is left out, but not in a caller's own program, and an edge
-that is partly covered can still undo part of a neighbor. `BatchDraw` has a new field, `pieces`, and
-`BatchDraw::to_uniform_sampling` takes whether the device blends the target.
-
-**A window can show a frame that draws nothing.** `SwapchainTarget` refused a
-recording with an empty root, so an application with a blank screen had no first
-frame. It now shows its background color, as `DrmScanoutTarget` does, and a
-deferred submission of an empty batch on Vulkan clears and returns a fence.
-
-A frame whose canvas was never cleared changed its window image's layout before
-the display had handed the image over. The change now waits for that.
-
-`SwapchainTarget::acquire` returns `Error::Timeout` where the display gives back
-no image in time, as a compositor may for a window it is not showing. It was
-`Error::Backend`, with only the text to tell it by. When `completed_serial()`
-equals `last_serial()` the GPU has finished, and the display is what holds them.
-
-**Displays that take no format modifiers.** `imx-drm`, on the i.MX 8M Plus, is
-one. `KmsOutput` found no formats on such a display, so no target could be made
-for it, and it described every framebuffer with a flag the kernel refuses there.
-It now offers the plane's formats in the linear layout and leaves the flag out.
-A buffer in any other layout, or with none stated, is refused with an error;
-before, one with none stated ended the process.
-
-**Drawing into an imported dma-buf on the i.MX 8M Plus is an error.** NXP's
-Vulkan driver (Vivante GC7000UL, 6.4.11.p4) accepts the import and the draw, but
-nothing drawn reaches the buffer, and a display shows what it held before.
-Reading the image back through Vulkan returns the right picture, so a readback
-does not show the fault. `import_texture` now refuses there, and so does
-`DrmScanoutTarget::with_gbm`, which draws into such imports. Earlier versions of
-the driver are taken to have the same fault. Vulkan still has no way to a
-display on that board without a compositor: the display refuses the memory
-Vulkan allocates itself. No other device refuses anything new.
-
-**A frame loop makes no descriptor pools once it has settled.** Every pass made
-one for its materials and another for the images it samples, and destroyed both
-after. They are kept now, as many as were lately in use at once, and their sets
-written again. `release_pass_buffers` gives them back too. Qualcomm's driver on a
-Snapdragon X takes 125 microseconds to make one: 1.9 ms of the 2.2 it took to
-send a frame of 14 passes. `VulkanContext::descriptor_pools_made` counts them.
-
-**On Windows a GPU's own driver is taken over Dozen.** Dozen is Mesa's Vulkan on
-Direct3D 12, which can be installed beside the GPU's own driver. Both looked
-alike to `DevicePreference::Auto`, so the order they were listed in decided. On a
-Snapdragon X it chose Dozen, which took about twice as long to send a frame of 14
-passes: 4.3 ms, where Qualcomm's driver takes 2.2. Dozen is still used where
-there is no other driver for that kind of GPU, and `DevicePreference::Index` or
-`Uuid` still names a device outright.
+**A GLES framebuffer that comes out incomplete says why.** The error names what
+the driver had recorded since the last check, "out of memory" where it was
+that, with the size and the sample count. On the PowerVR BXE-4-32 (VisionFive 2) a second warning of the
+shader compiler is kept as a warning in a checked context, the one on a
+"gradient calculation inside a conditional block" (#621): the condition is the
+same for every fragment of a draw.
 
 ## 0.9.2 — 2026-12-18
 
