@@ -12,6 +12,11 @@ Dates are the day a version reached crates.io.
 The next release is 0.10.0: `MaterialVariant`, `SolidKinds`, `Sampling` and
 `BlendFactor` each have new values, which a `match` naming every one has to handle.
 
+**`Hue` drawn in the shader is right on a PowerVR through GLES.** A draw
+transparent somewhere came out wrong there, by up to 204 levels, on a BXE-4-32
+(VisionFive 2): its compiler does not seem to keep to the branch that led a
+color without saturation around a division by zero. That one is gone.
+
 **A path can be sized ahead.** `PathBuilder::with_capacity(verbs, points)`
 reserves room for a caller that knows how much is coming. It is a hint: a path
 may outgrow it, and no more than 4096 of either is reserved.
