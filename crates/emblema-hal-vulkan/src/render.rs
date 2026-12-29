@@ -1239,9 +1239,11 @@ impl VulkanContext {
     /// and no other, none where that was over 32 MiB. The block it is in stays
     /// with it, which may be one made for it. It is freed once more than 60
     /// frames or other recorded submissions have finished without a readback
-    /// of its size over at least ten seconds, and wherever the kept upload
-    /// buffers are all freed. A caller that reads once and stops drawing has
-    /// it until then.
+    /// of its size over at least ten seconds, by
+    /// [`Self::release_idle_buffers`] after that time, and with the kept
+    /// upload buffers by [`Self::release_upload_buffers`],
+    /// [`Self::release_pass_buffers`] or a failed allocation. A caller that
+    /// reads once and stops drawing has it until then.
     pub fn kept_readback_bytes(&self) -> u64 {
         self.readback.bytes()
     }
@@ -1274,11 +1276,52 @@ impl VulkanContext {
     /// The kept buffers are aged by finished submissions only, so a caller
     /// that uploaded or read back a large image and then stopped drawing holds
     /// them, up to 32 MiB of each and the blocks they are in, until it calls
-    /// this. The next upload or readback allocates its own again. One a deferred submission still uses is not among the kept, and is
-    /// kept or freed when that submission's fence retires.
+    /// this or [`Self::release_idle_buffers`]. The next upload or readback
+    /// allocates its own again. One a deferred submission still uses is not
+    /// among the kept, and is kept or freed when that submission's fence
+    /// retires.
     pub fn release_upload_buffers(&mut self) {
         self.reap_reads();
         self.release_staged();
+    }
+
+    /// [`Self::release_upload_buffers`], but for the buffer kept for the next
+    /// readback, which stays until it has been unused for ten seconds: for a
+    /// caller with nothing to draw for now, whose pictures may be exported all
+    /// the same, seconds apart.
+    ///
+    /// Returns how long until calling this again could free it, and `None`
+    /// where there is nothing left to free. Nothing else frees it while the
+    /// caller submits nothing, so one that goes on doing nothing calls this
+    /// again after that time, and after each upload or readback made since,
+    /// whatever the last answer was. The ten seconds are counted from the first
+    /// submission that finished, or the first call of this, after the last
+    /// readback of its size. While a read is pending
+    /// ([`Self::pending_reads`]) its buffer is not kept yet, and the answer is
+    /// ten seconds at most and never `None`. Never waits.
+    #[must_use = "call this again after that long, or the readback buffer stays"]
+    pub fn release_idle_buffers(&mut self) -> Option<std::time::Duration> {
+        self.release_idle_buffers_by(std::time::Instant::now())
+    }
+
+    /// [`Self::release_idle_buffers`], called at `now`.
+    pub(crate) fn release_idle_buffers_by(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        self.reap_reads();
+        for old in self.staged.drain() {
+            self.destroy_staged(old);
+        }
+        let (old, left) = self.readback.rest(now);
+        if let Some(old) = old {
+            self.destroy_staged(old);
+        }
+        // Its buffer is kept once it is over, and is then to be freed too.
+        if self.reads.is_empty() {
+            return left;
+        }
+        left.or(Some(crate::staged::READBACK_TIME))
     }
 
     /// Destroys every kept upload buffer, and the readback one.

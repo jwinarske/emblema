@@ -20349,6 +20349,7 @@ fn a_context_holds_memory_blocks_where_its_backend_places_memory() {
     // Nothing is kept of uploads yet, and giving that back is no error on
     // either backend (#563).
     ctx.release_upload_buffers();
+    assert_eq!(ctx.release_idle_buffers(), None);
     // And still draws.
     let mut canvas = Canvas::new(SIZE);
     canvas.clear(Color::WHITE);

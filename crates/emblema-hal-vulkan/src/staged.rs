@@ -171,7 +171,8 @@ pub(crate) struct Readback<T> {
     kept: Option<Entry<T>>,
     /// Submissions finished so far.
     finished: u64,
-    /// When a submission first finished with the kept one idle.
+    /// When a submission first finished with the kept one idle, or a caller
+    /// with none to make first asked.
     idle_since: Option<Instant>,
     /// Buffers made for readbacks: what a test tells one used again by.
     #[cfg(test)]
@@ -231,6 +232,20 @@ impl<T> Readback<T> {
         None
     }
 
+    /// For a caller that submits nothing: the buffer, if it has been unused
+    /// for long enough by the time alone, or how much longer it stays.
+    pub(crate) fn rest(&mut self, now: Instant) -> (Option<T>, Option<Duration>) {
+        if self.kept.is_none() {
+            return (None, None);
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        let left = READBACK_TIME.saturating_sub(now.saturating_duration_since(since));
+        if left.is_zero() {
+            return (self.drain(), None);
+        }
+        (None, Some(left))
+    }
+
     /// The kept buffer, to free.
     #[must_use]
     pub(crate) fn drain(&mut self) -> Option<T> {
@@ -267,6 +282,32 @@ mod tests {
         assert_eq!(kept.bytes(), 1024);
         assert_eq!(kept.drain(), Some("b"));
         assert_eq!(kept.drain(), None);
+    }
+
+    /// By the time alone where nothing is submitted, counted from the first
+    /// that finished or asked after its last use.
+    #[test]
+    fn a_readback_buffer_goes_by_time_where_nothing_is_submitted() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut kept = Readback::default();
+        assert_eq!(kept.rest(start), (None, None));
+        assert_eq!(kept.give("a", 512), None);
+        assert_eq!(kept.tick(start), None);
+        assert_eq!(
+            kept.rest(start + second),
+            (None, Some(READBACK_TIME - second))
+        );
+        // Used again, it has all of its time again.
+        assert_eq!(kept.take(512), Some("a"));
+        assert_eq!(kept.rest(start + READBACK_TIME), (None, None));
+        assert_eq!(kept.give("a", 512), None);
+        let later = start + READBACK_TIME * 2;
+        assert_eq!(kept.rest(later), (None, Some(READBACK_TIME)));
+        // An earlier time than the first is no time at all.
+        assert_eq!(kept.rest(start), (None, Some(READBACK_TIME)));
+        assert_eq!(kept.rest(later + READBACK_TIME), (Some("a"), None));
+        assert_eq!(kept.bytes(), 0);
     }
 
     /// Both many submissions and a time, and a use starts both again.
