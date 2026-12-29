@@ -17,6 +17,14 @@ the same. They now wait another way, and again until the GPU is done or lost, ho
 that takes. A loss that such a wait finds is recorded with the context. No crash
 from it was reported.
 
+**A window's swapchain gets the memory kept for later draws.** Where the driver had
+no memory for a new swapchain, as a window was resized, making it failed, though
+the context was keeping buffers for later draws and readbacks. They are now given
+back, and the swapchain is asked for once more, by which time the old one's images
+have gone too. `VulkanContext::hold_memory_blocks` gives them back as well where
+there is no memory for a block, before it holds fewer than asked. No failure from
+either was reported.
+
 **A lost device that a submission's fence finds is known to the context.** Where
 `wait` or `is_signaled` on a `VulkanFence`, or `DrmScanoutTarget::wait_for_rendering`,
 was the first to be told that the GPU was lost, `is_lost` went on answering `false`

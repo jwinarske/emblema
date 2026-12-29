@@ -444,6 +444,32 @@ mod tests {
         ctx.destroy_texture(texture);
     }
 
+    /// Buffers are given back for a block to hold only after the reads under
+    /// way are waited for, and that wait may be the first to be told.
+    #[test]
+    fn a_loss_found_making_room_for_a_block_is_an_error() {
+        let Some(mut ctx) = short() else { return };
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.clear_texture(&mut texture, [0.0; 4]).expect("clear");
+        let read = ctx.read_texture_deferred(&mut texture).expect("read");
+        // It is not lost, and what the read held is freed as if it were.
+        // SAFETY: nothing else uses the queue.
+        unsafe { ctx.raw_device().device_wait_idle() }.expect("idle");
+        ANSWER.set(vk::Result::ERROR_DEVICE_LOST);
+        ctx.held.refuse = 1;
+        let asked = emblema_hal::HeldBlocks { device: 0, host: 1 };
+        let held = failing(1, || ctx.hold_memory_blocks(asked));
+        assert!(matches!(held, Err(Error::DeviceLost)), "{held:?}");
+        assert!(ctx.is_lost());
+        drop(read);
+        ctx.destroy_texture(texture);
+    }
+
     /// A fence is asked without its context, by whichever thread waits for a
     /// page flip, and the context answers for what it was told.
     #[test]

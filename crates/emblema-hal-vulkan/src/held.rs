@@ -47,6 +47,9 @@ pub(crate) struct Held {
     host_memory: Option<vk::MemoryPropertyFlags>,
     /// The most blocks of each kind there have been at once.
     most: HeldBlocks,
+    /// How many of the next blocks to hold the driver has no memory for.
+    #[cfg(test)]
+    pub(crate) refuse: u32,
 }
 
 /// One of the two kinds of block.
@@ -92,10 +95,11 @@ impl VulkanContext {
     /// is in it: [`Self::memory_reserved`] counts it, and
     /// [`Self::memory_used`] does not count the 64 KiB that keeps it. Blocks
     /// beyond the count are made and given back as before. Each count is
-    /// held to [`MOST_HELD`]. Where the driver has no memory for a block,
-    /// fewer are held, which is what is returned; it is an error only where
-    /// the device is lost or cannot say where a texture or a buffer may be
-    /// placed.
+    /// held to [`MOST_HELD`]. Where the driver has no memory for a block, the
+    /// buffers kept for later draws are given back, as for any allocation;
+    /// where that is not enough fewer are held, which is what is returned. It
+    /// is an error only where the device is lost or cannot say where a texture
+    /// or a buffer may be placed.
     ///
     /// On a context with textures live, a block they are in may be one of
     /// those held, and the call can take more memory while it runs than it
@@ -119,6 +123,10 @@ impl VulkanContext {
         // A block no longer held is still one of the kind of what is in it,
         // which may be the other kind than it was held as.
         self.raise_most();
+        // Giving buffers back waits for reads, which may be told of a loss.
+        if self.is_lost() {
+            return Err(Error::DeviceLost);
+        }
         Ok(self.held_memory_blocks())
     }
 
@@ -315,6 +323,7 @@ impl VulkanContext {
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
         };
         let mut fillers = Vec::new();
+        let mut gave_back = false;
         // Each turn pins a block or stops, but for a turn whose pin landed
         // in a block already pinned. On a context just made there are none.
         // Later, a pinned block with room and an empty place below it in the
@@ -327,10 +336,13 @@ impl VulkanContext {
             if self.pins(kind).len() >= wanted {
                 break;
             }
-            let filler = self
-                .allocator_mut()
-                .allocate(&desc(block - PIN, "held block"));
-            let Ok(filler) = filler else { break };
+            let Some(filler) = self.make_filler(&desc(block - PIN, "held block")) else {
+                // Once, and what is kept for later draws may be the room.
+                if std::mem::replace(&mut gave_back, true) || !self.give_back_idle() {
+                    break;
+                }
+                continue;
+            };
             fillers.push(filler);
             let Ok(pin) = self.allocator_mut().allocate(&desc(PIN, "held block pin")) else {
                 break;
@@ -350,6 +362,16 @@ impl VulkanContext {
             let _ = self.allocator_mut().free(filler);
         }
         Ok(())
+    }
+
+    /// What makes [`Self::hold_more`] a block, where there is memory for one.
+    fn make_filler(&mut self, desc: &AllocationCreateDesc<'_>) -> Option<Allocation> {
+        #[cfg(test)]
+        if self.held.refuse > 0 {
+            self.held.refuse -= 1;
+            return None;
+        }
+        self.allocator_mut().allocate(desc).ok()
     }
 
     /// The memory types a texture may be placed in, as the driver says for
@@ -405,5 +427,39 @@ impl VulkanContext {
             device.destroy_buffer(buffer, None);
             Ok(bits)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DevicePreference, Validated};
+    use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
+
+    /// A buffer kept for later may be in the way of a block to hold. It is
+    /// given back once, and a block that still can't be made is one fewer.
+    #[test]
+    fn blocks_to_hold_come_before_what_is_kept_for_later() {
+        let Ok(mut ctx) = Validated::new(DevicePreference::Auto) else {
+            return;
+        };
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(64, 64),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.clear_texture(&mut texture, [0.0; 4]).expect("clear");
+        for (refuse, host) in [(1, 1), (2, 0)] {
+            ctx.hold_memory_blocks(HeldBlocks::default()).expect("none");
+            ctx.read_texture(&mut texture).expect("read");
+            assert_ne!(ctx.kept_readback_bytes(), 0);
+            ctx.held.refuse = refuse;
+            let asked = HeldBlocks { device: 0, host: 1 };
+            let held = ctx.hold_memory_blocks(asked).expect("held");
+            assert_eq!((held.host, ctx.held.refuse), (host, 0));
+            assert_eq!(ctx.kept_readback_bytes(), 0);
+        }
+        ctx.destroy_texture(texture);
     }
 }
