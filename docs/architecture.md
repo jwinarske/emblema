@@ -2718,7 +2718,8 @@ what the last `age` frames changed, this one included. At zero it draws
 everything. Only presented frames count, so what changed in a frame that was
 drawn and then not presented is added to the changes of the next one that is.
 On a swapchain the age is zero until `SwapchainTarget::set_keep_contents` is
-on.
+on, or the target was made with it (`SwapchainTarget::with_options`), which
+makes one swapchain and not two.
 
 The frame is a canvas on which `clear` is not called, so its root pass loads
 the image, and a layer of the rectangle that changed, composited with `Src`:

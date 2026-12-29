@@ -137,6 +137,10 @@ pub struct SwapchainTarget {
     /// that fails to make one retires the old one all the same.
     #[cfg(test)]
     refuse_next: bool,
+    /// Whether each swapchain asked for was to be clipped, and whether it was
+    /// to follow a turned display.
+    #[cfg(test)]
+    asked: Vec<(bool, bool)>,
     /// The device the swapchain, its loader and its semaphores were made on.
     ///
     /// Compared with the context's on every use, since a context recovered
@@ -182,6 +186,37 @@ pub struct SwapchainTarget {
     image_extent: Extent2D,
 }
 
+/// What a [`SwapchainTarget`]'s swapchain is made with, for
+/// [`SwapchainTarget::with_options`]. All of it off, unless asked for.
+///
+/// Each can be set on a target there is, too, but that makes its swapchain
+/// again, which takes at least as long as making it did.
+#[derive(Debug, Clone, Default)]
+pub struct SwapchainOptions {
+    pre_rotation: bool,
+    keep_contents: bool,
+}
+
+impl SwapchainOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// As [`SwapchainTarget::set_pre_rotation`].
+    #[must_use]
+    pub fn pre_rotation(mut self, on: bool) -> Self {
+        self.pre_rotation = on;
+        self
+    }
+
+    /// As [`SwapchainTarget::set_keep_contents`].
+    #[must_use]
+    pub fn keep_contents(mut self, on: bool) -> Self {
+        self.keep_contents = on;
+        self
+    }
+}
+
 impl SwapchainTarget {
     /// Build a swapchain for a surface the caller created.
     ///
@@ -200,6 +235,19 @@ impl SwapchainTarget {
         surface: vk::SurfaceKHR,
         extent: Extent2D,
         mode: PresentMode,
+    ) -> Result<Self> {
+        Self::with_options(ctx, surface, extent, mode, SwapchainOptions::new())
+    }
+
+    /// As [`Self::new`], with `options` in the one swapchain that is made. On
+    /// a Raspberry Pi 5, [`Self::set_keep_contents`] took 28 ms on the new
+    /// target of a 1280x1440 Wayland window, and making that target 24.
+    pub fn with_options(
+        ctx: &mut VulkanContext,
+        surface: vk::SurfaceKHR,
+        extent: Extent2D,
+        mode: PresentMode,
+        options: SwapchainOptions,
     ) -> Result<Self> {
         // Both asked before either loader is used: a function of an extension
         // the instance or the device was made without is `ash`'s stub, which
@@ -267,6 +315,8 @@ impl SwapchainTarget {
             wanted: None,
             #[cfg(test)]
             refuse_next: false,
+            #[cfg(test)]
+            asked: Vec::new(),
             device: ctx.device_token(),
             slot: 0,
             acquired: None,
@@ -281,8 +331,8 @@ impl SwapchainTarget {
             engine_rebuilds: 0,
             stale: false,
             transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
-            pre_rotate: false,
-            keep_contents: false,
+            pre_rotate: options.pre_rotation,
+            keep_contents: options.keep_contents,
             keep_pass_buffers: false,
             pass_buffers: None,
             ages: BufferAges::default(),
@@ -474,7 +524,8 @@ impl SwapchainTarget {
     ///
     /// The swapchain is rebuilt here whenever the setting changes, turned
     /// display or not, so it is set once, after making the target and
-    /// before the first frame. Refused while a frame is acquired: a rebuild
+    /// before the first frame, or better asked for as the target is made
+    /// ([`Self::with_options`]). Refused while a frame is acquired: a rebuild
     /// would drop that frame. If the rebuild fails the setting is as it was,
     /// and the next acquisition makes the swapchain again.
     pub fn set_pre_rotation(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
@@ -531,7 +582,8 @@ impl SwapchainTarget {
     /// covered window that way.
     ///
     /// The swapchain is rebuilt here when the setting changes, so it is set
-    /// once, before the first frame. Refused while a frame is acquired, and
+    /// once, before the first frame, or better asked for as the target is
+    /// made ([`Self::with_options`]). Refused while a frame is acquired, and
     /// as it was if the rebuild fails, both as for [`Self::set_pre_rotation`].
     pub fn set_keep_contents(&mut self, ctx: &mut VulkanContext, on: bool) -> Result<()> {
         if self.keep_contents == on {
@@ -708,6 +760,8 @@ impl SwapchainTarget {
             .clipped(!self.keep_contents)
             .old_swapchain(self.swapchain);
 
+        #[cfg(test)]
+        self.asked.push((info.clipped == vk::TRUE, self.pre_rotate));
         let created = unsafe { self.loader.create_swapchain(&info, None) };
         #[cfg(test)]
         let created = self.refused(created);
@@ -1139,7 +1193,7 @@ impl PresentTarget<VulkanHal> for SwapchainTarget {
     }
 
     /// Zero for every frame unless [`SwapchainTarget::set_keep_contents`]
-    /// is on, and for one the engine called suboptimal: something may have
+    /// is on, or was asked for with [`SwapchainTarget::with_options`], and for one the engine called suboptimal: something may have
     /// been done to the surface, and the swapchain is about to be made
     /// again.
     fn buffer_age(&self) -> u32 {
@@ -2004,6 +2058,13 @@ mod rebuild_tests {
     /// Runs `body` with a target on a headless surface, and requires that the
     /// validation layer has no error to report after.
     fn with_target(body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget)) {
+        with_target_of(SwapchainOptions::new(), body);
+    }
+
+    fn with_target_of(
+        options: SwapchainOptions,
+        body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget),
+    ) {
         let config = emblema_hal_vulkan::ContextConfig {
             validation: true,
             ..Default::default()
@@ -2016,7 +2077,7 @@ mod rebuild_tests {
             eprintln!("no headless surface; not run");
             return;
         };
-        match SwapchainTarget::new(&mut ctx, surface, SIZE, PresentMode::Fifo) {
+        match SwapchainTarget::with_options(&mut ctx, surface, SIZE, PresentMode::Fifo, options) {
             Ok(mut target) => {
                 // Destroyed after a failure too: a device let go while it
                 // still draws can end the process before the test is named.
@@ -2053,6 +2114,53 @@ mod rebuild_tests {
             draw(ctx, target);
             target.present(ctx).expect("present");
         }
+    }
+
+    /// Whether an image given again is said to hold an earlier frame. Which
+    /// image is given is the engine's to say, so not of any one frame.
+    fn ages(ctx: &mut VulkanContext, target: &mut SwapchainTarget) -> bool {
+        let mut aged = false;
+        for _ in 0..12 {
+            target.acquire(ctx).expect("acquire");
+            aged |= target.buffer_age() != 0;
+            draw(ctx, target);
+            target.present(ctx).expect("present");
+        }
+        aged
+    }
+
+    /// What is asked for as a target is made is in its first swapchain, and
+    /// setting it then makes no other.
+    #[test]
+    fn options_are_in_the_first_swapchain() {
+        let options = SwapchainOptions::new();
+        with_target_of(
+            options.keep_contents(true).pre_rotation(true),
+            |ctx, target| {
+                let first = target.swapchain;
+                target.set_keep_contents(ctx, true).expect("as it is");
+                target.set_pre_rotation(ctx, true).expect("as it is");
+                assert!(target.swapchain == first);
+                // Asked of the engine, not only noted here.
+                assert_eq!(target.asked, [(false, true)], "one, not clipped, turned");
+                assert!(ages(ctx, target));
+
+                // They stay through a resize, and each can be turned off.
+                target
+                    .reconfigure(ctx, Extent2D::new(32, 16))
+                    .expect("resize");
+                assert!(ages(ctx, target));
+                target.set_keep_contents(ctx, false).expect("off");
+                assert!(!ages(ctx, target));
+                target.set_pre_rotation(ctx, false).expect("off");
+                assert_eq!(
+                    target.asked[1..],
+                    [(false, true), (true, true), (true, false)]
+                );
+            },
+        );
+        // Neither is on for a target made without.
+        with_target(|_, target| assert_eq!(target.asked, [(true, false)]));
     }
 
     /// The buffers of whole frames stay while only parts are drawn, those of

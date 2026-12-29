@@ -21,7 +21,7 @@ use std::time::Duration;
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
 use emblema::present::PresentTarget;
 use emblema::vulkan::{DevicePreference, VulkanContext};
-use emblema::wsi::{PresentMode, SwapchainTarget};
+use emblema::wsi::{PresentMode, SwapchainOptions, SwapchainTarget};
 use emblema::{
     Canvas, Color, Extent2D, GradientStop, Layer, Paint, Recording, Rect, Transform2D, Vec2,
 };
@@ -55,16 +55,8 @@ impl Stage {
             )
         }?;
         let extent = window_extent(&window);
-        let made =
-            SwapchainTarget::new(ctx, surface, extent, PresentMode::Fifo).and_then(|mut target| {
-                match target.set_pre_rotation(ctx, true) {
-                    Ok(()) => Ok(target),
-                    Err(e) => {
-                        target.destroy(ctx);
-                        Err(e)
-                    }
-                }
-            });
+        let options = SwapchainOptions::new().pre_rotation(true);
+        let made = SwapchainTarget::with_options(ctx, surface, extent, PresentMode::Fifo, options);
         match made {
             Ok(target) => Ok(Self {
                 target,

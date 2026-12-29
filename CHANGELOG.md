@@ -9,6 +9,13 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A window's swapchain can be made once with what it needs.**
+`SwapchainTarget::set_keep_contents` and `SwapchainTarget::set_pre_rotation` make
+the swapchain again, so an application that turned one on for a new window paid for
+two. `SwapchainTarget::with_options` takes both as the target is made. On a
+Raspberry Pi 5, that second swapchain took 14 ms for a 1280x720 Wayland window and
+28 ms for a 1280x1440 one.
+
 **Pictures drawn in another format than the frame's share its multisample
 buffer.** On Vulkan a pass's multisample buffer was kept for one format, so a
 picture drawn in eight bits between the frames of a ten-bit display had one made

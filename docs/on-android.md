@@ -222,7 +222,8 @@ everything it draws, and lays the frame out in
 turn is an ordinary transform, exact quarter turns, and a frame drawn through
 it is the upright frame turned, to the bit outside a gradient's dither. With
 it on, the example presents every 16.7 ms in all four orientations, upright
-in each. It is off unless asked for, and the example asks.
+in each. It is off unless asked for. The example asks as it makes the target,
+with `SwapchainTarget::with_options`, so that one swapchain is made and not two.
 
 Not measured: a frame heavy enough that the two routes could differ in GPU
 time, and any device but this one.

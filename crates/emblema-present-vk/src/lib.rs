@@ -7,7 +7,7 @@
 pub mod swapchain;
 
 pub use emblema_present::FrameSerial;
-pub use swapchain::{PresentMode, SwapchainTarget};
+pub use swapchain::{PresentMode, SwapchainOptions, SwapchainTarget};
 
 /// The instance extensions this crate calls into, by the names
 /// [`emblema_hal_vulkan::VulkanContext::has_instance_extension`] takes.
