@@ -1557,12 +1557,14 @@ mod readback_tests {
         }
         assert_eq!(ctx.readback.made, 2, "each read took the last one's");
 
+        // Longer than a pass's buffers stay, and no sleeping through it.
+        let now = std::time::Instant::now();
         for _ in 0..100 {
-            ctx.age_kept();
+            ctx.age_kept_by(now);
         }
+        ctx.age_kept_by(now + crate::kept::IDLE_TIME * 5);
         assert_eq!(ctx.kept_readback_bytes(), LARGE, "too soon");
-        std::thread::sleep(crate::kept::IDLE_TIME);
-        ctx.age_kept();
+        ctx.age_kept_by(now + crate::staged::READBACK_TIME);
         assert_eq!(ctx.kept_readback_bytes(), 0);
         assert_eq!(ctx.memory_used().host, before, "freed, and not only let go");
 
