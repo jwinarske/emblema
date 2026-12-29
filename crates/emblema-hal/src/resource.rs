@@ -249,9 +249,9 @@ pub struct BufferDescriptor {
 /// held from the start ([`HeldBlocks`]): the longest draw of that
 /// application went from 5 ms to 13 to 20 ms on the Mali with 16 MiB blocks,
 /// and from 15 ms to 57 to 59 ms on a Raspberry Pi 4 with 32 MiB ones. On a
-/// device with one kind of memory, an upload over 32 MiB or a readback near
-/// a block's size also takes memory from the driver each time. An embedder
-/// that knows its targets picks its own.
+/// device with one kind of memory, an upload or a readback over 32 MiB also
+/// takes memory from the driver each time, and a smaller one no block has
+/// room for the first time. An embedder that knows its targets picks its own.
 ///
 /// On a device with one kind of memory (V3D, lavapipe) an upload's staging
 /// is placed in the blocks textures are in, and freed a submission later it

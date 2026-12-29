@@ -9,6 +9,17 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**Reading images back again and again costs less on Vulkan.** Each
+`Context::read_image` made a buffer and freed it, and where no memory block had
+room, that was a block taken from the driver and given back. The buffer is now
+kept for the next read of its size. On a Raspberry Pi 5 with 16 MiB blocks, a
+1280x1440 image takes 5.9 ms where it took 14.0. The first read costs what it did,
+and so does one where a block had room, 5.9 ms. One buffer is kept, of at most
+32 MiB, and with it the block it is in, until more than 60 frames have finished
+without it over at least a second. An application that reads once and stops
+drawing holds it until it calls `release_upload_buffers`, which frees it too.
+`VulkanContext::kept_readback_bytes` says how large it is.
+
 **A second frame can wait in line for the display.** `DrmScanoutTarget` gives
 the display one frame at a time, and waits until it is shown before it gives the
 next, so one that takes too long holds up the one after.

@@ -843,38 +843,49 @@ impl VulkanContext {
     }
 
     /// Copy a texture back to host memory, tightly packed.
+    ///
+    /// The buffer it is copied through is kept for the next of its size; see
+    /// [`Self::kept_readback_bytes`].
     pub fn read_texture(&mut self, texture: &mut VulkanTexture) -> Result<Vec<u8>> {
         self.alive()?;
         self.owns(&*texture)?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
-        let device = self.raw_device().clone();
-
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe { device.create_buffer(&buffer_info, None) }
-            .map_err(|e| backend_err("create_buffer", e))?;
-        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
-        let allocation = self
-            .allocate(&AllocationCreateDesc {
-                name: "readback",
-                requirements,
-                location: MemoryLocation::GpuToCpu,
-                linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            })
-            .map_err(|e| {
-                unsafe { device.destroy_buffer(buffer, None) };
-                Error::OutOfMemory {
-                    what: "readback buffer",
+        // Of exactly this size: the reads that repeat are of one image, and
+        // rounding up could miss a block that has room for it.
+        let readback = match self.readback.take(size) {
+            Some(kept) => kept,
+            None => {
+                // One of another size goes first, so there are never two.
+                if let Some(old) = self.readback.drain() {
+                    self.destroy_staged(old);
                 }
-                .with_detail(e)
-            })?;
-        unsafe { device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) }
-            .map_err(|e| backend_err("bind_buffer_memory", e))?;
+                self.make_readback(size)?
+            }
+        };
+        match self.read_through(texture, &readback, size) {
+            Ok(pixels) => {
+                if let Some(old) = self.readback.give(readback, size) {
+                    self.destroy_staged(old);
+                }
+                Ok(pixels)
+            }
+            // Not kept: the next readback starts from nothing of this one.
+            Err(e) => {
+                self.destroy_staged(readback);
+                Err(e)
+            }
+        }
+    }
 
+    /// Records the copy into `readback`, waits for it and takes the bytes.
+    fn read_through(
+        &mut self,
+        texture: &VulkanTexture,
+        readback: &crate::render::StagedBuffer,
+        size: u64,
+    ) -> Result<Vec<u8>> {
+        let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
         transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let region = vk::BufferImageCopy::default()
@@ -888,34 +899,93 @@ impl VulkanContext {
                 height: texture.extent.height,
                 depth: 1,
             });
+        // The wait for the fence makes the copy finished, and this makes what
+        // it wrote visible to the host.
+        let to_host = vk::BufferMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(readback.buffer)
+            .size(vk::WHOLE_SIZE);
         unsafe {
             device.cmd_copy_image_to_buffer(
                 cmd,
                 texture.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buffer,
+                readback.buffer,
                 &[region],
+            );
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[to_host],
+                &[],
             );
         }
         texture.layout.set(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
 
-        // The buffer and its allocation are released on every path below, so
-        // the submission result is folded in rather than returned early.
-        let pixels = self.submit_one_shot(cmd).and_then(|()| {
-            // The submission was waited on, so the copy has completed and the
-            // mapping is stable for the read.
-            allocation
-                .mapped_slice()
-                .map(|s| s[..size as usize].to_vec())
-                .ok_or(Error::Backend {
-                    backend: "vulkan",
-                    detail: "readback allocation was not host-visible".into(),
-                })
-        });
+        self.submit_one_shot(cmd)?;
+        // The submission was waited on, so the copy has completed and the
+        // mapping is stable for the read.
+        readback
+            .allocation
+            .mapped_slice()
+            .map(|s| s[..size as usize].to_vec())
+            .ok_or(Error::Backend {
+                backend: "vulkan",
+                detail: "readback allocation was not host-visible".into(),
+            })
+    }
 
-        let _ = self.free(allocation, MemoryLocation::GpuToCpu);
-        unsafe { device.destroy_buffer(buffer, None) };
-        pixels
+    /// A buffer to copy a texture into and read on the host.
+    fn make_readback(&mut self, capacity: u64) -> Result<crate::render::StagedBuffer> {
+        let device = self.raw_device().clone();
+        let buffer_info = vk::BufferCreateInfo::default()
+            .size(capacity)
+            .usage(vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { device.create_buffer(&buffer_info, None) }
+            .map_err(|e| backend_err("create_buffer", e))?;
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        let location = MemoryLocation::GpuToCpu;
+        let allocation = self
+            .allocate(&AllocationCreateDesc {
+                name: "readback",
+                requirements,
+                location,
+                linear: true,
+                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+            })
+            .map_err(|e| {
+                unsafe { device.destroy_buffer(buffer, None) };
+                Error::OutOfMemory {
+                    what: "readback buffer",
+                }
+                .with_detail(e)
+            })?;
+        let made = crate::render::StagedBuffer {
+            buffer,
+            allocation,
+            capacity,
+            location,
+        };
+        // SAFETY: both were just made, and neither is bound or freed.
+        let bound = unsafe {
+            device.bind_buffer_memory(buffer, made.allocation.memory(), made.allocation.offset())
+        };
+        if let Err(e) = bound {
+            self.destroy_staged(made);
+            return Err(backend_err("bind_buffer_memory", e));
+        }
+        #[cfg(test)]
+        {
+            self.readback.made += 1;
+        }
+        Ok(made)
     }
 }
 
@@ -1374,5 +1444,64 @@ mod error_tests {
             backend_err("create_buffer", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
             Error::Backend { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use crate::device::{ContextConfig, VulkanContext};
+    use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
+
+    const SMALL: u64 = 64 * 64 * 4;
+    const LARGE: u64 = 512 * 512 * 4;
+
+    /// The next read of a size takes the buffer of the last, one of another
+    /// size is freed before its successor is made, and frames that go on
+    /// without a read free it.
+    #[test]
+    fn a_readback_buffer_is_used_again_and_then_freed() {
+        let config = ContextConfig {
+            validation: true,
+            ..Default::default()
+        };
+        let Ok(mut ctx) = VulkanContext::with_config(config) else {
+            return;
+        };
+        let mut make = |side| {
+            ctx.create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(side, side),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture")
+        };
+        let (mut small, mut large) = (make(64), make(512));
+        let before = ctx.memory_used().host;
+
+        ctx.read_texture(&mut small).expect("read");
+        assert_eq!(ctx.readback.made, 1);
+        ctx.read_texture(&mut large).expect("read");
+        assert_eq!(ctx.readback.made, 2);
+        assert_eq!(ctx.kept_readback_bytes(), LARGE);
+        assert!(
+            ctx.memory_peak().host < before + LARGE + SMALL,
+            "the small one was freed before the large one was made"
+        );
+        for _ in 0..3 {
+            ctx.read_texture(&mut large).expect("read");
+        }
+        assert_eq!(ctx.readback.made, 2, "each read took the last one's");
+
+        for _ in 0..100 {
+            ctx.age_kept();
+        }
+        assert_eq!(ctx.kept_readback_bytes(), LARGE, "too soon");
+        std::thread::sleep(crate::kept::IDLE_TIME);
+        ctx.age_kept();
+        assert_eq!(ctx.kept_readback_bytes(), 0);
+        assert_eq!(ctx.memory_used().host, before, "freed, and not only let go");
+
+        ctx.destroy_texture(small);
+        ctx.destroy_texture(large);
+        assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
     }
 }
