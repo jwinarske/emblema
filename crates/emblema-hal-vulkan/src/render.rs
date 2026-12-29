@@ -954,7 +954,12 @@ impl VulkanContext {
             // And so must one that was just uploaded to or cleared, which may
             // be recorded ahead of this: the render pass orders itself after
             // earlier passes, and not after a copy.
-            let copied_to = previous_layout == vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            // A copy out of it is the same: nothing may have waited for that
+            // either, and this pass would write what it is still reading.
+            let copied = matches!(
+                previous_layout,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            );
             // And so must a target with a chain of levels that is anywhere
             // else. A clearing pass moves the level it renders into and no
             // other, while one layout is tracked for the image: without this
@@ -964,7 +969,7 @@ impl VulkanContext {
             // layout they are in, so what the smaller levels hold is kept.
             let chained = target.mip_levels > 1
                 && previous_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-            if pass.clear.is_none() || copied_to || chained {
+            if pass.clear.is_none() || copied || chained {
                 // A presentable image is the engine's until the acquire
                 // semaphore, which the submission waits on at this stage.
                 let acquired = if presents {
@@ -1233,6 +1238,7 @@ impl VulkanContext {
     /// this. The next upload or readback allocates its own again. One a deferred submission still uses is not among the kept, and is
     /// kept or freed when that submission's fence retires.
     pub fn release_upload_buffers(&mut self) {
+        self.reap_reads();
         self.release_staged();
     }
 

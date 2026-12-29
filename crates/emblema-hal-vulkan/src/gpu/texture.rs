@@ -1086,6 +1086,10 @@ impl VulkanContext {
         if self.recorded_uses(texture.image) {
             let _ = self.finish_recorded();
         }
+        // Or have gone with a read nothing waited for.
+        if self.reads_use(texture.image) {
+            let _ = self.wait_for_reads();
+        }
         self.gpu_reap();
         let Some(memory) = texture.memory.take() else {
             return;

@@ -20,6 +20,18 @@ without it over at least a second. An application that reads once and stops
 drawing holds it until it calls `release_upload_buffers`, which frees it too.
 `VulkanContext::kept_readback_bytes` says how large it is.
 
+**A picture can be read back without holding the thread that draws.**
+`Context::read_deferred` and `Context::read_image_deferred` start a read and
+return a `PendingRead` at once. It can be sent to another thread, which waits
+for the device and copies the bytes out there. The surface or image may be drawn
+into, written or destroyed meanwhile, and the bytes are what it held when the
+read was started. On a Raspberry Pi 5, for a 1280x1440 image, the call holds its
+thread for 0.02 ms where `read_image` holds it for about 6, and the bytes arrive as
+soon. Where no memory block has room for the first read, making one is still on
+the calling thread. Up to eight may be pending on Vulkan. On GLES, where a
+context belongs to one thread, the call reads and waits as before. In
+`emblema-hal-vulkan` it is `VulkanContext::read_texture_deferred`.
+
 **A second frame can wait in line for the display.** `DrmScanoutTarget` gives
 the display one frame at a time, and waits until it is shown before it gives the
 next, so one that takes too long holds up the one after.
@@ -39,6 +51,9 @@ takes one, and turning this on is refused there.
 
 ### Fixed
 
+- `emblema-hal-vulkan`: a pass that clears its target waits for a copy still
+  reading the target. Only a texture copied with `record_copy_texture`, and then
+  drawn over before anything had waited for the copy, could meet this.
 - `emblema-present-drm`: a resize that fails while making its new buffers can be
   asked for again. It left the buffers made before the failure in place, so the
   same size asked for again reported success with too few of them, and a later

@@ -865,6 +865,9 @@ pub struct VulkanContext {
     /// that use them. See `kept.rs`.
     pub(crate) kept_color:
         crate::kept::Kept<crate::kept::ColorKey, (crate::resource::VulkanTexture, vk::ImageView)>,
+    /// Reads the device or their handles have not finished with. See
+    /// `readback.rs`.
+    pub(crate) reads: Vec<crate::readback::InFlight>,
     /// Upload buffers no submission is using, kept for the next of their size.
     pub(crate) staged: crate::staged::Idle<crate::render::StagedBuffer>,
     /// The last readback's buffer, kept for the next.
@@ -1443,6 +1446,7 @@ impl VulkanContext {
             kept_color: crate::kept::Kept::default(),
             staged: crate::staged::Idle::default(),
             readback: crate::staged::Readback::default(),
+            reads: Vec::new(),
             kept_stencil: crate::kept::Kept::default(),
             kept_sets: crate::sets::KeptSets::default(),
             enabled_extensions: enabled,
@@ -1693,6 +1697,7 @@ impl VulkanContext {
     /// Release what a context holds of its own device's, so that a retired
     /// one counts only the caller's handles.
     fn release_held(&mut self) {
+        self.drain_reads();
         self.discard_recorded();
         self.release_held_blocks();
         if let Some(texture) = self.placeholder.take() {
@@ -2162,7 +2167,9 @@ impl VulkanContext {
             // after all. What has been waited for is released first, since
             // its buffers are not idle until then.
             Err(e) => {
-                let finished = !self.finished.get_mut().is_empty();
+                // A read still under way may hold textures destroyed since.
+                let finished = !self.finished.get_mut().is_empty() || !self.reads.is_empty();
+                let _ = self.wait_for_reads();
                 self.release_finished();
                 let color = self.kept_color.take_idle();
                 let stencil = self.kept_stencil.take_idle();
@@ -2841,6 +2848,8 @@ impl Drop for VulkanContext {
         // which goes with the last device on it. Whatever handles of theirs a caller
         // never destroyed go with them, as a live device's do with it.
         drop(std::mem::take(&mut self.retired));
+        // Then what other threads may be reading.
+        self.drain_reads();
         // The allocator must free its memory while the device is still alive,
         // so it is dropped explicitly before anything else is destroyed.
         self.discard_recorded();

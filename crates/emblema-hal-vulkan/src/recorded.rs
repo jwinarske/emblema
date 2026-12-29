@@ -51,6 +51,15 @@ fn held_bytes(device_local_memory: u64) -> u64 {
     }
 }
 
+/// How many destroyed textures `recorded` holds, and their bytes.
+fn held<'a>(recorded: impl Iterator<Item = &'a Recorded>) -> (usize, u64) {
+    recorded
+        .flat_map(|recorded| &recorded.textures)
+        .fold((0, 0), |(count, bytes), texture| {
+            (count + 1, bytes + texture.pooled_size().unwrap_or(0))
+        })
+}
+
 /// A command buffer that has been ended, and everything it reads.
 #[derive(Default)]
 pub(crate) struct Recorded {
@@ -89,9 +98,10 @@ impl VulkanContext {
     ///
     /// Every submission this context makes takes what was recorded before it,
     /// so this is only for a caller about to reach the queue some other way,
-    /// or with nothing more to submit.
+    /// or with nothing more to submit. What went with a read not waited for
+    /// ([`Self::read_texture_deferred`]) is waited for as well.
     pub fn finish_recorded(&mut self) -> Result<()> {
-        let result = self.flush_recorded();
+        let result = self.flush_recorded().and(self.wait_for_reads());
         self.release_finished();
         result
     }
@@ -175,10 +185,7 @@ impl VulkanContext {
         };
         let most = held_bytes(self.capabilities().gpu.device_local_memory);
         let pending = self.pending.get_mut();
-        let held = pending.iter().flat_map(|recorded| &recorded.textures);
-        let (count, bytes) = held.fold((0, 0), |(count, bytes), texture| {
-            (count + 1, bytes + texture.pooled_size().unwrap_or(0))
-        });
+        let (count, bytes) = held(pending.iter());
         match pending.last_mut() {
             Some(newest) if count < HELD_TEXTURES && bytes + size <= most => {
                 newest.textures.push(texture);
@@ -186,6 +193,19 @@ impl VulkanContext {
             }
             _ => Some(texture),
         }
+    }
+
+    /// Whether `size` bytes more of destroyed textures may be held for the
+    /// submissions `recorded` went with: the same bounds as for what is not
+    /// submitted yet.
+    pub(crate) fn may_hold<'a>(
+        &self,
+        recorded: impl Iterator<Item = &'a Recorded>,
+        size: u64,
+    ) -> bool {
+        let (count, bytes) = held(recorded);
+        let most = held_bytes(self.capabilities().gpu.device_local_memory);
+        count < HELD_TEXTURES && bytes + size <= most
     }
 
     /// Before a pass makes a multisample or stencil buffer of a size no other
@@ -216,8 +236,10 @@ impl VulkanContext {
         }
     }
 
-    /// Release the recordings whose submissions have been waited for.
+    /// Release the recordings whose submissions have been waited for, and what
+    /// pending reads are over with.
     pub(crate) fn release_finished(&mut self) {
+        self.reap_reads();
         let finished = std::mem::take(self.finished.get_mut());
         if finished.is_empty() {
             return;

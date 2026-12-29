@@ -149,7 +149,7 @@ impl VulkanTexture {
     ///
     /// Its owner tracks the layout it is in, and any of those here would
     /// leave it in another that only this handle knew of.
-    fn check_not_lent(&self) -> Result<()> {
+    pub(crate) fn check_not_lent(&self) -> Result<()> {
         if self.is_lent() {
             return Err(Error::Unsupported(
                 "writing, clearing, presenting or reading back an image lent to be sampled",
@@ -429,6 +429,15 @@ impl VulkanContext {
         }
         // What a readback ran is over, and may hold views of this.
         self.release_finished();
+        // A read not waited for, or what went with it, may be using it.
+        let texture = if self.reads_use(texture.image) && !texture.is_lent() {
+            match self.hold_for_reads(texture) {
+                Some(texture) => texture,
+                None => return,
+            }
+        } else {
+            texture
+        };
         if !self.recorded_uses(texture.image) {
             self.free_texture(texture);
             return;
@@ -851,18 +860,7 @@ impl VulkanContext {
         self.owns(&*texture)?;
         texture.check_not_lent()?;
         let size = texture.byte_size();
-        // Of exactly this size: the reads that repeat are of one image, and
-        // rounding up could miss a block that has room for it.
-        let readback = match self.readback.take(size) {
-            Some(kept) => kept,
-            None => {
-                // One of another size goes first, so there are never two.
-                if let Some(old) = self.readback.drain() {
-                    self.destroy_staged(old);
-                }
-                self.make_readback(size)?
-            }
-        };
+        let readback = self.readback_buffer(size)?;
         match self.read_through(texture, &readback, size) {
             Ok(pixels) => {
                 if let Some(old) = self.readback.give(readback, size) {
@@ -878,6 +876,21 @@ impl VulkanContext {
         }
     }
 
+    /// A buffer for a readback of `size` bytes, the kept one if it is that.
+    ///
+    /// Of exactly the size: the reads that repeat are of one image, and
+    /// rounding up could miss a block that has room for it.
+    pub(crate) fn readback_buffer(&mut self, size: u64) -> Result<crate::render::StagedBuffer> {
+        if let Some(kept) = self.readback.take(size) {
+            return Ok(kept);
+        }
+        // One of another size goes first, so there are never two idle.
+        if let Some(old) = self.readback.drain() {
+            self.destroy_staged(old);
+        }
+        self.make_readback(size)
+    }
+
     /// Records the copy into `readback`, waits for it and takes the bytes.
     fn read_through(
         &mut self,
@@ -885,6 +898,26 @@ impl VulkanContext {
         readback: &crate::render::StagedBuffer,
         size: u64,
     ) -> Result<Vec<u8>> {
+        let cmd = self.record_read(texture, readback)?;
+        self.submit_one_shot(cmd)?;
+        // The submission was waited on, so the copy has completed and the
+        // mapping is stable for the read.
+        readback
+            .allocation
+            .mapped_slice()
+            .map(|s| s[..size as usize].to_vec())
+            .ok_or(Error::Backend {
+                backend: "vulkan",
+                detail: "readback allocation was not host-visible".into(),
+            })
+    }
+
+    /// Records the copy into `readback`, for the caller to end and submit.
+    pub(crate) fn record_read(
+        &self,
+        texture: &VulkanTexture,
+        readback: &crate::render::StagedBuffer,
+    ) -> Result<vk::CommandBuffer> {
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
         transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
@@ -927,18 +960,7 @@ impl VulkanContext {
             );
         }
         texture.layout.set(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-
-        self.submit_one_shot(cmd)?;
-        // The submission was waited on, so the copy has completed and the
-        // mapping is stable for the read.
-        readback
-            .allocation
-            .mapped_slice()
-            .map(|s| s[..size as usize].to_vec())
-            .ok_or(Error::Backend {
-                backend: "vulkan",
-                detail: "readback allocation was not host-visible".into(),
-            })
+        Ok(cmd)
     }
 
     /// A buffer to copy a texture into and read on the host.
