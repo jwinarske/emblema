@@ -9,6 +9,13 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**Dropping a context waits for all of its `gpu` work.** It gave ten seconds to
+what it was still waiting for, such as texture writes and dropped submissions, and
+then freed what they used whether or not the device had finished. A device that
+took longer would have been using freed memory; no such crash was reported. It now
+waits until the device has finished or is lost, and so for as long as a driver lets
+a shader that never ends run.
+
 **Reading images back again and again costs less on Vulkan.** Each
 `Context::read_image` made a buffer and freed it, and where no memory block had
 room, that was a block taken from the driver and given back. The buffer is now

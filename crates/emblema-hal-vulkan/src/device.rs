@@ -3690,7 +3690,8 @@ mod tests {
 /// would be reading a race.
 ///
 /// A held fence is known by its handle, so the test lets go before anything
-/// destroys it; the context's teardown does so itself.
+/// destroys it. The context's teardown need not: it asks the device itself,
+/// and asks about no fence after.
 #[cfg(feature = "gpu")]
 #[derive(Default)]
 pub(crate) struct Stalled {

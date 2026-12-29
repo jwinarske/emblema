@@ -4206,6 +4206,48 @@ fn a_read_that_times_out_leaves_its_copy_to_the_context() {
     }
 }
 
+/// A context that goes waits for the device itself to finish what it took
+/// over, here with 3 GiB of copies under way and every timed wait on them
+/// ending as a timeout at once: going by one of those would free what the
+/// copies use.
+#[test]
+fn a_context_that_goes_waits_for_what_it_took_over() {
+    const SIDE: u32 = 2048;
+    const LONG: std::time::Duration = std::time::Duration::from_secs(30);
+    let texels = vec![0x40; (SIDE * SIDE * 4) as usize];
+    for mut ctx in contexts() {
+        let [one, other] = [(); 2].map(|()| target(&mut ctx, SIDE, SIDE));
+        ctx.gpu_write_texture(&one, 0, 0, &texels).unwrap();
+        assert!(ctx.gpu_settle(LONG).unwrap());
+        let whole = TextureRegion {
+            level: 0,
+            slice: 0,
+            x: 0,
+            y: 0,
+            width: SIDE,
+            height: SIDE,
+        };
+        let mut encoder = ctx.gpu_begin().unwrap();
+        for _ in 0..100 {
+            for (from, to) in [(&one, &other), (&other, &one)] {
+                ctx.gpu_copy_texture_to_texture(&mut encoder, from, whole, to, whole)
+                    .expect("copy");
+            }
+        }
+        ctx.gpu_time_out_waits(u32::MAX);
+        let submission = ctx.gpu_submit_deferred(encoder).unwrap();
+        assert!(matches!(
+            ctx.gpu_retire(submission),
+            Err(Error::Timeout { .. })
+        ));
+        ctx.gpu_destroy_texture(one);
+        ctx.gpu_destroy_texture(other);
+        assert_eq!(ctx.gpu_kept_count(), 2, "both, for the copies");
+        // The validation layer reports what is destroyed while in use.
+        drop(ctx);
+    }
+}
+
 /// A retire the device does not finish in time is a timeout too, and the
 /// context takes the submission over the same way: what it used is kept
 /// until the device is done, and released then.

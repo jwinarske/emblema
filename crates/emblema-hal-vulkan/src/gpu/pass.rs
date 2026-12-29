@@ -414,8 +414,8 @@ impl std::fmt::Debug for Submission {
     }
 }
 
-/// How long a retire, or a context that is going, waits for the device to
-/// finish a submission before giving up on it.
+/// How long a retire waits for the device to finish a submission before giving
+/// up on it and leaving it to the context.
 ///
 /// A frame takes milliseconds, and a shader that never ends takes forever;
 /// ten seconds tells them apart without making either wait for the other.
@@ -1975,7 +1975,7 @@ impl VulkanContext {
     ///
     /// The waits are a read's, a retire's, a settle's with time left, a
     /// wait on a submission, and the one a texture write makes for room.
-    /// The context's teardown lets go first.
+    /// The context's teardown asks the device itself and is not among them.
     #[doc(hidden)]
     pub fn gpu_time_out_waits(&mut self, count: u32) {
         self.stalled.arm(count);
@@ -1988,31 +1988,39 @@ impl VulkanContext {
         self.stalled.release();
     }
 
-    /// The context's teardown: give the device [`RETIRE_TIMEOUT`] to finish
-    /// what it was given, then release everything. A device that has not
-    /// finished by then is not going to, and the context is going either
-    /// way.
+    /// The context's teardown: wait for the device to finish what it was
+    /// given, however long it takes, then release everything. What is freed
+    /// here is memory the device is using until then: ten seconds were given
+    /// it once, which a software driver on a busy machine can need more than.
+    /// A shader that never ends is the driver's to find, and to lose the
+    /// device for, which ends the wait; under one that does neither this does
+    /// not return.
     pub(crate) fn gpu_drain(&mut self) {
-        // A test's hold on a wait ends here: what follows frees what the
-        // device was given whatever the wait says, so the wait has to be the
-        // device's own.
-        self.stalled.release();
         self.gpu_reap();
-        let deadline = std::time::Instant::now() + RETIRE_TIMEOUT;
-        for work in std::mem::take(&mut self.gpu.adopted) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Some(fence) = work.fence {
-                let _ = self.fence_signaled(fence, left);
+        // What the context took over, and a submission its owner still holds,
+        // which is neither retired nor dropped: the context was to outlive
+        // it. Nothing here has the fence of the second, so the device is
+        // asked to finish everything.
+        if !self.gpu.adopted.is_empty() || self.gpu.any_submitted() {
+            // SAFETY: the device is alive, and this context has the only use
+            // of its queue.
+            if let Err(e) = unsafe { self.raw_device().device_wait_idle() } {
+                // Recorded where it is a loss, for a waiter to be told of, and
+                // then nothing is executing.
+                let _ = self.driver_err("device_wait_idle", e);
+                if !self.is_lost() {
+                    // Out of memory, which says nothing of what is executing:
+                    // ask for each instead.
+                    for fence in self.gpu.adopted.iter().filter_map(|work| work.fence) {
+                        // SAFETY: the fence goes with its work, below.
+                        let _ =
+                            unsafe { self.raw_device().wait_for_fences(&[fence], true, u64::MAX) };
+                    }
+                }
             }
-            self.finish_work(work);
         }
-        // A submission its owner still holds, and so neither retired nor
-        // dropped: the context was to outlive it. Nothing here has its
-        // fence, so the device is asked to finish everything.
-        if self.gpu.any_submitted() {
-            // SAFETY: the device is alive. An error is a lost device, on
-            // which nothing is executing either.
-            let _ = unsafe { self.raw_device().device_wait_idle() };
+        for work in std::mem::take(&mut self.gpu.adopted) {
+            self.finish_work(work);
         }
         for dead in self.gpu.exhume() {
             self.gpu_release(dead);
