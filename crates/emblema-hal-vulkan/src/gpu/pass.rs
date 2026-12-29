@@ -2004,19 +2004,10 @@ impl VulkanContext {
         if !self.gpu.adopted.is_empty() || self.gpu.any_submitted() {
             // SAFETY: the device is alive, and this context has the only use
             // of its queue.
-            if let Err(e) = unsafe { self.raw_device().device_wait_idle() } {
+            if let Err(e) = unsafe { crate::fence::idle(self.raw_device()) } {
                 // Recorded where it is a loss, for a waiter to be told of, and
                 // then nothing is executing.
                 let _ = self.driver_err("device_wait_idle", e);
-                if !self.is_lost() {
-                    // Out of memory, which says nothing of what is executing:
-                    // ask for each instead.
-                    for fence in self.gpu.adopted.iter().filter_map(|work| work.fence) {
-                        // SAFETY: the fence goes with its work, below.
-                        let _ =
-                            unsafe { self.raw_device().wait_for_fences(&[fence], true, u64::MAX) };
-                    }
-                }
             }
         }
         for work in std::mem::take(&mut self.gpu.adopted) {

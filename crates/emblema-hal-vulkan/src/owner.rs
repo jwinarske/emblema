@@ -11,6 +11,7 @@
 //! destroy either, given that nothing else is using it, which being the last
 //! owner is.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ash::vk;
@@ -46,8 +47,22 @@ impl Drop for InstanceOwner {
 /// A device, and the instance it was made on.
 pub(crate) struct DeviceOwner {
     pub(crate) device: ash::Device,
+    /// A wait on another thread was told that the device is lost, for the
+    /// context to record ([`crate::VulkanContext::is_lost`]): a handle has
+    /// this and not the context.
+    pub(crate) lost: AtomicBool,
     /// Dropped after the device is destroyed.
     pub(crate) instance: Arc<InstanceOwner>,
+}
+
+impl DeviceOwner {
+    /// The driver's error to a wait made through a handle, a loss noted.
+    pub(crate) fn told(&self, what: &str, e: vk::Result) -> emblema_hal::Error {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.lost.store(true, Ordering::Release);
+        }
+        crate::resource::backend_err(what, e)
+    }
 }
 
 impl Drop for DeviceOwner {

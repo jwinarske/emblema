@@ -15,7 +15,7 @@ use crate::device::VulkanContext;
 use crate::render::{PassBuffers, StagedBuffer};
 use crate::resource::{backend_err, VulkanTexture};
 use ash::vk;
-use emblema_hal::{Error, Result};
+use emblema_hal::Result;
 
 /// How many multisample buffers, and how many stencil buffers, the recorded
 /// passes may hold before another size has to wait for them.
@@ -148,12 +148,9 @@ impl VulkanContext {
         let submitted = unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) };
         let result = match submitted {
             Ok(()) => {
-                unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }.map_err(|e| match e {
-                    vk::Result::TIMEOUT => Error::Timeout {
-                        what: "a fence to signal",
-                    },
-                    other => self.driver_err("wait_for_fences", other),
-                })
+                // The caller frees what this used, whatever the answer.
+                self.wait_out(fence)
+                    .map_err(|e| self.driver_err("wait_for_fences", e))
             }
             Err(e) => Err(self.driver_err("queue_submit", e)),
         };

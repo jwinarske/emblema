@@ -9,6 +9,19 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**Memory the GPU may be using is not freed after a wait that failed.** On Vulkan a
+wait for a submission can fail for want of memory, which says nothing of whether
+the GPU is done. Waiting submissions, retiring a deferred one, recording a lost
+device, and destroying or rebuilding a swapchain then freed what the work used all
+the same. They now wait another way, and again until the GPU is done or lost, however long
+that takes. A loss that such a wait finds is recorded with the context. No crash
+from it was reported.
+
+**A lost device that a `SubmissionWaiter` finds is known to the context.** Waiting
+on another thread, it was told of the loss and `VulkanContext::is_lost` was not,
+until the context's own next call ran into it. An application that calls
+`mark_lost` for what a waiter returns no longer has to.
+
 **A window's swapchain can be made once with what it needs.**
 `SwapchainTarget::set_keep_contents` and `SwapchainTarget::set_pre_rotation` make
 the swapchain again, so an application that turned one on for a new window paid for

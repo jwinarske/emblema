@@ -19,6 +19,7 @@
 //! Either way the object must be created exportable. Vulkan offers no way to
 //! make one exportable after the fact, the same as for an exportable image.
 
+use ash::prelude::VkResult;
 use ash::vk;
 use emblema_hal::{Error, HalFence, Result};
 use std::time::Duration;
@@ -67,6 +68,60 @@ pub struct VulkanFence {
     pub(crate) generation: crate::generation::Tag,
 }
 
+/// Waits until the device is done with the submission `fence` is for, however
+/// long it takes, since what that uses is about to be freed. A device that
+/// hangs is lost, which is `ERROR_DEVICE_LOST` here and is over as well.
+///
+/// # Safety
+///
+/// The fence is the device's and has been submitted, and the caller has the
+/// only use of the device's queue.
+pub(crate) unsafe fn over(device: &ash::Device, fence: vk::Fence) -> VkResult<()> {
+    settled(
+        || unsafe { device.wait_for_fences(&[fence], true, u64::MAX) },
+        || unsafe { device.device_wait_idle() },
+    )
+}
+
+/// As [`over`], for everything the device was given. For the presentation
+/// crates too, which free what a presentation reads.
+///
+/// # Safety
+///
+/// The device is alive, and the caller has the only use of its queue.
+#[doc(hidden)]
+pub unsafe fn idle(device: &ash::Device) -> VkResult<()> {
+    let ask = || unsafe { device.device_wait_idle() };
+    settled(ask, ask)
+}
+
+/// The answer of `ask`, or where it had none, of `otherwise`: finished, or
+/// lost. Any other error says nothing of what is running, so both are asked
+/// again until one of them knows. It is mostly too little memory to wait with,
+/// which Mesa can report as `ERROR_UNKNOWN` where the kernel had too little.
+fn settled(ask: impl Fn() -> VkResult<()>, otherwise: impl Fn() -> VkResult<()>) -> VkResult<()> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        for asked in [&ask as &dyn Fn() -> VkResult<()>, &otherwise] {
+            let answer = asked();
+            if matches!(answer, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                return answer;
+            }
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(100));
+    }
+}
+
+impl crate::VulkanContext {
+    /// [`over`], for a fence of this context's.
+    pub(crate) fn wait_out(&self, fence: vk::Fence) -> VkResult<()> {
+        // SAFETY: the caller submitted it, and this context has the only use
+        // of its queue.
+        unsafe { over(self.raw_device(), fence) }
+    }
+}
+
 impl VulkanFence {
     pub(crate) fn new(
         device: ash::Device,
@@ -94,23 +149,25 @@ impl VulkanFence {
     }
 
     /// Wait for the work to finish and release the fence's own objects. What
-    /// the work read is the context's to release after.
+    /// the work read is the context's to release after, and a loss that the
+    /// wait found, which is its only error, is the context's to record.
     ///
     /// Explicit rather than a `Drop` impl: the objects belong to a device this
     /// type only borrows, and dropping one silently while the GPU still reads
     /// its command buffer is exactly the corruption that is hard to reproduce.
-    pub(crate) fn retire(&mut self) {
+    pub(crate) fn retire(&mut self) -> VkResult<()> {
         if self.retired {
-            return;
+            return Ok(());
         }
         self.retired = true;
         // SAFETY: waiting first guarantees nothing below is still in use.
         unsafe {
-            let _ = self.device.wait_for_fences(&[self.fence], true, u64::MAX);
+            let waited = over(&self.device, self.fence);
             if let Some(semaphore) = self.semaphore.take() {
                 self.device.destroy_semaphore(semaphore, None);
             }
             self.device.destroy_fence(self.fence, None);
+            waited
         }
     }
 }
@@ -201,5 +258,201 @@ impl HalFence for VulkanFence {
         // closing it becomes the caller's responsibility.
         // SAFETY: the driver returned a fresh, owned descriptor.
         Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DevicePreference, Validated};
+    use emblema_hal::{Batch, Extent2D, PassDescriptor, PixelFormat, TextureDescriptor};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many waits are still to fail, and how many were asked.
+        static FAILING: Cell<u32> = const { Cell::new(0) };
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+        /// What those that fail answer.
+        static ANSWER: Cell<vk::Result> =
+            const { Cell::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY) };
+        static REAL: Cell<Option<(vk::PFN_vkWaitForFences, vk::PFN_vkDeviceWaitIdle)>> =
+            const { Cell::new(None) };
+    }
+
+    fn fails() -> bool {
+        ASKED.set(ASKED.get() + 1);
+        let failing = FAILING.get();
+        FAILING.set(failing.saturating_sub(1));
+        failing > 0
+    }
+
+    unsafe extern "system" fn wait_for_fences(
+        device: vk::Device,
+        count: u32,
+        fences: *const vk::Fence,
+        all: vk::Bool32,
+        timeout: u64,
+    ) -> vk::Result {
+        if fails() {
+            return ANSWER.get();
+        }
+        let (real, _) = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        unsafe { real(device, count, fences, all, timeout) }
+    }
+
+    unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result {
+        if fails() {
+            return ANSWER.get();
+        }
+        let (_, real) = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        unsafe { real(device) }
+    }
+
+    /// A context whose waits go through the two above.
+    fn short() -> Option<Validated> {
+        let mut ctx = Validated::new(DevicePreference::Auto).ok()?;
+        let device = ctx.raw_device();
+        let mut first = device.fp_v1_0().clone();
+        REAL.set(Some((first.wait_for_fences, first.device_wait_idle)));
+        first.wait_for_fences = wait_for_fences;
+        first.device_wait_idle = device_wait_idle;
+        let device = ash::Device::from_parts_1_3(
+            device.handle(),
+            first,
+            device.fp_v1_1().clone(),
+            device.fp_v1_2().clone(),
+            device.fp_v1_3().clone(),
+        );
+        ctx.replace_device_functions(device);
+        Some(ctx)
+    }
+
+    /// Fails the next `count` waits in `body`, and requires that they were
+    /// asked for and one more, which had the device's answer.
+    fn failing<T>(count: u32, body: impl FnOnce() -> T) -> T {
+        FAILING.set(count);
+        ASKED.set(0);
+        let result = body();
+        assert_eq!(FAILING.get(), 0, "all of them asked");
+        assert!(ASKED.get() > count, "until the device answered");
+        result
+    }
+
+    /// What a submission uses is freed after its wait, so a wait that failed
+    /// is made again. The validation layer has the last word: it reports what
+    /// is destroyed in use, when the context goes.
+    #[test]
+    fn a_wait_that_fails_frees_nothing_in_use() {
+        let Some(mut ctx) = short() else { return };
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        let pass = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        // One: the other way of asking answers. Three: neither did at first.
+        for (count, answer) in [
+            (1, vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            (2, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            (3, vk::Result::ERROR_UNKNOWN),
+        ] {
+            ANSWER.set(answer);
+            failing(count, || {
+                ctx.clear_texture(&mut texture, [0.0, 1.0, 0.0, 1.0])
+                    .expect("over all the same")
+            });
+            let bytes = failing(count, || ctx.read_texture(&mut texture).expect("read"));
+            assert_eq!(bytes[..4], [0, 255, 0, 255]);
+            let fence = ctx
+                .submit_batch_deferred(&mut texture, &Batch::new(), pass)
+                .expect("draw");
+            failing(count, || ctx.retire_fence(fence));
+        }
+        assert!(!ctx.is_lost());
+        failing(2, || ctx.mark_lost());
+        ctx.destroy_texture(texture);
+    }
+
+    /// What the context took over goes with it, after the same wait.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_teardown_whose_wait_fails_frees_nothing_in_use() {
+        use crate::gpu;
+        let Some(mut ctx) = short() else { return };
+        let size = 1024;
+        let texture = ctx
+            .gpu_create_texture(&gpu::TextureDescriptor::sampled(
+                gpu::PixelFormat::R8G8B8A8Unorm,
+                size,
+                size,
+            ))
+            .expect("texture");
+        ANSWER.set(vk::Result::ERROR_UNKNOWN);
+        let texels = vec![7; (size * size * 4) as usize];
+        ctx.gpu_write_texture(&texture, 0, 0, &texels)
+            .expect("write");
+        assert_eq!(ctx.gpu_adopted_count(), 1);
+        // The look for what is finished asks once, and fails.
+        failing(4, || ctx.gpu_drain());
+        assert_eq!(ctx.gpu_adopted_count(), 0);
+        ctx.gpu_destroy_texture(texture);
+    }
+
+    /// The wait a release makes may be the first to be told, and the last to
+    /// be made.
+    #[test]
+    fn a_loss_found_retiring_a_fence_is_recorded() {
+        let Some(mut ctx) = short() else { return };
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        let pass = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        let fence = ctx
+            .submit_batch_deferred(&mut texture, &Batch::new(), pass)
+            .expect("draw");
+        // It is not lost, and what the fence held is freed as if it were.
+        // SAFETY: nothing else uses the queue.
+        unsafe { ctx.raw_device().device_wait_idle() }.expect("idle");
+        ANSWER.set(vk::Result::ERROR_DEVICE_LOST);
+        failing(1, || ctx.retire_fence(fence));
+        assert!(ctx.is_lost());
+        ctx.destroy_texture(texture);
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_device_or_its_loss() {
+        let lost = vk::Result::ERROR_DEVICE_LOST;
+        let short = vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+        let other = vk::Result::ERROR_UNKNOWN;
+        // What each says in turn, the last over again; the end, and how many
+        // times the second was asked.
+        for (first, second, end, asked) in [
+            (vec![Ok(())], vec![], Ok(()), 0),
+            (vec![Err(lost)], vec![], Err(lost), 0),
+            (vec![Err(short)], vec![Err(lost)], Err(lost), 1),
+            (vec![Err(vk::Result::TIMEOUT)], vec![Ok(())], Ok(()), 1),
+            (vec![Err(short), Ok(())], vec![Err(short)], Ok(()), 1),
+            (
+                vec![Err(short)],
+                vec![Err(short), Err(short), Ok(())],
+                Ok(()),
+                3,
+            ),
+            (vec![Err(other)], vec![Err(other), Ok(())], Ok(()), 2),
+        ] {
+            let turn = |answers: &[VkResult<()>], at: &Cell<usize>| {
+                let n = at.replace(at.get() + 1);
+                *answers.get(n).or(answers.last()).expect("an answer")
+            };
+            let (a, b) = (Cell::new(0), Cell::new(0));
+            assert_eq!(settled(|| turn(&first, &a), || turn(&second, &b)), end);
+            assert_eq!(b.get(), asked);
+        }
     }
 }
