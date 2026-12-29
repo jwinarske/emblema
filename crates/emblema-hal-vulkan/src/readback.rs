@@ -440,22 +440,26 @@ impl VulkanContext {
     }
 
     /// Take every pending read back, whether or not its handle is done with
-    /// it: the context, or its device, is going. Waits up to [`READ_TIMEOUT`]
-    /// for the device, and for a handle that is copying to finish that.
+    /// it: the context, or its device, is going. Waits for the device however
+    /// long it takes, since what is freed here is memory it is using until
+    /// then, and for a handle that is copying to finish that.
     pub(crate) fn drain_reads(&mut self) {
         if self.reads.is_empty() {
             return;
         }
         let device = self.raw_device().clone();
-        let deadline = Instant::now() + READ_TIMEOUT;
         let lost = self.is_lost();
         for read in std::mem::take(&mut self.reads) {
             if !read.over {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let nanos = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
-                // SAFETY: as in `reap_reads`. One that has not finished by
-                // then is not going to, and the device is going either way.
-                let _ = unsafe { device.wait_for_fences(&[read.fence], true, nanos) };
+                // SAFETY: as in `reap_reads`. A device that hangs is lost, and
+                // the wait ends with that.
+                let waited = unsafe { device.wait_for_fences(&[read.fence], true, u64::MAX) };
+                if !matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
+                    // Which says nothing of the submission: ask another way.
+                    // SAFETY: the device is alive, and this context has the
+                    // only use of its queue.
+                    let _ = unsafe { device.device_wait_idle() };
+                }
             }
             read.shared.close(lost);
             // SAFETY: closed above, so nothing waits on it.

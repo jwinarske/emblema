@@ -224,18 +224,45 @@ fn a_recovery_ends_the_reads_of_the_lost_device() {
 }
 
 /// A pass that takes the device long enough for what follows to be done while
-/// it runs, on a software driver and on a fast one.
+/// it runs: about 0.3 s, by how long a small part of it takes. A fixed amount
+/// is over before it is noticed on one device and takes a software driver on a
+/// shared machine longer than a read waits.
 fn slow(ctx: &mut VulkanContext) -> VulkanTexture {
-    let mut texture = big(ctx);
-    let mut batch = Batch::new();
-    for n in 0..600 {
-        let color = [0.0, (n % 2) as f32 * 0.5, 0.25, 0.5];
-        batch
-            .push(&FULL, &QUAD, Material::solid(color), BlendMode::SrcOver)
-            .expect("push");
-    }
-    record(ctx, &mut texture, &batch);
+    let (mut texture, work) = slow_work(ctx);
+    record(ctx, &mut texture, &work);
     texture
+}
+
+/// What [`slow`] records, and its target. Nothing is pending after this, since
+/// it waits for the device to learn how fast it is.
+fn slow_work(ctx: &mut VulkanContext) -> (VulkanTexture, Batch) {
+    let quads = |count: usize| {
+        let mut batch = Batch::new();
+        for n in 0..count {
+            let color = [0.0, (n % 2) as f32 * 0.5, 0.25, 0.5];
+            batch
+                .push(&FULL, &QUAD, Material::solid(color), BlendMode::SrcOver)
+                .expect("push");
+        }
+        batch
+    };
+    let mut texture = big(ctx);
+    let clear = PassDescriptor::clear([0.0; 4]);
+    // Doubled until it is long enough to be told from the submission itself,
+    // and from the pipeline being built for the first.
+    let mut count = 4;
+    let took = loop {
+        let batch = quads(count);
+        let start = std::time::Instant::now();
+        ctx.submit_batch(&mut texture, &batch, clear).expect("draw");
+        let took = start.elapsed().as_secs_f64();
+        if (took >= 0.04 && count > 4) || count >= 4096 {
+            break took;
+        }
+        count *= 2;
+    };
+    let count = ((count as f64 * 0.3 / took) as usize).clamp(4, 16_000);
+    (texture, quads(count))
 }
 
 /// 16 MiB.
@@ -258,9 +285,12 @@ fn record(ctx: &mut VulkanContext, texture: &mut VulkanTexture, batch: &Batch) {
 fn a_destroyed_texture_is_kept_for_the_last_that_uses_it() {
     let Some(mut ctx) = context() else { return };
     let mut texture = target(&mut ctx);
+    // Slow ahead of each, so that both are pending when it is destroyed.
+    let (mut busy, work) = slow_work(&mut ctx);
+    record(&mut ctx, &mut busy, &work);
     record(&mut ctx, &mut texture, &scene(RED));
     let first = ctx.read_texture_deferred(&mut texture).expect("start");
-    let busy = slow(&mut ctx);
+    record(&mut ctx, &mut busy, &work);
     let second = ctx.read_texture_deferred(&mut texture).expect("start");
     ctx.destroy_texture(texture);
     assert!(first.wait(LONG).expect("wait"));
@@ -348,10 +378,11 @@ fn asking_does_not_wait_for_a_thread_that_waits() {
         threads.spawn(|| assert!(read.wait(LONG).expect("wait")));
         std::thread::sleep(Duration::from_millis(5));
         let asked = std::time::Instant::now();
-        let there = read.wait(Duration::ZERO).expect("ask");
+        let _ = read.wait(Duration::ZERO).expect("ask");
         let took = asked.elapsed();
-        // Under the 50 ms a waiter holds the lock for at a time.
-        assert!(there || took < Duration::from_millis(30), "{took:?}");
+        // The read has about 0.3 s to go, for which a waiter that kept the
+        // lock to itself would hold this up.
+        assert!(took < Duration::from_millis(100), "{took:?}");
     });
     ctx.destroy_texture(busy);
 }
@@ -394,4 +425,18 @@ fn a_lent_texture_outlives_the_read_that_carried_its_pass() {
     assert!(all(&read.finish().expect("read"), [0x80; 4]));
     ctx.destroy_texture(onto);
     ctx.destroy_texture(busy);
+}
+
+/// Dropping the context waits for the device, whose memory it frees.
+#[test]
+fn a_context_dropped_during_a_read_waits_for_the_device() {
+    let Some(mut ctx) = context() else { return };
+    let mut busy = slow(&mut ctx);
+    let read = ctx.read_texture_deferred(&mut busy).expect("start");
+    let under = target(&mut ctx);
+    ctx.destroy_texture(under);
+    ctx.destroy_texture(busy);
+    // The validation layer reports what is destroyed while in use.
+    drop(ctx);
+    assert!(read.finish().is_err());
 }
