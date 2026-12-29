@@ -11,8 +11,8 @@
 //! the next upload of its size. Sizes are rounded up to a few, so that a frame
 //! whose geometry grew a little still finds last frame's buffer.
 
-use crate::kept::{IDLE_SUBMISSIONS as READBACK_SUBMISSIONS, IDLE_TIME as READBACK_TIME};
-use std::time::Instant;
+use crate::kept::IDLE_SUBMISSIONS as READBACK_SUBMISSIONS;
+use std::time::{Duration, Instant};
 
 /// The most the idle buffers may hold between them, in bytes: room for the
 /// pixels of one 3840x2160 texture, the largest upload likely to repeat. It
@@ -26,6 +26,12 @@ pub(crate) const IDLE_BYTES: u64 = 32 << 20;
 /// for a frame's buffers to be there for the next, and not for an image's
 /// staging to outlast the page it loaded with.
 pub(crate) const IDLE_SUBMISSIONS: u64 = 16;
+
+/// How long the buffer kept for the next readback goes unused before it may
+/// be freed. Exports come at the pace of whoever asks for them, a picture
+/// every few seconds, and not at that of frames: at the second a pass's
+/// buffers are kept, each of those made its buffer again.
+pub(crate) const READBACK_TIME: Duration = Duration::from_secs(10);
 
 /// The size a buffer for `size` bytes is made at.
 ///
@@ -157,9 +163,10 @@ impl<T> Idle<T> {
 /// read: on a Raspberry Pi 5, 7 MiB read with 16 MiB blocks took 14.0 ms, and
 /// 5.9 where a block had room.
 ///
-/// It goes after the time a pass's buffers do and not after an upload's 16
-/// submissions, which an application that is animating makes in less time than
-/// it takes to export one picture and start on the next.
+/// It goes after [`READBACK_TIME`], and as many submissions as a pass's
+/// buffers do, and not after an upload's 16, which an application that is
+/// animating makes in less time than it takes to export one picture and start
+/// on the next.
 pub(crate) struct Readback<T> {
     kept: Option<Entry<T>>,
     /// Submissions finished so far.

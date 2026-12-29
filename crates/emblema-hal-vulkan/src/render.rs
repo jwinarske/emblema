@@ -1239,7 +1239,7 @@ impl VulkanContext {
     /// and no other, none where that was over 32 MiB. The block it is in stays
     /// with it, which may be one made for it. It is freed once more than 60
     /// frames or other recorded submissions have finished without a readback
-    /// of its size over at least a second, and wherever the kept upload
+    /// of its size over at least ten seconds, and wherever the kept upload
     /// buffers are all freed. A caller that reads once and stops drawing has
     /// it until then.
     pub fn kept_readback_bytes(&self) -> u64 {
@@ -1250,10 +1250,14 @@ impl VulkanContext {
     /// multisample and stencil buffers, and destroys the ones unused for too
     /// many.
     pub(crate) fn age_kept(&mut self) {
+        self.age_kept_by(std::time::Instant::now());
+    }
+
+    /// [`Self::age_kept`], for a submission that finished by `now`.
+    pub(crate) fn age_kept_by(&mut self, now: std::time::Instant) {
         for old in self.staged.tick() {
             self.destroy_staged(old);
         }
-        let now = std::time::Instant::now();
         if let Some(old) = self.readback.tick(now) {
             self.destroy_staged(old);
         }

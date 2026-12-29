@@ -2221,12 +2221,16 @@ counted among the idle, though still given back when asked for or when an
 allocation fails. A display target holds its own size once its caller turns
 `set_keep_pass_buffers` on: one that repaints only what changed draws through
 smaller buffers, and its rare whole frame would otherwise make the large ones
-each time. Nothing is made for a hold. The buffer a
-readback is copied through is kept for the next in the same way, one of them and
-at most 32 MiB. A readback nothing waits for (`read_texture_deferred`) has a
-buffer of its own until its handle is done with it: the context owns the buffer
-and the fence and lends them to the handle behind a lock, so the wait and the
-copy can be another thread's while everything is still freed on the context's.
+each time. Nothing is made for a hold.
+
+The buffer a readback is copied through is kept for the next in the same way,
+one of them and at most 32 MiB, but for at least ten seconds: exports come at
+the pace of whoever asks for them, not at that of frames. A readback nothing
+waits for (`read_texture_deferred`) has a buffer of its own until its handle is
+done with it: the context owns the buffer and the fence and lends them to the
+handle behind a lock, so the wait and the copy can be another thread's while
+everything is still freed on the context's.
+
 The multisample and stencil buffers were allocated
 and freed inside every submission until that was measured on a PowerVR
 BXE-4-32, where at 1280x720 and four samples it was 3.5 ms of a frame's 12:

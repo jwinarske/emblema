@@ -80,7 +80,9 @@ kept for the next read of its size. On a Raspberry Pi 5 with 16 MiB blocks, a
 1280x1440 image takes 5.9 ms where it took 14.0. The first read costs what it did,
 and so does one where a block had room, 5.9 ms. One buffer is kept, of at most
 32 MiB, and with it the block it is in, until more than 60 frames have finished
-without it over at least a second. An application that reads once and stops
+without it over at least ten seconds: there, a picture exported every second or two
+took 3.2 ms of the drawing thread, where 8.7 with the buffer kept for one second.
+An application that reads once and stops
 drawing holds it until it calls `release_upload_buffers`, which frees it too.
 `VulkanContext::kept_readback_bytes` says how large it is.
 
