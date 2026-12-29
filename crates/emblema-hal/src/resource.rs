@@ -289,6 +289,39 @@ impl Default for MemoryBlocks {
     }
 }
 
+/// Keeps the buffers a context has made to draw through at one size, while
+/// this exists; see [`crate::HalContext::hold_pass_buffers`]. Dropping it, on
+/// whatever thread, ends that.
+#[derive(Debug)]
+#[must_use = "the buffers are held only while this exists"]
+pub struct PassBufferHold(std::sync::Arc<()>);
+
+impl PassBufferHold {
+    /// One held by nobody yet, for a backend to hand out and
+    /// [watch](Self::watch).
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(()))
+    }
+
+    /// For the backend, to ask whether this still exists.
+    #[doc(hidden)]
+    pub fn watch(&self) -> PassBufferWatch {
+        PassBufferWatch(std::sync::Arc::downgrade(&self.0))
+    }
+}
+
+/// Whether a [`PassBufferHold`] still exists.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct PassBufferWatch(std::sync::Weak<()>);
+
+impl PassBufferWatch {
+    pub fn is_held(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 /// How many blocks of each of [`MemoryBlocks`]' two kinds a backend is asked
 /// to hold, or holds: made at once and not given back when nothing is in
 /// them, so that no frame is the one that has to make them.

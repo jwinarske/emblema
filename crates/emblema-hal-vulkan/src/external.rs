@@ -361,7 +361,7 @@ impl VulkanContext {
             .push_next(&mut dedicated)
             .push_next(&mut export);
 
-        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+        let memory = match self.allocate_shared(&allocate) {
             Ok(memory) => memory,
             Err(e) => {
                 unsafe { device.destroy_image(image, None) };
@@ -688,7 +688,7 @@ impl VulkanContext {
             .push_next(&mut dedicated)
             .push_next(&mut import);
 
-        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+        let memory = match self.allocate_shared(&allocate) {
             Ok(memory) => memory,
             Err(e) => {
                 unsafe { device.destroy_image(vk_image, None) };

@@ -54,6 +54,10 @@
 //! buffer that [`IDLE_SUBMISSIONS`] have finished without, over at least
 //! [`IDLE_TIME`], is freed, where a size drawn once stayed until another
 //! pushed it out.
+//!
+//! Except a buffer of a size its caller holds
+//! (`VulkanContext::hold_pass_buffers`): neither bound applies to it, nor is it
+//! counted for them.
 
 use crate::recorded::SIZES_RECORDED;
 use crate::resource::VulkanTexture;
@@ -132,6 +136,8 @@ struct Entry<K, T> {
     released: u64,
     /// When a submission first finished with it idle since then.
     idle_since: Option<Instant>,
+    /// Not freed for being idle; see [`Kept::hold`].
+    held: bool,
     /// Freed once `users` is none, whatever the capacity: given back by
     /// [`Kept::drain`] while a submission still had it.
     doomed: bool,
@@ -193,6 +199,7 @@ impl<K: PartialEq, T> Kept<K, T> {
             users: 1,
             released: 0,
             idle_since: None,
+            held: false,
             doomed: false,
         });
         let entry = self.buffers.last().expect("pushed above");
@@ -212,6 +219,14 @@ impl<K: PartialEq, T> Kept<K, T> {
         self.trim(SIZES_RECORDED)
     }
 
+    /// Which buffers are not to be freed for being idle, or to make room, from
+    /// here on: those `held` says yes to, and no others.
+    pub(crate) fn hold(&mut self, held: impl Fn(&K, &T) -> bool) {
+        for entry in &mut self.buffers {
+            entry.held = held(&entry.key, &entry.buffer);
+        }
+    }
+
     /// Before a buffer is made: the least recently used of the idle ones, to
     /// destroy first, where more than [`CAPACITY`] are idle.
     ///
@@ -222,7 +237,7 @@ impl<K: PartialEq, T> Kept<K, T> {
     /// after all, and the frame makes the rest again, once.
     #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
     pub(crate) fn make_room(&mut self) -> Vec<T> {
-        let idle = self.buffers.iter().filter(|e| e.users == 0).count();
+        let idle = self.idle();
         self.trim(CAPACITY.max(idle.saturating_sub(1)))
     }
 
@@ -238,24 +253,33 @@ impl<K: PartialEq, T> Kept<K, T> {
             entry.idle_since.get_or_insert(now);
         }
         self.take(|e| {
-            finished - e.released > IDLE_SUBMISSIONS
+            !e.held
+                && finished - e.released > IDLE_SUBMISSIONS
                 && e.idle_since
                     .is_some_and(|since| now.saturating_duration_since(since) >= IDLE_TIME)
         })
     }
 
-    /// Every idle buffer, to destroy.
+    /// Every idle buffer, held or not, to destroy.
     #[must_use = "a buffer pushed out holds device memory until it is destroyed"]
     pub(crate) fn take_idle(&mut self) -> Vec<T> {
-        self.trim(0)
+        self.take(|_| true)
     }
 
-    /// The idle buffers past `most`, the least recently used first, and the
-    /// doomed ones no submission has.
+    /// How many buffers are idle and may be freed for it.
+    fn idle(&self) -> usize {
+        let idle = |e: &&Entry<K, T>| e.users == 0 && !e.held;
+        self.buffers.iter().filter(idle).count()
+    }
+
+    /// The idle buffers past `most`, the least recently used first and none
+    /// that is held, and the doomed ones no submission has.
     fn trim(&mut self, most: usize) -> Vec<T> {
-        let idle = self.buffers.iter().filter(|e| e.users == 0).count();
-        let mut over = idle.saturating_sub(most);
+        let mut over = self.idle().saturating_sub(most);
         self.take(|e| {
+            if e.held {
+                return e.doomed;
+            }
             let past = over > 0;
             over = over.saturating_sub(1);
             past || e.doomed
@@ -415,6 +439,44 @@ mod tests {
         assert!(kept.tick(later).is_empty(), "released only now");
         // Long enough, and too few submissions to say it is not wanted.
         assert!(kept.tick(later + IDLE_TIME * 9).is_empty());
+    }
+
+    #[test]
+    fn a_held_buffer_is_freed_only_when_asked_for() {
+        let mut kept = Kept::default();
+        let (whole, _) = kept.keep(1, "whole");
+        kept.hold(|size, _| *size == 1);
+        assert!(kept.release(whole).is_empty());
+        let start = Instant::now();
+        // Parts of new sizes, over and over: neither age nor room takes it.
+        for size in 10..20 + 2 * IDLE_SUBMISSIONS {
+            let _ = kept.make_room();
+            let (part, _) = kept.keep(size, "part");
+            let _ = kept.release(part);
+            assert!(!kept.tick(start + IDLE_TIME * 2).contains(&"whole"));
+        }
+        let (whole, _) = kept.share(&1).expect("kept");
+        assert!(kept.release(whole).is_empty());
+        // Nor does it take the place of one that may be freed.
+        assert_eq!(kept.idle(), kept.len() - 1);
+
+        // Held no longer, it ages as from its last use.
+        kept.hold(|_, _| false);
+        let later = start + IDLE_TIME * 5;
+        let mut freed = Vec::new();
+        for i in 0..=IDLE_SUBMISSIONS as u32 {
+            freed.extend(kept.tick(later + IDLE_TIME * i));
+        }
+        assert!(freed.contains(&"whole"));
+
+        let (whole, _) = kept.keep(1, "whole");
+        kept.hold(|size, _| *size == 1);
+        assert!(kept.release(whole).is_empty());
+        assert_eq!(kept.take_idle(), ["whole"], "for want of memory");
+        let (whole, _) = kept.keep(1, "whole");
+        kept.hold(|size, _| *size == 1);
+        assert!(kept.drain().is_empty(), "in use");
+        assert_eq!(kept.release(whole), ["whole"], "and when released");
     }
 
     #[test]

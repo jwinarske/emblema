@@ -576,7 +576,9 @@ impl VulkanContext {
                     self.destroy_pass_buffers(old, Vec::new());
                     let made = self.create_multisample_buffer(target, pass.samples)?;
                     let (id, buffer) = self.kept_color.keep(key, made);
-                    (id, buffer.view)
+                    let view = buffer.view;
+                    self.mark_held_buffers();
+                    (id, view)
                 }
             };
             uses.color = Some(id);
@@ -606,7 +608,9 @@ impl VulkanContext {
                             }
                         };
                         let (id, buffer) = self.kept_stencil.keep(key, made);
-                        (id, buffer.view)
+                        let view = buffer.view;
+                        self.mark_held_buffers();
+                        (id, view)
                     }
                 };
                 uses.stencil = Some(id);
@@ -1251,6 +1255,7 @@ impl VulkanContext {
         if let Some(old) = self.readback.tick(now) {
             self.destroy_staged(old);
         }
+        self.mark_held_buffers();
         let (color, stencil) = (self.kept_color.tick(now), self.kept_stencil.tick(now));
         self.destroy_pass_buffers(color, stencil);
     }

@@ -868,6 +868,9 @@ pub struct VulkanContext {
     /// Reads the device or their handles have not finished with. See
     /// `readback.rs`.
     pub(crate) reads: Vec<crate::readback::InFlight>,
+    /// The target sizes whose pass buffers a caller holds, and the bytes of
+    /// their texels; see [`Self::hold_pass_buffers`].
+    pub(crate) held_sizes: Vec<(emblema_hal::Extent2D, u32, emblema_hal::PassBufferWatch)>,
     /// Upload buffers no submission is using, kept for the next of their size.
     pub(crate) staged: crate::staged::Idle<crate::render::StagedBuffer>,
     /// The last readback's buffer, kept for the next.
@@ -1447,6 +1450,7 @@ impl VulkanContext {
             staged: crate::staged::Idle::default(),
             readback: crate::staged::Readback::default(),
             reads: Vec::new(),
+            held_sizes: Vec::new(),
             kept_stencil: crate::kept::Kept::default(),
             kept_sets: crate::sets::KeptSets::default(),
             enabled_extensions: enabled,
@@ -1610,6 +1614,7 @@ impl VulkanContext {
         // The new device is asked for what the lost one was: a block it
         // cannot make is one fewer held and not a failed recovery.
         let held = old.asked_memory_blocks();
+        self.held_sizes = std::mem::take(&mut old.held_sizes);
         old.release_held();
         let _ = self.hold_memory_blocks(held);
         self.retired.push(old);
@@ -2174,26 +2179,10 @@ impl VulkanContext {
     {
         let allocation = match self.allocator_mut().allocate(desc) {
             Ok(allocation) => allocation,
-            // The upload, readback, multisample and stencil buffers kept are
-            // memory nothing is using: given back, the allocation may fit
-            // after all. What has been waited for is released first, since
-            // its buffers are not idle until then.
             Err(e) => {
-                // A read still under way may hold textures destroyed since.
-                let finished = !self.finished.get_mut().is_empty() || !self.reads.is_empty();
-                let _ = self.wait_for_reads();
-                self.release_finished();
-                let color = self.kept_color.take_idle();
-                let stencil = self.kept_stencil.take_idle();
-                let idle = !(self.staged.is_empty()
-                    && self.readback.bytes() == 0
-                    && color.is_empty()
-                    && stencil.is_empty());
-                if !finished && !idle {
+                if !self.give_back_idle() {
                     return Err(e);
                 }
-                self.release_staged();
-                self.destroy_pass_buffers(color, stencil);
                 self.allocator_mut().allocate(desc)?
             }
         };
@@ -2214,6 +2203,58 @@ impl VulkanContext {
         *used += size;
         *peak = (*peak).max(*used);
         Ok(allocation)
+    }
+
+    /// Takes memory from the driver itself, for an image that is shared with
+    /// another device or display and so cannot be in a block. Tried again, as
+    /// [`Self::allocate`] does, where there was too little: a display's new
+    /// buffers may need the room the old size's pass buffers have.
+    #[cfg(feature = "dma-buf")]
+    pub(crate) fn allocate_shared(
+        &mut self,
+        info: &vk::MemoryAllocateInfo<'_>,
+    ) -> std::result::Result<vk::DeviceMemory, vk::Result> {
+        // SAFETY: the caller's structure, valid through both calls. A failed
+        // import leaves its descriptor the caller's, so it can be tried again.
+        self.again_with_room(|device| unsafe { device.allocate_memory(info, None) })
+    }
+
+    /// `attempt`, and once more where it found too little memory and there
+    /// was some to give back.
+    #[cfg(feature = "dma-buf")]
+    fn again_with_room<T>(
+        &mut self,
+        attempt: impl Fn(&ash::Device) -> std::result::Result<T, vk::Result>,
+    ) -> std::result::Result<T, vk::Result> {
+        match attempt(&self.device) {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+                if self.give_back_idle() =>
+            {
+                attempt(&self.device)
+            }
+            answer => answer,
+        }
+    }
+
+    /// Frees the upload, readback, multisample and stencil buffers kept,
+    /// held or not, that no submission is using, after an allocation failed
+    /// for want of memory. Whether there was anything to free.
+    fn give_back_idle(&mut self) -> bool {
+        // What has been waited for is released first, since its buffers are
+        // not idle until then. A read still under way may hold textures
+        // destroyed since.
+        let finished = !self.finished.get_mut().is_empty() || !self.reads.is_empty();
+        let _ = self.wait_for_reads();
+        self.release_finished();
+        let color = self.kept_color.take_idle();
+        let stencil = self.kept_stencil.take_idle();
+        let idle = !(self.staged.is_empty()
+            && self.readback.bytes() == 0
+            && color.is_empty()
+            && stencil.is_empty());
+        self.release_staged();
+        self.destroy_pass_buffers(color, stencil);
+        finished || idle
     }
 
     /// Gives an allocation back. `location` is the one it was made with.
@@ -2837,13 +2878,56 @@ impl VulkanContext {
         self.kept_color.len() + self.kept_stencil.len()
     }
 
+    /// Keep the multisample and stencil buffers of a target of `extent` in
+    /// `format`, however long no pass uses them, while what this returns
+    /// exists: for a caller that draws parts of a frame through smaller
+    /// buffers and a whole one now and then.
+    ///
+    /// Nothing is made by this. What a whole frame makes stays: the
+    /// multisample buffer of that size for texels as large as `format`'s, and
+    /// the stencil buffer, one for each sample count drawn at.
+    /// [`Self::release_pass_buffers`] still frees them, as does an allocation
+    /// that fails for want of memory, and the next frame then makes its own.
+    /// It outlasts [`Self::recover`].
+    ///
+    /// Once it is dropped they are freed as any others are.
+    pub fn hold_pass_buffers(
+        &mut self,
+        extent: emblema_hal::Extent2D,
+        format: emblema_hal::PixelFormat,
+    ) -> emblema_hal::PassBufferHold {
+        let hold = emblema_hal::PassBufferHold::new();
+        self.held_sizes
+            .push((extent, format.bytes_per_pixel(), hold.watch()));
+        self.mark_held_buffers();
+        hold
+    }
+
+    /// Tells the kept buffers which of them are of a size held now.
+    pub(crate) fn mark_held_buffers(&mut self) {
+        if self.held_sizes.is_empty() {
+            return;
+        }
+        // Marked after the last one goes too, which is what lets go of them.
+        self.held_sizes.retain(|(_, _, watch)| watch.is_held());
+        let sizes = &self.held_sizes;
+        self.kept_color.hold(|key, buffer| {
+            let texel = buffer.texture.format().bytes_per_pixel();
+            sizes
+                .iter()
+                .any(|(extent, of, _)| *extent == key.extent && *of == texel)
+        });
+        self.kept_stencil
+            .hold(|key, _| sizes.iter().any(|(extent, _, _)| *extent == key.extent));
+    }
+
     /// Free the multisample and stencil buffers and the upload and readback
     /// buffers kept between submissions, and the descriptor pools.
     ///
     /// A context keeps those the last frame used, up to nine of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60
-    /// submissions have finished without over at least a second. Where the
-    /// device has no lazily allocated memory for them they are the largest
+    /// submissions have finished without over at least a second, unless it is
+    /// held ([`Self::hold_pass_buffers`]). Where the device has no lazily allocated memory for them they are the largest
     /// allocations a context holds, so a caller that has stopped drawing for a
     /// while, or is about to draw at another size, can give them back; the next
     /// multisampled or clipped submission allocates its own again.
@@ -3511,6 +3595,64 @@ fn api_version_string(v: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hold is for a buffer that would be freed as idle, not for one whose
+    /// memory something else has to have.
+    #[cfg(feature = "dma-buf")]
+    #[test]
+    fn a_held_buffer_is_given_back_where_shared_memory_runs_out() {
+        use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
+        let Ok(mut ctx) = VulkanContext::with_config(ContextConfig::default()) else {
+            eprintln!("no Vulkan device; not run");
+            return;
+        };
+        if !ctx.capabilities().sample_counts.supports(4) {
+            return;
+        }
+        let (size, format) = (Extent2D::new(16, 16), PixelFormat::Rgba8Unorm);
+        let _hold = ctx.hold_pass_buffers(size, format);
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(size, format))
+            .expect("texture");
+        let mut batch = emblema_hal::Batch::new();
+        let shade = emblema_hal::Material::solid([1.0; 4]);
+        let corners = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+        batch
+            .push(&corners, &[0, 1, 2], shade, emblema_hal::BlendMode::SrcOver)
+            .expect("push");
+        let pass = emblema_hal::PassDescriptor::clear([0.0; 4]).with_samples(4);
+        ctx.submit_batch(&mut texture, &batch, pass).expect("draw");
+        assert_eq!(ctx.pass_buffers_kept(), 1);
+
+        let tries = std::cell::Cell::new(0);
+        let short = |after: u32, error| {
+            tries.set(0);
+            let tries = &tries;
+            move |_: &ash::Device| {
+                tries.set(tries.get() + 1);
+                match tries.get() > after {
+                    true => Ok(()),
+                    false => Err(error),
+                }
+            }
+        };
+        let (device, host) = (
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+        );
+        // Another failure is not for want of memory, and costs nothing.
+        let other = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
+        assert_eq!(ctx.again_with_room(short(1, other)), Err(other));
+        assert_eq!((tries.get(), ctx.pass_buffers_kept()), (1, 1));
+
+        assert_eq!(ctx.again_with_room(short(1, device)), Ok(()));
+        assert_eq!((tries.get(), ctx.pass_buffers_kept()), (2, 0));
+        // With nothing left to give back there is no use in trying again.
+        assert_eq!(ctx.again_with_room(short(1, host)), Err(host));
+        assert_eq!(tries.get(), 1);
+        ctx.submit_batch(&mut texture, &batch, pass).expect("draw");
+        ctx.destroy_texture(texture);
+    }
 
     /// Over half a block, and while there is room under the driver's count.
     #[test]

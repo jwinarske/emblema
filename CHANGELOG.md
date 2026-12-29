@@ -18,6 +18,17 @@ size, such as `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10A2Unorm`. On a Raspberry Pi 5
 drawing a 1280x1440 picture and starting its read, now and then between frames of
 another format, takes 9.3 ms where it took 19.6, and 28 MiB less is held.
 
+**A display target can keep the buffers its whole frames are drawn through.** An
+application that repaints only what changed draws through small buffers, and the
+full-size ones were freed after a second or so without a whole frame, which then
+made them again. `SwapchainTarget::set_keep_pass_buffers` and
+`DrmScanoutTarget::set_keep_pass_buffers`, off by default, keep those of the
+target's size, through a resize too. They make nothing ahead of the first whole
+frame, and `VulkanContext::release_pass_buffers` still frees them.
+`VulkanContext::hold_pass_buffers` does the same for any other target, for as long
+as the caller has the `PassBufferHold` it returns. An image shared with a display
+or another device now also has these buffers freed for it where memory is short.
+
 **A lost device that a pending read finds is known to the context.** Where
 `PendingRead::wait` or `PendingRead::finish` was the first to be told that the GPU
 was lost, `Context::is_lost` went on answering `false` until another call ran into

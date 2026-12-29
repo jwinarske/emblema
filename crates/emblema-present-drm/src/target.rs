@@ -216,6 +216,11 @@ pub struct DrmScanoutTarget<H: Hal, O: ScanoutOutput> {
     /// Whether a second commit may wait behind the first; see
     /// [`Self::set_frame_in_line`].
     frame_in_line: bool,
+    /// Whether the pass's buffers are kept; see
+    /// [`Self::set_keep_pass_buffers`].
+    keep_pass_buffers: bool,
+    /// What keeps them, at `extent`, while there is a ring to draw to.
+    pass_buffers: Option<emblema_hal::PassBufferHold>,
     /// Commits made without a sync_file attached; see [`Self::cpu_waits`].
     cpu_waits: u64,
     /// What a GBM-allocated ring needs to rebuild itself.
@@ -290,6 +295,8 @@ where
             mode_set: false,
             flips_pending: VecDeque::new(),
             frame_in_line: false,
+            keep_pass_buffers: false,
+            pass_buffers: None,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
             held: Vec::new(),
@@ -367,6 +374,8 @@ where
             mode_set: false,
             flips_pending: VecDeque::new(),
             frame_in_line: false,
+            keep_pass_buffers: false,
+            pass_buffers: None,
             cpu_waits: 0,
             flip_timeout: FRAME_WAIT_TIMEOUT,
             held: Vec::new(),
@@ -1032,6 +1041,7 @@ where
         // `flips_pending` stays: the output still reports each one, landed or
         // dropped with its framebuffer, and until then its place is taken.
         self.acquired = None;
+        self.pass_buffers = None;
         self.ages.reset();
     }
 
@@ -1093,6 +1103,7 @@ where
             }
         }
         self.acquired = None;
+        self.pass_buffers = None;
         self.ages.reset();
         self.rebuild_ring(ctx)
     }
@@ -1135,6 +1146,9 @@ where
         }
         // Made now, so on the context's device now, whatever it was before.
         self.made_at = ctx.recoveries();
+        if self.keep_pass_buffers {
+            self.pass_buffers = Some(ctx.hold_pass_buffers(self.extent, self.format()));
+        }
         Ok(())
     }
 
@@ -1181,6 +1195,29 @@ where
     /// spend the whole default proving what it set up.
     pub fn set_flip_timeout(&mut self, timeout: std::time::Duration) {
         self.flip_timeout = timeout;
+    }
+
+    /// Whether the buffers a whole frame is drawn through are kept while only
+    /// parts of frames are drawn: off by default.
+    ///
+    /// The context frees a multisample or stencil buffer that no frame has
+    /// used for a second or so. A caller that repaints only what changed
+    /// ([`PresentTarget::buffer_age`]) draws those parts through smaller ones,
+    /// and its next whole frame would make the large ones again: on a
+    /// Raspberry Pi 5 at 1280x1440 that frame took about 20 ms to submit where
+    /// it takes about 1.3.
+    ///
+    /// On, those of this target's size stay, for every sample count its whole
+    /// frames were drawn at, and nothing is made ahead of the first. A resize
+    /// lets go of the old size and keeps the new. The context's own way of giving
+    /// memory back, `release_pass_buffers` on Vulkan, frees them all the same,
+    /// and the next whole frame makes its own. On a backend that keeps no such
+    /// buffers this changes nothing.
+    pub fn set_keep_pass_buffers(&mut self, ctx: &mut H::Context, on: bool) {
+        self.keep_pass_buffers = on;
+        // One with no ring holds them once it has been made.
+        self.pass_buffers = (on && !self.slots.is_empty())
+            .then(|| ctx.hold_pass_buffers(self.extent, self.format()));
     }
 
     /// Let a second frame wait in line behind the one the display has yet to
@@ -1706,6 +1743,7 @@ mod rebuild_tests {
         mode: Mode,
         formats: Vec<FormatModifierSet>,
         next: u64,
+        refuses: bool,
     }
 
     impl ScanoutOutput for Taker {
@@ -1732,6 +1770,9 @@ mod rebuild_tests {
         }
 
         fn import_dmabuf(&mut self, _buffer: DmaBufPlanes) -> Result<FbHandle> {
+            if self.refuses {
+                return Err(Error::Unsupported("refused"));
+            }
             self.next += 1;
             Ok(FbHandle(self.next))
         }
@@ -1775,6 +1816,7 @@ mod rebuild_tests {
                 },
                 formats: ctx.capabilities().render_formats.clone(),
                 next: 0,
+                refuses: false,
             };
             let mut target =
                 DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("target");
@@ -1799,5 +1841,93 @@ mod rebuild_tests {
             assert_eq!(done, FrameSerial::new(5), "resize: {resize}, new device");
             target.destroy(&mut ctx);
         }
+    }
+
+    /// The hold on a target's pass buffers follows a resize and a recovery,
+    /// and ends with the setting and with the target.
+    #[test]
+    fn kept_pass_buffers_follow_the_target_s_size() {
+        use emblema_hal::{Batch, PassDescriptor};
+        let Ok(mut ctx) = VulkanContext::with_config(ContextConfig::default()) else {
+            eprintln!("skipping: no usable Vulkan device");
+            return;
+        };
+        let capabilities = ctx.capabilities();
+        if !capabilities.dma_buf.can_allocate_scanout() || !capabilities.sample_counts.supports(4) {
+            eprintln!("skipping: no scanout buffers or no 4 samples here");
+            return;
+        }
+        let output = Taker {
+            mode: Mode {
+                extent: Extent2D::new(64, 64),
+                refresh_mhz: 60_000,
+            },
+            formats: capabilities.render_formats.clone(),
+            next: 0,
+            refuses: false,
+        };
+        let mut target =
+            DrmScanoutTarget::<VulkanHal, _>::new(&mut ctx, output, 2).expect("target");
+        // What is left of a whole frame's buffer once only parts have been
+        // drawn for longer than an idle one is kept: it and the part's, or
+        // the part's alone.
+        let left = |ctx: &mut VulkanContext, target: &DrmScanoutTarget<VulkanHal, Taker>| {
+            let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+            let mut batch = Batch::new();
+            let shade = emblema_hal::Material::solid([1.0; 4]);
+            batch
+                .push(
+                    &[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]],
+                    &[0, 1, 2],
+                    shade,
+                    emblema_hal::BlendMode::SrcOver,
+                )
+                .expect("push");
+            let mut draw = |extent, times: u32| {
+                let mut texture = ctx
+                    .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+                        extent,
+                        target.format(),
+                    ))
+                    .expect("texture");
+                for _ in 0..times {
+                    ctx.submit_batch(&mut texture, &batch, pass).expect("draw");
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                ctx.destroy_texture(texture);
+            };
+            draw(target.extent(), 1);
+            draw(Extent2D::new(16, 8), 75);
+            ctx.pass_buffers_kept()
+        };
+        assert_eq!(left(&mut ctx, &target), 1, "off by default");
+        target.set_keep_pass_buffers(&mut ctx, true);
+        assert_eq!(left(&mut ctx, &target), 2);
+
+        target
+            .reconfigure(&mut ctx, Extent2D::new(32, 32))
+            .expect("resize");
+        assert_eq!(left(&mut ctx, &target), 2, "the new size's, not the old");
+
+        // A size there is no ring of is not held; the next one is.
+        target.output.refuses = true;
+        target
+            .reconfigure(&mut ctx, Extent2D::new(64, 64))
+            .expect_err("refused");
+        assert!(target.pass_buffers.is_none());
+        target.output.refuses = false;
+        target
+            .reconfigure(&mut ctx, Extent2D::new(64, 64))
+            .expect("resize");
+        assert!(target.pass_buffers.is_some());
+
+        ctx.mark_lost();
+        ctx.recover().expect("recover the context");
+        target.recover(&mut ctx).expect("recover the target");
+        assert_eq!(left(&mut ctx, &target), 2, "on the new device");
+
+        target.set_keep_pass_buffers(&mut ctx, false);
+        assert_eq!(left(&mut ctx, &target), 1);
+        target.destroy(&mut ctx);
     }
 }

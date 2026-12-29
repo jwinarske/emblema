@@ -86,8 +86,8 @@ pub mod workarounds {
 }
 pub use emblema_hal::{
     mip_levels_for, BlendFactor, Capabilities, Error, Float32Support, Hal, HeldBlocks,
-    MaterialVariant, MemoryBlocks, MemoryUse, Result, RuntimeProgram, ShaderVariant,
-    TextureDescriptor, TextureUsage, EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
+    MaterialVariant, MemoryBlocks, MemoryUse, PassBufferHold, Result, RuntimeProgram,
+    ShaderVariant, TextureDescriptor, TextureUsage, EFFECT_BYTES, MORPHOLOGY_TAPS, RUNTIME_FLOATS,
 };
 
 // Present exactly where the facade turns on `emblema-hal/dma-buf` (the Linux
