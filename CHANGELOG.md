@@ -23,6 +23,15 @@ was the first to be told that the GPU was lost, `is_lost` went on answering `fal
 until the context's own next call, unless the application passed the loss on with
 `mark_lost`. It no longer has to.
 
+**An idle application can free its upload buffers and keep the one pictures are
+exported through.** `Context::release_upload_buffers` frees both, so an application
+that calls it when it has nothing to draw paid for the export's buffer each time,
+if its pictures were exported seconds apart from a screen that was not moving.
+`Context::release_idle_buffers`, and the same on `VulkanContext`, leaves that one
+until it has been unused for ten seconds, and returns how much of that is left:
+call it again then, and after each later export, since nothing else frees it while
+nothing is drawn.
+
 **A lost device that a `SubmissionWaiter` finds is known to the context.** Waiting
 on another thread, it was told of the loss and `VulkanContext::is_lost` was not,
 until the context's own next call ran into it. An application that calls

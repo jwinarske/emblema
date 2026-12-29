@@ -1568,6 +1568,27 @@ mod readback_tests {
         assert_eq!(ctx.kept_readback_bytes(), 0);
         assert_eq!(ctx.memory_used().host, before, "freed, and not only let go");
 
+        // And with nothing submitted, once its time is over.
+        ctx.read_texture(&mut large).expect("read");
+        let now = std::time::Instant::now();
+        let left = ctx.release_idle_buffers_by(now).expect("still kept");
+        assert!(left <= crate::staged::READBACK_TIME);
+        assert_eq!(ctx.kept_upload_bytes(), 0);
+        assert_eq!(ctx.kept_readback_bytes(), LARGE);
+        assert_eq!(ctx.release_idle_buffers_by(now + left), None);
+        assert_eq!(ctx.kept_readback_bytes(), 0);
+        assert_eq!(ctx.memory_used().host, before);
+
+        // A read under way has a buffer still to come.
+        let read = ctx.read_texture_deferred(&mut large).expect("read");
+        let whole = Some(crate::staged::READBACK_TIME);
+        assert_eq!(ctx.release_idle_buffers_by(now), whole);
+        read.finish().expect("bytes");
+        assert_eq!(ctx.release_idle_buffers_by(now), whole);
+        assert_eq!(ctx.kept_readback_bytes(), LARGE);
+        ctx.release_upload_buffers();
+        assert_eq!(ctx.release_idle_buffers_by(now), None);
+
         ctx.destroy_texture(small);
         ctx.destroy_texture(large);
         assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());

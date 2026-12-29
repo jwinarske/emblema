@@ -2225,11 +2225,14 @@ each time. Nothing is made for a hold.
 
 The buffer a readback is copied through is kept for the next in the same way,
 one of them and at most 32 MiB, but for at least ten seconds: exports come at
-the pace of whoever asks for them, not at that of frames. A readback nothing
-waits for (`read_texture_deferred`) has a buffer of its own until its handle is
-done with it: the context owns the buffer and the fence and lends them to the
-handle behind a lock, so the wait and the copy can be another thread's while
-everything is still freed on the context's.
+the pace of whoever asks for them, not at that of frames. Where there are no
+frames, nothing counts that time but the caller:
+`VulkanContext::release_idle_buffers` frees the kept upload buffers and leaves
+this one the rest of its time, which it returns. A readback nothing waits for
+(`read_texture_deferred`) has a buffer of its own until its handle is done with
+it: the context owns the buffer and the fence and lends them to the handle
+behind a lock, so the wait and the copy can be another thread's while everything
+is still freed on the context's.
 
 The multisample and stencil buffers were allocated
 and freed inside every submission until that was measured on a PowerVR

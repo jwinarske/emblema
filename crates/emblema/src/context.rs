@@ -164,6 +164,24 @@ impl Context {
         }
     }
 
+    /// [`Self::release_upload_buffers`], but for the buffer kept for the next
+    /// [`Self::read_image`], which stays until it has been unused for ten
+    /// seconds: for an application with nothing to draw for now, whose
+    /// pictures may be exported all the same. Returns how long until calling
+    /// this again could free it, which one that goes on drawing nothing does,
+    /// and again after each picture exported since. `None` where there is
+    /// nothing left to free, as always on a backend whose driver places memory
+    /// itself.
+    #[must_use = "call this again after that long, or the readback buffer stays"]
+    pub fn release_idle_buffers(&mut self) -> Option<std::time::Duration> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.release_idle_buffers(),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => None,
+        }
+    }
+
     /// Hold this many memory blocks of each kind, made now and kept while
     /// nothing is in them, so that no frame is the one that makes them;
     /// returns what is held after. For once the context is made, with what
