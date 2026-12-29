@@ -2259,7 +2259,7 @@ impl VulkanContext {
     /// Frees the upload, readback, multisample and stencil buffers kept,
     /// held or not, that no submission is using, after an allocation failed
     /// for want of memory. Whether there was anything to free.
-    fn give_back_idle(&mut self) -> bool {
+    pub(crate) fn give_back_idle(&mut self) -> bool {
         // What has been waited for is released first, since its buffers are
         // not idle until then. A read still under way may hold textures
         // destroyed since.

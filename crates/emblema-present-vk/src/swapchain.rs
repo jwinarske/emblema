@@ -133,10 +133,10 @@ pub struct SwapchainTarget {
     rebuild_limit: std::time::Duration,
     /// The size last asked for, until there is a swapchain made for it.
     wanted: Option<Extent2D>,
-    /// Whether the next swapchain is refused after it is made, as a driver
-    /// that fails to make one retires the old one all the same.
+    /// How many of the next swapchains are refused after they are made, as a
+    /// driver that fails to make one retires the old one all the same.
     #[cfg(test)]
-    refuse_next: bool,
+    refuse: u32,
     /// Whether each swapchain asked for was to be clipped, and whether it was
     /// to follow a turned display.
     #[cfg(test)]
@@ -314,7 +314,7 @@ impl SwapchainTarget {
             rebuild_limit: FRAME_WAIT_TIMEOUT,
             wanted: None,
             #[cfg(test)]
-            refuse_next: false,
+            refuse: 0,
             #[cfg(test)]
             asked: Vec::new(),
             device: ctx.device_token(),
@@ -730,7 +730,7 @@ impl SwapchainTarget {
         // And no frame is drawn at the old size again.
         self.pass_buffers = None;
 
-        let info = vk::SwapchainCreateInfoKHR::default()
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(count)
             .image_format(vk_format)
@@ -776,6 +776,20 @@ impl SwapchainTarget {
         if old != vk::SwapchainKHR::null() {
             unsafe { self.loader.destroy_swapchain(old, None) };
         }
+        // For want of memory, it is asked for once more: the old one's images
+        // have made room, and what the context keeps for later draws can.
+        let created = match created {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) => {
+                ctx.release_pass_buffers();
+                info.old_swapchain = vk::SwapchainKHR::null();
+                // SAFETY: as above, with no old one to name.
+                let again = unsafe { self.loader.create_swapchain(&info, None) };
+                #[cfg(test)]
+                let again = self.refused(again);
+                again
+            }
+            answer => answer,
+        };
         let swapchain = created.map_err(|e| driver_err(ctx, "create_swapchain", e))?;
         self.swapchain = swapchain;
 
@@ -968,9 +982,10 @@ impl SwapchainTarget {
         &mut self,
         created: std::result::Result<vk::SwapchainKHR, vk::Result>,
     ) -> std::result::Result<vk::SwapchainKHR, vk::Result> {
-        if !std::mem::take(&mut self.refuse_next) {
+        if self.refuse == 0 {
             return created;
         }
+        self.refuse -= 1;
         // SAFETY: made a moment ago, and nothing has used it.
         unsafe { self.loader.destroy_swapchain(created?, None) };
         Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
@@ -2199,7 +2214,7 @@ mod rebuild_tests {
             assert_eq!(left(ctx, target), 2, "the new size's, not the old");
 
             // A size there is no swapchain of is not held; the next one is.
-            target.refuse_next = true;
+            target.refuse = 2;
             target.reconfigure(ctx, SIZE).expect_err("refused");
             assert!(target.pass_buffers.is_none());
             assert_eq!(left(ctx, target), 2, "of the size made after all");
@@ -2215,7 +2230,7 @@ mod rebuild_tests {
     fn a_swapchain_that_could_not_be_made_is_made_by_the_next_frame() {
         with_target(|ctx, target| {
             present_some(ctx, target);
-            target.refuse_next = true;
+            target.refuse = 2;
             let wider = Extent2D::new(32, 16);
             target.reconfigure(ctx, wider).expect_err("refused");
             assert_eq!(target.swapchain, vk::SwapchainKHR::null());
@@ -2226,10 +2241,10 @@ mod rebuild_tests {
             assert!(target.wanted.is_none(), "and it is asked for once");
 
             // Twice in a row, the second time from an acquisition.
-            target.refuse_next = true;
+            target.refuse = 2;
             target.set_keep_contents(ctx, true).expect_err("refused");
             assert!(!target.keep_contents, "the setting is as it was");
-            target.refuse_next = true;
+            target.refuse = 2;
             target.acquire(ctx).map(|_| ()).expect_err("refused");
             present_some(ctx, target);
             assert_eq!(target.stale_rebuilds(), 0, "all of it was asked for");
@@ -2237,13 +2252,39 @@ mod rebuild_tests {
 
             // And with a frame acquired, which goes with its swapchain.
             target.acquire(ctx).expect("acquire");
-            target.refuse_next = true;
+            target.refuse = 2;
             target.reconfigure(ctx, SIZE).expect_err("refused");
             present_some(ctx, target);
 
             // Destroyed with no swapchain.
-            target.refuse_next = true;
+            target.refuse = 2;
             target.reconfigure(ctx, SIZE).expect_err("refused");
+        });
+    }
+
+    /// What the context keeps for later draws goes first, and the frame that
+    /// asked for the new size never hears of it.
+    #[test]
+    fn a_swapchain_there_was_no_memory_for_is_asked_for_again() {
+        with_target(|ctx, target| {
+            present_some(ctx, target);
+            let mut texture = ctx
+                .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+                    SIZE,
+                    PixelFormat::Rgba8Unorm,
+                ))
+                .expect("texture");
+            ctx.clear_texture(&mut texture, [0.0; 4]).expect("clear");
+            ctx.read_texture(&mut texture).expect("read");
+            assert_ne!(ctx.kept_readback_bytes(), 0);
+            target.refuse = 1;
+            let wider = Extent2D::new(32, 16);
+            target.reconfigure(ctx, wider).expect("the second time");
+            assert_eq!(target.refuse, 0);
+            assert_eq!(ctx.kept_readback_bytes(), 0, "given back for it");
+            assert_eq!(target.extent(), wider);
+            present_some(ctx, target);
+            ctx.destroy_texture(texture);
         });
     }
 
