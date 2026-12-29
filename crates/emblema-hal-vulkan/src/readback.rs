@@ -75,9 +75,21 @@ struct Shared {
     state: RwLock<State>,
     /// The handle is finished with, and will not take the lock again.
     done: AtomicBool,
+    /// The driver told the handle that the device is lost. Set before `done`,
+    /// so that a context that sees the one sees the other.
+    lost: AtomicBool,
 }
 
 impl Shared {
+    /// The driver's error to a wait of the handle's, kept for the context
+    /// where it is a loss ([`VulkanContext::is_lost`]).
+    fn failed(&self, e: vk::Result) -> Error {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.lost.store(true, Ordering::Release);
+        }
+        backend_err("wait_for_fences", e)
+    }
+
     /// Takes the fence and the bytes back, once nobody is using them.
     fn close(&self, lost: bool) {
         // A reader that panicked left the state as it was.
@@ -179,7 +191,7 @@ impl PendingRead {
                         return Ok(Some(with(bytes)));
                     }
                     Err(vk::Result::TIMEOUT) => {}
-                    Err(e) => return Err(backend_err("wait_for_fences", e)),
+                    Err(e) => return Err(self.shared.failed(e)),
                 }
             }
             if slice == left {
@@ -269,6 +281,7 @@ impl VulkanContext {
                 bytes,
             }),
             done: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         });
         self.reads.push(InFlight {
             shared: shared.clone(),
@@ -339,14 +352,29 @@ impl VulkanContext {
             return;
         }
         let device = self.raw_device().clone();
-        for read in &mut self.reads {
+        for at in 0..self.reads.len() {
             // SAFETY: the fence is alive while the read is here.
-            let status = unsafe { device.get_fence_status(read.fence) };
-            // A lost device has finished everything it is going to; any other
-            // error says nothing of the submission.
-            read.over |= matches!(status, Ok(true) | Err(vk::Result::ERROR_DEVICE_LOST));
+            let status = unsafe { device.get_fence_status(self.reads[at].fence) };
+            self.reads[at].over |= self.read_is_over(status);
         }
         self.release_reads();
+    }
+
+    /// Whether a read is over, by its fence's status, recording a loss.
+    fn read_is_over(&self, status: ash::prelude::VkResult<bool>) -> bool {
+        match status {
+            Ok(signaled) => signaled,
+            // A lost device has finished everything it is going to; any other
+            // error says nothing of the submission.
+            Err(e) => matches!(self.driver_err("get_fence_status", e), Error::DeviceLost),
+        }
+    }
+
+    /// Whether the handle of a pending read has been told of a loss.
+    pub(crate) fn a_read_saw_a_loss(&self) -> bool {
+        self.reads
+            .iter()
+            .any(|read| read.shared.lost.load(Ordering::Acquire))
     }
 
     /// Wait for the device to finish the pending reads, whose handles keep
@@ -398,8 +426,10 @@ impl VulkanContext {
             }
             carried.append(&mut read.recorded);
             if read.shared.done.load(Ordering::Acquire) {
+                // Asked while the read is here to say what its handle saw.
+                let lost = self.is_lost();
                 let read = self.reads.remove(at);
-                read.shared.close(self.is_lost());
+                read.shared.close(lost);
                 // SAFETY: signaled, or its device lost, and closed above, so
                 // nothing waits on it.
                 unsafe { device.destroy_fence(read.fence, None) };
@@ -460,12 +490,16 @@ impl VulkanContext {
             return;
         }
         let device = self.raw_device().clone();
-        let lost = self.is_lost();
+        // Asked while the reads are here to say what their handles saw.
+        let _ = self.is_lost();
         for read in std::mem::take(&mut self.reads) {
             if !read.over {
-                let _ = self.wait_out(read.fence);
+                if let Err(e) = self.wait_out(read.fence) {
+                    let _ = self.driver_err("wait_for_fences", e);
+                }
             }
-            read.shared.close(lost);
+            read.shared
+                .close(self.is_lost() || read.shared.lost.load(Ordering::Acquire));
             // SAFETY: closed above, so nothing waits on it.
             unsafe { device.destroy_fence(read.fence, None) };
             for recorded in read.recorded {
@@ -473,5 +507,96 @@ impl VulkanContext {
             }
             self.destroy_staged(read.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DevicePreference, Validated};
+    use emblema_hal::{Extent2D, PixelFormat, TextureDescriptor};
+
+    /// A context with one read pending, which the device has finished.
+    fn reading() -> Option<(Validated, VulkanTexture, PendingRead)> {
+        let mut ctx = Validated::new(DevicePreference::Auto).ok()?;
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.clear_texture(&mut texture, [0.0; 4]).expect("clear");
+        let read = ctx.read_texture_deferred(&mut texture).expect("start");
+        assert!(read.wait(READ_TIMEOUT).expect("wait"));
+        Some((ctx, texture, read))
+    }
+
+    /// No driver loses a device on demand, so these give the handle, and the
+    /// context, the answer one would.
+    #[test]
+    fn a_loss_the_handle_is_told_of_is_the_contexts() {
+        let Some((mut ctx, texture, read)) = reading() else {
+            return;
+        };
+        assert!(!ctx.is_lost());
+        let other = read.shared.failed(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        assert!(!matches!(other, Error::DeviceLost));
+        assert!(!ctx.is_lost(), "only a loss is one");
+
+        let told = std::thread::scope(|threads| {
+            threads
+                .spawn(|| read.shared.failed(vk::Result::ERROR_DEVICE_LOST))
+                .join()
+                .expect("the thread")
+        });
+        assert!(matches!(told, Error::DeviceLost));
+        assert!(ctx.is_lost(), "with nothing else asked of the context");
+        ctx.destroy_texture(texture);
+    }
+
+    /// The handle may be gone, and its read released, before anybody asks.
+    #[test]
+    fn a_loss_outlives_the_read_that_saw_it() {
+        let Some((mut ctx, texture, read)) = reading() else {
+            return;
+        };
+        let _ = read.shared.failed(vk::Result::ERROR_DEVICE_LOST);
+        drop(read);
+        ctx.reap_reads();
+        assert_eq!(ctx.pending_reads(), 0);
+        assert!(ctx.is_lost());
+        ctx.recover().expect("recover");
+        assert!(!ctx.is_lost(), "the new device is not the lost one");
+        ctx.destroy_texture(texture);
+    }
+
+    /// The context may go before anybody asks it, and the handle still says
+    /// why there are no bytes.
+    #[test]
+    fn a_handle_told_of_a_loss_says_so_once_the_context_is_gone() {
+        let Some((mut ctx, texture, read)) = reading() else {
+            return;
+        };
+        ctx.destroy_texture(texture);
+        let _ = read.shared.failed(vk::Result::ERROR_DEVICE_LOST);
+        drop(ctx);
+        assert!(matches!(read.finish(), Err(Error::DeviceLost)));
+    }
+
+    #[test]
+    fn a_loss_seen_releasing_a_read_is_recorded() {
+        let Some((mut ctx, texture, read)) = reading() else {
+            return;
+        };
+        assert!(ctx.read_is_over(Ok(true)));
+        assert!(!ctx.read_is_over(Ok(false)));
+        assert!(!ctx.read_is_over(Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+        assert!(!ctx.is_lost());
+        assert!(ctx.read_is_over(Err(vk::Result::ERROR_DEVICE_LOST)));
+        assert!(ctx.is_lost());
+        let named = ctx.driver_err("queue_submit", vk::Result::ERROR_DEVICE_LOST);
+        assert!(matches!(named, Error::DeviceLost));
+        drop(read);
+        ctx.destroy_texture(texture);
     }
 }

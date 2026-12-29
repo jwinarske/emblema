@@ -9,6 +9,17 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A lost device that a pending read finds is known to the context.** Where
+`PendingRead::wait` or `PendingRead::finish` was the first to be told that the GPU
+was lost, `Context::is_lost` went on answering `false` until another call ran into
+it, and an application that was not drawing never heard of it. `is_lost` now
+counts what its reads were told. `PendingRead` has not been in a release.
+
+**The Vulkan call that finds the GPU lost says so.** The context's submission or
+wait that was first to be told returned `Error::Backend`, with the loss only in its
+text, and `Error::DeviceLost` came from the calls after it. It is now
+`Error::DeviceLost` from the first. This had been so since 0.7.0.
+
 **Dropping a context waits for all of its `gpu` work.** It gave ten seconds to
 what it was still waiting for, such as texture writes and dropped submissions, and
 then freed what they used whether or not the device had finished. A device that

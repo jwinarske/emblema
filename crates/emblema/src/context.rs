@@ -231,8 +231,11 @@ impl Context {
     ///
     /// From then on every call that would draw, upload or read back returns
     /// [`crate::Error::DeviceLost`] at once, and the images and surfaces made
-    /// from this context can only be destroyed. Only the Vulkan backend
-    /// tracks a loss; a GLES context always answers `false`.
+    /// from this context can only be destroyed. Where a [`PendingRead`] was
+    /// the first to be told, on whatever thread, this answers `true` too; it
+    /// then waits for the device to be idle, as [`Context::mark_lost`] does.
+    /// Only the Vulkan backend tracks a loss; a GLES context always answers
+    /// `false`.
     pub fn is_lost(&self) -> bool {
         match self {
             #[cfg(feature = "vulkan")]

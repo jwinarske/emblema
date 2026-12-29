@@ -10,6 +10,7 @@
 
 use crate::owner::{DeviceOwner, InstanceOwner};
 use crate::render::PipelineCache;
+use crate::resource::backend_err;
 use crate::validation::{self, ValidationLog, ValidationMessage, VALIDATION_LAYER};
 use ash::vk;
 use emblema_hal::workarounds::{Decision, Workaround, Workarounds};
@@ -1502,8 +1503,19 @@ impl VulkanContext {
     /// mark: waiting on one asks the driver, which answers a lost device
     /// with [`Error::DeviceLost`] or, where this context only marked it
     /// lost, with the truth.
+    ///
+    /// A loss that a [`crate::PendingRead`] was told of, on whatever thread,
+    /// is recorded by this, the first time, as [`Self::mark_lost`] records
+    /// one: with a wait for the device, which needs the queue to itself.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(std::sync::atomic::Ordering::Acquire)
+        if self.lost.load(std::sync::atomic::Ordering::Acquire) {
+            return true;
+        }
+        let seen = self.a_read_saw_a_loss();
+        if seen {
+            self.mark_lost();
+        }
+        seen
     }
 
     /// Record that the device has been lost, where the loss was seen
@@ -1747,9 +1759,10 @@ impl VulkanContext {
 
     /// A driver's error as this context's, recording a loss on the way.
     ///
-    /// For the calls through which a loss arrives: a queue submission and a
-    /// fence wait. Every other driver call maps through `backend_err`, which
-    /// names a loss the same way and leaves the recording to these.
+    /// For the calls through which a loss arrives: a queue submission, and a
+    /// wait for the device or a question to a fence. Every other driver call
+    /// maps through `backend_err`, which names a loss the same way and leaves
+    /// the recording to these.
     pub(crate) fn driver_err(&self, what: &str, e: vk::Result) -> Error {
         if e == vk::Result::ERROR_DEVICE_LOST {
             self.mark_lost();
@@ -2962,13 +2975,6 @@ fn instance_extension_available(entry: &ash::Entry, name: &str) -> bool {
             .map(|s| s == name)
             .unwrap_or(false)
     })
-}
-
-fn backend_err(what: &str, e: vk::Result) -> Error {
-    Error::Backend {
-        backend: "vulkan",
-        detail: format!("{what}: {e:?}"),
-    }
 }
 
 fn device_extensions(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Result<HashSet<String>> {

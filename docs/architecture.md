@@ -2349,7 +2349,8 @@ device is invalid from then on. A display that has to stay up -- an IVI
 homescreen -- has to come back from that rather than end with it (#375).
 
 The context records the loss where it arrives: a queue submission or a fence
-wait, its own or a presenter's (`mark_lost`). From then on each of its calls
+wait, its own or a presenter's (`mark_lost`), or what a pending read was told
+on another thread, which `is_lost` asks the reads for. From then on each of its calls
 that would use the device returns `Error::DeviceLost` at once, rather than
 each asking a driver that will not answer. What releases still releases:
 destroying, retiring a fence or a submission.
