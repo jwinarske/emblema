@@ -187,6 +187,14 @@ impl HalContext for VulkanContext {
         VulkanContext::retire_fence(self, fence)
     }
 
+    fn hold_pass_buffers(
+        &mut self,
+        extent: Extent2D,
+        format: PixelFormat,
+    ) -> emblema_hal::PassBufferHold {
+        VulkanContext::hold_pass_buffers(self, extent, format)
+    }
+
     fn is_lost(&self) -> bool {
         VulkanContext::is_lost(self)
     }

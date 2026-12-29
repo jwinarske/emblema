@@ -101,7 +101,7 @@ pub use material::{
 };
 pub use resource::{
     mip_levels_for, BufferDescriptor, BufferUsage, HeldBlocks, MemoryBlocks, MemoryUse,
-    TextureDescriptor, TextureUsage,
+    PassBufferHold, PassBufferWatch, TextureDescriptor, TextureUsage,
 };
 pub use scissor::Scissor;
 pub use sync::{HalFence, FRAME_WAIT_TIMEOUT};
@@ -470,6 +470,23 @@ pub trait HalContext {
 
     /// Release a deferred submission once its work has completed.
     fn retire_fence(&mut self, _fence: <Self::Hal as Hal>::Fence) {}
+
+    /// Keep the multisample and stencil buffers of passes that cover a target
+    /// of `extent` in `format`, whether or not a frame uses them, while what
+    /// this returns exists.
+    ///
+    /// A backend that keeps such buffers between frames frees one that no
+    /// frame has used for a while. A caller that draws whole frames now and
+    /// then, and only parts of them in between, through smaller buffers, then
+    /// has the next whole frame make them again. Nothing is made by this: what
+    /// a whole frame made stays. Memory is still given back where the caller
+    /// asks for that, or where an allocation would fail without.
+    ///
+    /// The default keeps nothing, which is right for a backend that has no
+    /// such buffers between frames.
+    fn hold_pass_buffers(&mut self, _extent: Extent2D, _format: PixelFormat) -> PassBufferHold {
+        PassBufferHold::new()
+    }
 
     /// Whether the device behind this context has been lost.
     ///

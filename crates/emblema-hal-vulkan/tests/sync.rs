@@ -471,6 +471,88 @@ fn formats_of_one_texel_size_share_a_multisample_buffer() {
     assert_clean(&ctx);
 }
 
+/// Frames drawn in part, through buffers of a part's size, for longer than an
+/// idle buffer is kept; and how many buffers are left then, with the part's.
+fn parts_only(ctx: &mut VulkanContext, part: &mut emblema_hal_vulkan::VulkanTexture) -> usize {
+    let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1100);
+    let mut drawn = 0;
+    while drawn < 70 || std::time::Instant::now() < until {
+        ctx.submit_batch(part, &clipped_scene(), pass)
+            .expect("draw");
+        drawn += 1;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Buffers are freed as a submission finishes, so one after the time is up.
+    ctx.submit_batch(part, &clipped_scene(), pass)
+        .expect("draw");
+    ctx.pass_buffers_kept()
+}
+
+/// A target's own buffers stay for the next whole frame where the caller holds
+/// them, and go as they did where it does not, or no longer does.
+#[test]
+fn a_target_s_buffers_are_held_while_parts_are_drawn() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        return;
+    }
+    let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+    let mut whole = target(&mut ctx);
+    let mut part = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(32, 16),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    let batch = clipped_scene();
+    let mut draw = |ctx: &mut VulkanContext| {
+        ctx.submit_batch(&mut whole, &batch, pass).expect("draw");
+        ctx.read_texture(&mut whole).expect("readback")
+    };
+
+    let first = draw(&mut ctx);
+    assert_eq!(parts_only(&mut ctx, &mut part), 2, "the part's alone");
+
+    // Held before a whole frame has made them: nothing is made for it.
+    ctx.release_pass_buffers();
+    let hold = ctx.hold_pass_buffers(Extent2D::new(64, 64), PixelFormat::Rgba8Unorm);
+    assert_eq!(ctx.pass_buffers_kept(), 0);
+    draw(&mut ctx);
+    assert_eq!(parts_only(&mut ctx, &mut part), 4, "and the target's");
+    assert!(draw(&mut ctx) == first);
+    assert_eq!(ctx.pass_buffers_kept(), 4, "none made for the last");
+
+    // Of another size, or let go of, they are not kept.
+    let other = ctx.hold_pass_buffers(Extent2D::new(64, 65), PixelFormat::Rgba8Unorm);
+    drop(hold);
+    assert_eq!(parts_only(&mut ctx, &mut part), 2);
+    drop(other);
+
+    // Given back when asked for, held or not.
+    let _hold = ctx.hold_pass_buffers(Extent2D::new(64, 64), PixelFormat::Rgba8Unorm);
+    draw(&mut ctx);
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.pass_buffers_kept(), 0);
+
+    ctx.destroy_texture(whole);
+    ctx.destroy_texture(part);
+    // On a new device too.
+    ctx.recover().expect("recover");
+    let mut part = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(32, 16),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture");
+    let mut whole = target(&mut ctx);
+    ctx.submit_batch(&mut whole, &batch, pass).expect("draw");
+    assert_eq!(parts_only(&mut ctx, &mut part), 4);
+    ctx.destroy_texture(whole);
+    ctx.destroy_texture(part);
+    assert_clean(&ctx);
+}
+
 /// Also where the buffer is over half a memory block, and so has memory of its
 /// own: that may not be allocated for its first image alone.
 #[test]

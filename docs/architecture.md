@@ -2215,7 +2215,13 @@ every submission using it, and keeps what a frame used for the next, up to
 nine of each. Making one of a new size frees the least recently used where
 more than two are idle, and one that 60 submissions have finished without over
 at least a second is freed; `VulkanContext::release_pass_buffers`
-gives them all back, those in use when their fences retire. The buffer a
+gives them all back, those in use when their fences retire. Those of a size the
+caller holds (`HalContext::hold_pass_buffers`) are neither freed for that nor
+counted among the idle, though still given back when asked for or when an
+allocation fails. A display target holds its own size once its caller turns
+`set_keep_pass_buffers` on: one that repaints only what changed draws through
+smaller buffers, and its rare whole frame would otherwise make the large ones
+each time. Nothing is made for a hold. The buffer a
 readback is copied through is kept for the next in the same way, one of them and
 at most 32 MiB. A readback nothing waits for (`read_texture_deferred`) has a
 buffer of its own until its handle is done with it: the context owns the buffer
@@ -4185,8 +4191,8 @@ in turn, a framebuffer the output never imported being refused, a frame carrying
 layers, a sixty-frame run that holds its resource counts flat, a storm of
 resizes that holds the same counts across repeated modesets, and the three in
 `writeback.rs` that read back what the controller composited. The crate holds
-eighty-six tests in all: twelve taking DRM master, forty-one against the
-stand-in, five over the `IN_FORMATS` parser and twenty-eight unit. That is what
+eighty-seven tests in all: twelve taking DRM master, forty-one against the
+stand-in, five over the `IN_FORMATS` parser and twenty-nine unit. That is what
 it has, which is a different claim from what a board ran -- the figures for
 that are dated, in `docs/on-a-board.md`. They skip
 where there is no card, which is what CI is -- its runners load no such module,

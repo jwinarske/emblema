@@ -170,6 +170,11 @@ pub struct SwapchainTarget {
     /// Whether what an image holds is kept from one frame to the next; see
     /// [`Self::set_keep_contents`].
     keep_contents: bool,
+    /// Whether the pass's buffers are kept; see
+    /// [`Self::set_keep_pass_buffers`].
+    keep_pass_buffers: bool,
+    /// What keeps them, at `image_extent`, while there are images to draw to.
+    pass_buffers: Option<emblema_hal::PassBufferHold>,
     /// What each image holds, whether or not it is kept.
     ages: BufferAges,
     /// The size of the swapchain's images: `shown` with its sides exchanged
@@ -278,6 +283,8 @@ impl SwapchainTarget {
             transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
             pre_rotate: false,
             keep_contents: false,
+            keep_pass_buffers: false,
+            pass_buffers: None,
             ages: BufferAges::default(),
             image_extent: Extent2D::new(0, 0),
         };
@@ -491,6 +498,27 @@ impl SwapchainTarget {
         rebuilt
     }
 
+    /// Whether the buffers a whole frame is drawn through are kept while only
+    /// parts of frames are drawn: off by default.
+    ///
+    /// The context frees a multisample or stencil buffer that no frame has
+    /// used for a second or so. A caller that repaints only what changed
+    /// ([`PresentTarget::buffer_age`]) draws those parts through smaller ones,
+    /// and its next whole frame would make the large ones again: on a
+    /// Raspberry Pi 5 at 1280x1440 that frame took about 20 ms to submit where
+    /// it takes about 1.3.
+    ///
+    /// On, those of this target's size stay, for every sample count its whole
+    /// frames were drawn at, and nothing is made ahead of the first. A resize
+    /// lets go of the old size and keeps the new. [`VulkanContext::release_pass_buffers`]
+    /// frees them all the same, and the next whole frame makes its own.
+    pub fn set_keep_pass_buffers(&mut self, ctx: &mut VulkanContext, on: bool) {
+        self.keep_pass_buffers = on;
+        // One due a rebuild holds them once it is made.
+        self.pass_buffers =
+            (on && !self.stale).then(|| ctx.hold_pass_buffers(self.image_extent, self.format));
+    }
+
     /// Whether an image given again still holds the frame it was presented
     /// with, for a caller that repaints only what changed: off by default.
     ///
@@ -647,6 +675,8 @@ impl SwapchainTarget {
         // semaphores and sizes that do not go together, and the next
         // acquisition has to make them again rather than draw with them.
         self.stale = true;
+        // And no frame is drawn at the old size again.
+        self.pass_buffers = None;
 
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
@@ -723,6 +753,9 @@ impl SwapchainTarget {
         self.transform = transform;
         self.wanted = None;
         self.stale = false;
+        if self.keep_pass_buffers {
+            self.pass_buffers = Some(ctx.hold_pass_buffers(image_extent, format));
+        }
         Ok(())
     }
 
@@ -2020,6 +2053,51 @@ mod rebuild_tests {
             draw(ctx, target);
             target.present(ctx).expect("present");
         }
+    }
+
+    /// The buffers of whole frames stay while only parts are drawn, those of
+    /// the size the swapchain has now, and only while the caller says so.
+    #[test]
+    fn kept_pass_buffers_follow_the_target_s_size() {
+        with_target(|ctx, target| {
+            if !ctx.capabilities().sample_counts.supports(4) {
+                return;
+            }
+            let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+            let mut part = ctx
+                .create_texture(&emblema_hal::TextureDescriptor::offscreen(
+                    Extent2D::new(8, 4),
+                    target.format(),
+                ))
+                .expect("texture");
+            let mut left = |ctx: &mut VulkanContext, target: &mut SwapchainTarget| {
+                target.acquire(ctx).expect("acquire");
+                target.submit(ctx, &heavy(1), pass).expect("submit");
+                target.present(ctx).expect("present");
+                for _ in 0..75 {
+                    ctx.submit_batch(&mut part, &heavy(1), pass).expect("draw");
+                    target.retire_finished_frames(ctx);
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                ctx.pass_buffers_kept()
+            };
+            assert_eq!(left(ctx, target), 1, "off by default");
+            target.set_keep_pass_buffers(ctx, true);
+            assert_eq!(left(ctx, target), 2);
+            target
+                .reconfigure(ctx, Extent2D::new(32, 16))
+                .expect("resize");
+            assert_eq!(left(ctx, target), 2, "the new size's, not the old");
+
+            // A size there is no swapchain of is not held; the next one is.
+            target.refuse_next = true;
+            target.reconfigure(ctx, SIZE).expect_err("refused");
+            assert!(target.pass_buffers.is_none());
+            assert_eq!(left(ctx, target), 2, "of the size made after all");
+            target.set_keep_pass_buffers(ctx, false);
+            assert_eq!(left(ctx, target), 1);
+            ctx.destroy_texture(part);
+        });
     }
 
     /// The old swapchain is retired by the attempt, so naming it again, or
