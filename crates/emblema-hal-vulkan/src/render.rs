@@ -561,18 +561,22 @@ impl VulkanContext {
         let multisample = if pass.is_multisampled() {
             let key = crate::kept::ColorKey {
                 extent,
-                format: target.format(),
                 samples: pass.samples,
             };
-            let (id, view) = match self.kept_color.share(&key) {
-                Some((id, (_, view))) => (id, *view),
+            let format = target.format();
+            let kept = self
+                .kept_color
+                .share_where(&key, |buffer| buffer.view_of(format).is_some())
+                .and_then(|(id, buffer)| Some((id, buffer.view_of(format)?)));
+            let (id, view) = match kept.or_else(|| self.share_color_memory(&key, format)) {
+                Some(shared) => shared,
                 None => {
                     self.make_room_for_a_pass_buffer()?;
                     let old = self.kept_color.make_room();
                     self.destroy_pass_buffers(old, Vec::new());
                     let made = self.create_multisample_buffer(target, pass.samples)?;
-                    let (id, (_, view)) = self.kept_color.keep(key, made);
-                    (id, *view)
+                    let (id, buffer) = self.kept_color.keep(key, made);
+                    (id, buffer.view)
                 }
             };
             uses.color = Some(id);
@@ -613,6 +617,29 @@ impl VulkanContext {
         Ok((multisample, stencil))
     }
 
+    /// A kept multisample buffer given an image of `format` too, where one of
+    /// `key` has memory such an image can use. `None` where there is none, or
+    /// where the driver refuses, and the pass then has a buffer made.
+    fn share_color_memory(
+        &mut self,
+        key: &crate::kept::ColorKey,
+        format: PixelFormat,
+    ) -> Option<(crate::kept::Use, vk::ImageView)> {
+        self.check_multisample_attachment(key.extent, format, key.samples)
+            .ok()?;
+        let device = self.raw_device().clone();
+        let (id, buffer) = self.kept_color.share_where(key, |buffer| {
+            match alias_color(&device, buffer, key, format) {
+                Some((image, view)) => {
+                    buffer.others.push((format, image, view));
+                    true
+                }
+                None => false,
+            }
+        })?;
+        Some((id, buffer.view_of(format)?))
+    }
+
     /// A pass is done with its buffers: the GPU has finished it, or it was
     /// never submitted. Frees what that leaves past what is kept.
     pub(crate) fn release_pass_buffers_of(&mut self, uses: &mut PassBuffers) {
@@ -630,13 +657,20 @@ impl VulkanContext {
     /// `Kept` gives back only what no submission is using.
     pub(crate) fn destroy_pass_buffers(
         &mut self,
-        color: Vec<(VulkanTexture, vk::ImageView)>,
+        color: Vec<crate::kept::ColorBuffer>,
         stencil: Vec<crate::stencil::StencilBuffer>,
     ) {
-        for (texture, view) in color {
-            // SAFETY: released by its last user, so in no submission.
-            unsafe { self.raw_device().destroy_image_view(view, None) };
-            self.free_texture(texture);
+        for buffer in color {
+            // SAFETY: released by its last user, so in no submission. The
+            // images of other formats go before the memory they share.
+            unsafe {
+                for (_, image, view) in buffer.others {
+                    self.raw_device().destroy_image_view(view, None);
+                    self.raw_device().destroy_image(image, None);
+                }
+                self.raw_device().destroy_image_view(buffer.view, None);
+            }
+            self.free_texture(buffer.texture);
         }
         for buffer in stencil {
             buffer.destroy(self);
@@ -662,25 +696,19 @@ impl VulkanContext {
         &mut self,
         target: &VulkanTexture,
         samples: u32,
-    ) -> Result<(VulkanTexture, vk::ImageView)> {
+    ) -> Result<crate::kept::ColorBuffer> {
         // One level: it is resolved, never sampled, so a chain over it would
         // be levels nothing reads.
         let texture =
             self.create_multisample_attachment(target.extent(), target.format(), samples)?;
 
         let device = self.raw_device().clone();
-        let info = vk::ImageViewCreateInfo::default()
-            .image(texture.raw_image())
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk_format(target.format()))
-            .subresource_range(
-                vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1),
-            );
-        match unsafe { device.create_image_view(&info, None) } {
-            Ok(view) => Ok((texture, view)),
+        match color_view(&device, texture.raw_image(), target.format()) {
+            Ok(view) => Ok(crate::kept::ColorBuffer {
+                texture,
+                view,
+                others: Vec::new(),
+            }),
             Err(e) => {
                 self.free_texture(texture);
                 Err(backend_err("create_image_view", e))
@@ -1314,6 +1342,69 @@ fn pass_viewport(pass: PassDescriptor, extent: Extent2D) -> vk::Viewport {
         min_depth: 0.0,
         max_depth: 1.0,
     }
+}
+
+/// A view of a multisample color image, to attach.
+fn color_view(
+    device: &ash::Device,
+    image: vk::Image,
+    format: PixelFormat,
+) -> ash::prelude::VkResult<vk::ImageView> {
+    let info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(vk_format(format))
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(1),
+        );
+    // SAFETY: an image of this device's, in this format, bound to memory.
+    unsafe { device.create_image_view(&info, None) }
+}
+
+/// An image of `format` over `buffer`'s memory, where that is large enough
+/// for one and of a type it takes. `None`, with nothing made, where it is not
+/// or the driver refuses.
+fn alias_color(
+    device: &ash::Device,
+    buffer: &crate::kept::ColorBuffer,
+    key: &crate::kept::ColorKey,
+    format: PixelFormat,
+) -> Option<(vk::Image, vk::ImageView)> {
+    if buffer.texture.format().bytes_per_pixel() != format.bytes_per_pixel() {
+        return None;
+    }
+    let (memory, offset) = buffer.texture.shared_memory()?;
+    let info = crate::resource::multisample_info(key.extent, format, key.samples);
+    // SAFETY: a description checked by the caller, of a format the device
+    // draws to at this count.
+    let image = unsafe { device.create_image(&info, None) }.ok()?;
+    // SAFETY: both images are this device's and alive.
+    let (has, needs) = unsafe {
+        (
+            device.get_image_memory_requirements(buffer.texture.raw_image()),
+            device.get_image_memory_requirements(image),
+        )
+    };
+    // The memory was chosen from the types the first image takes, so one that
+    // takes the same takes it.
+    let fits = needs.size <= has.size
+        && offset % needs.alignment == 0
+        && needs.memory_type_bits == has.memory_type_bits;
+    // SAFETY: the memory is at least the first image's requirement from
+    // `offset` on, is tied to no image, and outlives this one, which is
+    // destroyed before it (`destroy_pass_buffers`).
+    let bound = fits && unsafe { device.bind_image_memory(image, memory, offset) }.is_ok();
+    let view = bound
+        .then(|| color_view(device, image, format).ok())
+        .flatten();
+    if view.is_none() {
+        // SAFETY: made above and used by nothing.
+        unsafe { device.destroy_image(image, None) };
+    }
+    Some((image, view?))
 }
 
 fn build_render_pass(device: &ash::Device, key: RenderPassKey) -> Result<vk::RenderPass> {
