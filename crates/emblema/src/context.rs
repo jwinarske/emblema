@@ -246,8 +246,8 @@ impl Context {
     }
 
     /// Record that the device behind this context has been lost, where the
-    /// loss was seen outside it: a fence of the caller's that answered with
-    /// [`crate::Error::DeviceLost`].
+    /// loss was seen outside it: by calls of the caller's own on the device.
+    /// What this crate's handles are told they pass on themselves.
     ///
     /// From then on [`Context::is_lost`] answers `true` and every call that
     /// would reach the device refuses at once. A Vulkan context waits for its

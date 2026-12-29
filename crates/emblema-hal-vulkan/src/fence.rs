@@ -21,7 +21,9 @@
 
 use ash::prelude::VkResult;
 use ash::vk;
-use emblema_hal::{Error, HalFence, Result};
+#[cfg(feature = "sync-file")]
+use emblema_hal::Error;
+use emblema_hal::{HalFence, Result};
 use std::time::Duration;
 
 /// A submitted piece of work, and everything that must outlive it.
@@ -66,6 +68,8 @@ pub struct VulkanFence {
     retired: bool,
     /// The device whose submission this is; see `crate::generation`.
     pub(crate) generation: crate::generation::Tag,
+    /// Where a loss it is told of is left for that device's context.
+    lost: crate::owner::Lost,
 }
 
 /// Waits until the device is done with the submission `fence` is for, however
@@ -130,6 +134,7 @@ impl VulkanFence {
         semaphore: Option<vk::Semaphore>,
         export: Option<ash::khr::external_semaphore_fd::Device>,
         generation: crate::generation::Tag,
+        lost: crate::owner::Lost,
     ) -> Self {
         Self {
             generation,
@@ -141,6 +146,7 @@ impl VulkanFence {
             #[cfg(feature = "sync-file")]
             exported: std::sync::atomic::AtomicBool::new(false),
             retired: false,
+            lost,
         }
     }
 
@@ -178,11 +184,7 @@ impl HalFence for VulkanFence {
         // retire is the only thing that destroys it and consumes the value.
         match unsafe { self.device.get_fence_status(self.fence) } {
             Ok(signaled) => Ok(signaled),
-            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
-            Err(e) => Err(Error::Backend {
-                backend: "vulkan",
-                detail: format!("get_fence_status: {e:?}"),
-            }),
+            Err(e) => Err(self.lost.told("get_fence_status", e)),
         }
     }
 
@@ -195,11 +197,7 @@ impl HalFence for VulkanFence {
             // A timeout is an ordinary outcome for a frame slot still in
             // flight, so it is a value rather than an error.
             Err(vk::Result::TIMEOUT) => Ok(false),
-            Err(vk::Result::ERROR_DEVICE_LOST) => Err(Error::DeviceLost),
-            Err(e) => Err(Error::Backend {
-                backend: "vulkan",
-                detail: format!("wait_for_fences: {e:?}"),
-            }),
+            Err(e) => Err(self.lost.told("wait_for_fences", e)),
         }
     }
 
@@ -265,7 +263,7 @@ impl HalFence for VulkanFence {
 mod tests {
     use super::*;
     use crate::{DevicePreference, Validated};
-    use emblema_hal::{Batch, Extent2D, PassDescriptor, PixelFormat, TextureDescriptor};
+    use emblema_hal::{Batch, Error, Extent2D, PassDescriptor, PixelFormat, TextureDescriptor};
     use std::cell::Cell;
 
     thread_local! {
@@ -275,8 +273,15 @@ mod tests {
         /// What those that fail answer.
         static ANSWER: Cell<vk::Result> =
             const { Cell::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY) };
-        static REAL: Cell<Option<(vk::PFN_vkWaitForFences, vk::PFN_vkDeviceWaitIdle)>> =
-            const { Cell::new(None) };
+        static REAL: Cell<Option<Real>> = const { Cell::new(None) };
+    }
+
+    /// The driver's own.
+    #[derive(Clone, Copy)]
+    struct Real {
+        wait_for_fences: vk::PFN_vkWaitForFences,
+        device_wait_idle: vk::PFN_vkDeviceWaitIdle,
+        get_fence_status: vk::PFN_vkGetFenceStatus,
     }
 
     fn fails() -> bool {
@@ -296,28 +301,42 @@ mod tests {
         if fails() {
             return ANSWER.get();
         }
-        let (real, _) = REAL.get().expect("the driver's");
+        let real = REAL.get().expect("the driver's");
         // SAFETY: as this was called.
-        unsafe { real(device, count, fences, all, timeout) }
+        unsafe { (real.wait_for_fences)(device, count, fences, all, timeout) }
     }
 
     unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result {
         if fails() {
             return ANSWER.get();
         }
-        let (_, real) = REAL.get().expect("the driver's");
+        let real = REAL.get().expect("the driver's");
         // SAFETY: as this was called.
-        unsafe { real(device) }
+        unsafe { (real.device_wait_idle)(device) }
     }
 
-    /// A context whose waits go through the two above.
+    unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
+        if fails() {
+            return ANSWER.get();
+        }
+        let real = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        unsafe { (real.get_fence_status)(device, fence) }
+    }
+
+    /// A context whose waits go through those above.
     fn short() -> Option<Validated> {
         let mut ctx = Validated::new(DevicePreference::Auto).ok()?;
         let device = ctx.raw_device();
         let mut first = device.fp_v1_0().clone();
-        REAL.set(Some((first.wait_for_fences, first.device_wait_idle)));
+        REAL.set(Some(Real {
+            wait_for_fences: first.wait_for_fences,
+            device_wait_idle: first.device_wait_idle,
+            get_fence_status: first.get_fence_status,
+        }));
         first.wait_for_fences = wait_for_fences;
         first.device_wait_idle = device_wait_idle;
+        first.get_fence_status = get_fence_status;
         let device = ash::Device::from_parts_1_3(
             device.handle(),
             first,
@@ -423,6 +442,51 @@ mod tests {
         failing(1, || ctx.retire_fence(fence));
         assert!(ctx.is_lost());
         ctx.destroy_texture(texture);
+    }
+
+    /// A fence is asked without its context, by whichever thread waits for a
+    /// page flip, and the context answers for what it was told.
+    #[test]
+    fn a_loss_a_fence_is_told_of_is_the_contexts() {
+        let asks: [fn(&VulkanFence) -> Result<bool>; 2] = [
+            |fence| fence.wait(Duration::ZERO),
+            |fence| fence.is_signaled(),
+        ];
+        for ask in asks {
+            let Some(mut ctx) = short() else { return };
+            let mut texture = ctx
+                .create_texture(&TextureDescriptor::offscreen(
+                    Extent2D::new(16, 16),
+                    PixelFormat::Rgba8Unorm,
+                ))
+                .expect("texture");
+            let pass = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+            let fence = ctx
+                .submit_batch_deferred(&mut texture, &Batch::new(), pass)
+                .expect("draw");
+            let told = |answer| {
+                ANSWER.set(answer);
+                FAILING.set(1);
+                ask(&fence)
+            };
+            let short = told(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+            assert!(matches!(short, Err(Error::Backend { .. })), "{short:?}");
+            assert!(!ctx.is_lost(), "only a loss is one");
+            assert!(matches!(
+                told(vk::Result::ERROR_DEVICE_LOST),
+                Err(Error::DeviceLost)
+            ));
+            assert!(ctx.is_lost(), "with nothing else asked of the context");
+
+            // Told again once its context has another device, which is not
+            // the one it speaks of.
+            ctx.recover().expect("recover");
+            let again = told(vk::Result::ERROR_DEVICE_LOST);
+            assert!(matches!(again, Err(Error::DeviceLost)));
+            assert!(!ctx.is_lost(), "the new device is not the lost one");
+            ctx.retire_fence(fence);
+            ctx.destroy_texture(texture);
+        }
     }
 
     #[test]
