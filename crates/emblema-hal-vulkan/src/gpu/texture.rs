@@ -982,6 +982,8 @@ impl VulkanContext {
                 "reading a level or slice nothing has written; its contents are undefined",
             ));
         }
+        // As what is recorded is, outside the time the copy itself is given.
+        self.wait_for_reads()?;
         let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
         let before = texture.layout.get();
         let submitted = self.begin_after_deferred().and_then(|cmd| {

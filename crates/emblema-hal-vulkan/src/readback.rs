@@ -358,11 +358,7 @@ impl VulkanContext {
         let mut result = Ok(());
         for at in 0..self.reads.len() {
             if !self.reads[at].over {
-                // SAFETY: as in `reap_reads`.
-                let waited = unsafe {
-                    self.raw_device()
-                        .wait_for_fences(&[self.reads[at].fence], true, u64::MAX)
-                };
+                let waited = self.wait_out(self.reads[at].fence);
                 self.reads[at].over = matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST));
                 if let Err(e) = waited {
                     result = Err(self.driver_err("wait_for_fences", e));
@@ -371,6 +367,22 @@ impl VulkanContext {
         }
         self.release_reads();
         result
+    }
+
+    /// Waits for a read's fence however long it takes. A device that hangs is
+    /// lost, and the wait ends with that.
+    fn wait_out(&self, fence: vk::Fence) -> ash::prelude::VkResult<()> {
+        let device = self.raw_device();
+        // SAFETY: the fence is alive while its read is here.
+        match unsafe { device.wait_for_fences(&[fence], true, u64::MAX) } {
+            Ok(()) => Ok(()),
+            Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
+            // Out of memory, which says nothing of the submission, and what it
+            // uses is about to be freed: ask another way.
+            // SAFETY: the device is alive, and this context has the only use
+            // of its queue.
+            Err(_) => unsafe { device.device_wait_idle() },
+        }
     }
 
     /// Releases what the reads that are over hold.
@@ -451,15 +463,7 @@ impl VulkanContext {
         let lost = self.is_lost();
         for read in std::mem::take(&mut self.reads) {
             if !read.over {
-                // SAFETY: as in `reap_reads`. A device that hangs is lost, and
-                // the wait ends with that.
-                let waited = unsafe { device.wait_for_fences(&[read.fence], true, u64::MAX) };
-                if !matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)) {
-                    // Which says nothing of the submission: ask another way.
-                    // SAFETY: the device is alive, and this context has the
-                    // only use of its queue.
-                    let _ = unsafe { device.device_wait_idle() };
-                }
+                let _ = self.wait_out(read.fence);
             }
             read.shared.close(lost);
             // SAFETY: closed above, so nothing waits on it.

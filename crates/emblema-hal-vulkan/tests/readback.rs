@@ -67,8 +67,10 @@ fn a_texture_may_be_drawn_over_while_it_is_read() {
                     PassDescriptor::clear([1.0; 4]),
                 )
                 .expect("draw over");
-            assert!(all(&on_a_thread(read).expect("read"), bytes));
+            let read = on_a_thread(read);
+            // Before anything can fail: the context frees what it uses.
             ctx.retire_fence(over);
+            assert!(all(&read.expect("read"), bytes));
         }
     }
     assert!(all(
@@ -378,11 +380,12 @@ fn asking_does_not_wait_for_a_thread_that_waits() {
         threads.spawn(|| assert!(read.wait(LONG).expect("wait")));
         std::thread::sleep(Duration::from_millis(5));
         let asked = std::time::Instant::now();
-        let _ = read.wait(Duration::ZERO).expect("ask");
+        let there = read.wait(Duration::ZERO).expect("ask");
         let took = asked.elapsed();
         // The read has about 0.3 s to go, for which a waiter that kept the
-        // lock to itself would hold this up.
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        // lock to itself would hold this up. An answer from before the end
+        // was not held up, however long this thread was not run for.
+        assert!(!there || took < Duration::from_millis(100), "{took:?}");
     });
     ctx.destroy_texture(busy);
 }
