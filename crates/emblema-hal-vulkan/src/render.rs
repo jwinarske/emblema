@@ -812,7 +812,9 @@ impl VulkanContext {
         }
         // Waits for the submission, then releases what it held -- in that
         // order, since the buffers are what the submission was reading.
-        fence.retire();
+        if let Err(e) = fence.retire() {
+            let _ = self.driver_err("wait_for_fences", e);
+        }
         let recorded = std::mem::take(
             fence
                 .recorded

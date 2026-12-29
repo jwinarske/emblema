@@ -32,7 +32,6 @@ use ash::vk;
 use emblema_hal::{Error, Result};
 
 use crate::owner::DeviceOwner;
-use crate::resource::backend_err;
 
 /// How long a waiter holds the lock for at a time: about the longest a
 /// context is kept from destroying a fence that has not signaled.
@@ -118,8 +117,8 @@ impl SubmissionWaiter {
     ///
     /// Until the context has released the submission the answer is the
     /// driver's: finished, not yet, or [`Error::DeviceLost`]. A loss found
-    /// here is not recorded with the context, which finds it at its own
-    /// next call. Once released, the answer is how it was released, and
+    /// here is the context's too, which records it when it is next asked
+    /// ([`VulkanContext::is_lost`](crate::VulkanContext::is_lost)). Once released, the answer is how it was released, and
     /// can differ from the driver's before: a submission released because
     /// its device was lost is [`Error::DeviceLost`] even where the driver
     /// had said it finished, and any other is finished.
@@ -128,6 +127,18 @@ impl SubmissionWaiter {
     /// Where that release is waiting for another waiter, which it does only
     /// for a fence that has not signaled, this waits with it, zero or not.
     pub fn wait(&self, timeout: Duration) -> Result<bool> {
+        self.wait_by(timeout, |device, fence, nanos| {
+            // SAFETY: the caller's, below.
+            unsafe { device.wait_for_fences(&[fence], true, nanos) }
+        })
+    }
+
+    /// [`Self::wait`], by `ask`: the device, the fence, and how long for.
+    fn wait_by(
+        &self,
+        timeout: Duration,
+        ask: impl Fn(&ash::Device, vk::Fence, u64) -> ash::prelude::VkResult<()>,
+    ) -> Result<bool> {
         let deadline = Instant::now().checked_add(timeout);
         loop {
             let left = match deadline {
@@ -152,10 +163,10 @@ impl SubmissionWaiter {
                 // this, for writing, before it destroys the fence. The
                 // device is alive, this being one of its owners. A wait
                 // needs no external synchronization of either.
-                match unsafe { owner.device.wait_for_fences(&[fence], true, nanos) } {
+                match ask(&owner.device, fence, nanos) {
                     Ok(()) => return Ok(true),
                     Err(vk::Result::TIMEOUT) => {}
-                    Err(e) => return Err(backend_err("wait_for_fences", e)),
+                    Err(e) => return Err(owner.told("wait_for_fences", e)),
                 }
             }
             if slice == left {
@@ -168,5 +179,50 @@ impl SubmissionWaiter {
 impl std::fmt::Debug for SubmissionWaiter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubmissionWaiter").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DevicePreference, VulkanContext};
+
+    /// A waiter on a fence of `ctx`'s that is never signaled, and the answer
+    /// a driver gives of it instead: none loses a device on demand.
+    fn told(ctx: &VulkanContext, answer: vk::Result) -> Result<bool> {
+        let fence = unsafe {
+            ctx.raw_device()
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .expect("fence");
+        let watched = Watched::open(ctx.owner.clone(), fence);
+        let waiter = SubmissionWaiter::new(watched.clone());
+        let asked =
+            std::thread::spawn(move || waiter.wait_by(Duration::ZERO, |_, _, _| Err(answer)))
+                .join()
+                .expect("the thread");
+        watched.close(false);
+        ctx.destroy_fence(fence);
+        asked
+    }
+
+    #[test]
+    fn a_loss_a_waiter_is_told_of_is_the_contexts() {
+        let Ok(mut ctx) = VulkanContext::new(DevicePreference::Auto) else {
+            return;
+        };
+        assert!(matches!(
+            told(&ctx, vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+            Err(Error::Backend { .. })
+        ));
+        assert!(!ctx.is_lost(), "only a loss is one");
+        // The waiter and its submission are gone before the context is asked.
+        assert!(matches!(
+            told(&ctx, vk::Result::ERROR_DEVICE_LOST),
+            Err(Error::DeviceLost)
+        ));
+        assert!(ctx.is_lost());
+        ctx.recover().expect("recover");
+        assert!(!ctx.is_lost(), "the new device is not the lost one");
     }
 }

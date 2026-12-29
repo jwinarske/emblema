@@ -75,21 +75,9 @@ struct Shared {
     state: RwLock<State>,
     /// The handle is finished with, and will not take the lock again.
     done: AtomicBool,
-    /// The driver told the handle that the device is lost. Set before `done`,
-    /// so that a context that sees the one sees the other.
-    lost: AtomicBool,
 }
 
 impl Shared {
-    /// The driver's error to a wait of the handle's, kept for the context
-    /// where it is a loss ([`VulkanContext::is_lost`]).
-    fn failed(&self, e: vk::Result) -> Error {
-        if e == vk::Result::ERROR_DEVICE_LOST {
-            self.lost.store(true, Ordering::Release);
-        }
-        backend_err("wait_for_fences", e)
-    }
-
     /// Takes the fence and the bytes back, once nobody is using them.
     fn close(&self, lost: bool) {
         // A reader that panicked left the state as it was.
@@ -191,7 +179,7 @@ impl PendingRead {
                         return Ok(Some(with(bytes)));
                     }
                     Err(vk::Result::TIMEOUT) => {}
-                    Err(e) => return Err(self.shared.failed(e)),
+                    Err(e) => return Err(owner.told("wait_for_fences", e)),
                 }
             }
             if slice == left {
@@ -281,7 +269,6 @@ impl VulkanContext {
                 bytes,
             }),
             done: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
         });
         self.reads.push(InFlight {
             shared: shared.clone(),
@@ -370,13 +357,6 @@ impl VulkanContext {
         }
     }
 
-    /// Whether the handle of a pending read has been told of a loss.
-    pub(crate) fn a_read_saw_a_loss(&self) -> bool {
-        self.reads
-            .iter()
-            .any(|read| read.shared.lost.load(Ordering::Acquire))
-    }
-
     /// Wait for the device to finish the pending reads, whose handles keep
     /// their bytes. One it cannot be said to have finished stays pending.
     pub(crate) fn wait_for_reads(&mut self) -> Result<()> {
@@ -395,22 +375,6 @@ impl VulkanContext {
         }
         self.release_reads();
         result
-    }
-
-    /// Waits for a read's fence however long it takes. A device that hangs is
-    /// lost, and the wait ends with that.
-    fn wait_out(&self, fence: vk::Fence) -> ash::prelude::VkResult<()> {
-        let device = self.raw_device();
-        // SAFETY: the fence is alive while its read is here.
-        match unsafe { device.wait_for_fences(&[fence], true, u64::MAX) } {
-            Ok(()) => Ok(()),
-            Err(vk::Result::ERROR_DEVICE_LOST) => Err(vk::Result::ERROR_DEVICE_LOST),
-            // Out of memory, which says nothing of the submission, and what it
-            // uses is about to be freed: ask another way.
-            // SAFETY: the device is alive, and this context has the only use
-            // of its queue.
-            Err(_) => unsafe { device.device_wait_idle() },
-        }
     }
 
     /// Releases what the reads that are over hold.
@@ -490,16 +454,13 @@ impl VulkanContext {
             return;
         }
         let device = self.raw_device().clone();
-        // Asked while the reads are here to say what their handles saw.
-        let _ = self.is_lost();
         for read in std::mem::take(&mut self.reads) {
             if !read.over {
                 if let Err(e) = self.wait_out(read.fence) {
                     let _ = self.driver_err("wait_for_fences", e);
                 }
             }
-            read.shared
-                .close(self.is_lost() || read.shared.lost.load(Ordering::Acquire));
+            read.shared.close(self.is_lost());
             // SAFETY: closed above, so nothing waits on it.
             unsafe { device.destroy_fence(read.fence, None) };
             for recorded in read.recorded {
@@ -531,6 +492,14 @@ mod tests {
         Some((ctx, texture, read))
     }
 
+    /// The driver's answer to a wait of `read`'s.
+    fn told(read: &PendingRead, e: vk::Result) -> Error {
+        match &*read.shared.state.read().expect("the state") {
+            State::Open { owner, .. } => owner.told("wait_for_fences", e),
+            State::Closed { .. } => panic!("the context has it back"),
+        }
+    }
+
     /// No driver loses a device on demand, so these give the handle, and the
     /// context, the answer one would.
     #[test]
@@ -539,13 +508,13 @@ mod tests {
             return;
         };
         assert!(!ctx.is_lost());
-        let other = read.shared.failed(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        let other = told(&read, vk::Result::ERROR_OUT_OF_HOST_MEMORY);
         assert!(!matches!(other, Error::DeviceLost));
         assert!(!ctx.is_lost(), "only a loss is one");
 
         let told = std::thread::scope(|threads| {
             threads
-                .spawn(|| read.shared.failed(vk::Result::ERROR_DEVICE_LOST))
+                .spawn(|| told(&read, vk::Result::ERROR_DEVICE_LOST))
                 .join()
                 .expect("the thread")
         });
@@ -560,7 +529,7 @@ mod tests {
         let Some((mut ctx, texture, read)) = reading() else {
             return;
         };
-        let _ = read.shared.failed(vk::Result::ERROR_DEVICE_LOST);
+        let _ = told(&read, vk::Result::ERROR_DEVICE_LOST);
         drop(read);
         ctx.reap_reads();
         assert_eq!(ctx.pending_reads(), 0);
@@ -578,7 +547,7 @@ mod tests {
             return;
         };
         ctx.destroy_texture(texture);
-        let _ = read.shared.failed(vk::Result::ERROR_DEVICE_LOST);
+        let _ = told(&read, vk::Result::ERROR_DEVICE_LOST);
         drop(ctx);
         assert!(matches!(read.finish(), Err(Error::DeviceLost)));
     }

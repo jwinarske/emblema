@@ -2361,11 +2361,18 @@ device is invalid from then on. A display that has to stay up -- an IVI
 homescreen -- has to come back from that rather than end with it (#375).
 
 The context records the loss where it arrives: a queue submission or a fence
-wait, its own or a presenter's (`mark_lost`), or what a pending read was told
-on another thread, which `is_lost` asks the reads for. From then on each of its calls
-that would use the device returns `Error::DeviceLost` at once, rather than
-each asking a driver that will not answer. What releases still releases:
-destroying, retiring a fence or a submission.
+wait, its own or a presenter's (`mark_lost`), or what a pending read or a
+`SubmissionWaiter` was told on another thread, which it leaves with the device
+they share for `is_lost` to find. From then on each of its calls that would use
+the device returns `Error::DeviceLost` at once, rather than each asking a
+driver that will not answer. What releases still releases: destroying, retiring
+a fence or a submission.
+
+A wait can also fail with the device in order, for want of memory to wait with,
+and that says nothing of what the GPU is still doing. Mesa may call it an
+unknown error, so every error but a loss is taken that way. So wherever something is
+freed after a wait, the wait is `fence::over` or `fence::idle`: asked again,
+one way and the other, until the device has finished or is lost.
 
 `recover()` makes the device again on the same physical device, with the same
 configuration, on the same instance, so a caller's surface survives it. What

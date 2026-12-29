@@ -1330,6 +1330,7 @@ impl VulkanContext {
         // From here on a failure's way out destroys the device, which a
         // recovering context needs: it tries again on the same instance.
         let owner = Arc::new(DeviceOwner {
+            lost: std::sync::atomic::AtomicBool::new(false),
             device: device.clone(),
             instance: instance_owner,
         });
@@ -1507,16 +1508,17 @@ impl VulkanContext {
     /// with [`Error::DeviceLost`] or, where this context only marked it
     /// lost, with the truth.
     ///
-    /// A loss that a [`crate::PendingRead`] was told of, on whatever thread,
-    /// is recorded by this, the first time, as [`Self::mark_lost`] records
-    /// one: with a wait for the device, which needs the queue to itself.
+    /// A loss that a [`crate::PendingRead`] or a `gpu::SubmissionWaiter` was
+    /// told of, on whatever thread, is recorded by this, the first time, with
+    /// a wait for the device, which needs the queue to itself as the one in
+    /// [`Self::mark_lost`] does.
     pub fn is_lost(&self) -> bool {
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
-        let seen = self.a_read_saw_a_loss();
+        let seen = self.owner.lost.load(std::sync::atomic::Ordering::Acquire);
         if seen {
-            self.mark_lost();
+            self.record_loss();
         }
         seen
     }
@@ -1549,7 +1551,16 @@ impl VulkanContext {
         // using the queue, which this needs externally synchronized. The
         // result is ignored: a loss is what is being recorded, and a device
         // that answers with one has nothing running.
-        let _ = unsafe { self.device.device_wait_idle() };
+        let _ = unsafe { crate::fence::idle(&self.device) };
+    }
+
+    /// [`Self::mark_lost`], where the driver has said so itself. Nothing will
+    /// run again then, whatever it answers to the wait, so it is asked once.
+    fn record_loss(&self) {
+        if !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            // SAFETY: as in `mark_lost`.
+            let _ = unsafe { self.device.device_wait_idle() };
+        }
     }
 
     /// Make the device again, after a loss, and go on drawing.
@@ -1761,6 +1772,12 @@ impl VulkanContext {
         }
     }
 
+    /// Has this context call the same device through other functions.
+    #[cfg(test)]
+    pub(crate) fn replace_device_functions(&mut self, device: ash::Device) {
+        self.device = device;
+    }
+
     /// A driver's error as this context's, recording a loss on the way.
     ///
     /// For the calls through which a loss arrives: a queue submission, and a
@@ -1769,7 +1786,7 @@ impl VulkanContext {
     /// the recording to these.
     pub(crate) fn driver_err(&self, what: &str, e: vk::Result) -> Error {
         if e == vk::Result::ERROR_DEVICE_LOST {
-            self.mark_lost();
+            self.record_loss();
         }
         backend_err(what, e)
     }
@@ -2155,6 +2172,9 @@ impl VulkanContext {
     ///
     /// For a caller with commands of its own. What this context has recorded
     /// and not submitted is not on it yet: [`Self::finish_recorded`] first.
+    ///
+    /// Not from another thread during any call on this context: those that
+    /// only wait, as [`Self::retire_fence`] does, may use the queue as well.
     pub fn raw_queue(&self) -> vk::Queue {
         self.queue
     }

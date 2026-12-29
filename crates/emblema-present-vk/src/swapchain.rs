@@ -1010,9 +1010,11 @@ impl SwapchainTarget {
         }
         // SAFETY: no other thread submits to this queue. The device that made
         // this target's objects, which after a recovery is not the context's.
-        if let Some((device, queue)) = ctx.device_by_token(&self.device) {
-            unsafe {
-                let _ = device.queue_wait_idle(queue);
+        if let Some((device, _)) = ctx.device_by_token(&self.device) {
+            let idle = unsafe { emblema_hal_vulkan::fence::idle(device) };
+            // The one way it fails is a loss.
+            if idle.is_err() && ctx.has_device(&self.device) {
+                ctx.mark_lost();
             }
         }
     }
