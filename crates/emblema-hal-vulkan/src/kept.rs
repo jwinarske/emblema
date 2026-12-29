@@ -9,7 +9,15 @@
 //!
 //! A frame loop submits the same pass again and again, so the buffers one
 //! submission used are the ones the next uses. They are kept by what makes one
-//! usable in place of another: extent, format and sample count.
+//! usable in place of another: extent and sample count, and for a stencil
+//! buffer its format.
+//!
+//! A color buffer serves every format whose texel is as large
+//! ([`ColorBuffer`]): the memory is what costs, 9 ms to take from the driver
+//! for 1280x1440 at four samples on a Raspberry Pi 5, and an image of another
+//! format bound to it is next to nothing. Without that a picture drawn in
+//! eight bits between frames of a ten-bit display made a buffer of its own,
+//! and made it again whenever the last had been idle for long enough to go.
 //!
 //! # Shared by the submissions in flight
 //!
@@ -48,6 +56,7 @@
 //! pushed it out.
 
 use crate::recorded::SIZES_RECORDED;
+use crate::resource::VulkanTexture;
 use ash::vk;
 use emblema_hal::{Extent2D, PixelFormat};
 use std::time::{Duration, Instant};
@@ -64,12 +73,40 @@ pub(crate) const IDLE_SUBMISSIONS: u64 = 60;
 /// loaded between two frames would take every buffer from the second.
 pub(crate) const IDLE_TIME: Duration = Duration::from_secs(1);
 
-/// What makes one multisample color buffer usable in place of another.
+/// What makes one multisample color buffer usable in place of another, where
+/// it has, or can be given, an image of the format wanted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ColorKey {
     pub extent: Extent2D,
-    pub format: PixelFormat,
     pub samples: u32,
+}
+
+/// A multisample color buffer: memory, and an image of each format drawn
+/// through it.
+///
+/// The images alias. No pass reads what another left, each beginning from an
+/// undefined layout and a clear and ending with a discard, and the render
+/// pass orders its writes after every earlier pass's by stage and access and
+/// not by image, so passes of two formats share it as two of one do.
+pub(crate) struct ColorBuffer {
+    /// The first image, which has the memory.
+    pub(crate) texture: VulkanTexture,
+    pub(crate) view: vk::ImageView,
+    /// Images of other formats, bound to the same memory.
+    pub(crate) others: Vec<(PixelFormat, vk::Image, vk::ImageView)>,
+}
+
+impl ColorBuffer {
+    /// The view to draw `format` through, if there is an image of it.
+    pub(crate) fn view_of(&self, format: PixelFormat) -> Option<vk::ImageView> {
+        if self.texture.format() == format {
+            return Some(self.view);
+        }
+        self.others
+            .iter()
+            .find(|(of, _, _)| *of == format)
+            .map(|(_, _, view)| *view)
+    }
 }
 
 /// What makes one stencil buffer usable in place of another.
@@ -122,10 +159,20 @@ impl<K, T> Default for Kept<K, T> {
 impl<K: PartialEq, T> Kept<K, T> {
     /// The buffer kept for `key`, now used by one more submission, if one is.
     pub(crate) fn share(&mut self, key: &K) -> Option<(Use, &T)> {
+        self.share_where(key, |_| true)
+    }
+
+    /// [`Self::share`], of those kept for `key` the first that `serves` says
+    /// yes to. It may change the buffer to be able to.
+    pub(crate) fn share_where(
+        &mut self,
+        key: &K,
+        mut serves: impl FnMut(&mut T) -> bool,
+    ) -> Option<(Use, &T)> {
         let at = self
             .buffers
-            .iter()
-            .position(|e| !e.doomed && &e.key == key)?;
+            .iter_mut()
+            .position(|e| !e.doomed && &e.key == key && serves(&mut e.buffer))?;
         let mut entry = self.buffers.remove(at);
         entry.users += 1;
         entry.idle_since = None;
@@ -262,6 +309,20 @@ mod tests {
         assert_eq!(*buffer, "a");
         assert_eq!(first, second, "one buffer, two users");
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_serve_is_passed_over() {
+        let mut kept = Kept::default();
+        let _ = kept.keep(1, 10);
+        let (second, _) = kept.keep(1, 20);
+        let _ = kept.keep(2, 30);
+        assert!(kept.share_where(&1, |b| *b == 30).is_none());
+        let found = kept.share_where(&1, |b| {
+            *b += 1;
+            *b == 21
+        });
+        assert_eq!(found, Some((second, &21)));
     }
 
     #[test]

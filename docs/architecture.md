@@ -2246,7 +2246,13 @@ doing so. Frames in flight share one pair rather than holding one each: the
 render pass's dependency from outside it makes every earlier pass's writes to
 them available before its clear, and at 3840x2160 and four samples a pair is
 254 MiB, which three frames held three times over on a Pi 5,
-`frames_in_flight_share_their_pass_s_buffers`. The deferred
+`frames_in_flight_share_their_pass_s_buffers`. By the same rule targets of two
+formats share one color buffer where their texels are the same size: an image of
+each format is bound to the one memory, and each pass starts from an undefined
+layout and a clear. So its memory is never allocated for one image alone,
+which would forbid the second: over half a block it still has memory of its own
+size, asked for in the name of no image
+(`formats_of_one_texel_size_share_a_multisample_buffer`). The deferred
 form with a clip had a stencil in its render pass and none in its framebuffer
 until this was written; `a_deferred_multisampled_pass_draws_what_a_waiting_one_does`
 covers that case at one sample and at four.

@@ -379,6 +379,153 @@ fn frames_in_flight_share_their_pass_s_buffers() {
     assert_clean(&ctx);
 }
 
+/// Passes into targets of one size and three formats, in flight together, go
+/// through one multisample buffer's memory and draw what each draws through a
+/// buffer of its own. Core validation watches the images bound to one memory.
+/// Synchronization validation does not follow a write through one of them to
+/// the next (seen on RADV): what orders the passes is that the render pass's
+/// dependency names stages and accesses, and no image.
+#[test]
+fn formats_of_one_texel_size_share_a_multisample_buffer() {
+    let Some(mut ctx) = context() else { return };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        return;
+    }
+    let batch = clipped_scene();
+    let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+    let size = Extent2D::new(64, 64);
+    let formats = [
+        PixelFormat::Rgba8Unorm,
+        PixelFormat::Rgb10A2Unorm,
+        PixelFormat::Bgra8Unorm,
+    ];
+    let mut targets = formats.map(|format| {
+        ctx.create_texture(&TextureDescriptor::offscreen(size, format))
+            .expect("texture")
+    });
+
+    // Each alone, through a buffer made for it.
+    let mut alone = Vec::new();
+    for t in &mut targets {
+        ctx.release_pass_buffers();
+        ctx.submit_batch(t, &batch, pass).expect("draw");
+        assert_eq!(ctx.pass_buffers_kept(), 2, "one color, one stencil");
+        alone.push(ctx.read_texture(t).expect("readback"));
+    }
+    ctx.release_pass_buffers();
+
+    ctx.submit_batch(&mut targets[0], &batch, pass)
+        .expect("draw");
+    let one = (
+        ctx.memory_used().device,
+        ctx.lazily_allocated_pass_buffer_bytes(),
+    );
+    for _ in 0..3 {
+        let mut fences = Vec::new();
+        for t in &mut targets {
+            fences.push(
+                ctx.submit_batch_deferred(t, &batch, pass)
+                    .expect("submission"),
+            );
+        }
+        assert_eq!(ctx.pass_buffers_kept(), 2, "one color, one stencil");
+        for fence in fences {
+            ctx.retire_fence(fence);
+        }
+        let now = (
+            ctx.memory_used().device,
+            ctx.lazily_allocated_pass_buffer_bytes(),
+        );
+        assert_eq!(now, one, "no memory for the other two formats");
+        for (t, alone) in targets.iter_mut().zip(&alone) {
+            assert!(ctx.read_texture(t).expect("readback") == *alone);
+        }
+    }
+
+    // Given back with a frame in flight that draws through an image of the
+    // second kind: freed, with the memory, when that retires.
+    let fence = ctx
+        .submit_batch_deferred(&mut targets[1], &batch, pass)
+        .expect("submission");
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.pass_buffers_kept(), 2);
+    ctx.retire_fence(fence);
+    assert_eq!(ctx.pass_buffers_kept(), 0);
+    assert_eq!(ctx.lazily_allocated_pass_buffer_bytes(), 0);
+
+    // A texel of another size has a buffer of its own.
+    let mut wide = ctx
+        .create_texture(&TextureDescriptor::offscreen(
+            size,
+            PixelFormat::Rgba16Float,
+        ))
+        .expect("texture");
+    ctx.submit_batch(&mut targets[0], &batch, pass)
+        .expect("draw");
+    ctx.submit_batch(&mut wide, &batch, pass).expect("draw");
+    assert_eq!(ctx.pass_buffers_kept(), 3, "two colors, one stencil");
+    ctx.destroy_texture(wide);
+    for t in targets {
+        ctx.destroy_texture(t);
+    }
+    assert_clean(&ctx);
+}
+
+/// Also where the buffer is over half a memory block, and so has memory of its
+/// own: that may not be allocated for its first image alone.
+#[test]
+fn a_multisample_buffer_with_memory_of_its_own_is_shared_too() {
+    let config = ContextConfig {
+        validation: true,
+        ..Default::default()
+    };
+    let blocks = emblema_hal::MemoryBlocks {
+        device: 16 << 20,
+        host: 16 << 20,
+    };
+    let Ok(mut ctx) = VulkanContext::with_memory(config, blocks) else {
+        return;
+    };
+    if !ctx.capabilities().sample_counts.supports(4) {
+        return;
+    }
+    let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+    // 12.5 MiB at four samples, and a target of 3.1 in a block.
+    let mut targets = [PixelFormat::Rgb10A2Unorm, PixelFormat::Rgba8Unorm].map(|format| {
+        ctx.create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(1024, 800),
+            format,
+        ))
+        .expect("texture")
+    });
+    let own = ctx.dedicated_allocations();
+    ctx.submit_batch(&mut targets[0], &scene(), pass)
+        .expect("draw");
+    // Unless it is lazily allocated, which is outside the blocks.
+    if ctx.lazily_allocated_pass_buffer_bytes() == 0 {
+        assert_eq!(ctx.dedicated_allocations(), own + 1);
+    }
+    let (used, count) = (ctx.memory_used().device, ctx.dedicated_allocations());
+    ctx.submit_batch(&mut targets[1], &scene(), pass)
+        .expect("draw");
+    assert_eq!(ctx.pass_buffers_kept(), 1, "one memory for the two");
+    assert_eq!(ctx.memory_used().device, used);
+    assert_eq!(ctx.dedicated_allocations(), count);
+    for t in targets {
+        let mut t = t;
+        let pixels = ctx.read_texture(&mut t).expect("readback");
+        let red = match t.format() {
+            PixelFormat::Rgba8Unorm => [255, 0, 0, 255],
+            _ => [255, 3, 0, 192],
+        };
+        assert!(pixels.chunks(4).all(|p| p == red), "{:?}", t.format());
+        ctx.destroy_texture(t);
+    }
+    ctx.release_pass_buffers();
+    assert_eq!(ctx.dedicated_allocations(), own);
+    assert_clean(&ctx);
+}
+
 #[test]
 fn a_deferred_multisampled_pass_that_does_not_clear_is_refused() {
     let Some(mut ctx) = context() else { return };

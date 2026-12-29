@@ -126,6 +126,22 @@ impl VulkanTexture {
         self.image
     }
 
+    /// The memory a multisample attachment is bound to and where, for an image
+    /// of another format to be bound to as well: it is allocated for no one
+    /// image (`VulkanContext::create_multisample_attachment`). `None` for any
+    /// other texture, whose memory may be.
+    pub(crate) fn shared_memory(&self) -> Option<(vk::DeviceMemory, u64)> {
+        match &self.memory {
+            TextureMemory::Pooled(allocation) if self.multisampled => {
+                // SAFETY: only bound to, and by a caller that destroys what
+                // it binds before this is freed.
+                Some((unsafe { allocation.memory() }, allocation.offset()))
+            }
+            TextureMemory::Lazy(memory, _) => Some((*memory, 0)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn layout(&self) -> vk::ImageLayout {
         self.layout.get()
     }
@@ -306,48 +322,8 @@ impl VulkanContext {
         samples: u32,
     ) -> Result<VulkanTexture> {
         self.alive()?;
-        // Asked of the device as any other render target of the kind is.
-        let desc = TextureDescriptor {
-            extent,
-            format,
-            usage: TextureUsage {
-                render_target: true,
-                ..TextureUsage::default()
-            },
-            sample_count: samples,
-            mip_levels: 1,
-            lasting: false,
-            #[cfg(feature = "dma-buf")]
-            external: None,
-        };
-        self.capabilities().check_texture(&desc)?;
-        if !self.capabilities().can_allocate(extent) {
-            return Err(Error::LimitExceeded {
-                what: "texture dimension",
-                requested: extent.width.max(extent.height) as u64,
-                limit: self.capabilities().max_texture_size as u64,
-            });
-        }
-        if extent.is_empty() {
-            return Err(Error::Unsupported("zero-sized texture"));
-        }
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk_format(format))
-            .extent(vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(sample_count_flags(samples))
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
+        self.check_multisample_attachment(extent, format, samples)?;
+        let info = multisample_info(extent, format, samples);
         let device = self.raw_device().clone();
         // SAFETY: a description the device accepts for a format it draws to.
         let image = unsafe { device.create_image(&info, None) }
@@ -361,7 +337,14 @@ impl VulkanContext {
             }
             Ok(None) => {
                 let allocation =
-                    match self.allocate_image("multisample", image, requirements, false) {
+                    // Tied to no image, however large: images of other formats
+                    // are bound to it too (`crate::kept::ColorBuffer`).
+                    match self.allocate_image(
+                        "multisample",
+                        vk::Image::null(),
+                        requirements,
+                        false,
+                    ) {
                         Ok(allocation) => allocation,
                         Err(e) => {
                             // SAFETY: bound to nothing and used by nothing.
@@ -397,11 +380,49 @@ impl VulkanContext {
             format,
             layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
             acquire: std::cell::Cell::new(None),
-            usage: desc.usage,
+            usage: TextureUsage {
+                render_target: true,
+                ..TextureUsage::default()
+            },
             mip_levels: 1,
             multisampled: true,
             views: Default::default(),
         })
+    }
+
+    /// Whether the device takes a multisample attachment like this: asked as
+    /// for any other render target of the kind.
+    pub(crate) fn check_multisample_attachment(
+        &self,
+        extent: Extent2D,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<()> {
+        let desc = TextureDescriptor {
+            extent,
+            format,
+            usage: TextureUsage {
+                render_target: true,
+                ..TextureUsage::default()
+            },
+            sample_count: samples,
+            mip_levels: 1,
+            lasting: false,
+            #[cfg(feature = "dma-buf")]
+            external: None,
+        };
+        self.capabilities().check_texture(&desc)?;
+        if !self.capabilities().can_allocate(extent) {
+            return Err(Error::LimitExceeded {
+                what: "texture dimension",
+                requested: extent.width.max(extent.height) as u64,
+                limit: self.capabilities().max_texture_size as u64,
+            });
+        }
+        if extent.is_empty() {
+            return Err(Error::Unsupported("zero-sized texture"));
+        }
+        Ok(())
     }
 
     /// Release a texture and its memory.
@@ -1352,6 +1373,29 @@ fn destination_scope(layout: vk::ImageLayout) -> (vk::PipelineStageFlags, vk::Ac
             vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
         ),
     }
+}
+
+/// A pass's multisample color attachment, which never leaves the pass.
+pub(crate) fn multisample_info(
+    extent: Extent2D,
+    format: PixelFormat,
+    samples: u32,
+) -> vk::ImageCreateInfo<'static> {
+    vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(vk_format(format))
+        .extent(vk::Extent3D {
+            width: extent.width,
+            height: extent.height,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(sample_count_flags(samples))
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
 }
 
 fn sample_count_flags(count: u32) -> vk::SampleCountFlags {

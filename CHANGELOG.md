@@ -9,6 +9,15 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**Pictures drawn in another format than the frame's share its multisample
+buffer.** On Vulkan a pass's multisample buffer was kept for one format, so a
+picture drawn in eight bits between the frames of a ten-bit display had one made
+for it, and again after each second or so without one. Targets of one size and
+sample count now go through one buffer's memory where their pixels are the same
+size, such as `Rgba8Unorm`, `Bgra8Unorm` and `Rgb10A2Unorm`. On a Raspberry Pi 5,
+drawing a 1280x1440 picture and starting its read, now and then between frames of
+another format, takes 9.3 ms where it took 19.6, and 28 MiB less is held.
+
 **A lost device that a pending read finds is known to the context.** Where
 `PendingRead::wait` or `PendingRead::finish` was the first to be told that the GPU
 was lost, `Context::is_lost` went on answering `false` until another call ran into

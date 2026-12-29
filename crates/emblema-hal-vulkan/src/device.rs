@@ -864,8 +864,7 @@ pub struct VulkanContext {
     placeholder_binding: Option<(vk::DescriptorPool, vk::ImageView, vk::DescriptorSet)>,
     /// Multisample color buffers and stencil buffers between the submissions
     /// that use them. See `kept.rs`.
-    pub(crate) kept_color:
-        crate::kept::Kept<crate::kept::ColorKey, (crate::resource::VulkanTexture, vk::ImageView)>,
+    pub(crate) kept_color: crate::kept::Kept<crate::kept::ColorKey, crate::kept::ColorBuffer>,
     /// Reads the device or their handles have not finished with. See
     /// `readback.rs`.
     pub(crate) reads: Vec<crate::readback::InFlight>,
@@ -2257,6 +2256,10 @@ impl VulkanContext {
     /// for a frame: taking its memory from the driver and giving it back
     /// each frame cost 3.5 ms for one of 1920x1080 on a Raspberry Pi 5.
     ///
+    /// Memory of its own is asked for as `image`'s alone, which a driver may
+    /// place better and which no other image may then be bound to. With a null
+    /// `image` it is as large and no larger, and is nobody's.
+    ///
     /// Back in a block once half of `maxMemoryAllocationCount` are allocations
     /// of their own: a driver may allow as few as 4096 in all, and the blocks,
     /// buffers and imports need some.
@@ -2357,7 +2360,7 @@ impl VulkanContext {
         let color = self
             .kept_color
             .iter()
-            .filter_map(|(texture, _)| match &texture.memory {
+            .filter_map(|buffer| match &buffer.texture.memory {
                 crate::resource::TextureMemory::Lazy(memory, _) => Some(*memory),
                 _ => None,
             });
