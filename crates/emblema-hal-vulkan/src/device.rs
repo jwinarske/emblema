@@ -1330,7 +1330,7 @@ impl VulkanContext {
         // From here on a failure's way out destroys the device, which a
         // recovering context needs: it tries again on the same instance.
         let owner = Arc::new(DeviceOwner {
-            lost: std::sync::atomic::AtomicBool::new(false),
+            lost: Default::default(),
             device: device.clone(),
             instance: instance_owner,
         });
@@ -1508,15 +1508,15 @@ impl VulkanContext {
     /// with [`Error::DeviceLost`] or, where this context only marked it
     /// lost, with the truth.
     ///
-    /// A loss that a [`crate::PendingRead`] or a `gpu::SubmissionWaiter` was
-    /// told of, on whatever thread, is recorded by this, the first time, with
-    /// a wait for the device, which needs the queue to itself as the one in
-    /// [`Self::mark_lost`] does.
+    /// A loss that such a fence, a [`crate::PendingRead`] or a
+    /// `gpu::SubmissionWaiter` was told of, on whatever thread, is recorded by
+    /// this, the first time, with a wait for the device, which needs the queue
+    /// to itself as the one in [`Self::mark_lost`] does.
     pub fn is_lost(&self) -> bool {
         if self.lost.load(std::sync::atomic::Ordering::Acquire) {
             return true;
         }
-        let seen = self.owner.lost.load(std::sync::atomic::Ordering::Acquire);
+        let seen = self.owner.lost.seen();
         if seen {
             self.record_loss();
         }
@@ -1526,8 +1526,8 @@ impl VulkanContext {
     /// Record that the device has been lost, where the loss was seen
     /// somewhere this context could not see it.
     ///
-    /// A presenter's own `vkQueuePresentKHR`, a fence the caller waited on
-    /// directly, or a test making a loss that no driver will make on demand.
+    /// A presenter's own `vkQueuePresentKHR`, a raw fence the caller made and
+    /// waited on, or a test making a loss that no driver will make on demand.
     /// After this, the context behaves exactly as it does after finding the
     /// loss itself; see [`Self::is_lost`]. There is no way back short of
     /// making the device again.
@@ -2492,6 +2492,7 @@ impl VulkanContext {
                 semaphore,
                 loader,
                 self.generation.clone(),
+                self.owner.lost.clone(),
             )),
             Err(e) => {
                 self.finished.borrow_mut().extend(recorded);

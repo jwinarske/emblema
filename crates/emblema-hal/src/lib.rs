@@ -499,8 +499,9 @@ pub trait HalContext {
     }
 
     /// Record that the device behind this context has been lost, where the
-    /// loss was seen somewhere the context was not: a fence's wait, which
-    /// reaches the device without going through it.
+    /// loss was seen somewhere the context was not, as by a caller that
+    /// reaches the device without going through it. The Vulkan backend's own
+    /// fences tell their context themselves.
     ///
     /// From then on [`Self::is_lost`] answers `true` and this context's calls
     /// refuse with [`Error::DeviceLost`]. A backend that does not track a loss

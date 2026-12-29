@@ -17,6 +17,12 @@ the same. They now wait another way, and again until the GPU is done or lost, ho
 that takes. A loss that such a wait finds is recorded with the context. No crash
 from it was reported.
 
+**A lost device that a submission's fence finds is known to the context.** Where
+`wait` or `is_signaled` on a `VulkanFence`, or `DrmScanoutTarget::wait_for_rendering`,
+was the first to be told that the GPU was lost, `is_lost` went on answering `false`
+until the context's own next call, unless the application passed the loss on with
+`mark_lost`. It no longer has to.
+
 **A lost device that a `SubmissionWaiter` finds is known to the context.** Waiting
 on another thread, it was told of the loss and `VulkanContext::is_lost` was not,
 until the context's own next call ran into it. An application that calls

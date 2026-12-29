@@ -47,21 +47,31 @@ impl Drop for InstanceOwner {
 /// A device, and the instance it was made on.
 pub(crate) struct DeviceOwner {
     pub(crate) device: ash::Device,
-    /// A wait on another thread was told that the device is lost, for the
-    /// context to record ([`crate::VulkanContext::is_lost`]): a handle has
-    /// this and not the context.
-    pub(crate) lost: AtomicBool,
+    pub(crate) lost: Lost,
     /// Dropped after the device is destroyed.
     pub(crate) instance: Arc<InstanceOwner>,
 }
 
-impl DeviceOwner {
-    /// The driver's error to a wait made through a handle, a loss noted.
+/// Whether a handle was told that the device is lost, for the context to
+/// record ([`crate::VulkanContext::is_lost`]): a handle has this and not the
+/// context.
+///
+/// One for a device, shared by itself and not with the device, so that a
+/// [`crate::VulkanFence`] kept past its context does not keep that as well.
+#[derive(Clone, Default)]
+pub(crate) struct Lost(Arc<AtomicBool>);
+
+impl Lost {
+    /// The driver's error to a handle, a loss noted.
     pub(crate) fn told(&self, what: &str, e: vk::Result) -> emblema_hal::Error {
         if e == vk::Result::ERROR_DEVICE_LOST {
-            self.lost.store(true, Ordering::Release);
+            self.0.store(true, Ordering::Release);
         }
         crate::resource::backend_err(what, e)
+    }
+
+    pub(crate) fn seen(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 

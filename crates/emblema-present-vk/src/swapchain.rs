@@ -1695,9 +1695,8 @@ fn only_the_chosen_transform_differs(
         && resolve_extent(capabilities, extent) == extent
 }
 
-/// Pass `result` on, recording a lost device on the context first: a fence
-/// reaches the device without going through the context, which would otherwise
-/// not know.
+/// Pass `result` on, recording a lost device on the context first, for the
+/// errors that did not come through something that tells it.
 fn noticed<T>(ctx: &VulkanContext, result: Result<T>) -> Result<T> {
     if matches!(result, Err(Error::DeviceLost)) {
         ctx.mark_lost();

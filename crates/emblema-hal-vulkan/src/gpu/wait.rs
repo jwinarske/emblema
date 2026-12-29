@@ -166,7 +166,7 @@ impl SubmissionWaiter {
                 match ask(&owner.device, fence, nanos) {
                     Ok(()) => return Ok(true),
                     Err(vk::Result::TIMEOUT) => {}
-                    Err(e) => return Err(owner.told("wait_for_fences", e)),
+                    Err(e) => return Err(owner.lost.told("wait_for_fences", e)),
                 }
             }
             if slice == left {

@@ -179,7 +179,7 @@ impl PendingRead {
                         return Ok(Some(with(bytes)));
                     }
                     Err(vk::Result::TIMEOUT) => {}
-                    Err(e) => return Err(owner.told("wait_for_fences", e)),
+                    Err(e) => return Err(owner.lost.told("wait_for_fences", e)),
                 }
             }
             if slice == left {
@@ -495,7 +495,7 @@ mod tests {
     /// The driver's answer to a wait of `read`'s.
     fn told(read: &PendingRead, e: vk::Result) -> Error {
         match &*read.shared.state.read().expect("the state") {
-            State::Open { owner, .. } => owner.told("wait_for_fences", e),
+            State::Open { owner, .. } => owner.lost.told("wait_for_fences", e),
             State::Closed { .. } => panic!("the context has it back"),
         }
     }

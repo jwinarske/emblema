@@ -2361,9 +2361,9 @@ device is invalid from then on. A display that has to stay up -- an IVI
 homescreen -- has to come back from that rather than end with it (#375).
 
 The context records the loss where it arrives: a queue submission or a fence
-wait, its own or a presenter's (`mark_lost`), or what a pending read or a
-`SubmissionWaiter` was told on another thread, which it leaves with the device
-they share for `is_lost` to find. From then on each of its calls that would use
+wait, its own or a presenter's (`mark_lost`), or what a `VulkanFence`, a pending
+read or a `SubmissionWaiter` was told, on whatever thread, which it leaves in a
+flag they share for `is_lost` to find. From then on each of its calls that would use
 the device returns `Error::DeviceLost` at once, rather than each asking a
 driver that will not answer. What releases still releases: destroying, retiring
 a fence or a submission.
@@ -2410,15 +2410,18 @@ written over either backend, the scanout target's, can use them. A GLES context 
 not track a loss, and saying it recovered would be saying it made something
 again that it did not.
 
-A fence's wait reaches the device without its context, so a loss it sees is
-known to whoever waited and to nobody else. The scanout target passes one it
-sees on to the context -- but only from a fence of the context's device now.
+A fence's wait reaches the device without its context, so it leaves a loss it
+sees in the flag of the device that made it, where only the context still on
+that device finds it. A target written over `HalContext` does not count on
+that: the scanout target passes a loss it sees on to the context as well --
+but only from a fence of the context's device now.
 A target notes the recovery count its ring was made at; a fence from a ring
 made before a recovery answers for the replaced device, and passing that on
 would mark the new one lost, with every other target on it. Until
 `DrmScanoutTarget::recover` makes the ring again, the target refuses frames
-with `DeviceLost` though the context is not lost. Its own `wait_for_rendering`
-has no context to pass a loss to, and says so; the caller does.
+with `DeviceLost` though the context is not lost. So a caller told of a loss by
+its `wait_for_rendering`, which has no context to ask, asks the context, and
+recovers the target alone where the context is not lost.
 
 The scanout target answers the question a swapchain does not have to: what
 the display shows meanwhile. A frame presented once the loss is known is

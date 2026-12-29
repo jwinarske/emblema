@@ -1489,9 +1489,11 @@ where
     /// # Errors
     ///
     /// [`Error::Timeout`] if a frame is still drawing after the standard
-    /// frame-loop wait, and whatever waiting on a fence reports. That
-    /// includes [`Error::DeviceLost`], which this cannot record on the
-    /// context, having none: pass it on with [`HalContext::mark_lost`].
+    /// frame-loop wait, and whatever waiting on a fence reports. After
+    /// [`Error::DeviceLost`] a Vulkan context answers
+    /// [`HalContext::is_lost`] with `true`, the fence having told it. Where
+    /// it answers `false`, it has recovered since this ring was made, and the
+    /// ring is what is left to make again: see [`Self::recover`].
     pub fn wait_for_rendering(&self) -> Result<()> {
         for slot in &self.slots {
             for fence in slot.submissions.fences() {
@@ -1536,9 +1538,10 @@ fn retire_waited<C: HalContext>(
 
 /// Pass `result` on, recording a lost device on the context first.
 ///
-/// A fence's wait reaches the device without going through its context, so a
-/// loss it sees would otherwise be known only to the caller that got the
-/// error, and the context would go on reaching the lost device call by call.
+/// A fence's wait reaches the device without going through its context. One of
+/// the Vulkan backend's tells its context of a loss, but [`HalFence`] does not
+/// ask that of every backend, and a context left unaware would go on reaching
+/// the lost device call by call.
 ///
 /// Only a fence of the context's device now: `made_at` is the recovery count
 /// the ring was made at, and a fence from a ring made before a recovery
