@@ -867,6 +867,8 @@ pub struct VulkanContext {
         crate::kept::Kept<crate::kept::ColorKey, (crate::resource::VulkanTexture, vk::ImageView)>,
     /// Upload buffers no submission is using, kept for the next of their size.
     pub(crate) staged: crate::staged::Idle<crate::render::StagedBuffer>,
+    /// The last readback's buffer, kept for the next.
+    pub(crate) readback: crate::staged::Readback<crate::render::StagedBuffer>,
     pub(crate) kept_stencil:
         crate::kept::Kept<crate::kept::StencilKey, crate::stencil::StencilBuffer>,
     /// Descriptor sets between the submissions that use them. See `sets.rs`.
@@ -1440,6 +1442,7 @@ impl VulkanContext {
             placeholder_binding: None,
             kept_color: crate::kept::Kept::default(),
             staged: crate::staged::Idle::default(),
+            readback: crate::staged::Readback::default(),
             kept_stencil: crate::kept::Kept::default(),
             kept_sets: crate::sets::KeptSets::default(),
             enabled_extensions: enabled,
@@ -2154,7 +2157,7 @@ impl VulkanContext {
     {
         let allocation = match self.allocator_mut().allocate(desc) {
             Ok(allocation) => allocation,
-            // The upload, multisample and stencil buffers kept for later are
+            // The upload, readback, multisample and stencil buffers kept are
             // memory nothing is using: given back, the allocation may fit
             // after all. What has been waited for is released first, since
             // its buffers are not idle until then.
@@ -2163,7 +2166,10 @@ impl VulkanContext {
                 self.release_finished();
                 let color = self.kept_color.take_idle();
                 let stencil = self.kept_stencil.take_idle();
-                let idle = !(self.staged.is_empty() && color.is_empty() && stencil.is_empty());
+                let idle = !(self.staged.is_empty()
+                    && self.readback.bytes() == 0
+                    && color.is_empty()
+                    && stencil.is_empty());
                 if !finished && !idle {
                     return Err(e);
                 }
@@ -2356,7 +2362,8 @@ impl VulkanContext {
     /// the device reads, textures and a pass's buffers, and `host` what the
     /// host writes or reads through, an upload's staging and a frame's
     /// vertices, the ones kept between submissions for the next upload
-    /// included ([`Self::kept_upload_bytes`]). No more than
+    /// included ([`Self::kept_upload_bytes`]) and the one kept for the next
+    /// readback ([`Self::kept_readback_bytes`]). No more than
     /// [`Self::memory_reserved`], which is the blocks themselves and the
     /// memory of the images given their own. Memory an image was imported or
     /// exported with is not from a block and is not counted, and neither is
@@ -2807,8 +2814,8 @@ impl VulkanContext {
         self.kept_color.len() + self.kept_stencil.len()
     }
 
-    /// Free the multisample and stencil buffers and the upload buffers kept
-    /// between submissions, and the descriptor pools.
+    /// Free the multisample and stencil buffers and the upload and readback
+    /// buffers kept between submissions, and the descriptor pools.
     ///
     /// A context keeps those the last frame used, up to nine of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60

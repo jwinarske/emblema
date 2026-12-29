@@ -2215,7 +2215,9 @@ every submission using it, and keeps what a frame used for the next, up to
 nine of each. Making one of a new size frees the least recently used where
 more than two are idle, and one that 60 submissions have finished without over
 at least a second is freed; `VulkanContext::release_pass_buffers`
-gives them all back, those in use when their fences retire. They were allocated
+gives them all back, those in use when their fences retire. The buffer a
+readback is copied through is kept for the next in the same way, one of them and
+at most 32 MiB. The multisample and stencil buffers were allocated
 and freed inside every submission until that was measured on a PowerVR
 BXE-4-32, where at 1280x720 and four samples it was 3.5 ms of a frame's 12:
 2.3 ms to make the two, 1.2 to free them. The pass still clears both and

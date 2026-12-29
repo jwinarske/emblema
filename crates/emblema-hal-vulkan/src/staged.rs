@@ -11,6 +11,9 @@
 //! the next upload of its size. Sizes are rounded up to a few, so that a frame
 //! whose geometry grew a little still finds last frame's buffer.
 
+use crate::kept::{IDLE_SUBMISSIONS as READBACK_SUBMISSIONS, IDLE_TIME as READBACK_TIME};
+use std::time::Instant;
+
 /// The most the idle buffers may hold between them, in bytes: room for the
 /// pixels of one 3840x2160 texture, the largest upload likely to repeat. It
 /// was 64 MiB at first, and an application that loads many images of many
@@ -145,9 +148,140 @@ impl<T> Idle<T> {
     }
 }
 
+/// The buffer the last readback was copied into, kept for the next.
+///
+/// One, since a readback is waited for and no two are under way at once, and
+/// since they repeat at one size where they repeat: an application exporting
+/// what it shows, or a test. Made and freed each time, a buffer that no block
+/// had room for was a block taken from the driver and given back for each
+/// read: on a Raspberry Pi 5, 7 MiB read with 16 MiB blocks took 14.0 ms, and
+/// 5.9 where a block had room.
+///
+/// It goes after the time a pass's buffers do and not after an upload's 16
+/// submissions, which an application that is animating makes in less time than
+/// it takes to export one picture and start on the next.
+pub(crate) struct Readback<T> {
+    kept: Option<Entry<T>>,
+    /// Submissions finished so far.
+    finished: u64,
+    /// When a submission first finished with the kept one idle.
+    idle_since: Option<Instant>,
+    /// Buffers made for readbacks: what a test tells one used again by.
+    #[cfg(test)]
+    pub(crate) made: u64,
+}
+
+impl<T> Default for Readback<T> {
+    fn default() -> Self {
+        Self {
+            kept: None,
+            finished: 0,
+            idle_since: None,
+            #[cfg(test)]
+            made: 0,
+        }
+    }
+}
+
+impl<T> Readback<T> {
+    /// The kept buffer if it is of exactly `capacity`; otherwise it stays, for
+    /// [`Self::drain`] to free before another is made.
+    pub(crate) fn take(&mut self, capacity: u64) -> Option<T> {
+        self.kept
+            .take_if(|e| e.capacity == capacity)
+            .map(|e| e.item)
+    }
+
+    /// Keeps a buffer whose readback has finished, and returns the one to free
+    /// for it: the one kept before, or itself where it is over [`IDLE_BYTES`].
+    #[must_use]
+    pub(crate) fn give(&mut self, item: T, capacity: u64) -> Option<T> {
+        if capacity > IDLE_BYTES {
+            return Some(item);
+        }
+        self.idle_since = None;
+        self.kept
+            .replace(Entry {
+                item,
+                capacity,
+                given: self.finished,
+            })
+            .map(|e| e.item)
+    }
+
+    /// Counts a submission that finished by `now`, and returns the buffer if
+    /// it has been unused for long enough.
+    #[must_use]
+    pub(crate) fn tick(&mut self, now: Instant) -> Option<T> {
+        self.finished += 1;
+        let given = self.kept.as_ref()?.given;
+        let since = *self.idle_since.get_or_insert(now);
+        if self.finished - given > READBACK_SUBMISSIONS
+            && now.saturating_duration_since(since) >= READBACK_TIME
+        {
+            return self.drain();
+        }
+        None
+    }
+
+    /// The kept buffer, to free.
+    #[must_use]
+    pub(crate) fn drain(&mut self) -> Option<T> {
+        self.kept.take().map(|e| e.item)
+    }
+
+    /// What the kept buffer holds, in bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.kept.as_ref().map_or(0, |e| e.capacity)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_readback_buffer_goes_to_the_next_of_its_size_only() {
+        let mut kept = Readback::default();
+        assert_eq!(kept.take(512), None);
+        assert_eq!(kept.give("a", 512), None);
+        assert_eq!(kept.take(1024), None);
+        assert_eq!(kept.bytes(), 512, "a miss leaves it");
+        assert_eq!(kept.take(512), Some("a"));
+        assert_eq!(kept.bytes(), 0);
+    }
+
+    #[test]
+    fn one_readback_buffer_is_kept_and_none_too_large() {
+        let mut kept = Readback::default();
+        assert_eq!(kept.give("a", 512), None);
+        assert_eq!(kept.give("b", 1024), Some("a"));
+        assert_eq!(kept.give("huge", IDLE_BYTES + 1), Some("huge"));
+        assert_eq!(kept.bytes(), 1024);
+        assert_eq!(kept.drain(), Some("b"));
+        assert_eq!(kept.drain(), None);
+    }
+
+    /// Both many submissions and a time, and a use starts both again.
+    #[test]
+    fn a_readback_buffer_unused_for_long_enough_is_freed() {
+        let start = Instant::now();
+        let mut kept = Readback::default();
+        assert_eq!(kept.tick(start), None);
+        assert_eq!(kept.give("a", 512), None);
+        for _ in 0..=READBACK_SUBMISSIONS {
+            assert_eq!(kept.tick(start), None, "many submissions in no time");
+        }
+        let a = kept.take(512).expect("still kept");
+        assert_eq!(kept.give(a, 512), None);
+        let later = start + READBACK_TIME;
+        for _ in 0..READBACK_SUBMISSIONS {
+            assert_eq!(kept.tick(later), None, "a use starts the time again");
+        }
+        assert_eq!(kept.tick(later), None);
+        assert_eq!(kept.tick(later + READBACK_TIME), Some("a"));
+        assert_eq!(kept.bytes(), 0);
+    }
 
     #[test]
     fn a_size_is_rounded_to_one_of_a_few() {

@@ -724,3 +724,66 @@ fn the_most_blocks_is_never_fewer_than_there_are() {
     assert!(most.device >= now.device && most.host >= 1, "{most:?}");
     ctx.destroy_texture(texture);
 }
+
+/// One readback buffer is kept and no read sees what another left in it
+/// (#633). That a read uses the last one's again is tested in the crate,
+/// where the buffers made can be counted.
+#[test]
+fn a_readback_buffer_is_kept_for_the_next() {
+    let blocks = MemoryBlocks {
+        device: 4 * MIB,
+        host: 4 * MIB,
+    };
+    let Some(mut ctx) = context(Some(blocks)) else {
+        return;
+    };
+    let texture = |ctx: &mut VulkanContext, side: u32| {
+        ctx.create_texture(&TextureDescriptor::offscreen(
+            Extent2D::new(side, side),
+            PixelFormat::Rgba8Unorm,
+        ))
+        .expect("texture")
+    };
+    let before = ctx.memory_used();
+    let mut large = texture(&mut ctx, 512);
+    let mut small = texture(&mut ctx, 256);
+    ctx.write_texture(&mut small, &vec![0x11; 256 * 256 * 4])
+        .expect("write");
+    ctx.release_upload_buffers();
+    let idle = ctx.memory_used();
+    assert_eq!(ctx.kept_readback_bytes(), 0);
+
+    // Different pixels each time, so that one read never passes for another.
+    let mut held = None;
+    for value in [0x22, 0x33, 0x44] {
+        ctx.write_texture(&mut large, &vec![value; 512 * 512 * 4])
+            .expect("write");
+        assert_eq!(
+            ctx.read_texture(&mut large).expect("read"),
+            vec![value; 512 * 512 * 4]
+        );
+        assert_eq!(ctx.kept_readback_bytes(), 512 * 512 * 4);
+        let now = (ctx.memory_used(), ctx.memory_peak());
+        assert_eq!(*held.get_or_insert(now), now, "no second one is held");
+    }
+
+    // Another size takes its place, and never sees what it held.
+    assert_eq!(
+        ctx.read_texture(&mut small).expect("read"),
+        vec![0x11; 256 * 256 * 4]
+    );
+    assert_eq!(ctx.kept_readback_bytes(), 256 * 256 * 4);
+
+    ctx.release_upload_buffers();
+    assert_eq!(ctx.kept_readback_bytes(), 0);
+    assert_eq!(ctx.memory_used(), idle);
+
+    // A context dropped with one kept frees it: the validation layer reports
+    // the buffer otherwise, and that fails the run.
+    ctx.read_texture(&mut small).expect("read");
+    assert_ne!(ctx.kept_readback_bytes(), 0);
+    ctx.destroy_texture(large);
+    ctx.destroy_texture(small);
+    assert_eq!(ctx.memory_used().device, before.device);
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}

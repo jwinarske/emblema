@@ -1161,6 +1161,7 @@ impl VulkanContext {
             buffer,
             allocation,
             capacity,
+            location: MemoryLocation::CpuToGpu,
         };
         if let Err(e) = unsafe {
             device.bind_buffer_memory(
@@ -1194,39 +1195,59 @@ impl VulkanContext {
         self.staged.bytes()
     }
 
-    /// Counts a finished submission against the kept upload, multisample and
-    /// stencil buffers, and destroys the ones unused for too many.
+    /// What the buffer kept for the next [`Self::read_texture`] holds, in
+    /// bytes: counted in [`Self::memory_used`]'s `host`. The last readback's
+    /// and no other, none where that was over 32 MiB. The block it is in stays
+    /// with it, which may be one made for it. It is freed once more than 60
+    /// frames or other recorded submissions have finished without a readback
+    /// of its size over at least a second, and wherever the kept upload
+    /// buffers are all freed. A caller that reads once and stops drawing has
+    /// it until then.
+    pub fn kept_readback_bytes(&self) -> u64 {
+        self.readback.bytes()
+    }
+
+    /// Counts a finished submission against the kept upload, readback,
+    /// multisample and stencil buffers, and destroys the ones unused for too
+    /// many.
     pub(crate) fn age_kept(&mut self) {
         for old in self.staged.tick() {
             self.destroy_staged(old);
         }
         let now = std::time::Instant::now();
+        if let Some(old) = self.readback.tick(now) {
+            self.destroy_staged(old);
+        }
         let (color, stencil) = (self.kept_color.tick(now), self.kept_stencil.tick(now));
         self.destroy_pass_buffers(color, stencil);
     }
 
-    /// Give back the upload buffers kept between submissions, and nothing
-    /// else: the kept multisample and stencil buffers and descriptor pools
-    /// stay, which [`Self::release_pass_buffers`] frees as well.
+    /// Give back the upload buffers kept between submissions and the buffer
+    /// kept for the next readback, and nothing else: the kept multisample and
+    /// stencil buffers and descriptor pools stay, which
+    /// [`Self::release_pass_buffers`] frees as well.
     ///
     /// The kept buffers are aged by finished submissions only, so a caller
-    /// that uploaded a large image and then stopped drawing holds them, up to
-    /// 32 MiB, until it calls this. The next upload allocates its own again.
-    /// One a deferred submission still uses is not among the kept, and is
+    /// that uploaded or read back a large image and then stopped drawing holds
+    /// them, up to 32 MiB of each and the blocks they are in, until it calls
+    /// this. The next upload or readback allocates its own again. One a deferred submission still uses is not among the kept, and is
     /// kept or freed when that submission's fence retires.
     pub fn release_upload_buffers(&mut self) {
         self.release_staged();
     }
 
-    /// Destroys every kept upload buffer.
+    /// Destroys every kept upload buffer, and the readback one.
     pub(crate) fn release_staged(&mut self) {
         for old in self.staged.drain() {
             self.destroy_staged(old);
         }
+        if let Some(old) = self.readback.drain() {
+            self.destroy_staged(old);
+        }
     }
 
-    fn destroy_staged(&mut self, staged: StagedBuffer) {
-        let _ = self.free(staged.allocation, MemoryLocation::CpuToGpu);
+    pub(crate) fn destroy_staged(&mut self, staged: StagedBuffer) {
+        let _ = self.free(staged.allocation, staged.location);
         // SAFETY: no submission is using it; see `release`.
         unsafe { self.raw_device().destroy_buffer(staged.buffer, None) };
     }
@@ -1248,6 +1269,8 @@ pub(crate) struct StagedBuffer {
     pub(crate) allocation: Allocation,
     /// The size it was made at, which is what it is kept and found again by.
     pub(crate) capacity: u64,
+    /// What its memory was asked for as, and is given back as.
+    pub(crate) location: MemoryLocation,
 }
 
 /// Every use an upload buffer is put to, so that one kept from any of them
