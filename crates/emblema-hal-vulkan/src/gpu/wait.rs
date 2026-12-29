@@ -12,10 +12,10 @@
 //! it waits, in slices, and the context takes it for writing to say the
 //! submission is over, before the fence goes. A fence that has signaled
 //! ends a wait at once, so a retire waits on a waiter only where it
-//! destroys a fence that has not: on a lost device, and in a context's
-//! teardown past its timeout. There it waits about a slice, given a lock
-//! that lets a writer in ahead of readers that arrive after it, which the
-//! standard library's is on Linux and does not promise to be.
+//! destroys a fence that has not: on a lost device. There it waits about a
+//! slice, given a lock that lets a writer in ahead of readers that arrive
+//! after it, which the standard library's is on Linux and does not promise
+//! to be.
 //!
 //! The device is not destroyed under a waiter either: what is watched is
 //! one of its owners (`crate::owner`), as a pipeline being built is, until
@@ -43,8 +43,7 @@ enum State {
     /// Submitted, and its fence not yet destroyed: the fence, and the
     /// device it is on.
     Open(Arc<DeviceOwner>, vk::Fence),
-    /// Over: the device finished it, or the context released it without,
-    /// as its teardown does once it has waited long enough.
+    /// Over: the device finished it.
     Finished,
     /// Over with the device, which was lost.
     Lost,
@@ -123,8 +122,7 @@ impl SubmissionWaiter {
     /// next call. Once released, the answer is how it was released, and
     /// can differ from the driver's before: a submission released because
     /// its device was lost is [`Error::DeviceLost`] even where the driver
-    /// had said it finished, and any other is finished, including one a
-    /// context's teardown released without the device ever finishing it.
+    /// had said it finished, and any other is finished.
     ///
     /// Asking takes a lock the context takes to release the submission.
     /// Where that release is waiting for another waiter, which it does only
