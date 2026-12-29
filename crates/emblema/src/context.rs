@@ -722,6 +722,54 @@ impl Context {
         }
     }
 
+    /// Start reading a surface back, as [`Self::read`] does, without waiting
+    /// for the device: for an application that goes on drawing meanwhile.
+    ///
+    /// The bytes are the surface's as it is at this call. It may be drawn
+    /// into, drawn from and destroyed at once; destroying it waits in a few
+    /// cases, one of them where something recorded since uses it. One whose
+    /// memory somebody else writes, as an imported buffer's producer does, is
+    /// not to be given back to them before the read is over. Take the
+    /// [`PendingRead`] to another thread to wait for the bytes there.
+    ///
+    /// On Vulkan up to eight may be pending, each until its handle is finished
+    /// with or dropped, and one more is [`Error::LimitExceeded`]. On GLES,
+    /// where a context belongs to one thread, this reads and waits as
+    /// [`Self::read`] does, and the handle has the bytes already.
+    pub fn read_deferred(&mut self, surface: &mut Surface) -> Result<PendingRead> {
+        match (self, surface) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Surface::Vulkan(texture)) => ctx
+                .read_texture_deferred(texture)
+                .map(|read| PendingRead(Reading::Vulkan(read))),
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Surface::Gles(texture)) => HalContext::read_texture(ctx, texture)
+                .map(|bytes| PendingRead(Reading::Here(bytes))),
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this surface was created by a different context",
+            )),
+        }
+    }
+
+    /// Start reading an image back, as [`Self::read_image`] does, on the
+    /// terms of [`Self::read_deferred`].
+    pub fn read_image_deferred(&mut self, image: &mut Image) -> Result<PendingRead> {
+        match (self, image) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Image::Vulkan(texture)) => ctx
+                .read_texture_deferred(texture)
+                .map(|read| PendingRead(Reading::Vulkan(read))),
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Image::Gles(texture)) => HalContext::read_texture(ctx, texture)
+                .map(|bytes| PendingRead(Reading::Here(bytes))),
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this image was created by a different context",
+            )),
+        }
+    }
+
     /// Release a surface.
     ///
     /// Explicit because the memory belongs to the context, which a surface
@@ -736,6 +784,61 @@ impl Context {
             (Self::Gles(ctx), Surface::Gles(texture)) => HalContext::destroy_texture(ctx, texture),
             #[allow(unreachable_patterns)]
             _ => {}
+        }
+    }
+}
+
+/// A surface or an image on its way to the host.
+///
+/// From [`Context::read_deferred`] and [`Context::read_image_deferred`]. It is
+/// `Send`, so that another thread can wait for the bytes and copy them out,
+/// which on a small board is most of what a read costs. Dropping it gives the
+/// read up without waiting. Once the context is dropped or has recovered from
+/// a lost device, a read still pending is an error.
+#[derive(Debug)]
+#[must_use = "a read that is dropped is given up"]
+pub struct PendingRead(Reading);
+
+enum Reading {
+    #[cfg(feature = "vulkan")]
+    Vulkan(emblema_hal_vulkan::PendingRead),
+    /// Read already.
+    #[cfg(feature = "gles")]
+    Here(Vec<u8>),
+}
+
+impl std::fmt::Debug for Reading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Not the bytes, which are a picture's worth.
+        f.write_str("Reading")
+    }
+}
+
+impl PendingRead {
+    /// Whether the bytes are here, waiting up to `timeout` for them. Zero
+    /// asks without waiting.
+    pub fn wait(&self, timeout: std::time::Duration) -> Result<bool> {
+        let _ = timeout;
+        match &self.0 {
+            #[cfg(feature = "vulkan")]
+            Reading::Vulkan(read) => read.wait(timeout),
+            #[cfg(feature = "gles")]
+            Reading::Here(_) => Ok(true),
+            #[allow(unreachable_patterns)]
+            _ => Err(no_backend(Vec::new())),
+        }
+    }
+
+    /// Wait for the bytes, up to ten seconds, and take them: what
+    /// [`Context::read`] returns.
+    pub fn finish(self) -> Result<Vec<u8>> {
+        match self.0 {
+            #[cfg(feature = "vulkan")]
+            Reading::Vulkan(read) => read.finish(),
+            #[cfg(feature = "gles")]
+            Reading::Here(bytes) => Ok(bytes),
+            #[allow(unreachable_patterns)]
+            _ => Err(no_backend(Vec::new())),
         }
     }
 }

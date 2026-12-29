@@ -982,6 +982,8 @@ impl VulkanContext {
                 "reading a level or slice nothing has written; its contents are undefined",
             ));
         }
+        // As what is recorded is, outside the time the copy itself is given.
+        self.wait_for_reads()?;
         let staging = self.gpu_create_buffer(StorageMode::HostVisible, size)?;
         let before = texture.layout.get();
         let submitted = self.begin_after_deferred().and_then(|cmd| {
@@ -1085,6 +1087,10 @@ impl VulkanContext {
         // A pass that samples it may be recorded and not have run.
         if self.recorded_uses(texture.image) {
             let _ = self.finish_recorded();
+        }
+        // Or have gone with a read nothing waited for.
+        if self.reads_use(texture.image) {
+            let _ = self.wait_for_reads();
         }
         self.gpu_reap();
         let Some(memory) = texture.memory.take() else {

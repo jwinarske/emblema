@@ -150,8 +150,8 @@ impl<T> Idle<T> {
 
 /// The buffer the last readback was copied into, kept for the next.
 ///
-/// One, since a readback is waited for and no two are under way at once, and
-/// since they repeat at one size where they repeat: an application exporting
+/// One, since reads that repeat do so at one size, and with one that nothing
+/// waits for (`crate::readback`) each has its own until it is over: an application exporting
 /// what it shows, or a test. Made and freed each time, a buffer that no block
 /// had room for was a block taken from the driver and given back for each
 /// read: on a Raspberry Pi 5, 7 MiB read with 16 MiB blocks took 14.0 ms, and

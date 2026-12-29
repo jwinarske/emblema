@@ -20355,3 +20355,32 @@ fn a_context_holds_memory_blocks_where_its_backend_places_memory() {
     let pixels = render(&mut ctx, canvas);
     assert_eq!(pixels[..4], [255, 255, 255, 255]);
 }
+
+/// A read nothing waited for gives what a read gives, from another thread,
+/// and of what was there when it was asked for (#633).
+#[test]
+fn a_deferred_read_is_of_the_picture_as_it_was() {
+    let Some(mut ctx) = context() else { return };
+    let mut surface = ctx
+        .create_surface(SIZE, PixelFormat::Rgba8Unorm)
+        .expect("surface");
+    let draw = |ctx: &mut Context, surface: &mut _, color| {
+        let mut canvas = Canvas::new(SIZE);
+        canvas.clear(color);
+        ctx.draw(surface, &canvas.finish()).expect("draw");
+    };
+    draw(&mut ctx, &mut surface, Color::BLACK);
+    let expected = ctx.read(&mut surface).expect("read");
+    let read = ctx.read_deferred(&mut surface).expect("start");
+    draw(&mut ctx, &mut surface, Color::WHITE);
+    let got = std::thread::spawn(move || {
+        assert!(read.wait(std::time::Duration::from_secs(10)).expect("wait"));
+        read.finish().expect("read")
+    });
+    assert_eq!(got.join().expect("the thread"), expected);
+
+    let mut image = surface.into_image();
+    let read = ctx.read_image_deferred(&mut image).expect("start");
+    ctx.destroy_image(image);
+    assert!(read.finish().expect("read").iter().all(|b| *b == 255));
+}

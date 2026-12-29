@@ -66,7 +66,7 @@ pub mod backend;
 pub mod context;
 
 pub use backend::{Backend, BackendPreference};
-pub use context::{Context, ContextConfig, Image, Surface};
+pub use context::{Context, ContextConfig, Image, PendingRead, Surface};
 
 // The drawing API, so an application depends on this crate alone.
 pub use emblema_core::{

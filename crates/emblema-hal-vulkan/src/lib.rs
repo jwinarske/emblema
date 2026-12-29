@@ -25,6 +25,7 @@ mod held;
 pub(crate) mod kept;
 pub(crate) mod materials;
 mod owner;
+pub(crate) mod readback;
 pub(crate) mod recorded;
 pub mod render;
 pub mod resource;
@@ -43,6 +44,7 @@ pub use device::{
 pub use fence::VulkanFence;
 pub use hal::VulkanHal;
 pub use held::MOST_HELD;
+pub use readback::{PendingRead, MOST_PENDING_READS, READ_TIMEOUT};
 pub use resource::VulkanTexture;
 pub use validation::{Validated, ValidationLog, ValidationMessage, ValidationSeverity};
 
