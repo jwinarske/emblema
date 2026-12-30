@@ -160,6 +160,15 @@ takes one, and turning this on is refused there.
   waits for the oldest read. For a texture destroyed after its read was started the
   bound is twice what it was, and where it has to wait it waits for the oldest reads,
   and no more than it takes, instead of for every one.
+- `emblema-hal-vulkan`: the multisample and stencil buffers of pictures read without
+  waiting are bounded for all of them together. A pass holds its buffers until it is
+  done, and only those of work not submitted yet were counted, so up to eight reads of
+  pictures with layers of many sizes could hold as many sets. Now a pass that needs a
+  buffer of another size waits for the oldest read where the buffers in use would take
+  more than 512 MiB, or an eighth of the device's memory if that is less, and reads
+  hold enough that nothing else uses. Layers of the same sizes share their buffers and
+  wait for nothing, as before. What one picture or the frames in flight take by
+  themselves is not bounded by this, nor are buffers kept for the next frame.
 - `emblema-hal-vulkan`: an image shared as a dma-buf, imported or made to be
   exported, is cleared by a pass where nothing is drawn into it, as a display frame
   is. It was cleared by a copy, which it was not made for: drawing a recording that

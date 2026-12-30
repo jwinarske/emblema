@@ -32,6 +32,12 @@ pub struct StencilBuffer {
 }
 
 impl StencilBuffer {
+    /// The bytes it takes of the blocks: none where its memory is lazily
+    /// allocated.
+    pub(crate) fn pooled_size(&self) -> u64 {
+        self.allocation.as_ref().map_or(0, Allocation::size)
+    }
+
     /// Its memory, where that is lazily allocated.
     pub(crate) fn lazy_memory(&self) -> Option<vk::DeviceMemory> {
         self.lazy.map(|(memory, _)| memory)
@@ -89,6 +95,15 @@ pub fn stencil_format(ctx: &VulkanContext) -> Result<vk::Format> {
     Err(Error::Unsupported(
         "no stencil attachment format; this device cannot clip by a path",
     ))
+}
+
+/// About how many bytes a sample of `format`, one of [`stencil_format`]'s, takes.
+pub(crate) fn texel_bytes(format: vk::Format) -> u64 {
+    match format {
+        vk::Format::S8_UINT => 1,
+        vk::Format::D24_UNORM_S8_UINT => 4,
+        _ => 8,
+    }
 }
 
 /// Allocate a stencil attachment matching a target.
