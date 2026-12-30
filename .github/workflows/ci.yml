@@ -603,7 +603,9 @@ jobs:
     runs-on: windows-11-arm
     # Longer than the Linux jobs: lavapipe renders the corpus on the CPU, so the
     # suite is slower here than on a GPU, or than a build-and-lint pass alone.
-    timeout-minutes: 60
+    # It also runs one test at a time (see "Test on lavapipe"): its tests took
+    # about 10 minutes run four at a time, so up to four times that run alone.
+    timeout-minutes: 90
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -735,8 +737,18 @@ jobs:
           $seed = [uint64]$env:GITHUB_RUN_ID * 16 + [uint64]$env:GITHUB_RUN_ATTEMPT
           "PROPTEST_RNG_SEED=$seed" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "generated tests are seeded with PROPTEST_RNG_SEED=$seed"
+      # One test at a time on this job: the validation layer reads a device
+      # freed by another thread's vkDestroyDevice through its last-used-device
+      # cache (#643, KhronosGroup/Vulkan-ValidationLayers#13966). The cache is
+      # per process and cargo runs test binaries one after another, so this
+      # keeps one test's device teardown from racing another test's calls. A
+      # test that destroys one device while its own threads call into another
+      # would still be exposed. Drop this once a fixed layer ships in the SDK
+      # installed above, and the longer timeout with it.
       - name: Test on lavapipe
         run: cargo test --workspace --exclude emblema-present-drm --exclude emblema-testkit --locked
+        env:
+          RUST_TEST_THREADS: 1
         # The per-test census the Linux job prints through `cargo xtask verify`
         # is not reachable here while that pulls in the Linux-only DRM crate; the
         # device and validation-layer guards above are what keep a run from
@@ -744,6 +756,8 @@ jobs:
       # Uncaptured, so that what a process writes before it aborts is here.
       - name: Test the testkit on lavapipe
         run: cargo test -p emblema-testkit --locked -- --nocapture
+        env:
+          RUST_TEST_THREADS: 1
       # The dump names the executable; the executable and its symbols are what
       # a debugger needs beside it. The stacks go to the log as well.
       - name: Keep the dumps
