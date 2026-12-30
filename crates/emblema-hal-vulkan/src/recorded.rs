@@ -106,11 +106,28 @@ impl VulkanContext {
         result
     }
 
+    /// [`Self::finish_recorded`], for a call that has no way to return its
+    /// error. What was recorded is given up where it fails, so somebody has to
+    /// be told: the next submission does, before it takes for drawn what never
+    /// was. A lost device needs no such note, as every call says so.
+    pub(crate) fn finish_recorded_or_tell_later(&mut self) {
+        if let Err(e) = self.finish_recorded() {
+            if !self.is_lost() {
+                self.untold.get_mut().get_or_insert(e);
+            }
+        }
+    }
+
+    /// The error [`Self::finish_recorded_or_tell_later`] kept, once.
+    pub(crate) fn tell_untold(&self) -> Result<()> {
+        self.untold.take().map_or(Ok(()), Err)
+    }
+
     /// [`Self::finish_recorded`] without the release, for a caller that has
     /// the context shared.
     pub(crate) fn flush_recorded(&self) -> Result<()> {
         if self.pending.borrow().is_empty() {
-            return Ok(());
+            return self.tell_untold();
         }
         // Given up where it can't be submitted, as it is where the submission
         // fails: the caller is told, and may go on to destroy what it reads.
@@ -141,6 +158,10 @@ impl VulkanContext {
         fence: vk::Fence,
     ) -> Result<()> {
         let taken = self.pending.take();
+        if let Err(e) = self.tell_untold() {
+            self.finished.borrow_mut().extend(taken);
+            return Err(e);
+        }
         let cmds: Vec<vk::CommandBuffer> = taken.iter().map(|r| r.cmd).chain(last).collect();
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         let device = self.raw_device();
@@ -251,6 +272,7 @@ impl VulkanContext {
     /// Release what was recorded and never submitted, with the rest.
     pub(crate) fn discard_recorded(&mut self) {
         let pending = std::mem::take(self.pending.get_mut());
+        self.untold.take();
         self.finished.get_mut().extend(pending);
         self.release_finished();
     }

@@ -20385,3 +20385,93 @@ fn a_deferred_read_is_of_the_picture_as_it_was() {
     ctx.destroy_image(image);
     assert!(read.finish().expect("read").iter().all(|b| *b == 255));
 }
+
+/// Drawn without waiting, a picture is the one its image made when it was
+/// drawn, whatever is done to the image next, and can be sampled at once.
+#[test]
+fn a_picture_drawn_without_waiting_is_the_same() {
+    let extent = Extent2D::new(64, 64);
+    let all = Rect::new(0.0, 0.0, 64.0, 64.0);
+    let texels = |v: u8| -> Vec<u8> { [v, 255 - v, 40, 255].repeat(64 * 64) };
+    let drawn = |tint: Color| {
+        let mut canvas = Canvas::new(extent);
+        canvas.clear(Color::BLACK);
+        canvas.save_layer(Layer::opacity(0.5));
+        canvas.draw_rect(all, &Paint::image(0, all)).expect("image");
+        canvas
+            .draw_circle(Vec2::new(32.0, 32.0), 12.0, &Paint::fill(tint))
+            .expect("circle");
+        canvas.restore();
+        canvas.finish()
+    };
+    let (first, second) = (drawn(Color::WHITE), drawn(Color::srgb(1.0, 0.2, 0.1, 1.0)));
+    for mut ctx in every_backend() {
+        let mut picture = |waits: bool| {
+            let format = PixelFormat::Rgba8Unorm;
+            let mut image = ctx.create_image(extent, format).expect("image");
+            ctx.write_image(&mut image, &texels(200)).expect("write");
+            let mut one = ctx.create_surface(extent, format).expect("surface");
+            let mut two = ctx.create_surface(extent, format).expect("surface");
+            if waits {
+                ctx.draw_with_images(&mut one, &first, &[&image])
+                    .expect("draw");
+            } else {
+                ctx.draw_deferred(&mut one, &first, &[&image])
+                    .expect("draw");
+            }
+            ctx.write_image(&mut image, &texels(10)).expect("write");
+            let one = one.into_image();
+            if waits {
+                ctx.draw_with_images(&mut two, &second, &[&one])
+                    .expect("draw");
+            } else {
+                ctx.draw_deferred(&mut two, &second, &[&one]).expect("draw");
+            }
+            ctx.destroy_image(one);
+            ctx.destroy_image(image);
+            let read = ctx.read_deferred(&mut two).expect("start");
+            ctx.destroy_surface(two);
+            read.finish().expect("read")
+        };
+        let want = picture(true);
+        assert!(want.chunks(4).any(|p| p != &want[..4]), "one flat color");
+        assert_eq!(picture(false), want);
+    }
+}
+
+/// Drawing without waiting makes no submission of its own, and the read that
+/// follows makes one for both.
+#[cfg(feature = "vulkan")]
+#[test]
+fn a_picture_drawn_without_waiting_goes_with_its_read() {
+    let Ok(mut ctx) = Context::new(BackendPreference::Vulkan) else {
+        return;
+    };
+    let submissions = |ctx: &Context| match ctx {
+        Context::Vulkan(vk) => vk.submissions(),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("Vulkan was asked for"),
+    };
+    let mut canvas = Canvas::new(SIZE);
+    canvas.clear(Color::BLACK);
+    canvas.save_layer(Layer::opacity(0.5));
+    canvas
+        .draw_circle(Vec2::new(60.0, 60.0), 30.0, &Paint::fill(Color::WHITE))
+        .expect("circle");
+    canvas.restore();
+    let recording = canvas.finish();
+    let mut surface = ctx
+        .create_surface(SIZE, PixelFormat::Rgba8Unorm)
+        .expect("surface");
+    // What a context makes once is made here.
+    ctx.draw(&mut surface, &recording).expect("draw");
+    let want = ctx.read(&mut surface).expect("read");
+    let before = submissions(&ctx);
+    ctx.draw_deferred(&mut surface, &recording, &[])
+        .expect("draw");
+    assert_eq!(submissions(&ctx), before, "the draw submitted");
+    let read = ctx.read_deferred(&mut surface).expect("start");
+    assert_eq!(submissions(&ctx) - before, 1);
+    assert_eq!(read.finish().expect("read"), want);
+    ctx.destroy_surface(surface);
+}

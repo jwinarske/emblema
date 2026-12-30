@@ -399,6 +399,69 @@ impl Context {
         }
     }
 
+    /// Draw a recording into a surface without waiting for the GPU, for a
+    /// picture that only later work on this context needs: one that is read
+    /// back with [`Self::read_deferred`], or sampled by another draw.
+    ///
+    /// On Vulkan [`Self::draw_with_images`] submits and waits until the GPU is
+    /// done, 6.6 ms for a 1280x1440 picture on a Raspberry Pi 5. This records
+    /// the picture, which goes to the GPU with the next submission the context
+    /// makes, whatever that is, and is drawn before it. Until that has finished
+    /// what it draws with is memory held. Where that would be too much it
+    /// submits and waits after all: for a picture of many large layers, about
+    /// 64 MiB of them or a thirty-second of the device's memory if that is
+    /// less, and for the first after dozens with layers, or of ten sizes. The
+    /// first draws of a context wait too, for what it makes once.
+    ///
+    /// Drawing into the surface again and writing to one of `images` are
+    /// ordered after it. So is destroying either before the picture is
+    /// submitted, or once a call that waits or a [`Self::read_deferred`] of the
+    /// surface has submitted it. Any other submission that nothing waits for,
+    /// a frame above all, can take it along: destroy them then only when that
+    /// has finished, as with what the frame itself draws. A read refused with
+    /// [`Error::LimitExceeded`] has submitted nothing, and leaves the picture
+    /// to whatever comes next; [`Self::read`] submits it and waits.
+    ///
+    /// Somebody else who writes the memory of an imported image is not ordered
+    /// after it. Give the buffer back to them once the picture has been waited
+    /// for.
+    ///
+    /// An error in running it is a later call's, whichever comes to submit
+    /// it, and is the loss of everything recorded by then. The surface holds
+    /// nothing in particular after it, and reading it again would return that
+    /// with no error: write its images again, whole, and draw it again from a
+    /// clear.
+    ///
+    /// On GLES this is [`Self::draw_with_images`], which waits for nothing
+    /// there.
+    pub fn draw_deferred(
+        &mut self,
+        surface: &mut Surface,
+        recording: &Recording,
+        images: &[&Image],
+    ) -> Result<()> {
+        match (self, surface) {
+            #[cfg(feature = "vulkan")]
+            (Self::Vulkan(ctx), Surface::Vulkan(texture)) => {
+                let images = vulkan_textures(images)?;
+                emblema_core::execute_recorded::<emblema_hal_vulkan::VulkanHal>(
+                    ctx, texture, recording, &images,
+                )
+            }
+            #[cfg(feature = "gles")]
+            (Self::Gles(ctx), Surface::Gles(texture)) => {
+                let images = gles_textures(images)?;
+                emblema_core::execute_recorded::<emblema_hal_gles::GlesHal>(
+                    ctx, texture, recording, &images,
+                )
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(Error::Unsupported(
+                "this surface was created by a different context",
+            )),
+        }
+    }
+
     /// Build what the first frame into a surface of `format` would build,
     /// ahead of it, for a frame that antialiases at `samples` (a canvas's
     /// count, four unless it was given another).

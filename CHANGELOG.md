@@ -115,6 +115,17 @@ the calling thread. Up to eight may be pending on Vulkan. On GLES, where a
 context belongs to one thread, the call reads and waits as before. In
 `emblema-hal-vulkan` it is `VulkanContext::read_texture_deferred`.
 
+**A picture can be drawn without waiting for the GPU.** `Context::draw_with_images`
+waits on Vulkan until the GPU has drawn the surface, which holds the thread that
+calls it. `Context::draw_deferred` records the picture, which goes to the GPU with
+the next submission the context makes, such as the read that
+`Context::read_deferred` starts. The images it draws may be written or destroyed
+before that, and after such a read; its documentation says when to wait. On a
+Raspberry Pi 5, drawing a still 1280x1440 picture to export it holds fl-engine's
+drawing thread for 0.5 ms where it held it for 7.2, and the bytes arrive as soon. A
+picture of many large layers can still be waited for. In `emblema-core` it is
+`execute_recorded`.
+
 **A second frame can wait in line for the display.** `DrmScanoutTarget` gives
 the display one frame at a time, and waits until it is shown before it gives the
 next, so one that takes too long holds up the one after.
@@ -134,6 +145,13 @@ takes one, and turning this on is refused there.
 
 ### Fixed
 
+- `emblema-hal-vulkan`: a submission that fails while a texture is destroyed is
+  reported, by the next submission. Destroying one can submit what was recorded, and
+  where that failed the pictures and uploads in it were dropped and nothing said so.
+- `emblema-hal-vulkan`: a texture whose submission failed can be cleared or written
+  whole again, and drawn again from a clear where it has no mip levels. One that had
+  been drawn, and whose read failed, can be read again. Each named a layout the texture
+  was not in.
 - `emblema-hal-vulkan`: a pass that clears its target waits for a copy still
   reading the target. Only a texture copied with `record_copy_texture`, and then
   drawn over before anything had waited for the copy, could meet this.

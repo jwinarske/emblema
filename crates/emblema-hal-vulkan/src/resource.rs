@@ -433,7 +433,8 @@ impl VulkanContext {
     /// and wait, and only where that uses the texture: one wrapped with
     /// [`Self::wrap_image`] or whose memory was imported or can be exported,
     /// since somebody else may use either next, and where much is being kept
-    /// already.
+    /// already. Where that submission fails, the next one returns its error,
+    /// and what was recorded for it is given up as well.
     pub fn destroy_texture(&mut self, texture: VulkanTexture) {
         // Released by the device that made it, which after a recovery is a
         // retired one; see `crate::generation`.
@@ -469,7 +470,7 @@ impl VulkanContext {
             return;
         }
         if let Some(texture) = self.hold_for_recorded(texture) {
-            let _ = self.finish_recorded();
+            self.finish_recorded_or_tell_later();
             self.free_texture(texture);
         }
     }
@@ -548,7 +549,8 @@ impl VulkanContext {
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
 
-        transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        transition_overwritten(&device, cmd, texture, to);
 
         let clear = vk::ClearColorValue { float32: color };
         // The count rather than `REMAINING_MIP_LEVELS`, which means the same
@@ -704,7 +706,12 @@ impl VulkanContext {
         let outcome = (|| {
             let cmd = self.begin_one_shot()?;
             recorded.cmd = cmd;
-            transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            if origin == [0, 0] && extent == texture.extent {
+                transition_overwritten(&device, cmd, texture, to);
+            } else {
+                transition_texture(&device, cmd, texture, to);
+            }
             let region = vk::BufferImageCopy::default()
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -919,8 +926,14 @@ impl VulkanContext {
         readback: &crate::render::StagedBuffer,
         size: u64,
     ) -> Result<Vec<u8>> {
+        let before = (texture.layout(), texture.acquire.get());
         let cmd = self.record_read(texture, readback)?;
-        self.submit_one_shot(cmd)?;
+        if let Err(e) = self.submit_one_shot(cmd) {
+            // The copy did not happen, nor what it did to the texture.
+            texture.layout.set(before.0);
+            texture.acquire.set(before.1);
+            return Err(e);
+        }
         // The submission was waited on, so the copy has completed and the
         // mapping is stable for the read.
         readback
@@ -1174,6 +1187,22 @@ pub(crate) fn transition_texture(
     }
 }
 
+/// [`transition_texture`], for a texture about to be written whole, every
+/// level of it: see [`transition_discarding`].
+fn transition_overwritten(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    texture: &VulkanTexture,
+    to: vk::ImageLayout,
+) {
+    if texture.acquire.get().is_some() {
+        transition_texture(device, cmd, texture, to);
+    } else {
+        let none = vk::PipelineStageFlags::empty();
+        transition_discarding(device, cmd, texture.image, texture.layout(), to, none);
+    }
+}
+
 /// Acquire an imported image from the foreign queue into `family`, moving
 /// it to `to`.
 ///
@@ -1251,7 +1280,37 @@ pub(crate) fn transition_after(
     to: vk::ImageLayout,
     after: vk::PipelineStageFlags,
 ) {
-    let (src_stage, src_access) = source_scope(from);
+    barrier(device, cmd, image, from, (from, to), after);
+}
+
+/// [`transition_after`], for an image about to be written whole: it waits for
+/// what `from` says, and does not count on the image being in it.
+///
+/// It is not where the submission that would have moved it was given up. The
+/// layout is tracked as things are recorded, and nothing puts it back then.
+pub(crate) fn transition_discarding(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    after: vk::PipelineStageFlags,
+) {
+    let layouts = (vk::ImageLayout::UNDEFINED, to);
+    barrier(device, cmd, image, from, layouts, after);
+}
+
+/// The barrier of both: `was` says what it waits for, and `layouts` are the
+/// ones it names.
+fn barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    was: vk::ImageLayout,
+    (from, to): (vk::ImageLayout, vk::ImageLayout),
+    after: vk::PipelineStageFlags,
+) {
+    let (src_stage, src_access) = source_scope(was);
     let src_stage = src_stage | after;
     let (dst_stage, dst_access) = destination_scope(to);
 

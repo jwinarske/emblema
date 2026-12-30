@@ -263,7 +263,10 @@ impl HalFence for VulkanFence {
 mod tests {
     use super::*;
     use crate::{DevicePreference, Validated};
-    use emblema_hal::{Batch, Error, Extent2D, PassDescriptor, PixelFormat, TextureDescriptor};
+    use emblema_hal::{
+        Batch, BlendMode, Error, Extent2D, Material, PassDescriptor, PixelFormat,
+        TextureDescriptor, TileMode,
+    };
     use std::cell::Cell;
 
     thread_local! {
@@ -274,6 +277,8 @@ mod tests {
         static ANSWER: Cell<vk::Result> =
             const { Cell::new(vk::Result::ERROR_OUT_OF_HOST_MEMORY) };
         static REAL: Cell<Option<Real>> = const { Cell::new(None) };
+        /// How many submissions are still to fail.
+        static REFUSED: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The driver's own.
@@ -282,6 +287,23 @@ mod tests {
         wait_for_fences: vk::PFN_vkWaitForFences,
         device_wait_idle: vk::PFN_vkDeviceWaitIdle,
         get_fence_status: vk::PFN_vkGetFenceStatus,
+        queue_submit: vk::PFN_vkQueueSubmit,
+    }
+
+    unsafe extern "system" fn queue_submit(
+        queue: vk::Queue,
+        count: u32,
+        submits: *const vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+    ) -> vk::Result {
+        let refused = REFUSED.get();
+        REFUSED.set(refused.saturating_sub(1));
+        if refused > 0 {
+            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        let real = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        unsafe { (real.queue_submit)(queue, count, submits, fence) }
     }
 
     fn fails() -> bool {
@@ -333,7 +355,9 @@ mod tests {
             wait_for_fences: first.wait_for_fences,
             device_wait_idle: first.device_wait_idle,
             get_fence_status: first.get_fence_status,
+            queue_submit: first.queue_submit,
         }));
+        first.queue_submit = queue_submit;
         first.wait_for_fences = wait_for_fences;
         first.device_wait_idle = device_wait_idle;
         first.get_fence_status = get_fence_status;
@@ -392,6 +416,149 @@ mod tests {
         }
         assert!(!ctx.is_lost());
         failing(2, || ctx.mark_lost());
+        ctx.destroy_texture(texture);
+    }
+
+    /// Destroying a texture can submit what was recorded, and returns nothing.
+    /// Where that fails the pictures recorded are never drawn, which whoever
+    /// reads one next has to be told; and one can then be drawn again.
+    #[test]
+    fn a_submission_that_fails_unseen_is_told_later() {
+        let Some(mut ctx) = short() else { return };
+        let new = |ctx: &mut Validated| {
+            ctx.create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture")
+        };
+        let pass = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        let mut drawing = Batch::new();
+        drawing
+            .push(
+                &[[0.0, 0.0], [4.0, 0.0], [0.0, 4.0]],
+                &[0, 1, 2],
+                Material::solid([1.0, 0.0, 0.0, 1.0]),
+                BlendMode::SrcOver,
+            )
+            .expect("push");
+        let mut picture = new(&mut ctx);
+        ctx.clear_texture(&mut picture, [0.0, 1.0, 0.0, 1.0])
+            .expect("clear");
+        let mut other = new(&mut ctx);
+        for (at, by) in ["a deferred read", "a read", "a frame", "nothing recorded"]
+            .into_iter()
+            .enumerate()
+        {
+            // One that draws and one that only clears leave a texture in
+            // different layouts, and each is drawn again as the other.
+            let (first, again) = if at % 2 == 0 {
+                (&drawing, &Batch::new())
+            } else {
+                (&Batch::new(), &drawing)
+            };
+            ctx.record_batch_textured(&mut picture, first, pass, &[])
+                .expect("record");
+            REFUSED.set(1);
+            // Up to the bound on what is held for recordings, and past it,
+            // which leaves nothing recorded.
+            for _ in 0..80 {
+                if REFUSED.get() == 0 {
+                    break;
+                }
+                let mut layer = new(&mut ctx);
+                ctx.record_batch_textured(&mut layer, &Batch::new(), pass, &[])
+                    .expect("record");
+                ctx.destroy_texture(layer);
+            }
+            assert_eq!(REFUSED.get(), 0, "something was submitted");
+            let told = match by {
+                "a deferred read" => ctx.read_texture_deferred(&mut picture).map(|_| ()),
+                "a read" => ctx.read_texture(&mut picture).map(|_| ()),
+                "a frame" => ctx
+                    .submit_batch_deferred(&mut other, &drawing, pass)
+                    .map(|_| ()),
+                _ => ctx.finish_recorded(),
+            };
+            assert!(told.is_err(), "{by}: the picture was never drawn");
+            assert!(!ctx.is_lost());
+            // Told once, and drawn again from a clear.
+            ctx.record_batch_textured(&mut picture, again, pass, &[])
+                .expect("record");
+            let bytes = ctx.read_texture(&mut picture).expect("read");
+            assert_eq!(bytes[..4], [255, 0, 0, 255]);
+            // A read that fails leaves it as it was.
+            ctx.submit_batch_textured(&mut picture, &drawing, pass, &[])
+                .expect("draw");
+            REFUSED.set(1);
+            assert!(ctx.read_texture(&mut picture).is_err());
+            assert_eq!(ctx.read_texture(&mut picture).expect("read"), bytes);
+        }
+        // An image a lost picture would have sampled can be written again.
+        let mut image = ctx
+            .create_texture(&TextureDescriptor::sampled(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("image");
+        let texels = [0, 0, 255, 255].repeat(256);
+        ctx.write_texture(&mut image, &texels).expect("write");
+        let mut sampling = Batch::new();
+        sampling
+            .push(
+                &[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]],
+                &[0, 1, 2],
+                Material::Image {
+                    // Of one color, so where it is read does not matter.
+                    to_local: [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 1.0, 0.0],
+                    slot: 0,
+                    alpha: 1.0,
+                    tile: [TileMode::Clamp; 2],
+                    sampling: emblema_hal::Sampling::Linear,
+                    source: [0.0, 0.0, 1.0, 1.0],
+                    tint: [1.0; 4],
+                },
+                BlendMode::Src,
+            )
+            .expect("push");
+        REFUSED.set(1);
+        ctx.submit_batch_textured(&mut picture, &sampling, pass, &[&image])
+            .expect_err("refused");
+        ctx.write_texture(&mut image, &texels).expect("write");
+        ctx.submit_batch_textured(&mut picture, &sampling, pass, &[&image])
+            .expect("draw");
+        assert_eq!(
+            ctx.read_texture(&mut picture).expect("read")[..4],
+            [0, 0, 255, 255]
+        );
+        for texture in [image, other, picture] {
+            ctx.destroy_texture(texture);
+        }
+        assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+    }
+
+    /// The first texture of the `gpu` module's can submit what was recorded,
+    /// and not only for itself.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn an_upload_lost_making_a_gpu_texture_is_an_error() {
+        use crate::gpu;
+        let Some(mut ctx) = short() else { return };
+        ctx.loses_pending_barriers = true;
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::sampled(
+                Extent2D::new(16, 16),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        ctx.record_write_texture(&mut texture, &[77; 16 * 16 * 4])
+            .expect("write");
+        let desc = gpu::TextureDescriptor::sampled(gpu::PixelFormat::R8G8B8A8Unorm, 4, 4);
+        REFUSED.set(1);
+        assert!(ctx.gpu_create_texture(&desc).is_err());
+        assert_eq!(REFUSED.get(), 0);
+        let made = ctx.gpu_create_texture(&desc).expect("the next");
+        ctx.gpu_destroy_texture(made);
         ctx.destroy_texture(texture);
     }
 

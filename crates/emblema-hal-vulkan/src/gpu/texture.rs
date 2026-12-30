@@ -1086,7 +1086,7 @@ impl VulkanContext {
         self.release_finished();
         // A pass that samples it may be recorded and not have run.
         if self.recorded_uses(texture.image) {
-            let _ = self.finish_recorded();
+            self.finish_recorded_or_tell_later();
         }
         // Or have gone with a read nothing waited for.
         if self.reads_use(texture.image) {

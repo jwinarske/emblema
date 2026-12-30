@@ -8,8 +8,8 @@
 
 use emblema_core::execute::Transient;
 use emblema_core::{
-    execute, execute_deferred, execute_layers, resolve_sources, Canvas, Color, GradientStop, Layer,
-    Paint, Recording, Rect,
+    execute, execute_deferred, execute_layers, execute_recorded, resolve_sources, Canvas, Color,
+    GradientStop, Layer, Paint, Recording, Rect,
 };
 use emblema_geometry::{Path, PathBuilder};
 use emblema_hal::{Extent2D, HalFence, PixelFormat, TextureDescriptor, FRAME_WAIT_TIMEOUT};
@@ -180,6 +180,47 @@ fn a_frame_with_layers_is_one_submission() {
         ctx.retire_fence(fence);
         transient.destroy(&mut ctx);
         assert_eq!(ctx.read_texture(&mut target).expect("read"), want);
+        ctx.destroy_texture(target);
+    }
+    assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+}
+
+/// A frame recorded whole submits nothing by itself, and goes with a read that
+/// does not wait. All it drew with can be destroyed before that and after.
+#[test]
+fn a_recorded_frame_goes_with_the_read_that_follows() {
+    let Some(mut ctx) = context() else { return };
+    for samples in samples_of(&ctx) {
+        let recording = frame(samples, 0.0);
+        let want = waited_for(&mut ctx, &recording);
+        for _ in 0..3 {
+            let mut target = surface(&mut ctx);
+            let before = ctx.submissions();
+            execute_recorded::<VulkanHal>(&mut ctx, &mut target, &recording, &[]).expect("frame");
+            assert_eq!(ctx.submissions(), before, "recording it submitted");
+            let read = ctx.read_texture_deferred(&mut target).expect("start");
+            assert_eq!(ctx.submissions() - before, 1);
+            ctx.destroy_texture(target);
+            assert_eq!(read.finish().expect("read"), want);
+        }
+        // An image it draws, destroyed as soon as it is recorded.
+        for _ in 0..2 {
+            let mut target = surface(&mut ctx);
+            let image = filled(&mut ctx, 120);
+            execute_recorded::<VulkanHal>(&mut ctx, &mut target, &image_pass(), &[&image])
+                .expect("frame");
+            ctx.destroy_texture(image);
+            let read = ctx.read_texture_deferred(&mut target).expect("start");
+            ctx.destroy_texture(target);
+            assert_eq!(read.finish().expect("read")[0], 120);
+        }
+        // Drawn over before anything ran, and then given up.
+        let mut target = surface(&mut ctx);
+        execute_recorded::<VulkanHal>(&mut ctx, &mut target, &frame(samples, 18.0), &[])
+            .expect("under");
+        execute_recorded::<VulkanHal>(&mut ctx, &mut target, &recording, &[]).expect("over");
+        assert_eq!(ctx.read_texture(&mut target).expect("read"), want);
+        execute_recorded::<VulkanHal>(&mut ctx, &mut target, &recording, &[]).expect("frame");
         ctx.destroy_texture(target);
     }
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());

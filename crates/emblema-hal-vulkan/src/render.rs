@@ -1011,7 +1011,14 @@ impl VulkanContext {
                 } else {
                     vk::PipelineStageFlags::empty()
                 };
-                transition_after(
+                // A pass that clears an only level keeps nothing of it.
+                let discards = pass.clear.is_some() && target.mip_levels == 1;
+                let transition = if discards {
+                    crate::resource::transition_discarding
+                } else {
+                    transition_after
+                };
+                transition(
                     device,
                     cmd,
                     target.raw_image(),
