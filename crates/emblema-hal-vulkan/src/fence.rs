@@ -1056,8 +1056,11 @@ mod tests {
             .expect("texture");
         ANSWER.set(vk::Result::ERROR_UNKNOWN);
         let texels = vec![7; (size * size * 4) as usize];
+        // The write looks for what is finished too, itself among it.
+        SLOW.set(true);
         ctx.gpu_write_texture(&texture, 0, 0, &texels)
             .expect("write");
+        SLOW.set(false);
         assert_eq!(ctx.gpu_adopted_count(), 1);
         // The look for what is finished asks once, and fails.
         failing(4, || ctx.gpu_drain());
