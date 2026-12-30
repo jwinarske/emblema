@@ -99,7 +99,7 @@ pub(crate) struct InFlight {
 impl InFlight {
     /// Whether the device may still be using `image` for this.
     fn uses(&self, image: vk::Image) -> bool {
-        self.recorded.iter().any(|r| r.images.contains(&image))
+        self.recorded.iter().any(|r| r.uses(image))
     }
 }
 
@@ -249,14 +249,9 @@ impl VulkanContext {
                 });
             }
         };
-        let before = (texture.layout(), texture.acquire.get());
         let (fence, recorded) = match self.submit_read(texture, &buffer) {
             Ok(submitted) => submitted,
             Err(e) => {
-                // The copy did not happen, and what it did to the texture is
-                // taken back.
-                texture.layout.set(before.0);
-                texture.acquire.set(before.1);
                 self.destroy_staged(buffer);
                 self.release_finished();
                 return Err(e);
@@ -290,8 +285,8 @@ impl VulkanContext {
         // SAFETY: a plain fence of this device's.
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| backend_err("create_fence", e))?;
-        let cmd = match self.record_read(texture, buffer) {
-            Ok(cmd) => cmd,
+        let last = match self.record_read(texture, buffer) {
+            Ok(last) => last,
             Err(e) => {
                 // SAFETY: never submitted.
                 unsafe { device.destroy_fence(fence, None) };
@@ -299,11 +294,8 @@ impl VulkanContext {
             }
         };
         let mut recorded = self.pending.take();
-        recorded.push(Recorded {
-            cmd,
-            images: vec![texture.raw_image()],
-            ..Default::default()
-        });
+        let cmd = last.cmd;
+        recorded.push(last);
         // SAFETY: `cmd` is recording.
         let ended = unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| backend_err("end_command_buffer", e));
@@ -319,7 +311,7 @@ impl VulkanContext {
         match submitted {
             Ok(()) => Ok((fence, recorded)),
             Err(e) => {
-                self.finished.get_mut().extend(recorded);
+                self.give_up_recorded(recorded);
                 // SAFETY: nothing was submitted that would signal it.
                 unsafe { device.destroy_fence(fence, None) };
                 Err(e)

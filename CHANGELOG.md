@@ -148,10 +148,10 @@ takes one, and turning this on is refused there.
 - `emblema-hal-vulkan`: a submission that fails while a texture is destroyed is
   reported, by the next submission. Destroying one can submit what was recorded, and
   where that failed the pictures and uploads in it were dropped and nothing said so.
-- `emblema-hal-vulkan`: a texture whose submission failed can be cleared or written
-  whole again, and drawn again from a clear where it has no mip levels. One that had
-  been drawn, and whose read failed, can be read again. Each named a layout the texture
-  was not in.
+- `emblema-hal-vulkan`: every texture that work used can go on being used after its
+  submission failed, holding what it held before: one drawn into, sampled, copied,
+  written or read. The next use named a layout the texture was not in, which is
+  undefined, and returned no error.
 - `emblema-hal-vulkan`: a pass that clears its target waits for a copy still
   reading the target. Only a texture copied with `record_copy_texture`, and then
   drawn over before anything had waited for the copy, could meet this.

@@ -384,8 +384,7 @@ impl VulkanContext {
             memory: TextureMemory::Dedicated(memory),
             extent,
             format,
-            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-            acquire: std::cell::Cell::new(None),
+            tracked: crate::tracked::Tracked::new(vk::ImageLayout::UNDEFINED, None),
             // An exportable image is scanned out, not sampled, and a modifier
             // negotiated with another device says nothing about a chain.
             mip_levels: 1,
@@ -713,11 +712,13 @@ impl VulkanContext {
             // Created `UNDEFINED`, as an external image has to be, and
             // recorded so. A sampled import owes a foreign acquire instead
             // where the device can make one; a render target is drawn over.
-            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-            acquire: std::cell::Cell::new(match imported {
-                Imported::Sampled if foreign => Some(self.queue_family_index()),
-                _ => None,
-            }),
+            tracked: crate::tracked::Tracked::new(
+                vk::ImageLayout::UNDEFINED,
+                match imported {
+                    Imported::Sampled if foreign => Some(self.queue_family_index()),
+                    _ => None,
+                },
+            ),
             mip_levels: 1,
             multisampled: false,
             usage: match imported {

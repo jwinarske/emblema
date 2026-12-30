@@ -6,6 +6,8 @@
 //! capability" into "the device produced these pixels".
 
 use crate::device::VulkanContext;
+use crate::recorded::Recorded;
+use crate::tracked::{Tracked, Used};
 use ash::vk;
 use emblema_hal::{Error, Extent2D, PixelFormat, Result, TextureDescriptor, TextureUsage};
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
@@ -22,25 +24,22 @@ pub struct VulkanTexture {
     pub(crate) memory: TextureMemory,
     pub(crate) extent: Extent2D,
     pub(crate) format: PixelFormat,
-    /// The layout the image is currently in, so the next operation knows what
-    /// to transition from.
-    /// The layout the image is currently in.
+    /// The layout the image is in once everything recorded so far has run, so
+    /// the next operation knows what to transition from, and the queue family
+    /// to acquire it into from `VK_QUEUE_FAMILY_FOREIGN_EXT` at its first
+    /// transition, where it has to be and that is not recorded yet.
     ///
-    /// Behind a cell because this tracks device-side state, not anything Rust
+    /// Changed through a shared borrow because this tracks device-side state, not anything Rust
     /// aliasing rules are about: a texture being *sampled* is borrowed shared,
     /// and getting it into a readable layout is a transition the recorder has
     /// to make and record. Requiring a unique borrow for that would mean a
     /// batch could sample only one texture at a time.
-    pub(crate) layout: std::cell::Cell<vk::ImageLayout>,
-    /// The queue family to acquire the image into from
-    /// `VK_QUEUE_FAMILY_FOREIGN_EXT`, at its first transition; `None` once
-    /// that is recorded, and for every image this device made.
     ///
     /// A dma-buf imported to be sampled holds another producer's frame. An
     /// external image must be created `UNDEFINED`, and a transition out of
     /// `UNDEFINED` may discard what it holds; an ownership acquire from the
     /// foreign queue is what the specification says keeps it.
-    pub(crate) acquire: std::cell::Cell<Option<u32>>,
+    pub(crate) tracked: Tracked,
     pub(crate) usage: TextureUsage,
     /// How many mip levels the image was allocated with, the image included.
     pub(crate) mip_levels: u32,
@@ -98,8 +97,7 @@ impl VulkanTexture {
             memory: TextureMemory::Borrowed,
             extent,
             format,
-            layout: std::cell::Cell::new(layout),
-            acquire: std::cell::Cell::new(None),
+            tracked: Tracked::new(layout, None),
             // A swapchain image is one level. Nothing here allocated it, so
             // nothing here may claim it holds more than it was handed.
             mip_levels: 1,
@@ -143,7 +141,7 @@ impl VulkanTexture {
     }
 
     pub(crate) fn layout(&self) -> vk::ImageLayout {
-        self.layout.get()
+        self.tracked.layout()
     }
 
     /// What it takes from the context's blocks of memory, if it does.
@@ -176,7 +174,7 @@ impl VulkanTexture {
 
     /// Record a layout change made by an operation outside this module.
     pub(crate) fn set_layout(&self, layout: vk::ImageLayout) {
-        self.layout.set(layout);
+        self.tracked.set_layout(layout);
     }
 
     /// Assert the layout this image is *actually* in, after work outside emblema put it there.
@@ -203,7 +201,7 @@ impl VulkanTexture {
     ///
     /// [`VulkanContext::raw_device`]: crate::VulkanContext::raw_device
     pub fn assume_layout(&self, layout: vk::ImageLayout) {
-        self.layout.set(layout);
+        self.tracked.set_layout(layout);
     }
 
     /// Bytes a tightly packed readback of this texture occupies.
@@ -299,8 +297,7 @@ impl VulkanContext {
             memory: TextureMemory::Pooled(allocation),
             extent: desc.extent,
             format: desc.format,
-            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-            acquire: std::cell::Cell::new(None),
+            tracked: Tracked::new(vk::ImageLayout::UNDEFINED, None),
             usage: desc.usage,
             mip_levels: desc.mip_levels.max(1),
             multisampled: desc.sample_count > 1,
@@ -378,8 +375,7 @@ impl VulkanContext {
             memory,
             extent,
             format,
-            layout: std::cell::Cell::new(vk::ImageLayout::UNDEFINED),
-            acquire: std::cell::Cell::new(None),
+            tracked: Tracked::new(vk::ImageLayout::UNDEFINED, None),
             usage: TextureUsage {
                 render_target: true,
                 ..TextureUsage::default()
@@ -525,10 +521,10 @@ impl VulkanContext {
         }
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
+        let recorded = Recorded::using(cmd, [texture]);
         transition_texture(&device, cmd, texture, vk::ImageLayout::PRESENT_SRC_KHR);
-        self.submit_one_shot(cmd)?;
         texture.set_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-        Ok(())
+        self.submit_one_shot(recorded)
     }
 
     /// Clear a texture to a solid color, and wait for it.
@@ -548,6 +544,7 @@ impl VulkanContext {
         texture.check_not_lent()?;
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
+        let recorded = Recorded::using(cmd, [&*texture]);
 
         let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         transition_overwritten(&device, cmd, texture, to);
@@ -571,15 +568,10 @@ impl VulkanContext {
                 &[range],
             );
         }
-        texture.layout.set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        texture.set_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
-        let recorded = crate::recorded::Recorded {
-            cmd,
-            images: vec![texture.image],
-            ..Default::default()
-        };
         if let Err(e) = unsafe { device.end_command_buffer(cmd) } {
-            self.release_recorded(recorded);
+            self.abandon(recorded);
             return Err(backend_err("end_command_buffer", e));
         }
         self.keep_recorded(recorded);
@@ -695,10 +687,7 @@ impl VulkanContext {
         pixels: &[u8],
     ) -> Result<()> {
         let device = self.raw_device().clone();
-        let mut recorded = crate::recorded::Recorded {
-            images: vec![texture.image],
-            ..Default::default()
-        };
+        let mut recorded = Recorded::default();
         let staged = self.upload(pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
         let buffer = staged.buffer;
         recorded.buffers.push(staged);
@@ -706,6 +695,7 @@ impl VulkanContext {
         let outcome = (|| {
             let cmd = self.begin_one_shot()?;
             recorded.cmd = cmd;
+            recorded.used = vec![Used::new(texture)];
             let to = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
             if origin == [0, 0] && extent == texture.extent {
                 transition_overwritten(&device, cmd, texture, to);
@@ -740,7 +730,7 @@ impl VulkanContext {
                     &[region],
                 );
             }
-            texture.layout.set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            texture.set_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // In the same submission as the copy that fed it, so the chain is
             // never a submission behind the level it was built from.
             generate_mipmaps(&device, cmd, texture);
@@ -753,7 +743,7 @@ impl VulkanContext {
                 Ok(())
             }
             Err(e) => {
-                self.release_recorded(recorded);
+                self.abandon(recorded);
                 Err(e)
             }
         }
@@ -826,15 +816,13 @@ impl VulkanContext {
             return Ok(());
         }
         let device = self.raw_device().clone();
-        let mut recorded = crate::recorded::Recorded {
-            images: vec![source.image, target.image],
-            ..Default::default()
-        };
+        let mut recorded = Recorded::default();
         let outcome = (|| {
             let cmd = self.begin_one_shot()?;
             recorded.cmd = cmd;
+            recorded.used = vec![Used::new(source), Used::new(target)];
             transition_texture(&device, cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            source.layout.set(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            source.set_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             transition_texture(&device, cmd, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             let level = vk::ImageSubresourceLayers::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -861,7 +849,7 @@ impl VulkanContext {
                     &[region],
                 );
             }
-            target.layout.set(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            target.set_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // As a write does: the chain in the submission that fed it.
             generate_mipmaps(&device, cmd, target);
             unsafe { device.end_command_buffer(cmd) }
@@ -873,7 +861,7 @@ impl VulkanContext {
                 Ok(())
             }
             Err(e) => {
-                self.release_recorded(recorded);
+                self.abandon(recorded);
                 Err(e)
             }
         }
@@ -926,14 +914,8 @@ impl VulkanContext {
         readback: &crate::render::StagedBuffer,
         size: u64,
     ) -> Result<Vec<u8>> {
-        let before = (texture.layout(), texture.acquire.get());
-        let cmd = self.record_read(texture, readback)?;
-        if let Err(e) = self.submit_one_shot(cmd) {
-            // The copy did not happen, nor what it did to the texture.
-            texture.layout.set(before.0);
-            texture.acquire.set(before.1);
-            return Err(e);
-        }
+        let recorded = self.record_read(texture, readback)?;
+        self.submit_one_shot(recorded)?;
         // The submission was waited on, so the copy has completed and the
         // mapping is stable for the read.
         readback
@@ -951,9 +933,10 @@ impl VulkanContext {
         &self,
         texture: &VulkanTexture,
         readback: &crate::render::StagedBuffer,
-    ) -> Result<vk::CommandBuffer> {
+    ) -> Result<Recorded> {
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
+        let recorded = Recorded::using(cmd, [texture]);
         transition_texture(&device, cmd, texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         let region = vk::BufferImageCopy::default()
             .image_subresource(
@@ -993,8 +976,8 @@ impl VulkanContext {
                 &[],
             );
         }
-        texture.layout.set(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        Ok(cmd)
+        texture.set_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        Ok(recorded)
     }
 
     /// A buffer to copy a texture into and read on the host.
@@ -1181,7 +1164,7 @@ pub(crate) fn transition_texture(
     texture: &VulkanTexture,
     to: vk::ImageLayout,
 ) {
-    match texture.acquire.take() {
+    match texture.tracked.take_acquire() {
         Some(family) => acquire_from_foreign(device, cmd, texture.image, family, to),
         None => transition(device, cmd, texture.image, texture.layout(), to),
     }
@@ -1195,7 +1178,7 @@ fn transition_overwritten(
     texture: &VulkanTexture,
     to: vk::ImageLayout,
 ) {
-    if texture.acquire.get().is_some() {
+    if texture.tracked.acquire().is_some() {
         transition_texture(device, cmd, texture, to);
     } else {
         let none = vk::PipelineStageFlags::empty();
@@ -1284,10 +1267,7 @@ pub(crate) fn transition_after(
 }
 
 /// [`transition_after`], for an image about to be written whole: it waits for
-/// what `from` says, and does not count on the image being in it.
-///
-/// It is not where the submission that would have moved it was given up. The
-/// layout is tracked as things are recorded, and nothing puts it back then.
+/// what `from` says, and keeps nothing of what the image held.
 pub(crate) fn transition_discarding(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
