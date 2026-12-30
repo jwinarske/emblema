@@ -307,7 +307,7 @@ impl VulkanContext {
         // SAFETY: `cmd` is recording.
         let ended = unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| backend_err("end_command_buffer", e));
-        let submitted = ended.and_then(|()| {
+        let submitted = ended.and_then(|()| self.tell_untold()).and_then(|()| {
             let cmds: Vec<vk::CommandBuffer> = recorded.iter().map(|r| r.cmd).collect();
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             self.count_submission();

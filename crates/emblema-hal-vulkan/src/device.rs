@@ -922,6 +922,9 @@ pub struct VulkanContext {
     /// How many times this context has reached the queue; see
     /// [`Self::submissions`].
     pub(crate) submitted: std::cell::Cell<u64>,
+    /// Why recordings were given up in a call that returns no error, for the
+    /// next submission to return: see [`Self::finish_recorded_or_tell_later`].
+    pub(crate) untold: std::cell::RefCell<Option<Error>>,
     /// Submitted and waited for, and not released yet.
     pub(crate) finished: std::cell::RefCell<Vec<crate::recorded::Recorded>>,
     /// What is drawn into an imported dma-buf is in its memory; see
@@ -1474,6 +1477,7 @@ impl VulkanContext {
             samples_destination: on(Workaround::SampleDestination),
             shades_masks: on(Workaround::ShadeStencilMasks),
             pending: Default::default(),
+            untold: Default::default(),
             submitted: Default::default(),
             finished: Default::default(),
             #[cfg(all(unix, feature = "dma-buf"))]
@@ -2514,6 +2518,7 @@ impl VulkanContext {
         Option<vk::Semaphore>,
         Option<ash::khr::external_semaphore_fd::Device>,
     )> {
+        self.tell_untold()?;
         // The fence is plain: it is what decides when this submission's
         // resources may be released, and exporting would reset it.
         let info = vk::FenceCreateInfo::default();
@@ -2657,11 +2662,16 @@ impl VulkanContext {
     /// has to come before that module has submitted anything, which takes a
     /// texture. Not with the context, which takes no memory ahead of use.
     ///
-    /// Only a lost device is an error. Without the image the barrier is
+    /// Only a lost device is an error of the image's. Without it the barrier is
     /// slower, and not wrong.
     #[cfg(feature = "gpu")]
     pub(crate) fn ready_for_lost_barriers(&mut self) -> Result<()> {
         if self.loses_pending_barriers {
+            if self.placeholder.is_none() {
+                // Making it submits what is recorded, and that failing is an
+                // error of its own.
+                self.finish_recorded()?;
+            }
             if let Err(Error::DeviceLost) = self.placeholder_texture() {
                 return Err(Error::DeviceLost);
             }

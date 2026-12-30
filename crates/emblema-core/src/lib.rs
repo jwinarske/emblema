@@ -25,8 +25,8 @@ pub use canvas::{
 pub use color::{Color, ColorSpace};
 pub use emblema_text::{Atlas, AtlasError, AtlasRect, Coverage, GlyphKey, PositionedGlyph};
 pub use execute::{
-    execute, execute_deferred, execute_layers, render_offscreen, render_offscreen_into,
-    resolve_sources,
+    execute, execute_deferred, execute_layers, execute_recorded, render_offscreen,
+    render_offscreen_into, resolve_sources,
 };
 pub use paint::{GradientStop, ImageFilter, MaskBlurStyle, Paint, Shader, Style};
 pub use vertices::{SourceRect, Sprite, VertexMode, Vertices};

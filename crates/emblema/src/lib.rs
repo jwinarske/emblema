@@ -108,7 +108,9 @@ pub use emblema_hal::{Fourcc, Modifier};
 /// texture the caller got from somewhere else. Without this the presentation
 /// path re-exported above reached a swapchain and then had nothing to draw into
 /// its images with, which is a window a caller can open and not fill.
-pub use emblema_core::{execute, execute_deferred, execute_layers, render_offscreen};
+pub use emblema_core::{
+    execute, execute_deferred, execute_layers, execute_recorded, render_offscreen,
+};
 
 /// Direct scanout to a display, with no compositor.
 #[cfg(feature = "drm")]

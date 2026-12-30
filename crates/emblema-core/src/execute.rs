@@ -240,6 +240,35 @@ where
     outcome
 }
 
+/// [`execute`], without waiting: every pass is recorded, the root with its
+/// layers, and goes to the GPU with the next submission `ctx` makes, whatever
+/// that is, ordered before it.
+///
+/// For a picture that only later work on this context needs, such as one about
+/// to be sampled, or read back by a read that does not wait. On the terms of
+/// [`HalContext::record_batch_textured`]: `surface` and `images` live until
+/// that submission has finished, or are destroyed before it is made, and an
+/// error in running it is that submission's. A backend submits and waits in
+/// here where what is recorded would hold too much, as for a picture of many
+/// large layers, and one that cannot record draws at once.
+pub fn execute_recorded<H: Hal>(
+    ctx: &mut H::Context,
+    surface: &mut H::Texture,
+    recording: &Recording,
+    images: &[&H::Texture],
+) -> Result<()>
+where
+    H::Context: HalContext<Hal = H>,
+{
+    let transient = execute_layers::<H>(ctx, recording, images, surface.format().intermediate())?;
+    let root = recording.root();
+    let outcome = resolve_sources::<H>(root, images, &transient)
+        .and_then(|table| ctx.record_batch_textured(surface, &root.batch, root.descriptor, &table));
+    // Recorded and not submitted, so the backend keeps them until that has run.
+    transient.destroy(ctx);
+    outcome
+}
+
 /// Render a recording into a texture this function allocates, and read it back.
 ///
 /// The offscreen path, which is what a comparison run wants: no surface, no
