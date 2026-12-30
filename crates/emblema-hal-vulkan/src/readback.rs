@@ -32,7 +32,10 @@ use crate::render::StagedBuffer;
 use crate::resource::{backend_err, VulkanTexture};
 
 /// How many reads may be pending at once: started, and not both finished by
-/// the device and taken or dropped. Each holds a buffer the size of its image.
+/// the device and taken or dropped. Each holds a buffer the size of its image,
+/// and until the device has finished it the textures destroyed meanwhile that
+/// went with it. Those are bounded for all reads together, at 128 MiB or a
+/// sixteenth of the device's memory: destroying one more waits for the oldest.
 pub const MOST_PENDING_READS: usize = 8;
 
 /// How long [`PendingRead::finish`] waits for the device, and a context that
@@ -100,6 +103,11 @@ impl InFlight {
     /// Whether the device may still be using `image` for this.
     fn uses(&self, image: vk::Image) -> bool {
         self.recorded.iter().any(|r| r.uses(image))
+    }
+
+    /// What the submission carried, until the device has finished it.
+    pub(crate) fn recorded(&self) -> &[Recorded] {
+        &self.recorded
     }
 }
 
@@ -358,15 +366,33 @@ impl VulkanContext {
         let mut result = Ok(());
         for at in 0..self.reads.len() {
             if !self.reads[at].over {
-                let waited = self.wait_out(self.reads[at].fence);
-                self.reads[at].over = matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST));
-                if let Err(e) = waited {
-                    result = Err(self.driver_err("wait_for_fences", e));
+                if let Err(e) = self.wait_for_read(at) {
+                    result = Err(e);
                 }
             }
         }
         self.release_reads();
         result
+    }
+
+    /// Wait for the oldest read the device has not finished, and release what
+    /// it held. Whether that is done: not where there is none, nor where the
+    /// wait failed.
+    pub(crate) fn wait_for_the_oldest_read(&mut self) -> bool {
+        let Some(at) = self.reads.iter().position(|read| !read.over) else {
+            return false;
+        };
+        // A loss is recorded, and every later call says so.
+        let _ = self.wait_for_read(at);
+        let over = self.reads[at].over;
+        self.release_reads();
+        over
+    }
+
+    fn wait_for_read(&mut self, at: usize) -> Result<()> {
+        let waited = self.wait_out(self.reads[at].fence);
+        self.reads[at].over = matches!(waited, Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST));
+        waited.map_err(|e| self.driver_err("wait_for_fences", e))
     }
 
     /// Releases what the reads that are over hold.
@@ -412,19 +438,19 @@ impl VulkanContext {
     }
 
     /// Keep a destroyed texture until the newest read that uses it is over.
-    /// Given back, with every read waited for, where that would not do: where
-    /// something recorded since uses it too, where its memory is shared with
-    /// somebody, and where the reads hold as much as recordings may, as in
-    /// [`Self::hold_for_recorded`].
+    /// Given back, with every read that uses it waited for, where that would
+    /// not do: where something recorded since uses it too, and where its
+    /// memory is shared with somebody. Where too much is held already the
+    /// oldest reads are waited for, until there is room or none uses it.
     pub(crate) fn hold_for_reads(&mut self, texture: VulkanTexture) -> Option<VulkanTexture> {
         let image = texture.raw_image();
-        let room = texture.pooled_size().is_some_and(|size| {
-            self.may_hold(self.reads.iter().flat_map(|read| &read.recorded), size)
-        });
-        if !room || self.recorded_uses(image) {
+        let size = texture.pooled_size().filter(|_| !self.recorded_uses(image));
+        while self.reads_use(image) && !size.is_some_and(|size| self.has_room_to_hold(size)) {
             // Where the wait fails and the device is not lost, the read is
             // still under way, and the texture is held for it after all.
-            let _ = self.wait_for_reads();
+            if !self.wait_for_the_oldest_read() {
+                break;
+            }
         }
         // The newest: they finish in order, and it is freed with the last.
         let read = self.reads.iter_mut().rfind(|read| read.uses(image));

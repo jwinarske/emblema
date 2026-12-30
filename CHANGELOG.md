@@ -152,6 +152,14 @@ takes one, and turning this on is refused there.
   submission failed, holding what it held before: one drawn into, sampled, copied,
   written or read. The next use named a layout the texture was not in, which is
   undefined, and returned no error.
+- `emblema-hal-vulkan`: the destroyed textures held for pictures read without waiting
+  are bounded for all of them together. Those that recorded work still uses, a picture's
+  layers above all, are held until it is done, to 64 MiB for each submission or a
+  thirty-second of the device's memory if that is less, and up to eight reads could each
+  hold that. Now all of them stay within twice that, and past it destroying another
+  waits for the oldest read. For a texture destroyed after its read was started the
+  bound is twice what it was, and where it has to wait it waits for the oldest reads,
+  and no more than it takes, instead of for every one.
 - `emblema-hal-vulkan`: an image shared as a dma-buf, imported or made to be
   exported, is cleared by a pass where nothing is drawn into it, as a display frame
   is. It was cleared by a copy, which it was not made for: drawing a recording that

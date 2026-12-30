@@ -42,10 +42,16 @@ const HELD_BYTES: u64 = 64 << 20;
 /// a recording, a command buffer and a place in the scan for the next.
 const HELD_TEXTURES: usize = 64;
 
+/// How many times what one set of recordings may hold is held by all of them:
+/// the set still being recorded, and those that went with reads the device has
+/// not finished. Two, so that one picture can be recorded while the one before
+/// it is drawn; with more held than that the next waits for the oldest.
+const SETS_HELD: usize = 2;
+
 /// [`HELD_BYTES`], or a thirty-second of the device's memory where that is
 /// less: 32 MiB of a board's 1 GiB, and the whole of it from 2 GiB up. A
 /// device that does not say how much it has is held to the whole.
-fn held_bytes(device_local_memory: u64) -> u64 {
+pub(crate) fn held_bytes(device_local_memory: u64) -> u64 {
     match device_local_memory {
         0 => HELD_BYTES,
         heap => (heap / 32).min(HELD_BYTES),
@@ -256,28 +262,42 @@ impl VulkanContext {
             return Some(texture);
         };
         let most = held_bytes(self.capabilities().gpu.device_local_memory);
-        let pending = self.pending.get_mut();
-        let (count, bytes) = held(pending.iter());
-        match pending.last_mut() {
-            Some(newest) if count < HELD_TEXTURES && bytes + size <= most => {
+        let (count, bytes) = held(self.pending.get_mut().iter());
+        if count >= HELD_TEXTURES || bytes + size > most {
+            return Some(texture);
+        }
+        // Where the wait fails there is as little to be done about it as about
+        // a submission: what is recorded still uses the texture.
+        self.make_room_to_hold(size);
+        match self.pending.get_mut().last_mut() {
+            Some(newest) => {
                 newest.textures.push(texture);
                 None
             }
-            _ => Some(texture),
+            None => Some(texture),
         }
     }
 
-    /// Whether `size` bytes more of destroyed textures may be held for the
-    /// submissions `recorded` went with: the same bounds as for what is not
-    /// submitted yet.
-    pub(crate) fn may_hold<'a>(
-        &self,
-        recorded: impl Iterator<Item = &'a Recorded>,
-        size: u64,
-    ) -> bool {
-        let (count, bytes) = held(recorded);
+    /// Wait for reads, the oldest first and no more of them than it takes,
+    /// until there [is room](Self::has_room_to_hold) for `size` bytes more.
+    fn make_room_to_hold(&mut self, size: u64) {
+        while !self.has_room_to_hold(size) && self.wait_for_the_oldest_read() {}
+    }
+
+    /// Whether `size` bytes more of destroyed textures may be held: all that
+    /// are, for what is recorded and for the reads, stay within [`SETS_HELD`]
+    /// times the bounds on one set.
+    pub(crate) fn has_room_to_hold(&mut self, size: u64) -> bool {
         let most = held_bytes(self.capabilities().gpu.device_local_memory);
-        count < HELD_TEXTURES && bytes + size <= most
+        let (count, bytes) = self.held_in_all();
+        count < SETS_HELD * HELD_TEXTURES && bytes + size <= SETS_HELD as u64 * most
+    }
+
+    /// How many destroyed textures are held for what is recorded and for the
+    /// reads the device has not finished, and their bytes.
+    pub(crate) fn held_in_all(&mut self) -> (usize, u64) {
+        let reads = self.reads.iter().flat_map(|read| read.recorded());
+        held(self.pending.get_mut().iter().chain(reads))
     }
 
     /// Before a pass makes a multisample or stencil buffer of a size no other
