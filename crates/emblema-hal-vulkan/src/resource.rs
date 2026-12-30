@@ -172,6 +172,33 @@ impl VulkanTexture {
         Ok(())
     }
 
+    /// Whether this is an image shared as a dma-buf: one made to be exported,
+    /// or imported.
+    fn is_shared(&self) -> bool {
+        #[cfg(feature = "dma-buf")]
+        return matches!(self.memory, TextureMemory::Dedicated(_));
+        #[cfg(not(feature = "dma-buf"))]
+        false
+    }
+
+    /// Whether the image is known to have been made to be copied to. One
+    /// shared was not, and one wrapped has the usages its maker chose.
+    pub(crate) fn takes_copies(&self) -> bool {
+        matches!(self.memory, TextureMemory::Pooled(_))
+    }
+
+    /// Refuses a write to an image shared as a dma-buf. It was made with the
+    /// usages that sharing it needs, and being copied to is not among them.
+    fn check_takes_writes(&self) -> Result<()> {
+        self.check_not_lent()?;
+        if self.is_shared() {
+            return Err(Error::Unsupported(
+                "writing to an image that was imported or made to be exported",
+            ));
+        }
+        Ok(())
+    }
+
     /// Record a layout change made by an operation outside this module.
     pub(crate) fn set_layout(&self, layout: vk::ImageLayout) {
         self.tracked.set_layout(layout);
@@ -528,6 +555,9 @@ impl VulkanContext {
     }
 
     /// Clear a texture to a solid color, and wait for it.
+    ///
+    /// An image imported to be sampled is refused: it is neither copied to nor
+    /// drawn into.
     pub fn clear_texture(&mut self, texture: &mut VulkanTexture, color: [f32; 4]) -> Result<()> {
         self.record_clear(texture, color)?;
         self.finish_recorded()
@@ -542,6 +572,16 @@ impl VulkanContext {
         self.alive()?;
         self.owns(&*texture)?;
         texture.check_not_lent()?;
+        // A copy as far as usages go, and one shared as a dma-buf was not made
+        // to be copied to.
+        if texture.is_shared() {
+            if !texture.usage.render_target {
+                return Err(Error::Unsupported(
+                    "clearing an image that was imported to be sampled",
+                ));
+            }
+            return self.record_clearing_pass(texture, color);
+        }
         let device = self.raw_device().clone();
         let cmd = self.begin_one_shot()?;
         let recorded = Recorded::using(cmd, [&*texture]);
@@ -587,6 +627,10 @@ impl VulkanContext {
     /// Image *decoding* is out of scope for this project, but getting decoded
     /// pixels onto the device is not — without this an image shader would have
     /// nothing to sample but what the renderer itself drew.
+    ///
+    /// An image shared as a dma-buf, imported or made to be exported, is
+    /// refused: it is not made to be copied to. Write the pixels to a texture
+    /// of [`Self::create_texture`]'s and draw that into it.
     pub fn write_texture(&mut self, texture: &mut VulkanTexture, pixels: &[u8]) -> Result<()> {
         self.record_write_texture(texture, pixels)?;
         self.finish_recorded()
@@ -594,6 +638,7 @@ impl VulkanContext {
 
     /// [`Self::write_texture`] for a rectangle of the texture: `extent`
     /// texels with their top left at `origin`. The rest is left as it was.
+    /// An image shared as a dma-buf is refused here as well.
     ///
     /// A rectangle with no area writes nothing, and one that reaches
     /// outside the texture is refused. Mip levels, where the texture has
@@ -621,7 +666,7 @@ impl VulkanContext {
     ) -> Result<()> {
         self.alive()?;
         self.owns(&*texture)?;
-        texture.check_not_lent()?;
+        texture.check_takes_writes()?;
         let inside = origin[0]
             .checked_add(extent.width)
             .is_some_and(|right| right <= texture.extent.width)
@@ -665,7 +710,7 @@ impl VulkanContext {
     ) -> Result<()> {
         self.alive()?;
         self.owns(&*texture)?;
-        texture.check_not_lent()?;
+        texture.check_takes_writes()?;
         let size = texture.byte_size();
         if pixels.len() as u64 != size {
             return Err(Error::Backend {

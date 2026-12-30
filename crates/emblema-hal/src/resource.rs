@@ -12,7 +12,8 @@ pub struct TextureUsage {
     pub sampled: bool,
     /// Used as a color attachment.
     pub render_target: bool,
-    /// Source or destination of a copy.
+    /// Source or destination of a copy. One shared with others, imported or
+    /// made to be exported, may be the source alone.
     pub transfer: bool,
     /// Will be exported for scanout.
     ///

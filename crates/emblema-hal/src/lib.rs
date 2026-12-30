@@ -324,6 +324,9 @@ pub trait HalContext {
     /// Decoding images is out of scope for this project; getting already
     /// decoded pixels onto the device is not. Without this, an image shader
     /// could sample nothing but what the renderer itself had drawn.
+    ///
+    /// A backend may refuse a texture shared with others, imported or made to
+    /// be exported, here and in [`Self::write_texture_region`].
     fn write_texture(
         &mut self,
         texture: &mut <Self::Hal as Hal>::Texture,

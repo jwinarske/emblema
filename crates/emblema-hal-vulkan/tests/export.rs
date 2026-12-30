@@ -637,3 +637,132 @@ fn the_round_trip_works_at_the_layout_the_device_prefers() {
     ctx.destroy_texture(imported);
     ctx.destroy_texture(source);
 }
+
+/// An image shared as a dma-buf was not made to be copied to, and clearing by
+/// itself is a kind of copy: such an image is cleared by a pass instead, or
+/// refused where it can't be drawn into. Every way to clear or write one
+/// either works as the validation layer would have it or says that it won't.
+#[test]
+fn a_shared_image_is_cleared_without_being_copied_to() {
+    let Some(mut ctx) = context() else { return };
+    if !exportable(&ctx) {
+        return;
+    }
+    let extent = Extent2D::new(32, 32);
+    let format = PixelFormat::Bgra8Unorm;
+    let linear = [emblema_hal::Modifier::LINEAR];
+    let made = match ctx.create_exportable_texture(extent, format, &linear) {
+        Ok(texture) => texture,
+        Err(e) => {
+            eprintln!("skipping: no linear exportable image ({e})");
+            return;
+        }
+    };
+    let (mut drawn_into, mut sampled) = (Vec::new(), None);
+    if ctx.capabilities().dma_buf.import {
+        let described = ctx.export_texture(&made).expect("export");
+        let imported = ctx.import_texture(described, extent, format);
+        drawn_into.push(("imported", imported.expect("import")));
+        let described = ctx.export_texture(&made).expect("export");
+        match ctx.import_sampled_texture(described, extent, format) {
+            Ok(texture) => sampled = Some(texture),
+            Err(e) => eprintln!("without an image imported to be sampled: {e}"),
+        }
+    }
+    drawn_into.push(("exportable", made));
+
+    let texels = |texel: [u8; 4]| texel.repeat(32 * 32);
+    let refused = |outcome: emblema_hal::Result<()>, what: &str| {
+        assert!(
+            matches!(outcome, Err(emblema_hal::Error::Unsupported(_))),
+            "{what}: {outcome:?}"
+        );
+    };
+    let nothing = emblema_hal::Batch::new();
+    for (which, texture) in &mut drawn_into {
+        // Each over another color than its own.
+        ctx.clear_texture(texture, [1.0, 0.0, 0.0, 1.0])
+            .expect("clear");
+        let bytes = ctx.read_texture(texture).expect("read");
+        assert_eq!(bytes, texels([0, 0, 255, 255]), "{which}: clear_texture");
+        // At any sample count, which a clear alone has no use for.
+        for (samples, color, texel) in [
+            (1, [0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+            (4, [0.0, 0.0, 1.0, 1.0], [255, 0, 0, 255]),
+        ] {
+            let pass = PassDescriptor::clear(color).with_samples(samples);
+            ctx.submit_batch(texture, &nothing, pass).expect("submit");
+            let bytes = ctx.read_texture(texture).expect("read");
+            assert_eq!(bytes, texels(texel), "{which}: {samples} samples");
+        }
+        // Recorded behind a pass that drew, and ahead of one that keeps it.
+        let red = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        let mut corner = emblema_hal::Batch::new();
+        corner
+            .push(
+                &[[-1.0, -1.0], [0.0, -1.0], [0.0, 0.0], [-1.0, 0.0]],
+                &[0, 1, 2, 0, 2, 3],
+                Material::solid([0.0, 1.0, 0.0, 1.0]),
+                BlendMode::Src,
+            )
+            .expect("push");
+        for (batch, pass) in [
+            (&corner, PassDescriptor::clear([0.0; 4])),
+            (&nothing, red),
+            (&corner, PassDescriptor::default()),
+        ] {
+            ctx.record_batch_textured(texture, batch, pass, &[])
+                .expect("record");
+        }
+        let bytes = ctx.read_texture(texture).expect("read");
+        let greens = bytes
+            .chunks_exact(4)
+            .filter(|t| *t == [0, 255, 0, 255])
+            .count();
+        let reds = bytes
+            .chunks_exact(4)
+            .filter(|t| *t == [0, 0, 255, 255])
+            .count();
+        assert_eq!((greens, reds), (16 * 16, 3 * 16 * 16), "{which}: recorded");
+
+        refused(ctx.write_texture(texture, &texels([9; 4])), which);
+        let part = Extent2D::new(1, 1);
+        refused(
+            ctx.write_texture_region(texture, [1, 1], part, &[9; 4]),
+            which,
+        );
+        // Refused before anything is touched.
+        assert_eq!(ctx.read_texture(texture).expect("read"), bytes, "{which}");
+    }
+    if let Some(mut texture) = sampled {
+        let before = ctx.read_texture(&mut texture).expect("read");
+        refused(ctx.clear_texture(&mut texture, [1.0; 4]), "a clear");
+        refused(ctx.write_texture(&mut texture, &texels([9; 4])), "a write");
+        assert_eq!(ctx.read_texture(&mut texture).expect("read"), before);
+        ctx.destroy_texture(texture);
+    }
+    // And one wrapped, of whose usages nothing is known but that it is a
+    // target: this one is not made to be copied to either.
+    let (_, made) = drawn_into.last().expect("the exportable one");
+    let mut wrapped = emblema_hal_vulkan::VulkanTexture::wrap_image(
+        made.raw_image(),
+        extent,
+        format,
+        ash::vk::ImageLayout::UNDEFINED,
+    );
+    let blue = PassDescriptor::clear([0.0, 0.0, 1.0, 1.0]);
+    ctx.submit_batch(&mut wrapped, &nothing, blue)
+        .expect("clear");
+    let bytes = ctx.read_texture(&mut wrapped).expect("read");
+    assert_eq!(bytes, texels([255, 0, 0, 255]), "wrapped");
+    ctx.destroy_texture(wrapped);
+    for (_, texture) in drawn_into {
+        ctx.destroy_texture(texture);
+    }
+    let errors: Vec<_> = ctx
+        .validation_messages()
+        .into_iter()
+        .filter(|m| m.severity == emblema_hal_vulkan::ValidationSeverity::Error)
+        .collect();
+    assert!(errors.is_empty(), "validation errors: {errors:?}");
+}

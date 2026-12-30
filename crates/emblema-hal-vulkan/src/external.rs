@@ -277,6 +277,9 @@ impl VulkanContext {
     /// order; the driver picks one it can also use. Passing the negotiated set
     /// rather than a single modifier is what lets the driver choose the best
     /// layout both sides share.
+    ///
+    /// It is drawn into, cleared and read back. It is not made to be copied
+    /// to, so [`Self::write_texture`] refuses it.
     pub fn create_exportable_texture(
         &mut self,
         extent: Extent2D,
@@ -412,6 +415,8 @@ impl VulkanContext {
     /// permits intersected with what the image requires, not from a property
     /// search. And the allocation is dedicated for the same reason the export
     /// side is: a dma-buf is a whole allocation.
+    ///
+    /// As with one made to be exported, [`Self::write_texture`] refuses it.
     ///
     /// # Errors
     ///

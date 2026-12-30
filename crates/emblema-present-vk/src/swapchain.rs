@@ -741,8 +741,8 @@ impl SwapchainTarget {
             })
             .image_array_layers(1)
             // Transfer destination as well as attachment, because reading a
-            // presented frame back is how a test knows what was shown, and the
-            // context's own clear, which a caller may use, is a transfer.
+            // presented frame back is how a test knows what was shown, and a
+            // caller may write into one.
             .image_usage(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
