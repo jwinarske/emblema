@@ -152,6 +152,18 @@ takes one, and turning this on is refused there.
   submission failed, holding what it held before: one drawn into, sampled, copied,
   written or read. The next use named a layout the texture was not in, which is
   undefined, and returned no error.
+- `emblema-hal-vulkan`: an image shared as a dma-buf, imported or made to be
+  exported, is cleared by a pass where nothing is drawn into it, as a display frame
+  is. It was cleared by a copy, which it was not made for: drawing a recording that
+  only clears into one was a validation error, though the pixels were right on the
+  drivers it was seen on. A wrapped image is cleared so too, except by `clear_texture`,
+  which goes on needing one made to be copied to. `write_texture` into a shared image
+  is now refused, as `copy_texture` is, and so is `clear_texture` of one imported to
+  be sampled: write an ordinary texture and draw it into the shared one.
+- `emblema-hal-vulkan`: a pass that clears its target comes after work outside emblema
+  that left it in a layout such as `GENERAL`, by `VulkanTexture::assume_layout` or
+  `wrap_image`. It was ordered after a copy, a draw or a pass and nothing else, so
+  what was cleared could be written over.
 - `emblema-hal-vulkan`: a pass that clears its target waits for a copy still
   reading the target. Only a texture copied with `record_copy_texture`, and then
   drawn over before anything had waited for the copy, could meet this.

@@ -476,11 +476,29 @@ impl VulkanContext {
         // empty scene expects. With no clear either, there is nothing to do.
         if batch.is_empty() {
             return match pass.clear {
-                Some(c) => self.record_clear(target, c),
+                // A clear by itself is a kind of copy, and needs an image made
+                // to be copied to. Any other is cleared as a frame is, which
+                // it has to allow to be a target at all.
+                Some(c) if target.takes_copies() => self.record_clear(target, c),
+                Some(c) => self.record_clearing_pass(target, c),
                 None => Ok(()),
             };
         }
         let recorded = self.record_pass(target, batch, pass, textures, false)?;
+        self.keep_recorded(recorded);
+        Ok(())
+    }
+
+    /// Record a pass that clears `target` and draws nothing. It clears one
+    /// level, which is all that an image not from `create_texture` has. The
+    /// caller has checked that the target can be drawn into.
+    pub(crate) fn record_clearing_pass(
+        &mut self,
+        target: &mut VulkanTexture,
+        color: [f32; 4],
+    ) -> Result<()> {
+        let pass = PassDescriptor::clear(color);
+        let recorded = self.record_pass(target, &Batch::new(), pass, &[], false)?;
         self.keep_recorded(recorded);
         Ok(())
     }
@@ -503,8 +521,8 @@ impl VulkanContext {
         }
         // A framebuffer over an image made without the usage is invalid.
         // A pass that only clears is refused with the rest, as on GLES,
-        // though the waiting form would clear by a copy: `clear_texture`
-        // is that, by name.
+        // though the waiting form would mostly clear by a copy:
+        // `clear_texture` is that, by name.
         if !target.usage.render_target {
             return Err(Error::Unsupported(
                 "drawing into a texture that was not created as a render target",
@@ -982,9 +1000,15 @@ impl VulkanContext {
             // earlier passes, and not after a copy.
             // A copy out of it is the same: nothing may have waited for that
             // either, and this pass would write what it is still reading.
-            let copied = matches!(
+            // And work outside this module can have left it in any layout
+            // (`VulkanTexture::assume_layout`), so what is named here is what
+            // the render pass does order itself after.
+            let ordered = matches!(
                 previous_layout,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL | vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                vk::ImageLayout::UNDEFINED
+                    | vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    | vk::ImageLayout::PRESENT_SRC_KHR
             );
             // And so must a target with a chain of levels that is anywhere
             // else. A clearing pass moves the level it renders into and no
@@ -995,7 +1019,7 @@ impl VulkanContext {
             // layout they are in, so what the smaller levels hold is kept.
             let chained = target.mip_levels > 1
                 && previous_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-            if pass.clear.is_none() || copied || chained {
+            if pass.clear.is_none() || !ordered || chained {
                 // A presentable image is the engine's until the acquire
                 // semaphore, which the submission waits on at this stage.
                 let acquired = if presents {

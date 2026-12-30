@@ -258,3 +258,121 @@ fn without_the_correction_the_outcome_is_the_drivers_choice() {
         );
     }
 }
+
+/// Work outside emblema may leave an image in any layout, and needs only to
+/// have been submitted. A pass that clears over it keeps nothing of it and
+/// still comes after it, in any layout that work can write in.
+///
+/// The layer's synchronization checks are what say so, where they run: the
+/// pixels come out right by luck on most devices.
+#[test]
+fn a_clearing_pass_comes_after_outside_work_it_does_not_keep() {
+    let nothing = emblema_hal::Batch::new();
+    let mut corner = emblema_hal::Batch::new();
+    corner
+        .push(
+            &[[-1.0, -1.0], [0.0, -1.0], [-1.0, 0.0]],
+            &[0, 1, 2],
+            emblema_hal::Material::solid([1.0, 0.0, 0.0, 1.0]),
+            emblema_hal::BlendMode::Src,
+        )
+        .expect("push");
+    let green = emblema_hal::PassDescriptor::clear([0.0, 1.0, 0.0, 1.0]);
+    let desc = TextureDescriptor::offscreen(Extent2D::new(32, 32), PixelFormat::Rgba8Unorm);
+    for (index, mut ctx) in every_device() {
+        if !ctx.sync_validation_active() {
+            eprintln!("device {index}: only the pixels are checked, not the synchronization");
+        }
+        // The first draw makes what the context makes once and waits for it,
+        // and with it for whatever was submitted before.
+        let mut first = ctx.create_texture(&desc).expect("texture creation");
+        ctx.submit_batch(&mut first, &corner, green).expect("draw");
+        ctx.destroy_texture(first);
+        for left_in in [
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+        ] {
+            for (what, batch) in [("clears", &nothing), ("draws", &corner)] {
+                let mut tex = ctx.create_texture(&desc).expect("texture creation");
+                // SAFETY: the image is this device's, new, and of one level.
+                let pool = unsafe { fill_and_leave_running(&ctx, tex.raw_image(), left_in) };
+                tex.assume_layout(left_in);
+                let fence = ctx
+                    .submit_batch_deferred(&mut tex, batch, green)
+                    .expect("a clearing pass");
+                ctx.retire_fence(fence);
+                let pixels = ctx.read_texture(&mut tex).expect("read");
+                assert_eq!(
+                    pixels[pixels.len() - 4..],
+                    [0, 255, 0, 255],
+                    "device {index}, {what}, from {left_in:?}"
+                );
+                let device = ctx.raw_device();
+                // SAFETY: the pool is this device's, which is idle.
+                unsafe {
+                    device.device_wait_idle().expect("idle");
+                    device.destroy_command_pool(pool, None);
+                }
+                ctx.destroy_texture(tex);
+            }
+        }
+    }
+}
+
+/// Clears `image` in `layout` to blue on emblema's own queue and does not
+/// wait. The pool is the caller's to destroy, once the device has finished.
+///
+/// # Safety
+///
+/// `image` is this device's, has one level and is in use by nothing else.
+unsafe fn fill_and_leave_running(
+    ctx: &Validated,
+    image: vk::Image,
+    layout: vk::ImageLayout,
+) -> vk::CommandPool {
+    let device = ctx.raw_device();
+    let whole = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let into = vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(layout)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .image(image)
+        .subresource_range(whole);
+    let info = vk::CommandPoolCreateInfo::default().queue_family_index(ctx.queue_family_index());
+    let one_time =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    let blue = vk::ClearColorValue {
+        float32: [0.0, 0.0, 1.0, 1.0],
+    };
+    // SAFETY: every handle is this device's, by the caller's word for the
+    // image, and the command buffer lives until the caller destroys the pool.
+    unsafe {
+        let pool = device.create_command_pool(&info, None).expect("pool");
+        let buffer = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .command_buffer_count(1);
+        let cmds = device.allocate_command_buffers(&buffer).expect("buffer");
+        device
+            .begin_command_buffer(cmds[0], &one_time)
+            .expect("begin");
+        device.cmd_pipeline_barrier(
+            cmds[0],
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[into],
+        );
+        device.cmd_clear_color_image(cmds[0], image, layout, &blue, &[whole]);
+        device.end_command_buffer(cmds[0]).expect("end");
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        device
+            .queue_submit(ctx.raw_queue(), &[submit], vk::Fence::null())
+            .expect("submit");
+        pool
+    }
+}
