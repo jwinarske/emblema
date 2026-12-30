@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use crate::{DevicePreference, Validated, VulkanTexture};
     use emblema_hal::{
-        Batch, BlendMode, Error, Extent2D, Material, PassDescriptor, PixelFormat,
+        Batch, BlendMode, ClipState, Error, Extent2D, Material, PassDescriptor, PixelFormat,
         TextureDescriptor, TileMode,
     };
     use std::cell::Cell;
@@ -848,6 +848,296 @@ mod tests {
             }
             ctx.release_finished();
             assert_eq!(ctx.held_in_all(), (0, 0), "{by}: all given back");
+        }
+    }
+
+    /// A layer of four samples filled with `shade`, through a clip or not, and
+    /// so with a stencil buffer or not.
+    fn a_layer(ctx: &mut Validated, extent: Extent2D, shade: u8, clipped: bool) -> VulkanTexture {
+        let desc = TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm);
+        let mut layer = ctx.create_texture(&desc).expect("layer");
+        let mut batch = Batch::new();
+        let mut fill = |color, stencil| {
+            let all = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+            let (blend, filter) = (BlendMode::SrcOver, emblema_hal::ColorFilter::None);
+            batch
+                .push_with(&all, &[0, 1, 2], color, filter, blend, None, stencil)
+                .expect("fill");
+        };
+        let color = Material::Solid([f32::from(shade) / 255.0, 0.0, 0.0, 1.0]);
+        if clipped {
+            let (reference, role) = (0, emblema_hal::ClipRole::Narrow);
+            fill(color.clone(), ClipState { reference, role });
+            let role = emblema_hal::ClipRole::Content;
+            fill(color, ClipState { reference: 1, role });
+        } else {
+            fill(color, ClipState::UNCLIPPED);
+        }
+        let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+        ctx.record_batch_textured(&mut layer, &batch, pass, &[])
+            .expect("record");
+        layer
+    }
+
+    /// Pictures of layers at four samples, all read without waiting, and a
+    /// device that finishes none of them until it is waited for. Where every
+    /// layer is of another size the buffers they are drawn through stay within
+    /// one bound for all, and no more is waited for than that takes. Where the
+    /// sizes repeat the buffers are shared, and nothing waits.
+    #[test]
+    fn reads_under_way_share_one_bound_on_pass_buffers() {
+        let Some(mut ctx) = short() else { return };
+        if !ctx.capabilities().sample_counts.supports(4) {
+            return;
+        }
+        let most = crate::recorded::pass_buffer_bytes(ctx.capabilities().gpu.device_local_memory);
+        let running = |ctx: &crate::VulkanContext| {
+            let under_way = ctx.reads.iter().filter(|r| !r.recorded().is_empty());
+            under_way.count()
+        };
+        let clear = PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]);
+        let small = TextureDescriptor::offscreen(Extent2D::new(16, 16), PixelFormat::Rgba8Unorm);
+        // A context's first draw waits for the device, for what it makes once.
+        let mut first = a_layer(&mut ctx, small.extent, 0, true);
+        ctx.finish_recorded().expect("draw");
+        ctx.clear_texture(&mut first, [0.0; 4]).expect("clear");
+        ctx.destroy_texture(first);
+        let reads = crate::readback::MOST_PENDING_READS;
+        for (clipped, differ) in [(false, true), (true, true), (false, false)] {
+            let by = format!("clipped {clipped}, sizes differ {differ}");
+            // A sixteenth of the bound for the buffers of each layer.
+            let side = side_of(&ctx, most / 16, clipped);
+            ctx.release_pass_buffers();
+            SLOW.set(true);
+            let (mut pictures, mut live) = (Vec::new(), Vec::new());
+            let (mut together, mut peak) = (0, 0);
+            for n in 0..reads as u32 {
+                let mut picture = ctx.create_texture(&small).expect("picture");
+                for l in 0..4 {
+                    let taller = if differ { 8 * (4 * n + l) } else { 0 };
+                    let extent = Extent2D::new(side, side + taller);
+                    let before = running(&ctx);
+                    // Kept until the end, so that only the buffers are bounded.
+                    let layer = a_layer(&mut ctx, extent, n as u8, clipped);
+                    let waited = before - running(&ctx);
+                    assert!(waited <= 1, "{by}: waited for more");
+                    if waited == 1 {
+                        // What that read had used does not stay beside the rest.
+                        let color = ctx.kept_color.iter().map(|b| b.pooled_size());
+                        let stencil = ctx.kept_stencil.iter().map(|b| b.pooled_size());
+                        let kept = color.chain(stencil).sum::<u64>();
+                        assert!(kept <= most + most / 8, "{by}: {kept} kept of {most}");
+                    }
+                    ctx.record_batch_textured(&mut picture, &an_image(), clear, &[&layer])
+                        .expect("record");
+                    live.push(layer);
+                    let (recorded, read) = ctx.pass_buffers_in_use();
+                    // A sixteenth is not waited for, and what a driver pads
+                    // its images with is not known before one is made.
+                    assert!(
+                        recorded + read <= most + most / 8,
+                        "{by}: {recorded} {read}"
+                    );
+                    peak = peak.max(recorded + read);
+                }
+                let read = ctx.read_texture_deferred(&mut picture).expect("read");
+                pictures.push((picture, read));
+                together = together.max(running(&ctx));
+            }
+            if ctx.lazily_allocated_pass_buffer_bytes() > 0 || !differ {
+                assert_eq!(running(&ctx), reads, "{by}: nothing to wait for");
+            } else {
+                assert!(running(&ctx) < reads, "{by}: some had to be waited for");
+                assert!(together >= 2, "{by}: each waited for the one before it");
+                assert!(peak > most / 2, "{by}: {peak} of {most}");
+            }
+            SLOW.set(false);
+            for (n, (picture, read)) in pictures.into_iter().enumerate() {
+                let pixels = read.finish().expect("finish");
+                assert_eq!(pixels[..4], [n as u8, 0, 0, 255], "{by}: picture {n}");
+                live.push(picture);
+            }
+            for texture in live {
+                ctx.destroy_texture(texture);
+            }
+        }
+    }
+
+    /// The side of a square layer whose buffers take about `bytes`.
+    fn side_of(ctx: &Validated, bytes: u64, clipped: bool) -> u32 {
+        let stencil = crate::stencil::stencil_format(ctx).map(crate::stencil::texel_bytes);
+        let texel = 4 + if clipped {
+            stencil.expect("a format")
+        } else {
+            0
+        };
+        (bytes / (4 * texel)).isqrt() as u32
+    }
+
+    /// Parts of the bound, in sixteenths, that a layer of its own size takes.
+    fn a_part(ctx: &mut Validated, sixteenths: u64) -> VulkanTexture {
+        let most = crate::recorded::pass_buffer_bytes(ctx.capabilities().gpu.device_local_memory);
+        let side = side_of(ctx, most * sixteenths / 16, false);
+        a_layer(ctx, Extent2D::new(side, side), 0, false)
+    }
+
+    /// A context on a device finishing nothing until it is waited for, whose
+    /// buffers for passes take memory.
+    fn slow_with_pass_buffers() -> Option<Validated> {
+        let mut ctx = short()?;
+        if !ctx.capabilities().sample_counts.supports(4) {
+            return None;
+        }
+        // A context's first draw waits for the device, for what it makes once.
+        let first = a_layer(&mut ctx, Extent2D::new(16, 16), 0, true);
+        ctx.finish_recorded().expect("draw");
+        ctx.destroy_texture(first);
+        let lazy = ctx.lazily_allocated_pass_buffer_bytes() > 0;
+        ctx.release_pass_buffers();
+        SLOW.set(true);
+        (!lazy).then_some(ctx)
+    }
+
+    /// One picture with more buffers than may be in use beside reads waits for
+    /// a read that holds many, not for one that holds few, and is one
+    /// submission: nothing waits for the picture itself.
+    #[test]
+    fn a_picture_past_the_bound_on_pass_buffers_waits_only_for_what_helps() {
+        for (part, waits) in [(6, true), (1, false)] {
+            let Some(mut ctx) = slow_with_pass_buffers() else {
+                SLOW.set(false);
+                return;
+            };
+            let mut shown = a_part(&mut ctx, part);
+            let read = ctx.read_texture_deferred(&mut shown).expect("read");
+            let before = ctx.submissions();
+            let layers = [5, 4, 3, 7].map(|part| a_part(&mut ctx, part));
+            assert_eq!(ctx.submissions(), before, "recorded whole");
+            let running = ctx.reads.iter().any(|r| !r.recorded().is_empty());
+            assert_eq!(running, !waits, "{part} sixteenths");
+            SLOW.set(false);
+            ctx.finish_recorded().expect("submit");
+            assert_eq!(ctx.submissions(), before + 1);
+            read.finish().expect("finish");
+            for layer in layers.into_iter().chain([shown]) {
+                ctx.destroy_texture(layer);
+            }
+        }
+    }
+
+    /// A buffer that a frame in flight uses too stays whichever read is over,
+    /// so none is waited for on its account.
+    #[test]
+    fn a_read_that_shares_its_buffer_with_a_frame_is_not_waited_for() {
+        let Some(mut ctx) = slow_with_pass_buffers() else {
+            SLOW.set(false);
+            return;
+        };
+        let mut shown = a_part(&mut ctx, 8);
+        let read = ctx.read_texture_deferred(&mut shown).expect("read");
+        let (extent, format) = (shown.extent(), PixelFormat::Rgba8Unorm);
+        let mut root = ctx
+            .create_texture(&TextureDescriptor::offscreen(extent, format))
+            .expect("root");
+        let mut batch = Batch::new();
+        let all = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+        batch
+            .push(&all, &[0, 1, 2], Material::Solid([1.0; 4]), BlendMode::Src)
+            .expect("fill");
+        let pass = PassDescriptor::clear([0.0; 4]).with_samples(4);
+        let frame = ctx
+            .submit_batch_deferred(&mut root, &batch, pass)
+            .expect("frame");
+        let (others, reads) = ctx.pass_buffers_in_use();
+        assert!(others > 0 && reads == 0, "{others} {reads}");
+        let layer = a_part(&mut ctx, 9);
+        let running = ctx.reads.iter().any(|r| !r.recorded().is_empty());
+        assert!(running, "it was waited for");
+        SLOW.set(false);
+        assert!(frame.wait(Duration::from_secs(10)).expect("wait"));
+        ctx.retire_fence(frame);
+        read.finish().expect("finish");
+        ctx.finish_recorded().expect("submit");
+        for texture in [shown, root, layer] {
+            ctx.destroy_texture(texture);
+        }
+    }
+
+    /// What was waited for uses no buffer, before anything else is asked of the
+    /// context, and is no reason to wait for a read.
+    #[test]
+    fn a_picture_that_was_waited_for_uses_no_pass_buffer() {
+        let Some(mut ctx) = slow_with_pass_buffers() else {
+            SLOW.set(false);
+            return;
+        };
+        let mut over = a_part(&mut ctx, 6);
+        ctx.finish_recorded().expect("draw");
+        let mut shown = a_part(&mut ctx, 5);
+        let read = ctx.read_texture_deferred(&mut shown).expect("read");
+        // Through the buffer kept, and with the read below.
+        let again = a_part(&mut ctx, 6);
+        ctx.read_texture(&mut over).expect("read");
+        let layer = a_part(&mut ctx, 7);
+        let running = ctx.reads.iter().any(|r| !r.recorded().is_empty());
+        assert!(running, "it was waited for");
+        SLOW.set(false);
+        read.finish().expect("finish");
+        ctx.finish_recorded().expect("submit");
+        for texture in [over, shown, again, layer] {
+            ctx.destroy_texture(texture);
+        }
+    }
+
+    /// Next to nothing is not waited for, however little room there is.
+    #[test]
+    fn a_read_of_a_small_picture_is_not_waited_for() {
+        let Some(mut ctx) = slow_with_pass_buffers() else {
+            SLOW.set(false);
+            return;
+        };
+        let mut shown = a_layer(&mut ctx, Extent2D::new(16, 16), 0, false);
+        let read = ctx.read_texture_deferred(&mut shown).expect("read");
+        let most = crate::recorded::pass_buffer_bytes(ctx.capabilities().gpu.device_local_memory);
+        // One pass on its own, asked for exactly what the bound is.
+        let texel = most / 1024 / 1024 / 4;
+        ctx.make_room_for_a_pass_buffer(Extent2D::new(1024, 1024), 4, texel)
+            .expect("room");
+        let running = ctx.reads.iter().any(|r| !r.recorded().is_empty());
+        assert!(running, "it was waited for");
+        SLOW.set(false);
+        read.finish().expect("finish");
+        ctx.destroy_texture(shown);
+    }
+
+    /// Where a read is waited for, what it used goes to make room, and what a
+    /// frame loop left for its next frame stays: where the rest fits then, and
+    /// where the new buffer is past the bound whatever goes.
+    #[test]
+    fn a_frame_keeps_its_idle_buffer_where_a_read_is_waited_for() {
+        for (own, used, new) in [(4, 8, vec![9]), (1, 5, vec![10, 8])] {
+            let Some(mut ctx) = slow_with_pass_buffers() else {
+                SLOW.set(false);
+                return;
+            };
+            let frame = a_part(&mut ctx, own);
+            ctx.finish_recorded().expect("draw");
+            let idle = ctx.kept_color.unheld().next().expect("kept").0;
+            let mut shown = a_part(&mut ctx, used);
+            let read = ctx.read_texture_deferred(&mut shown).expect("read");
+            let layers: Vec<_> = new.iter().map(|part| a_part(&mut ctx, *part)).collect();
+            let running = ctx.reads.iter().any(|r| !r.recorded().is_empty());
+            assert!(!running, "{used:?} {new:?}: not waited for");
+            let stays = ctx.kept_color.unheld().any(|(id, _, _)| id == idle);
+            assert!(stays, "{used:?} {new:?}: gone");
+            let kept = ctx.pass_buffers_kept();
+            assert_eq!(kept, 1 + new.len(), "{used:?} {new:?}: the read's stays");
+            SLOW.set(false);
+            read.finish().expect("finish");
+            ctx.finish_recorded().expect("submit");
+            for texture in layers.into_iter().chain([shown, frame]) {
+                ctx.destroy_texture(texture);
+            }
         }
     }
 

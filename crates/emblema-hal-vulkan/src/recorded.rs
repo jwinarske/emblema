@@ -16,7 +16,7 @@ use crate::render::{PassBuffers, StagedBuffer};
 use crate::resource::{backend_err, VulkanTexture};
 use crate::tracked::Used;
 use ash::vk;
-use emblema_hal::Result;
+use emblema_hal::{Extent2D, Result};
 
 /// How many multisample buffers, and how many stencil buffers, the recorded
 /// passes may hold before another size has to wait for them.
@@ -55,6 +55,24 @@ pub(crate) fn held_bytes(device_local_memory: u64) -> u64 {
     match device_local_memory {
         0 => HELD_BYTES,
         heap => (heap / 32).min(HELD_BYTES),
+    }
+}
+
+/// How much memory the multisample and stencil buffers in use may take before
+/// making another waits for the oldest read: this, or an eighth of the
+/// device's memory where that is less.
+///
+/// Room for two clipped pictures of 3840x2160 at four samples, 253 MiB each
+/// with a stencil buffer of four bytes a sample. A picture, or the frames in
+/// flight, may take more by themselves, up to [`SIZES_RECORDED`] sizes of any
+/// size, since waiting for a read frees none of that.
+const PASS_BUFFER_BYTES: u64 = 512 << 20;
+
+/// [`PASS_BUFFER_BYTES`] as they are on a device with this much memory.
+pub(crate) fn pass_buffer_bytes(device_local_memory: u64) -> u64 {
+    match device_local_memory {
+        0 => PASS_BUFFER_BYTES,
+        heap => (heap / 8).min(PASS_BUFFER_BYTES),
     }
 }
 
@@ -300,6 +318,102 @@ impl VulkanContext {
         held(self.pending.get_mut().iter().chain(reads))
     }
 
+    /// Wait for reads, the oldest first and no more of them than it takes,
+    /// until a pass buffer of `size` bytes can be made beside those in use.
+    ///
+    /// Not for a read that holds next to nothing, a sixteenth of the bound;
+    /// and where the buffer is past the bound beside the rest with no read
+    /// under way either, not for one that holds less than a quarter: a large
+    /// frame does not stop for a small picture.
+    fn make_room_beside_reads(&mut self, size: u64) {
+        // What is over uses nothing, whoever has yet to be told.
+        self.release_finished();
+        let most = pass_buffer_bytes(self.capabilities().gpu.device_local_memory);
+        let has_room = |ctx: &mut Self| {
+            let (others, reads) = ctx.pass_buffers_in_use();
+            let enough = match most.checked_sub(others + size) {
+                Some(room) => room.max(most / 16),
+                None => most / 4,
+            };
+            reads <= enough
+        };
+        if has_room(self) {
+            return;
+        }
+        let before = self.idle_pass_buffers();
+        while self.wait_for_the_oldest_read() && !has_room(self) {}
+        // What those reads used is idle now, and kept for the next to use. It
+        // is what the wait was for, so it goes first where there is no room
+        // for it, and what was idle already, a frame loop's, only after.
+        let was_idle = |id: &PassBuffers| before.iter().any(|(old, _)| old == id);
+        let (others, reads) = self.pass_buffers_in_use();
+        let mut idle = self.idle_pass_buffers();
+        idle.sort_by_key(|(id, _)| was_idle(id));
+        let in_all = others + reads + size + idle.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let mut over = in_all.saturating_sub(most);
+        for (id, bytes) in idle {
+            if over == 0 || (was_idle(&id) && others + size > most) {
+                break;
+            }
+            over = over.saturating_sub(bytes);
+            let color = id.color.and_then(|id| self.kept_color.take_if_idle(id));
+            let stencil = id.stencil.and_then(|id| self.kept_stencil.take_if_idle(id));
+            self.destroy_pass_buffers(color.into_iter().collect(), stencil.into_iter().collect());
+        }
+    }
+
+    /// The multisample and stencil buffers nothing uses, one to an entry, and
+    /// the bytes of each. Not those a caller holds.
+    fn idle_pass_buffers(&self) -> Vec<(PassBuffers, u64)> {
+        let color = self.kept_color.unheld().filter(|(_, users, _)| *users == 0);
+        let color = color.map(|(id, _, buffer)| {
+            let (color, stencil) = (Some(id), None);
+            (PassBuffers { color, stencil }, buffer.pooled_size())
+        });
+        let stencil = self.kept_stencil.unheld();
+        let stencil = stencil.filter(|(_, users, _)| *users == 0);
+        let stencil = stencil.map(|(id, _, buffer)| {
+            let (color, stencil) = (None, Some(id));
+            (PassBuffers { color, stencil }, buffer.pooled_size())
+        });
+        color.chain(stencil).collect()
+    }
+
+    /// The bytes of the multisample and stencil buffers in use, and apart from
+    /// them of those that nothing but reads under way uses: what waiting for
+    /// reads can free. One that a frame in flight, something recorded or the
+    /// pass being recorded uses as well is among the first.
+    ///
+    /// Those lazily allocated take none, and those a caller holds
+    /// ([`Self::hold_pass_buffers`]) stay in any case and are not counted.
+    pub(crate) fn pass_buffers_in_use(&self) -> (u64, u64) {
+        let by_reads = |uses: &dyn Fn(&PassBuffers) -> bool| {
+            let recorded = self.reads.iter().flat_map(|read| read.recorded());
+            recorded.filter(|r| uses(&r.pass_buffers)).count()
+        };
+        let (mut others, mut reads) = (0, 0);
+        let mut add = |users: usize, by_reads: usize, bytes: u64| match users {
+            0 => {}
+            _ if users == by_reads => reads += bytes,
+            _ => others += bytes,
+        };
+        for (id, users, buffer) in self.kept_color.unheld() {
+            add(
+                users,
+                by_reads(&|b| b.color == Some(id)),
+                buffer.pooled_size(),
+            );
+        }
+        for (id, users, buffer) in self.kept_stencil.unheld() {
+            add(
+                users,
+                by_reads(&|b| b.stencil == Some(id)),
+                buffer.pooled_size(),
+            );
+        }
+        (others, reads)
+    }
+
     /// Before a pass makes a multisample or stencil buffer of a size no other
     /// has: submit and wait, where the passes recorded already hold
     /// [`SIZES_RECORDED`] of either.
@@ -307,7 +421,17 @@ impl VulkanContext {
     /// A buffer is the size of its target times its samples, and a recorded
     /// pass holds its own until the frame is done, so a frame of many layers
     /// each of another size would hold one for each.
-    pub(crate) fn make_room_for_a_pass_buffer(&mut self) -> Result<()> {
+    ///
+    /// And wait for the oldest reads where this one, of `texel` bytes a sample,
+    /// would take those in use past [`pass_buffer_bytes`] and that helps.
+    pub(crate) fn make_room_for_a_pass_buffer(
+        &mut self,
+        extent: Extent2D,
+        samples: u32,
+        texel: u64,
+    ) -> Result<()> {
+        let size = u64::from(extent.width) * u64::from(extent.height) * u64::from(samples) * texel;
+        self.make_room_beside_reads(size);
         let full = {
             let pending = self.pending.get_mut();
             let held = |of: fn(&PassBuffers) -> Option<crate::kept::Use>| {
@@ -390,5 +514,9 @@ mod tests {
         assert_eq!(held_bytes(1 << 30), 32 << 20);
         assert_eq!(held_bytes(2 << 30), HELD_BYTES);
         assert_eq!(held_bytes(u64::MAX), HELD_BYTES);
+        assert_eq!(pass_buffer_bytes(0), PASS_BUFFER_BYTES, "not known");
+        assert_eq!(pass_buffer_bytes(1 << 30), 128 << 20);
+        assert_eq!(pass_buffer_bytes(4 << 30), PASS_BUFFER_BYTES);
+        assert_eq!(pass_buffer_bytes(u64::MAX), PASS_BUFFER_BYTES);
     }
 }

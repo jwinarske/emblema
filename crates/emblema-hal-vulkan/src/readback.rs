@@ -36,6 +36,11 @@ use crate::resource::{backend_err, VulkanTexture};
 /// and until the device has finished it the textures destroyed meanwhile that
 /// went with it. Those are bounded for all reads together, at 128 MiB or a
 /// sixteenth of the device's memory: destroying one more waits for the oldest.
+///
+/// The multisample and stencil buffers they were drawn through are held as
+/// long. Where those and what else is in use would take more than 512 MiB, or
+/// an eighth of the device's memory if that is less, a pass that needs one of
+/// another size waits for the oldest read, if that frees enough to matter.
 pub const MOST_PENDING_READS: usize = 8;
 
 /// How long [`PendingRead::finish`] waits for the device, and a context that

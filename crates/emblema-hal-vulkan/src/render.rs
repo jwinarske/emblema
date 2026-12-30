@@ -585,7 +585,8 @@ impl VulkanContext {
             let (id, view) = match kept.or_else(|| self.share_color_memory(&key, format)) {
                 Some(shared) => shared,
                 None => {
-                    self.make_room_for_a_pass_buffer()?;
+                    let texel = u64::from(format.bytes_per_pixel());
+                    self.make_room_for_a_pass_buffer(key.extent, key.samples, texel)?;
                     let old = self.kept_color.make_room();
                     self.destroy_pass_buffers(old, Vec::new());
                     let made = self.create_multisample_buffer(target, pass.samples)?;
@@ -610,7 +611,8 @@ impl VulkanContext {
                 let (id, view) = match self.kept_stencil.share(&key) {
                     Some((id, buffer)) => (id, buffer.view),
                     None => {
-                        self.make_room_for_a_pass_buffer()?;
+                        let texel = crate::stencil::texel_bytes(format);
+                        self.make_room_for_a_pass_buffer(extent, pass.samples, texel)?;
                         let old = self.kept_stencil.make_room();
                         self.destroy_pass_buffers(Vec::new(), old);
                         let made = match crate::stencil::create(self, extent, pass.samples, format)
@@ -1369,7 +1371,7 @@ impl VulkanContext {
 ///
 /// Held by the pass's [`Recorded`], since the GPU may be writing them until
 /// the submission that takes it has finished.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct PassBuffers {
     pub(crate) color: Option<crate::kept::Use>,
     pub(crate) stencil: Option<crate::kept::Use>,

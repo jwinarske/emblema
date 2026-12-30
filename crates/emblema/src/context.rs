@@ -412,8 +412,11 @@ impl Context {
     /// 64 MiB of them or a thirty-second of the device's memory if that is
     /// less, and for the first after dozens with layers, or of ten sizes. Twice
     /// that is held with the pictures being read by [`Self::read_deferred`],
-    /// and past it this waits for the oldest of those to be drawn. The
-    /// first draws of a context wait too, for what it makes once.
+    /// and past it this waits for the oldest of those to be drawn. So it does
+    /// where the buffers for antialiasing and clipping layers of many sizes
+    /// would take more than 512 MiB, or an eighth of the device's memory if
+    /// that is less. The first draws
+    /// of a context wait too, for what it makes once.
     ///
     /// Drawing into the surface again and writing to one of `images` are
     /// ordered after it. So is destroying either before the picture is

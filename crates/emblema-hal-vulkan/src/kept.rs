@@ -32,6 +32,8 @@
 //! first needed it.
 //!
 //! A buffer counts the submissions using it, and is freed only once none is.
+//! Reads not waited for can each keep others in use, of other sizes, and what
+//! they take together is bounded: see `recorded::pass_buffer_bytes`.
 //!
 //! Where the device has lazily allocated memory the buffers are given it
 //! (`VulkanContext::bind_lazily_allocated`), and a tiling GPU then backs
@@ -101,6 +103,12 @@ pub(crate) struct ColorBuffer {
 }
 
 impl ColorBuffer {
+    /// The bytes it takes of the blocks: none where its memory is lazily
+    /// allocated.
+    pub(crate) fn pooled_size(&self) -> u64 {
+        self.texture.pooled_size().unwrap_or(0)
+    }
+
     /// The view to draw `format` through, if there is an image of it.
     pub(crate) fn view_of(&self, format: PixelFormat) -> Option<vk::ImageView> {
         if self.texture.format() == format {
@@ -308,6 +316,20 @@ impl<K: PartialEq, T> Kept<K, T> {
             entry.doomed = true;
         }
         self.take_idle()
+    }
+
+    /// Each buffer not held ([`Self::hold`]) with how many submissions are
+    /// using it, the least recently used first.
+    pub(crate) fn unheld(&self) -> impl Iterator<Item = (Use, usize, &T)> {
+        let unheld = self.buffers.iter().filter(|e| !e.held);
+        unheld.map(|e| (Use(e.id), e.users, &e.buffer))
+    }
+
+    /// The buffer `id` is of, to destroy, if it is idle.
+    pub(crate) fn take_if_idle(&mut self, id: Use) -> Option<T> {
+        let mut idle = self.buffers.iter();
+        let at = idle.position(|e| e.id == id.0 && e.users == 0)?;
+        Some(self.buffers.remove(at).buffer)
     }
 
     /// Buffers kept, in use or not.
