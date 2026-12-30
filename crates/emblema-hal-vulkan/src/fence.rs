@@ -262,7 +262,7 @@ impl HalFence for VulkanFence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DevicePreference, Validated};
+    use crate::{DevicePreference, Validated, VulkanTexture};
     use emblema_hal::{
         Batch, BlendMode, Error, Extent2D, Material, PassDescriptor, PixelFormat,
         TextureDescriptor, TileMode,
@@ -279,6 +279,10 @@ mod tests {
         static REAL: Cell<Option<Real>> = const { Cell::new(None) };
         /// How many submissions are still to fail.
         static REFUSED: Cell<u32> = const { Cell::new(0) };
+        /// How many command buffers are still to fail to end.
+        static UNENDED: Cell<u32> = const { Cell::new(0) };
+        /// How many fences are still not to be made.
+        static UNFENCED: Cell<u32> = const { Cell::new(0) };
     }
 
     /// The driver's own.
@@ -288,6 +292,36 @@ mod tests {
         device_wait_idle: vk::PFN_vkDeviceWaitIdle,
         get_fence_status: vk::PFN_vkGetFenceStatus,
         queue_submit: vk::PFN_vkQueueSubmit,
+        end_command_buffer: vk::PFN_vkEndCommandBuffer,
+        create_fence: vk::PFN_vkCreateFence,
+    }
+
+    unsafe extern "system" fn create_fence(
+        device: vk::Device,
+        info: *const vk::FenceCreateInfo<'_>,
+        callbacks: *const vk::AllocationCallbacks<'_>,
+        fence: *mut vk::Fence,
+    ) -> vk::Result {
+        let unfenced = UNFENCED.get();
+        UNFENCED.set(unfenced.saturating_sub(1));
+        if unfenced > 0 {
+            return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let real = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        unsafe { (real.create_fence)(device, info, callbacks, fence) }
+    }
+
+    unsafe extern "system" fn end_command_buffer(cmd: vk::CommandBuffer) -> vk::Result {
+        let real = REAL.get().expect("the driver's");
+        // SAFETY: as this was called.
+        let ended = unsafe { (real.end_command_buffer)(cmd) };
+        let unended = UNENDED.get();
+        UNENDED.set(unended.saturating_sub(1));
+        if unended > 0 {
+            return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        ended
     }
 
     unsafe extern "system" fn queue_submit(
@@ -356,7 +390,11 @@ mod tests {
             device_wait_idle: first.device_wait_idle,
             get_fence_status: first.get_fence_status,
             queue_submit: first.queue_submit,
+            end_command_buffer: first.end_command_buffer,
+            create_fence: first.create_fence,
         }));
+        first.create_fence = create_fence;
+        first.end_command_buffer = end_command_buffer;
         first.queue_submit = queue_submit;
         first.wait_for_fences = wait_for_fences;
         first.device_wait_idle = device_wait_idle;
@@ -417,6 +455,329 @@ mod tests {
         assert!(!ctx.is_lost());
         failing(2, || ctx.mark_lost());
         ctx.destroy_texture(texture);
+    }
+
+    /// Covers the target with the image in slot 0, which is of one color, so
+    /// where it is read does not matter.
+    fn an_image() -> Batch {
+        let mut batch = Batch::new();
+        batch
+            .push(
+                &[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]],
+                &[0, 1, 2],
+                Material::Image {
+                    to_local: [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 1.0, 0.0],
+                    slot: 0,
+                    alpha: 1.0,
+                    tile: [TileMode::Clamp; 2],
+                    sampling: emblema_hal::Sampling::Linear,
+                    source: [0.0, 0.0, 1.0, 1.0],
+                    tint: [1.0; 4],
+                },
+                BlendMode::Src,
+            )
+            .expect("push");
+        batch
+    }
+
+    /// A lost picture leaves each image it would have sampled, copied or drawn
+    /// into where it was, holding what it held, for the next to go on from.
+    /// The validation layer says so of the layouts, and the pixels of the rest.
+    #[test]
+    fn what_lost_work_used_is_where_it_was() {
+        let Some(mut ctx) = short() else { return };
+        let extent = Extent2D::new(16, 16);
+        let (sampled, mipmapped, offscreen) = (
+            TextureDescriptor::sampled(extent, PixelFormat::Rgba8Unorm),
+            TextureDescriptor::mipmapped(extent, PixelFormat::Rgba8Unorm),
+            TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm),
+        );
+        let (blue, red, green) = ([0, 0, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]);
+        let clear = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        let new = |ctx: &mut Validated, desc| ctx.create_texture(desc).expect("texture");
+        type Lose = fn(&mut Validated, &mut VulkanTexture, &mut VulkanTexture) -> bool;
+        let ways: [(&str, Lose); 7] = [
+            ("a wait", |ctx, _, _| {
+                REFUSED.set(1);
+                ctx.finish_recorded().is_err()
+            }),
+            ("a deferred read", |ctx, picture, _| {
+                REFUSED.set(1);
+                ctx.read_texture_deferred(picture).is_err()
+            }),
+            ("a deferred read that does not end", |ctx, picture, _| {
+                UNENDED.set(1);
+                ctx.read_texture_deferred(picture).is_err()
+            }),
+            ("a read", |ctx, picture, _| {
+                REFUSED.set(1);
+                ctx.read_texture(picture).is_err()
+            }),
+            ("a read, and nothing before it", |ctx, picture, _| {
+                // The picture is not lost here, and the read alone is.
+                ctx.finish_recorded().expect("submit");
+                UNENDED.set(1);
+                ctx.read_texture(picture).is_err()
+            }),
+            ("a frame", |ctx, _, other| {
+                REFUSED.set(1);
+                let clear = PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]);
+                ctx.submit_batch_deferred(other, &Batch::new(), clear)
+                    .is_err()
+            }),
+            ("a submission nobody was told of", |ctx, _, other| {
+                // Told of by the next submission, which gives up as well.
+                REFUSED.set(1);
+                ctx.finish_recorded_or_tell_later();
+                ctx.read_texture(other).is_err()
+            }),
+        ];
+        for (by, lose) in ways {
+            // Written and never sampled, sampled before, with a chain, and
+            // drawn into as a layer is: each is elsewhere when it is sampled.
+            let mut written = new(&mut ctx, &sampled);
+            let mut before = new(&mut ctx, &sampled);
+            let mut chain = new(&mut ctx, &mipmapped);
+            let mut layer = new(&mut ctx, &offscreen);
+            let mut other = new(&mut ctx, &offscreen);
+            let mut picture = new(&mut ctx, &offscreen);
+            for image in [&mut written, &mut before, &mut chain] {
+                ctx.write_texture(image, &blue.repeat(256)).expect("write");
+            }
+            ctx.submit_batch_textured(&mut picture, &an_image(), clear, &[&before])
+                .expect("draw");
+            for texture in [&mut layer, &mut other] {
+                ctx.submit_batch_textured(texture, &an_image(), clear, &[&before])
+                    .expect("draw");
+            }
+            let copy_from = |ctx: &mut Validated, source: &VulkanTexture| {
+                let mut copy = ctx.create_texture(&sampled).expect("texture");
+                ctx.record_copy_texture(source, &mut copy).expect("copy");
+                copy
+            };
+
+            // Each moved twice over by what is lost, and one of them drawn.
+            let lost_copy = copy_from(&mut ctx, &written);
+            for image in [&written, &before, &chain, &layer, &written] {
+                ctx.record_batch_textured(&mut picture, &an_image(), clear, &[image])
+                    .expect("record");
+            }
+            ctx.record_batch_textured(&mut layer, &Batch::new(), clear, &[])
+                .expect("record");
+            let copy = copy_from(&mut ctx, &before);
+            assert!(lose(&mut ctx, &mut picture, &mut other), "{by}");
+            assert_eq!((REFUSED.get(), UNENDED.get()), (0, 0), "{by}");
+            assert!(!ctx.is_lost(), "{by}");
+
+            // Read where it is, before anything is drawn over it.
+            let bytes = ctx.read_texture(&mut picture).expect("read");
+            assert_eq!(bytes[..4], blue, "{by}");
+            let kept = by == "a read, and nothing before it";
+            let of_layer = if kept { red } else { blue };
+            for (image, color) in [
+                (&written, blue),
+                (&before, blue),
+                (&chain, blue),
+                (&layer, of_layer),
+            ] {
+                // Over another color, so that nothing drawn is not a pass.
+                let over = PassDescriptor::clear([0.0, 1.0, 0.0, 1.0]);
+                ctx.submit_batch_textured(&mut picture, &Batch::new(), over, &[])
+                    .expect("clear");
+                assert_eq!(
+                    ctx.read_texture(&mut picture).expect("read")[..4],
+                    green,
+                    "{by}"
+                );
+                ctx.submit_batch_textured(&mut picture, &an_image(), clear, &[image])
+                    .expect("draw");
+                let bytes = ctx.read_texture(&mut picture).expect("read");
+                assert_eq!(bytes[..4], color, "{by}");
+            }
+            // And what a lost frame would have drawn over is still there.
+            let bytes = ctx.read_texture(&mut other).expect("read");
+            assert_eq!(bytes[..4], blue, "{by}");
+            for texture in [
+                written, before, chain, layer, other, picture, copy, lost_copy,
+            ] {
+                ctx.destroy_texture(texture);
+            }
+        }
+    }
+
+    /// Whatever records, and whatever fails of it: an image is tracked as where
+    /// what is still to run leaves it, and as where it was if nothing is.
+    #[test]
+    fn every_recording_that_fails_moves_nothing() {
+        let Some(mut ctx) = short() else { return };
+        let extent = Extent2D::new(16, 16);
+        const CLEAR: PassDescriptor = PassDescriptor {
+            clear: Some([1.0, 0.0, 0.0, 1.0]),
+            samples: 1,
+            viewport: None,
+        };
+        let blue = [0, 0, 255, 255];
+        /// The picture, an image and one with a chain.
+        type Three = [VulkanTexture; 3];
+        type Fail = fn(&mut Validated, &mut Three) -> Result<()>;
+        // Whether what was recorded before is still to run.
+        let ways: [(&str, bool, Fail); 13] = [
+            ("a pass", true, |ctx, [picture, image, _]| {
+                UNENDED.set(1);
+                // Twice, which is one image to put back.
+                ctx.record_batch_textured(picture, &an_image(), CLEAR, &[image, image])
+            }),
+            ("a clear", true, |ctx, [picture, ..]| {
+                UNENDED.set(1);
+                ctx.record_batch_textured(picture, &Batch::new(), CLEAR, &[])
+            }),
+            ("a write", true, |ctx, [_, image, _]| {
+                UNENDED.set(1);
+                ctx.record_write_texture(image, &[9; 1024])
+            }),
+            ("a write of a part", true, |ctx, [_, image, _]| {
+                UNENDED.set(1);
+                ctx.record_write_texture_region(image, [1, 1], Extent2D::new(1, 1), &[9; 4])
+            }),
+            ("a copy", true, |ctx, [_, image, chain]| {
+                UNENDED.set(1);
+                ctx.record_copy_texture(image, chain)
+            }),
+            ("a frame", true, |ctx, [picture, ..]| {
+                UNENDED.set(1);
+                ctx.submit_batch_deferred(picture, &Batch::new(), CLEAR)
+                    .map(|_| ())
+            }),
+            ("a read", true, |ctx, [picture, ..]| {
+                UNENDED.set(1);
+                ctx.read_texture(picture).map(|_| ())
+            }),
+            ("a read's fence", true, |ctx, [picture, ..]| {
+                UNFENCED.set(1);
+                ctx.read_texture(picture).map(|_| ())
+            }),
+            ("a deferred read's fence", true, |ctx, [picture, ..]| {
+                UNFENCED.set(1);
+                ctx.read_texture_deferred(picture).map(|_| ())
+            }),
+            ("a frame's fence", false, |ctx, [picture, ..]| {
+                UNFENCED.set(1);
+                ctx.submit_batch_deferred(picture, &Batch::new(), CLEAR)
+                    .map(|_| ())
+            }),
+            ("a read's submission", false, |ctx, [picture, ..]| {
+                REFUSED.set(1);
+                ctx.read_texture(picture).map(|_| ())
+            }),
+            ("a wait's fence", false, |ctx, [_, image, _]| {
+                ctx.record_write_texture(image, &[9; 1024])?;
+                UNFENCED.set(1);
+                ctx.finish_recorded()
+            }),
+            ("the context, going", false, |ctx, _| {
+                ctx.discard_recorded();
+                Err(Error::DeviceLost)
+            }),
+        ];
+        let at = |three: &Three| three.each_ref().map(VulkanTexture::layout);
+        for (what, still_runs, fail) in ways {
+            for after_others in [false, true] {
+                let by = format!("{what}, after others: {after_others}");
+                let mut three = [
+                    TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm),
+                    TextureDescriptor::sampled(extent, PixelFormat::Rgba8Unorm),
+                    TextureDescriptor::mipmapped(extent, PixelFormat::Rgba8Unorm),
+                ]
+                .map(|desc| ctx.create_texture(&desc).expect("texture"));
+                for texture in &mut three {
+                    ctx.write_texture(texture, &blue.repeat(256))
+                        .expect("write");
+                }
+                // And none of them where a write or a copy would leave it.
+                let [picture, image, chain] = &mut three;
+                ctx.submit_batch_textured(picture, &an_image(), CLEAR, &[image, chain])
+                    .expect("draw");
+                let mut left = at(&three);
+                if after_others {
+                    let [picture, image, chain] = &mut three;
+                    ctx.record_copy_texture(image, chain).expect("record");
+                    ctx.record_batch_textured(picture, &an_image(), CLEAR, &[chain])
+                        .expect("record");
+                    ctx.record_write_texture(image, &blue.repeat(256))
+                        .expect("record");
+                    if still_runs {
+                        left = at(&three);
+                    }
+                }
+                fail(&mut ctx, &mut three).expect_err(&by);
+                assert_eq!(
+                    (REFUSED.get(), UNENDED.get(), UNFENCED.get()),
+                    (0, 0, 0),
+                    "{by}"
+                );
+                assert_eq!(at(&three), left, "{by}");
+                for texture in &mut three {
+                    let bytes = ctx.read_texture(texture).expect("read");
+                    assert_eq!(bytes, blue.repeat(256), "{by}");
+                }
+                for texture in three {
+                    ctx.destroy_texture(texture);
+                }
+            }
+        }
+    }
+
+    /// A pass that needs room for its buffers submits what came before it, and
+    /// is itself recorded after that: only what did not run is put back.
+    #[test]
+    fn a_submission_inside_a_recording_is_not_undone_with_it() {
+        for lost in [false, true] {
+            let Some(mut ctx) = short() else { return };
+            let pass = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]).with_samples(4);
+            let blue = [0, 0, 255, 255];
+            let mut image = ctx
+                .create_texture(&TextureDescriptor::sampled(
+                    Extent2D::new(16, 16),
+                    PixelFormat::Rgba8Unorm,
+                ))
+                .expect("image");
+            ctx.write_texture(&mut image, &blue.repeat(256))
+                .expect("write");
+            let written = image.layout();
+            // One size more than is recorded without a submission.
+            let most = crate::recorded::SIZES_RECORDED;
+            let mut targets: Vec<VulkanTexture> = (0..=most as u32)
+                .map(|n| Extent2D::new(16 + n, 16))
+                .map(|extent| TextureDescriptor::offscreen(extent, PixelFormat::Rgba8Unorm))
+                .map(|desc| ctx.create_texture(&desc).expect("target"))
+                .collect();
+            for (n, target) in targets.iter_mut().enumerate() {
+                let last = n == most;
+                REFUSED.set(u32::from(last && lost));
+                let recorded = ctx.record_batch_textured(target, &an_image(), pass, &[&image]);
+                assert_eq!(recorded.is_err(), last && lost, "{n}: {recorded:?}");
+            }
+            assert_eq!(REFUSED.get(), 0, "the last submitted the others");
+            if !lost {
+                REFUSED.set(1);
+                ctx.finish_recorded().expect_err("the last");
+            }
+            let of = |ran, otherwise| if lost { otherwise } else { ran };
+            let new = vk::ImageLayout::UNDEFINED;
+            let sampled = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let drawn = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+            assert_eq!(image.layout(), of(sampled, written));
+            assert_eq!(targets[most - 1].layout(), of(drawn, new));
+            assert_eq!(targets[most].layout(), new);
+            for mut target in targets {
+                ctx.submit_batch_textured(&mut target, &an_image(), pass, &[&image])
+                    .expect("draw");
+                let bytes = ctx.read_texture(&mut target).expect("read");
+                assert_eq!(bytes[..4], blue);
+                ctx.destroy_texture(target);
+            }
+            ctx.destroy_texture(image);
+        }
     }
 
     /// Destroying a texture can submit what was recorded, and returns nothing.
@@ -503,24 +864,7 @@ mod tests {
             .expect("image");
         let texels = [0, 0, 255, 255].repeat(256);
         ctx.write_texture(&mut image, &texels).expect("write");
-        let mut sampling = Batch::new();
-        sampling
-            .push(
-                &[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]],
-                &[0, 1, 2],
-                Material::Image {
-                    // Of one color, so where it is read does not matter.
-                    to_local: [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 1.0, 0.0],
-                    slot: 0,
-                    alpha: 1.0,
-                    tile: [TileMode::Clamp; 2],
-                    sampling: emblema_hal::Sampling::Linear,
-                    source: [0.0, 0.0, 1.0, 1.0],
-                    tint: [1.0; 4],
-                },
-                BlendMode::Src,
-            )
-            .expect("push");
+        let sampling = an_image();
         REFUSED.set(1);
         ctx.submit_batch_textured(&mut picture, &sampling, pass, &[&image])
             .expect_err("refused");

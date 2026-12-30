@@ -8,6 +8,7 @@
 use crate::device::VulkanContext;
 use crate::recorded::Recorded;
 use crate::resource::{backend_err, transition_after, vk_format, VulkanTexture};
+use crate::tracked::Used;
 use ash::vk;
 use emblema_hal::{
     Batch, BlendMode, ClipRole, Error, Extent2D, MaterialVariant, PassDescriptor, PixelFormat,
@@ -450,13 +451,8 @@ impl VulkanContext {
         pass: PassDescriptor,
         textures: &[&VulkanTexture],
     ) -> Result<()> {
-        let before = target.layout();
         self.record_batch_textured(target, batch, pass, textures)?;
-        let outcome = self.finish_recorded();
-        if outcome.is_err() {
-            target.set_layout(before);
-        }
-        outcome
+        self.finish_recorded()
     }
 
     /// Record a whole batch as one render pass, to go to the GPU with the next
@@ -782,14 +778,12 @@ impl VulkanContext {
         } else {
             pass
         };
-        let before = target.layout();
         let recorded = self.record_pass(target, batch, pass, textures, sync.presents)?;
         match self.submit_exportable(recorded, sync) {
             Ok(fence) => Ok(fence),
             Err(e) => {
                 // What was not submitted is nothing's to read.
                 self.release_finished();
-                target.set_layout(before);
                 Err(e)
             }
         }
@@ -840,17 +834,11 @@ impl VulkanContext {
         textures: &[&VulkanTexture],
         presents: bool,
     ) -> Result<Recorded> {
-        let mut recorded = Recorded {
-            images: std::iter::once(&*target)
-                .chain(textures.iter().copied())
-                .map(VulkanTexture::raw_image)
-                .collect(),
-            ..Default::default()
-        };
+        let mut recorded = Recorded::default();
         match self.record_pass_into(&mut recorded, target, batch, pass, textures, presents) {
             Ok(()) => Ok(recorded),
             Err(e) => {
-                self.release_recorded(recorded);
+                self.abandon(recorded);
                 Err(e)
             }
         }
@@ -970,6 +958,10 @@ impl VulkanContext {
         let previous_layout = target.layout();
         let cmd = self.begin_one_shot()?;
         recorded.cmd = cmd;
+        recorded.used = std::iter::once(&*target)
+            .chain(textures.iter().copied())
+            .map(Used::new)
+            .collect();
 
         // SAFETY: every object below belongs to this device and the command
         // buffer is in the recording state.

@@ -1975,13 +1975,14 @@ impl VulkanContext {
             };
 
             let device = self.device.clone();
+            let recorded = crate::recorded::Recorded::using(cmd, [&texture]);
             crate::resource::transition_texture(
                 &device,
                 cmd,
                 &texture,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             );
-            if let Err(e) = self.submit_one_shot(cmd) {
+            if let Err(e) = self.submit_one_shot(recorded) {
                 self.destroy_texture(texture);
                 return Err(e);
             }
@@ -2499,7 +2500,7 @@ impl VulkanContext {
                 self.owner.lost.clone(),
             )),
             Err(e) => {
-                self.finished.borrow_mut().extend(recorded);
+                self.give_up_recorded(recorded);
                 Err(e)
             }
         }
@@ -2879,23 +2880,32 @@ impl VulkanContext {
     /// Blocking here is correct for setup and readback and wrong for the frame
     /// loop, which is fence-driven and never waits on the device. Nothing in
     /// this path runs per frame.
-    pub(crate) fn submit_one_shot(&self, cmd: vk::CommandBuffer) -> Result<()> {
-        let result = self.submit_and_wait(cmd);
+    ///
+    /// Of `last` that is its command buffer, and its images, which are put
+    /// back where they were if it is never submitted. It holds nothing else.
+    pub(crate) fn submit_one_shot(&self, last: crate::recorded::Recorded) -> Result<()> {
+        let result = self.submit_and_wait(&last);
         // The submission was waited on above, or never made, so the buffer is
         // no longer in use either way.
-        self.end_one_shot(cmd);
+        self.end_one_shot(last.cmd);
         result
     }
 
-    fn submit_and_wait(&self, cmd: vk::CommandBuffer) -> Result<()> {
-        unsafe { self.device.end_command_buffer(cmd) }
-            .map_err(|e| backend_err("end_command_buffer", e))?;
+    fn submit_and_wait(&self, last: &crate::recorded::Recorded) -> Result<()> {
+        // What was recorded before it is still to be submitted, where this is
+        // as far as it gets.
+        let fail = |what, e| {
+            last.put_back();
+            backend_err(what, e)
+        };
+        unsafe { self.device.end_command_buffer(last.cmd) }
+            .map_err(|e| fail("end_command_buffer", e))?;
 
         let fence_info = vk::FenceCreateInfo::default();
         let fence = unsafe { self.device.create_fence(&fence_info, None) }
-            .map_err(|e| backend_err("create_fence", e))?;
+            .map_err(|e| fail("create_fence", e))?;
 
-        let result = self.submit_recorded_and_wait(Some(cmd), fence);
+        let result = self.submit_recorded_and_wait(Some(last), fence);
         unsafe { self.device.destroy_fence(fence, None) };
         result
     }

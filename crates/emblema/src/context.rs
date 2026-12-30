@@ -427,10 +427,13 @@ impl Context {
     /// for.
     ///
     /// An error in running it is a later call's, whichever comes to submit
-    /// it, and is the loss of everything recorded by then. The surface holds
-    /// nothing in particular after it, and reading it again would return that
-    /// with no error: write its images again, whole, and draw it again from a
-    /// clear.
+    /// it, and is the loss of everything recorded by then. The surface is left
+    /// as it was before, and reading it again would return that with no error:
+    /// draw it again, from a clear or over what it held. `images` hold what they
+    /// did and can be drawn as they are, except for one whose pixels were
+    /// recorded to go with the same submission, with the backend's own
+    /// `record_write_texture`, `record_write_texture_region` or
+    /// `record_copy_texture`: that is lost too, and has to be written again.
     ///
     /// On GLES this is [`Self::draw_with_images`], which waits for nothing
     /// there.

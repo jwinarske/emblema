@@ -14,6 +14,7 @@
 use crate::device::VulkanContext;
 use crate::render::{PassBuffers, StagedBuffer};
 use crate::resource::{backend_err, VulkanTexture};
+use crate::tracked::Used;
 use ash::vk;
 use emblema_hal::Result;
 
@@ -76,11 +77,41 @@ pub(crate) struct Recorded {
     pub(crate) bindings: Option<crate::sampling::Bindings>,
     pub(crate) materials: Option<crate::materials::Materials>,
     /// Every image the commands name that a caller can destroy: what a pass
-    /// draws into and samples, and what an upload or a clear writes.
-    pub(crate) images: Vec<vk::Image>,
+    /// draws into and samples, and what an upload or a clear writes. Each as
+    /// it was before them, to be put back if they are given up.
+    pub(crate) used: Vec<Used>,
     /// Textures the caller destroyed while this or a recording before it used
     /// them, freed with it.
     pub(crate) textures: Vec<VulkanTexture>,
+}
+
+impl Recorded {
+    /// What `cmd`, which has nothing in it yet, is to do to `textures`.
+    pub(crate) fn using<'a>(
+        cmd: vk::CommandBuffer,
+        textures: impl IntoIterator<Item = &'a VulkanTexture>,
+    ) -> Self {
+        Self {
+            cmd,
+            used: textures.into_iter().map(Used::new).collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the commands name `image`.
+    pub(crate) fn uses(&self, image: vk::Image) -> bool {
+        self.used.iter().any(|used| used.image == image)
+    }
+
+    /// The commands will never run: every image is where it was before them.
+    ///
+    /// For the newest recording first, since each starts from where the one
+    /// before it left an image.
+    pub(crate) fn put_back(&self) {
+        for used in &self.used {
+            used.put_back();
+        }
+    }
 }
 
 impl VulkanContext {
@@ -132,7 +163,7 @@ impl VulkanContext {
         // Given up where it can't be submitted, as it is where the submission
         // fails: the caller is told, and may go on to destroy what it reads.
         let give_up = |e| {
-            self.finished.borrow_mut().extend(self.pending.take());
+            self.give_up_recorded(self.pending.take());
             Err(e)
         };
         if let Err(e) = self.alive() {
@@ -151,32 +182,55 @@ impl VulkanContext {
         result
     }
 
-    /// Submit what has been recorded, and `last` after it, and wait.
+    /// Recordings, in the order they were made, that were never submitted and
+    /// won't be: to be released with what has finished, and no image is where
+    /// they would have left it.
+    pub(crate) fn give_up_recorded(&self, recorded: Vec<Recorded>) {
+        for recorded in recorded.iter().rev() {
+            recorded.put_back();
+        }
+        self.finished.borrow_mut().extend(recorded);
+    }
+
+    /// [`Self::give_up_recorded`] for one that failed as it was recorded, and which no
+    /// other came after.
+    pub(crate) fn abandon(&mut self, recorded: Recorded) {
+        recorded.put_back();
+        self.release_recorded(recorded);
+    }
+
+    /// Submit what has been recorded, and `last` after it, and wait. Where
+    /// that is given up `last` is as well, and stays the caller's to release.
     pub(crate) fn submit_recorded_and_wait(
         &self,
-        last: Option<vk::CommandBuffer>,
+        last: Option<&Recorded>,
         fence: vk::Fence,
     ) -> Result<()> {
         let taken = self.pending.take();
+        let give_up = |taken| {
+            if let Some(last) = last {
+                last.put_back();
+            }
+            self.give_up_recorded(taken);
+        };
         if let Err(e) = self.tell_untold() {
-            self.finished.borrow_mut().extend(taken);
+            give_up(taken);
             return Err(e);
         }
-        let cmds: Vec<vk::CommandBuffer> = taken.iter().map(|r| r.cmd).chain(last).collect();
+        let cmds: Vec<vk::CommandBuffer> = taken.iter().chain(last).map(|r| r.cmd).collect();
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         let device = self.raw_device();
         self.count_submission();
         let submitted = unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) };
-        let result = match submitted {
-            Ok(()) => {
-                // The caller frees what this used, whatever the answer.
-                self.wait_out(fence)
-                    .map_err(|e| self.driver_err("wait_for_fences", e))
-            }
-            Err(e) => Err(self.driver_err("queue_submit", e)),
-        };
-        // Finished, or never submitted, or on a device that is lost: nothing
-        // reads them in any case.
+        if let Err(e) = submitted {
+            give_up(taken);
+            return Err(self.driver_err("queue_submit", e));
+        }
+        // The caller frees what this used, whatever the answer.
+        let result = self
+            .wait_out(fence)
+            .map_err(|e| self.driver_err("wait_for_fences", e));
+        // Finished, or on a device that is lost: nothing reads them either way.
         self.finished.borrow_mut().extend(taken);
         result
     }
@@ -186,7 +240,7 @@ impl VulkanContext {
         self.pending
             .borrow()
             .iter()
-            .any(|recorded| recorded.images.contains(&image))
+            .any(|recorded| recorded.uses(image))
     }
 
     /// Keep a destroyed texture for the recordings that use it, or give it
@@ -273,7 +327,7 @@ impl VulkanContext {
     pub(crate) fn discard_recorded(&mut self) {
         let pending = std::mem::take(self.pending.get_mut());
         self.untold.take();
-        self.finished.get_mut().extend(pending);
+        self.give_up_recorded(pending);
         self.release_finished();
     }
 
