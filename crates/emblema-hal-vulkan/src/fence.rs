@@ -283,6 +283,9 @@ mod tests {
         static UNENDED: Cell<u32> = const { Cell::new(0) };
         /// How many fences are still not to be made.
         static UNFENCED: Cell<u32> = const { Cell::new(0) };
+        /// Whether a fence that is asked, and not waited for, says it has not
+        /// signaled yet: a device slower than any here.
+        static SLOW: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The driver's own.
@@ -372,6 +375,9 @@ mod tests {
     }
 
     unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
+        if SLOW.get() {
+            return vk::Result::NOT_READY;
+        }
         if fails() {
             return ANSWER.get();
         }
@@ -777,6 +783,134 @@ mod tests {
                 ctx.destroy_texture(target);
             }
             ctx.destroy_texture(image);
+        }
+    }
+
+    /// Pictures drawn from layers that are destroyed as soon as each is
+    /// recorded, all read without waiting, and a device that finishes none of
+    /// them until it is waited for. What is held stays within twice what one
+    /// set of recordings may hold, and no more is waited for than that takes.
+    #[test]
+    fn reads_under_way_hold_no_more_between_them_than_two_sets() {
+        let Some(mut ctx) = short() else { return };
+        let clear = PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]);
+        let target = TextureDescriptor::offscreen(Extent2D::new(16, 16), PixelFormat::Rgba8Unorm);
+        let reads = crate::readback::MOST_PENDING_READS;
+        // By their bytes, twelve layers being three quarters of what a set may
+        // hold on this device, and by how many there are.
+        let set = crate::recorded::held_bytes(ctx.capabilities().gpu.device_local_memory);
+        let running = |ctx: &crate::VulkanContext| {
+            let under_way = ctx.reads.iter().filter(|r| !r.recorded().is_empty());
+            under_way.count()
+        };
+        for (by, layers, side) in [("bytes", 12, (set / 64).isqrt() as u32), ("count", 40, 16)] {
+            let desc =
+                TextureDescriptor::offscreen(Extent2D::new(side, side), PixelFormat::Rgba8Unorm);
+            SLOW.set(true);
+            let mut pictures = Vec::new();
+            let (mut together, mut most) = (0, (0, 0));
+            for n in 0..reads as u8 {
+                let mut picture = ctx.create_texture(&target).expect("picture");
+                for layer in 0..layers {
+                    // The last is the one that shows.
+                    let shade = f32::from(if layer + 1 == layers { n } else { 99 }) / 255.0;
+                    let mut texture = ctx.create_texture(&desc).expect("layer");
+                    ctx.record_clear(&mut texture, [shade, 0.0, 0.0, 1.0])
+                        .expect("record");
+                    ctx.record_batch_textured(&mut picture, &an_image(), clear, &[&texture])
+                        .expect("record");
+                    let before = running(&ctx);
+                    ctx.destroy_texture(texture);
+                    assert!(before - running(&ctx) <= 1, "{by}: waited for more");
+                    let held = ctx.held_in_all();
+                    assert!(held.0 <= 128 && held.1 <= 2 * set, "{by}: {held:?}");
+                    most = (most.0.max(held.0), most.1.max(held.1));
+                }
+                let read = ctx.read_texture_deferred(&mut picture).expect("read");
+                pictures.push((picture, read));
+                together = together.max(running(&ctx));
+            }
+            assert!(together >= 2, "{by}: each waited for the one before it");
+            // Most of what may be held is: it is not one set after another.
+            assert!(most.0 > 64 || most.1 > set, "{by}: {most:?}");
+            // A picture destroyed while its read is under way is within it too.
+            let mut taken = Vec::new();
+            for (picture, read) in pictures {
+                ctx.destroy_texture(picture);
+                let held = ctx.held_in_all();
+                assert!(held.0 <= 128 && held.1 <= 2 * set, "{by}: {held:?}");
+                taken.push(read);
+            }
+            SLOW.set(false);
+            for (n, read) in taken.into_iter().enumerate() {
+                let pixels = read.finish().expect("finish");
+                assert_eq!(pixels[..4], [n as u8, 0, 0, 255], "{by}: picture {n}");
+            }
+            ctx.release_finished();
+            assert_eq!(ctx.held_in_all(), (0, 0), "{by}: all given back");
+        }
+    }
+
+    /// A texture that cannot be held is waited for until no read uses it, and
+    /// not for the reads started after those: one larger than all that may be
+    /// held, and one that something recorded since uses too.
+    #[test]
+    fn a_destroyed_texture_waits_for_no_read_that_does_not_use_it() {
+        let Some(mut ctx) = short() else { return };
+        let set = crate::recorded::held_bytes(ctx.capabilities().gpu.device_local_memory);
+        let clear = PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]);
+        let square =
+            |side| TextureDescriptor::offscreen(Extent2D::new(side, side), PixelFormat::Rgba8Unorm);
+        // A context's first draw waits for the device, for what it makes once.
+        let mut over = ctx.create_texture(&square(16)).expect("over");
+        let image = ctx.create_texture(&square(16)).expect("image");
+        ctx.submit_batch_textured(&mut over, &an_image(), clear, &[&image])
+            .expect("draw");
+        ctx.destroy_texture(over);
+        ctx.destroy_texture(image);
+        // Four bytes a pixel, and two and a quarter sets.
+        let large = (set * 9 / 16).isqrt() as u32;
+        for (by, side) in [("too large", large), ("recorded since", 16)] {
+            SLOW.set(true);
+            let mut first = ctx.create_texture(&square(side)).expect("first");
+            ctx.record_clear(&mut first, [1.0, 0.0, 0.0, 1.0])
+                .expect("record");
+            let mut reads = vec![ctx.read_texture_deferred(&mut first).expect("read")];
+            let mut others = Vec::new();
+            for _ in 0..2 {
+                let mut other = ctx.create_texture(&square(16)).expect("other");
+                ctx.record_clear(&mut other, [0.0, 1.0, 0.0, 1.0])
+                    .expect("record");
+                reads.push(ctx.read_texture_deferred(&mut other).expect("read"));
+                others.push(other);
+            }
+            let mut over = ctx.create_texture(&square(16)).expect("over");
+            if by == "recorded since" {
+                ctx.record_batch_textured(&mut over, &an_image(), clear, &[&first])
+                    .expect("record");
+            }
+            let before = ctx.reads.iter().filter(|r| !r.recorded().is_empty());
+            assert_eq!(before.count(), 3, "{by}: all under way");
+            ctx.destroy_texture(first);
+            let running: Vec<_> = ctx.reads.iter().map(|r| !r.recorded().is_empty()).collect();
+            SLOW.set(false);
+            assert_eq!(running, [false, true, true], "{by}");
+            if by == "recorded since" {
+                let pixels = ctx.read_texture(&mut over).expect("read");
+                assert_eq!(pixels[..4], [255, 0, 0, 255], "drawn from it");
+            }
+            for (n, read) in reads.into_iter().enumerate() {
+                let want = if n == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                assert_eq!(read.finish().expect("finish")[..4], want, "{by}: {n}");
+            }
+            others.push(over);
+            for texture in others {
+                ctx.destroy_texture(texture);
+            }
         }
     }
 

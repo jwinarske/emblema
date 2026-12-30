@@ -339,8 +339,8 @@ fn what_waits_for_the_device_waits_for_the_reads() {
     }
 }
 
-/// Textures destroyed behind a device that has fallen back are kept up to the
-/// bound recordings have, and waited for past it.
+/// Textures destroyed behind a device that has fallen back are kept up to
+/// twice the bound one set of recordings has, and waited for past it.
 #[test]
 fn what_reads_keep_of_destroyed_textures_is_bounded() {
     let Some(mut ctx) = context() else { return };
@@ -359,10 +359,10 @@ fn what_reads_keep_of_destroyed_textures_is_bounded() {
         for layer in layers {
             ctx.destroy_texture(layer);
         }
-        // 64 MiB may be held, and the busy one is 16 more. All of it was,
-        // 192 MiB by the end, before there was a bound.
+        // 128 MiB may be held, and the busy one is 16 more. With no bound all
+        // of it is, 192 MiB by the end.
         let held = ctx.memory_used().device - before;
-        assert!(held <= 96 << 20, "{held} bytes held");
+        assert!(held <= 144 << 20, "{held} bytes held");
     }
     drop(reads);
     for texture in [small, busy] {

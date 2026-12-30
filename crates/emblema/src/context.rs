@@ -410,7 +410,9 @@ impl Context {
     /// what it draws with is memory held. Where that would be too much it
     /// submits and waits after all: for a picture of many large layers, about
     /// 64 MiB of them or a thirty-second of the device's memory if that is
-    /// less, and for the first after dozens with layers, or of ten sizes. The
+    /// less, and for the first after dozens with layers, or of ten sizes. Twice
+    /// that is held with the pictures being read by [`Self::read_deferred`],
+    /// and past it this waits for the oldest of those to be drawn. The
     /// first draws of a context wait too, for what it makes once.
     ///
     /// Drawing into the surface again and writing to one of `images` are
