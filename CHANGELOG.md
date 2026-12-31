@@ -12,11 +12,11 @@ Dates are the day a version reached crates.io.
 **Layers on a `Bgra8Unorm` frame are `Bgra8Unorm`.** They were `Rgba8Unorm`, and since a
 pipeline is made for one format, whatever a layer held was built a second time for the order
 of the channels alone. On an i.MX 8M Plus, where one takes 0.3 s, the first partly repainted
-frame of an application took 2.08 s and takes 0.11. Now a layer and the frame share pipelines, and what
-`prepare_pipelines` builds for the frame's format serves its layers as well. A ten-bit frame
-still has `Rgba8Unorm` layers, with pipelines of their own. An application that also prepared
-`Rgba8Unorm` for the layers of such a frame can leave that out; one that calls
-`execute_layers` itself gets this from `PixelFormat::intermediate`.
+frame of an application took 2.08 s and takes 0.11. Now a layer and the frame share
+pipelines, and what `prepare_pipelines` builds for `Bgra8Unorm` serves its layers as well:
+an application that prepared `Rgba8Unorm` for those too can leave that out. A ten-bit frame
+still has `Rgba8Unorm` layers, to be prepared for by themselves. A caller of
+`execute_layers` gets this from `PixelFormat::intermediate`.
 
 **A draw under a path clip covers little more than the clip.** The stencil refuses what a
 draw covers outside its clip, and each pixel refused costs the GPU something. A draw is now
