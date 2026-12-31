@@ -1775,8 +1775,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // position rather than from `position` and the texture's size:
             // that driver answers a size query with one by one, here as for
             // the images of #434. The destination is the target's size and
-            // place, and a pass that reads one draws the cut back over the
-            // whole target first, so it is never narrowed to a viewport: the
+            // place, and a pass that reads one is as large as its target: it
+            // began with the cut drawn back over all of it, whose vertices
+            // count where a layer is narrowed though a blend hid the draw
+            // (`Canvas::covered`). So it is never narrowed to a viewport: the
             // pixel's place in clip space is its place in the texture, y
             // running down the texture and up clip space.
             //
