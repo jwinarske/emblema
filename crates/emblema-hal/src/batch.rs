@@ -1608,6 +1608,28 @@ impl Batch {
         self.part = None;
     }
 
+    /// Take the last draw off again, if it is a clip's and all that was
+    /// pushed since the batch held `vertices` and `indices`. Whether it was.
+    ///
+    /// For a recorder that finds the clip it just undid being made again.
+    /// Only a draw that writes no color can go this way: what else is kept
+    /// of the draws pushed, a color draw changes and this does not put back.
+    pub fn take_back_clip_draw(&mut self, vertices: usize, indices: usize) -> bool {
+        let last = self.draws.last().is_some_and(|draw| {
+            // The indices of one that joined the draw before it are more.
+            !draw.stencil.role.writes_color()
+                && self.indices.len() == indices + draw.index_count as usize
+        });
+        if !last || vertices > self.vertices.len() {
+            return false;
+        }
+        self.draws.pop();
+        self.reaches.pop();
+        self.indices.truncate(indices);
+        self.vertices.truncate(vertices);
+        true
+    }
+
     pub fn draw_count(&self) -> usize {
         self.draws.len()
     }
@@ -2255,6 +2277,31 @@ mod tests {
         change(&mut batch.draws[1]);
         batch.join_draws();
         batch.draws.len()
+    }
+
+    /// What a clip's draw added goes, all of it, and only where it is the
+    /// last draw, by itself, and one that writes no color.
+    #[test]
+    fn a_clip_draw_is_taken_back_whole() {
+        let mut batch = Batch::new();
+        let content = ClipState::content(1);
+        drawn(&mut batch, [-1.0, -1.0], 0.5, BlendMode::SrcOver, content);
+        let held = [batch.vertices().len(), batch.indices().len()];
+        let widen = ClipState::widen(1);
+        drawn(&mut batch, [0.5, 0.5], 0.25, BlendMode::Src, widen);
+        // One that joined it is not the draw to take.
+        let both = [batch.vertices().len(), batch.indices().len()];
+        drawn(&mut batch, [0.0, 0.5], 0.25, BlendMode::Src, widen);
+        assert_eq!(batch.draws().len(), 2);
+        assert!(!batch.take_back_clip_draw(both[0], both[1]));
+        assert!(batch.take_back_clip_draw(held[0], held[1]));
+        assert_eq!([batch.vertices().len(), batch.indices().len()], held);
+        assert_eq!(batch.draws().len(), 1);
+        assert!(!batch.take_back_clip_draw(0, 0), "a draw of color");
+        // The boxes of the draws are still each its own draw's.
+        drawn(&mut batch, [0.0, 0.0], 0.5, BlendMode::Src, content);
+        assert_eq!(batch.reaches.len(), batch.draws().len());
+        assert_eq!(batch.reaches[1], Some([0.0, 0.0, 0.5, 0.5]));
     }
 
     #[test]
