@@ -20,6 +20,16 @@ it took 43.4, and one of fewer 6.0 where it took 7.6. The picture is the same, b
 fill of the whole target behind such a clip: it is now seen to be one, and a `Multiply`
 over it is then blended by the device, which can be a level off.
 
+**Gradients of two colors cost less to draw.** The shader for the commonest gradients drew
+two to four colors, and a GPU that runs both ways of a choice paid for four whatever a
+gradient had. One of two now has a pipeline or program without the rest. On a
+Raspberry Pi 5 a Rive animation of many shapes takes 25.0 ms of GPU time a frame where it
+took 26.4, and one that is mostly gradients 3.4 where it took 4.3.
+`prepare_pipelines` builds both, 20 pipelines at one sample and four where it built 16,
+in 4 ms more there, and 10 ms more on GLES; an application that prepares nothing compiles
+one more for its first gradient of the other kind. A gradient the shader blends with what
+is under it is as before, and so is any on GLES under `keep-uniform-arrays`.
+
 **Large shapes in advanced blend modes cost less to draw.** Where the device cannot
 blend by `Multiply`, `Overlay`, `SoftLight` and the like itself, the shader does, and
 that shader held all fifteen modes. It now holds the draw's own alone, on Vulkan and

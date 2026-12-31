@@ -152,10 +152,18 @@ override DST_SAMPLED: bool = false;
 // every mode to choose from, one color blended so was 816 instructions a pixel
 // on a Raspberry Pi 5, and 106 with `SoftLight` alone. The build step gives it
 // a number that is no mode, and a backend puts the draw's own in its place
-// when it builds a pipeline (`SolidVariant::spirv_blending`), so the modes
+// when it builds a pipeline (`SolidVariant::spirv_with`), so the modes
 // need no translations of their own. Where none was put, as here in the whole
 // shader, the mode is the one the draw brings (`mode_of`).
 override DST_MODE: i32 = 32;
+
+// With `GRADIENTS` alone: 2 for a pipeline that draws gradients of two stops and
+// no other, which is what most are. Any other number is one that draws two to
+// four, telling them apart as it runs. V3D runs both ways of nearly every
+// choice, so a gradient of two stops paid for the third and the fourth: 122
+// instructions a pixel on a Raspberry Pi 5, and 79 without. Put in place as
+// `DST_MODE` is.
+override STOPS: i32 = 4;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1830,6 +1838,12 @@ fn plain_image(clip: vec3<f32>) -> vec4<f32> {
     return texel * vec4<f32>(tint.rgb * tint.a, tint.a) * paint.geometry.z;
 }
 
+/// Whether a pipeline built for `given` stops (`STOPS`) draws gradients of more
+/// than two. A function of its own for the reason `mode_of` is.
+fn has_more_than_two(given: i32) -> bool {
+    return given != 2;
+}
+
 /// A linear or a radial gradient of two to four stops, clamped past its ends:
 /// all a pipeline built for gradients alone draws, and what nearly every
 /// gradient is (`Material::variant`, `BatchDraw::shader_variant`). Any other
@@ -1843,7 +1857,7 @@ fn plain_image(clip: vec3<f32>) -> vec4<f32> {
 /// not, and the shader around them held it to two threads where this one has
 /// four. On a Raspberry Pi 5 a gradient over 1280x1440 pixels went from 7.5 ms
 /// with two stops, and 10.1 with four, to 3.9 whatever the count; a solid fill
-/// there is 1.8.
+/// there is 1.8. A pipeline for two stops alone (`STOPS`) has since taken less.
 fn simple_gradient(clip: vec3<f32>) -> vec4<f32> {
     let at = to_gradient_space(clip);
     let axis = paint.geometry.zw;
@@ -1866,12 +1880,12 @@ fn simple_gradient(clip: vec3<f32>) -> vec4<f32> {
     var lower = first_stop;
     var upper = second_stop;
     var ends = offsets.xy;
-    if (paint.params.x > 2.5 && t >= offsets.y) {
+    if (has_more_than_two(STOPS) && paint.params.x > 2.5 && t >= offsets.y) {
         lower = second_stop;
         upper = third_stop;
         ends = offsets.yz;
     }
-    if (paint.params.x > 3.5 && t >= offsets.z) {
+    if (has_more_than_two(STOPS) && paint.params.x > 3.5 && t >= offsets.z) {
         lower = third_stop;
         upper = fourth_stop;
         ends = offsets.zw;

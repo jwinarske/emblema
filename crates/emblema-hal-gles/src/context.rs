@@ -1403,6 +1403,65 @@ mod tests {
         }
     }
 
+    /// The gradients are two programs, one for two stops alone. One where the
+    /// paint's arrays are kept whole, since the other reads a part of them.
+    /// Prepared or drawn first, they are the same ones.
+    #[test]
+    fn gradients_are_two_programs() {
+        use emblema_hal::{
+            Batch, BlendMode, Extent2D, Material, PassDescriptor, PixelFormat, ShaderVariant, Stop,
+            TextureDescriptor, TileMode,
+        };
+        let gradient = ShaderVariant {
+            material: emblema_hal::MaterialVariant::Gradient,
+            ..ShaderVariant::CORE
+        };
+        for (setting, wanted) in [(Setting::Off, 2), (Setting::On, 1)] {
+            let config = GlesConfig {
+                target: DisplayTarget::Surfaceless,
+                workarounds: Workarounds::default().set(Workaround::KeepUniformArrays, setting),
+                ..Default::default()
+            };
+            let Ok(mut ctx) = GlesContext::with_config(config) else {
+                eprintln!("skipping: no GLES context");
+                return;
+            };
+            if ctx.keep_block_arrays_live != (setting == Setting::On) {
+                eprintln!("skipping: {ENVIRONMENT} decides it");
+                return;
+            }
+            let programs = |ctx: &GlesContext| ctx.program().map_or(0, |all| all.programs.len());
+            let mut batch = Batch::new();
+            for count in [2, 3] {
+                let stops = (0..count)
+                    .map(|at| Stop::new([1.0, 0.5, at as f32 / 4.0, 1.0], at as f32 / 4.0))
+                    .collect();
+                let material = Material::LinearGradient {
+                    axis: [1.0, 0.0],
+                    to_local: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                    stops,
+                    ramp: None,
+                    tile: TileMode::Clamp,
+                };
+                let corners = [[-1.0, -1.0], [1.0, -1.0], [0.0, 1.0]];
+                batch
+                    .push(&corners, &[0, 1, 2], material, BlendMode::SrcOver)
+                    .expect("push");
+            }
+            let format = PixelFormat::Rgba8Unorm;
+            let size = Extent2D::new(8, 8);
+            let mut target = ctx
+                .create_texture(&TextureDescriptor::offscreen(size, format))
+                .expect("a target");
+            ctx.submit_batch(&mut target, &batch, PassDescriptor::clear([0.0; 4]))
+                .expect("draw");
+            ctx.destroy_texture(target);
+            assert_eq!(programs(&ctx), wanted, "drawn");
+            ctx.prepare_variant(format, 4, gradient).expect("prepare");
+            assert_eq!(programs(&ctx), wanted, "drawn, then prepared");
+        }
+    }
+
     /// Each workaround changes what it is for, on and off: what is decided is
     /// what the context does.
     #[test]

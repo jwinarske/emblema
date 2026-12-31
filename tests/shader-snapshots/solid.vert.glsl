@@ -37,6 +37,7 @@ const bool TINT_BLENDS = true;
 const bool DST_READ = true;
 const bool DST_SAMPLED = false;
 const int DST_MODE = 32;
+const int STOPS = 4;
 
 layout(std140) uniform EffectMapping_block_0Vertex { EffectMapping _group_1_binding_0_vs; };
 
@@ -426,6 +427,10 @@ float ordered_dither(vec2 frag) {
     uint y = (uint(frag.y) ^ x_3);
     uint m_2 = (((((((y & 1u) << 5u) | ((x_3 & 1u) << 4u)) | ((y & 2u) << 2u)) | ((x_3 & 2u) << 1u)) | ((y & 4u) >> 1u)) | ((x_3 & 4u) >> 2u));
     return ((float(m_2) * 0.015625) - 0.4921875);
+}
+
+bool has_more_than_two(int given_1) {
+    return (given_1 != 2);
 }
 
 void main() {

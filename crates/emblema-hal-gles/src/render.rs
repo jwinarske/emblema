@@ -97,6 +97,9 @@ pub(crate) struct BuiltIn {
     /// The mode it blends by, for a draw it blends with what is under it
     /// (`BatchDraw::shader_blend`).
     shader_blend: Option<BlendMode>,
+    /// Whether it draws gradients of two stops and no other
+    /// (`BatchDraw::draws_two_stops`).
+    two_stops: bool,
     /// Whether an advanced equation may blend it; see `with_advanced_blend`
     /// for why that is a second object rather than the only one.
     advanced: bool,
@@ -106,10 +109,8 @@ impl BuiltIn {
     /// Its fragment stage, holding the one mode it blends by where it blends
     /// in the shader.
     fn source(self) -> std::borrow::Cow<'static, str> {
-        match self.shader_blend {
-            Some(mode) => self.variant.fragment_glsl_blending(mode.code() as u32),
-            None => self.variant.fragment_glsl().into(),
-        }
+        let mode = self.shader_blend.map(|mode| mode.code() as u32);
+        self.variant.fragment_glsl_with(mode, self.two_stops)
     }
 }
 
@@ -329,6 +330,7 @@ impl GlesContext {
                 self.ensure_built_in(BuiltIn {
                     variant: solid_variant(draw.shader_variant(), self.keep_block_arrays_live),
                     shader_blend: draw.shader_blend(),
+                    two_stops: draw.draws_two_stops() && !self.keep_block_arrays_live,
                     advanced: draw.unit_blend().needs_advanced_equation() && !draw.onto_opaque,
                 })?;
             }
@@ -645,6 +647,7 @@ impl GlesContext {
                 let built_in = BuiltIn {
                     variant: solid_variant(draw.shader_variant(), keeps_arrays),
                     shader_blend: draw.shader_blend(),
+                    two_stops: draw.draws_two_stops() && !keeps_arrays,
                     advanced: by_equation,
                 };
                 let wanted = (draw.material.program(), built_in);
@@ -1084,7 +1087,8 @@ impl GlesContext {
     /// for one color ([`ShaderVariant::ONE_COLOR`]), which clips draw their
     /// masks with too, the core variant ([`ShaderVariant::CORE`]: glyphs and
     /// the rarer gradients) and the one that draws the commonest gradients
-    /// ([`MaterialVariant::Gradient`]), in their plain form. Every other
+    /// ([`MaterialVariant::Gradient`]; for two stops, and for any), in their
+    /// plain form. Every other
     /// variant and the form an advanced blend needs are linked by the first
     /// draw that uses them.
     ///
@@ -1112,7 +1116,8 @@ impl GlesContext {
     /// gradient variants alone. A variant that reads its destination is a
     /// program for every mode a canvas has the shader blend by here
     /// ([`ShaderVariant::blends`]), fifteen or more, and all of them are linked;
-    /// [`GlesContext::prepare_blend`] links one.
+    /// [`GlesContext::prepare_blend`] links one. The gradients are two, one for
+    /// two stops alone (`BatchDraw::draws_two_stops`).
     ///
     /// The format and sample count make no difference, as there.
     /// [`MaterialVariant::Runtime`] is refused: its fragment stage is a
@@ -1169,6 +1174,7 @@ impl GlesContext {
         self.ensure_built_in(BuiltIn {
             variant: solid_variant(shader, self.keep_block_arrays_live),
             shader_blend: Some(mode),
+            two_stops: false,
             advanced: false,
         })
     }
@@ -1184,15 +1190,26 @@ impl GlesContext {
     }
 
     /// The plain programs of one variant: one, or one of each mode
-    /// for a variant that reads its destination.
+    /// for a variant that reads its destination, or two for the gradients, as
+    /// `BatchDraw::draws_two_stops` tells them apart.
+    ///
+    /// Not where the paint's arrays are kept whole: a program for two stops
+    /// reads a part of them, as the one-color one does (`solid_variant`).
     fn ensure_variant(&mut self, shader: ShaderVariant) -> Result<()> {
         let variant = solid_variant(shader, self.keep_block_arrays_live);
+        let two = shader.material == MaterialVariant::Gradient
+            && !shader.reads_destination
+            && !self.keep_block_arrays_live;
+        let stops: &[bool] = if two { &[true, false] } else { &[false] };
         for shader_blend in shader.blends(self.capabilities()) {
-            self.ensure_built_in(BuiltIn {
-                variant,
-                shader_blend,
-                advanced: false,
-            })?;
+            for &two_stops in stops {
+                self.ensure_built_in(BuiltIn {
+                    variant,
+                    shader_blend,
+                    two_stops,
+                    advanced: false,
+                })?;
+            }
         }
         Ok(())
     }
@@ -2089,10 +2106,30 @@ mod tests {
             let program = BuiltIn {
                 variant: solid_variant(shader, false),
                 shader_blend: Some(mode),
+                two_stops: false,
                 advanced: false,
             };
             let holds = format!("const int DST_MODE = {};", mode.code());
             assert!(program.source().contains(&holds), "{mode}");
+        }
+    }
+
+    /// A program for gradients of two stops holds nothing for more.
+    #[test]
+    fn a_program_for_two_stops_holds_no_more() {
+        let gradient = ShaderVariant {
+            material: MaterialVariant::Gradient,
+            ..ShaderVariant::CORE
+        };
+        for two_stops in [false, true] {
+            let program = BuiltIn {
+                variant: solid_variant(gradient, false),
+                shader_blend: None,
+                two_stops,
+                advanced: false,
+            };
+            let source = program.source();
+            assert_eq!(source.contains("const int STOPS = 2;"), two_stops);
         }
     }
 

@@ -98,13 +98,19 @@ impl Destination {
 
 /// What stands for the blend mode in the translations of a variant that reads
 /// its destination, until a backend puts one there
-/// (`SolidVariant::spirv_blending`): no mode's code, and no number anything
+/// (`SolidVariant::spirv_with`): no mode's code, and no number anything
 /// else in a module is. ("MODE", in ASCII.) A shader left with it blends by the
 /// mode each draw brings, and holds them all.
 ///
 /// Put there afterwards rather than translated fifteen times over, which would
 /// be eight times as many translations of the shader as there are.
 pub const NO_MODE: u32 = 0x4d4f_4445;
+
+/// What stands for the stops a pipeline draws in the translations of the
+/// gradient variants, until a backend puts two there
+/// (`SolidVariant::spirv_with`), as [`NO_MODE`] does for a mode. ("STOP", in
+/// ASCII.) A shader left with it draws gradients of two to four.
+pub const ANY_STOPS: u32 = 0x5354_4f50;
 
 /// One translation of the built-in shader, with only the parts a draw needs.
 ///
@@ -136,6 +142,15 @@ impl SolidVariant {
         tint_blends: false,
         destination: Destination::None,
     };
+
+    /// Whether this draws the commonest gradients and nothing else, and so can
+    /// be given how many stops they have.
+    pub const fn draws_gradients_alone(self) -> bool {
+        matches!(
+            self.kinds,
+            SolidKinds::Gradients | SolidKinds::PlacedGradients
+        )
+    }
 
     /// Where this variant sits among [`SolidVariant::every`].
     pub const fn index(self) -> usize {
@@ -185,13 +200,7 @@ impl SolidVariant {
             ("MESHES", self.kinds == SolidKinds::Meshes),
             ("SHAPES", self.kinds == SolidKinds::Shapes),
             ("PASSES", self.kinds == SolidKinds::Passes),
-            (
-                "GRADIENTS",
-                matches!(
-                    self.kinds,
-                    SolidKinds::Gradients | SolidKinds::PlacedGradients
-                ),
-            ),
+            ("GRADIENTS", self.draws_gradients_alone()),
             (
                 "PLACED",
                 matches!(

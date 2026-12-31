@@ -256,19 +256,29 @@ fn emit_variants(
                     .reads()
                     .then(|| ("DST_MODE".to_string(), f64::from(NO_MODE))),
             )
+            .chain(
+                variant
+                    .draws_gradients_alone()
+                    .then(|| ("STOPS".to_string(), f64::from(ANY_STOPS))),
+            )
             .collect();
         let (pruned, pruned_info) = resolve(module, info, &constants, true, path);
         let words = spirv(&pruned, &pruned_info, path);
-        // What `spirv_blending` replaces: one constant, `OpConstant` of a
-        // type, a result and the value, in a variant that blends and in no
-        // other.
-        let modes = usize::from(variant.destination.reads());
-        let at: Vec<usize> = (0..words.len()).filter(|i| words[*i] == NO_MODE).collect();
-        assert!(
-            at.len() == modes && at.iter().all(|i| words[i - 3] == (4 << 16 | 43)),
-            "{}: {variant:?} has its mode at {at:?} of its SPIR-V",
-            path.display()
-        );
+        // What `spirv_with` replaces: one constant each, `OpConstant` of a
+        // type, a result and the value, in a variant that has a use for it and
+        // in no other.
+        let stand_ins = [
+            (NO_MODE, variant.destination.reads()),
+            (ANY_STOPS, variant.draws_gradients_alone()),
+        ];
+        for (number, used) in stand_ins {
+            let at: Vec<usize> = (0..words.len()).filter(|i| words[*i] == number).collect();
+            assert!(
+                at.len() == usize::from(used) && at.iter().all(|i| words[i - 3] == (4 << 16 | 43)),
+                "{}: {variant:?} has {number:#x} at {at:?} of its SPIR-V",
+                path.display()
+            );
+        }
         let label = variant_label(variant);
         spirvs.push_str(&format!(
             "    // {label}\n    &{},\n",
@@ -285,12 +295,14 @@ fn emit_variants(
             path,
             naga::ShaderStage::Fragment,
         );
-        assert_eq!(
-            glsl.matches(&NO_MODE.to_string()).count(),
-            modes,
-            "{}: the times {variant:?} names its mode in GLSL",
-            path.display()
-        );
+        for (number, used) in stand_ins {
+            assert_eq!(
+                glsl.matches(&number.to_string()).count(),
+                usize::from(used),
+                "{}: the times {variant:?} names {number:#x} in GLSL",
+                path.display()
+            );
+        }
         fragments.push_str(&format!("    // {label}\n    r####\"{glsl}\"####,\n"));
     }
     format!(
@@ -397,16 +409,15 @@ fn resolve(
     let (resolved, _) = naga::back::pipeline_constants::process_overrides(module, info, constants)
         .unwrap_or_else(|e| panic!("resolving overrides in {}: {e}", path.display()));
     let mut resolved = resolved.into_owned();
-    let blends = constants.contains_key("DST_MODE");
     if prune {
-        let constants = resolved.constants.clone();
+        let resolved_constants = resolved.constants.clone();
         let globals = resolved.global_expressions.clone();
         let mut taken = 0;
         for (_, function) in resolved.functions.iter_mut() {
             taken += take_constant_branches(
                 &mut function.body,
                 &function.expressions,
-                &constants,
+                &resolved_constants,
                 &globals,
             );
         }
@@ -415,28 +426,28 @@ fn resolve(
             taken += take_constant_branches(
                 &mut function.body,
                 &function.expressions,
-                &constants,
+                &resolved_constants,
                 &globals,
             );
         }
         // An override that guards nothing would make two variants the same
         // shader under different names, which is a source that changed without
         // the variants changing with it.
-        // `DST_MODE` is a value and guards no branch.
-        let guards = module.overrides.len() - 1;
+        // These two are values and guard no branch.
+        let values = ["DST_MODE", "STOPS"];
+        let guards = module.overrides.len() - values.len();
         assert!(
             taken >= guards,
             "{}: {taken} branches on overrides for {guards} overrides that guard one",
             path.display(),
         );
         drop_unreached_functions(&mut resolved);
-        // Compaction keeps every constant that has a name, and a variant that
-        // blends nothing here has no use for its mode.
-        if !blends {
-            for (_, constant) in resolved.constants.iter_mut() {
-                if constant.name.as_deref() == Some("DST_MODE") {
-                    constant.name = None;
-                }
+        // Compaction keeps every constant that has a name, and a variant given
+        // no value for one of them has no use for it.
+        for (_, constant) in resolved.constants.iter_mut() {
+            let unused = |name: &str| values.contains(&name) && !constants.contains_key(name);
+            if constant.name.as_deref().is_some_and(unused) {
+                constant.name = None;
             }
         }
         naga::compact::compact(&mut resolved);

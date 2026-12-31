@@ -78,6 +78,9 @@ pub(crate) struct PipelineKey {
     /// The mode that shader blends by, for a draw it blends with what is
     /// under it (`BatchDraw::shader_blend`).
     pub(crate) shader_blend: Option<BlendMode>,
+    /// Whether it draws gradients of two stops and no other
+    /// (`BatchDraw::draws_two_stops`).
+    pub(crate) two_stops: bool,
 }
 
 /// The variant a draw's pipeline is kept by: `shader`, but for a draw that
@@ -147,7 +150,8 @@ pub(crate) fn solid_variant(
 }
 
 /// The module of a built-in draw's fragment stage, holding the one mode it
-/// blends by where it blends in the shader; `None` where it has no such stage.
+/// blends by where it blends in the shader, and two stops where it draws no
+/// other gradient; `None` where it has no such stage.
 fn built_in_words(
     key: PipelineKey,
     shades_masks: bool,
@@ -155,10 +159,8 @@ fn built_in_words(
 ) -> Option<std::borrow::Cow<'static, [u32]>> {
     let shader = built_in_stage(key.role, key.shader, shades_masks)?;
     let variant = solid_variant(shader, samples_destination);
-    Some(match key.shader_blend {
-        Some(mode) => variant.spirv_blending(mode.code() as u32),
-        None => variant.spirv().into(),
-    })
+    let mode = key.shader_blend.map(|mode| mode.code() as u32);
+    Some(variant.spirv_with(mode, key.two_stops))
 }
 
 /// Cached pipeline objects, built on demand and held for the context's life.
@@ -232,7 +234,7 @@ impl VulkanContext {
     /// one color ([`ShaderVariant::ONE_COLOR`]), with the core one
     /// ([`ShaderVariant::CORE`]: glyphs and the rarer gradients) and with the
     /// one that draws the commonest gradients
-    /// ([`MaterialVariant::Gradient`]), each at one
+    /// ([`MaterialVariant::Gradient`]; for two stops, and for any), each at one
     /// sample and at `samples`, with no stencil and with one, and the two
     /// pipelines a clip's mask is drawn with, as a canvas draws it
     /// ([`BlendMode::Src`]): the ones a frame draws first, and the ones that
@@ -267,7 +269,8 @@ impl VulkanContext {
     /// ones (`BatchDraw::pieces`). It gets both for every mode a canvas has the
     /// shader blend by here ([`ShaderVariant::blends`]), fifteen or more, since a
     /// pipeline's shader holds one: several times what one mode takes, which is
-    /// [`VulkanContext::prepare_blend`]'s to build.
+    /// [`VulkanContext::prepare_blend`]'s to build. The gradients get two, one
+    /// for two stops alone (`BatchDraw::draws_two_stops`).
     ///
     /// [`VulkanContext::prepare_pipelines`] builds the one-color, core and
     /// gradient variants alone, which are what nearly every frame needs. What else an
@@ -298,7 +301,8 @@ impl VulkanContext {
     }
 
     /// Build one pipeline of [`VulkanContext::prepare_variant`]'s, or the two
-    /// for each mode of a variant that reads its destination: what is
+    /// of the gradients (two stops, and any) or for each mode of a variant that
+    /// reads its destination: what is
     /// for a pass at exactly `samples`, with a stencil where the pass is
     /// `clipped` and without where it is not.
     ///
@@ -433,22 +437,29 @@ impl VulkanContext {
             wanted.push((ClipRole::Narrow, BlendMode::Src));
             wanted.push((ClipRole::Widen, BlendMode::Src));
         }
+        // As `BatchDraw::draws_two_stops` has it: gradients of two stops, and
+        // the others.
+        let two = shader.material == MaterialVariant::Gradient && !shader.reads_destination;
+        let stops: &[bool] = if two { &[true, false] } else { &[false] };
         for shader_blend in blends {
             for &(role, blend) in &wanted {
-                self.ensure_pipeline(
-                    PipelineKey {
-                        format,
-                        blend,
-                        onto_opaque: false,
-                        samples,
-                        stencil,
-                        program: None,
-                        role,
-                        shader: shader_of(role, shader),
-                        shader_blend: shader_blend.filter(|_| role.writes_color()),
-                    },
-                    render_pass,
-                )?;
+                for &two_stops in stops {
+                    self.ensure_pipeline(
+                        PipelineKey {
+                            format,
+                            blend,
+                            onto_opaque: false,
+                            samples,
+                            stencil,
+                            program: None,
+                            role,
+                            shader: shader_of(role, shader),
+                            shader_blend: shader_blend.filter(|_| role.writes_color()),
+                            two_stops: two_stops && role.writes_color(),
+                        },
+                        render_pass,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -953,6 +964,7 @@ impl VulkanContext {
                 shader_blend: draw
                     .shader_blend()
                     .filter(|_| draw.stencil.role.writes_color()),
+                two_stops: draw.draws_two_stops() && draw.stencil.role.writes_color(),
                 samples: pass.samples,
                 stencil: stencil_format,
                 role: draw.stencil.role,
@@ -2223,11 +2235,45 @@ mod tests {
                     role: ClipRole::Content,
                     shader,
                     shader_blend: Some(mode),
+                    two_stops: false,
                 };
                 let words = built_in_words(key, false, samples_destination).expect("a stage");
                 let variant = solid_variant(shader, samples_destination);
-                assert_eq!(words, variant.spirv_blending(mode.code() as u32), "{mode}");
+                assert_eq!(
+                    words,
+                    variant.spirv_with(Some(mode.code() as u32), false),
+                    "{mode}"
+                );
                 assert!(!words.contains(&emblema_shaders::NO_MODE), "{mode}");
+            }
+        }
+    }
+
+    /// A pipeline for gradients of two stops holds nothing for more: given
+    /// none it would draw the same, and run that for each pixel.
+    #[test]
+    fn a_pipeline_for_two_stops_holds_no_more() {
+        for places_dither in [false, true] {
+            let shader = ShaderVariant {
+                material: MaterialVariant::Gradient,
+                places_dither,
+                ..ShaderVariant::CORE
+            };
+            for two_stops in [false, true] {
+                let key = PipelineKey {
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    blend: BlendMode::SrcOver,
+                    onto_opaque: false,
+                    samples: 1,
+                    stencil: None,
+                    program: None,
+                    role: ClipRole::Content,
+                    shader,
+                    shader_blend: None,
+                    two_stops,
+                };
+                let words = built_in_words(key, false, false).expect("a stage");
+                assert_eq!(words.contains(&emblema_shaders::ANY_STOPS), !two_stops);
             }
         }
     }
