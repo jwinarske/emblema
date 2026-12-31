@@ -20,6 +20,16 @@ it took 43.4, and one of fewer 6.0 where it took 7.6. The picture is the same, b
 fill of the whole target behind such a clip: it is now seen to be one, and a `Multiply`
 over it is then blended by the device, which can be a level off.
 
+**Large shapes in advanced blend modes cost less to draw.** Where the device cannot
+blend by `Multiply`, `Overlay`, `SoftLight` and the like itself, the shader does, and
+that shader held all fifteen modes. It now holds the draw's own alone, on Vulkan and
+GLES. A Rive animation with two such shapes over the whole screen takes 26.5 ms of GPU
+time a frame on a Raspberry Pi 5 where it took 35.0. The first draw in each mode compiles
+that mode, in less time than all of them together took; an application that draws with
+several compiles as many. `prepare_variant` and `prepare_variant_at` with
+`reads_destination` compile every one, which took three to eight times as long there as
+the one shader did, and the new `prepare_blend` compiles one.
+
 **Memory the GPU may be using is not freed after a wait that failed.** On Vulkan a
 wait for a submission can fail for want of memory, which says nothing of whether
 the GPU is done. Waiting submissions, retiring a deferred one, recording a lost

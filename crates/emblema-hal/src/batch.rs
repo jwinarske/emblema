@@ -633,6 +633,17 @@ impl BatchDraw {
         }
     }
 
+    /// The mode the built-in shader blends this draw by, against what is under
+    /// it: `None` for a draw the blend unit blends, and for a caller's program.
+    ///
+    /// A backend keys its pipeline by it beside [`Self::shader_variant`], and
+    /// builds the pipeline with that mode alone. With every mode in one shader
+    /// a Raspberry Pi 5 ran nearly all of them for each pixel.
+    pub fn shader_blend(&self) -> Option<BlendMode> {
+        (self.destination.is_some() && self.material.variant() != crate::MaterialVariant::Runtime)
+            .then_some(self.blend)
+    }
+
     /// Every texture slot this draw samples, in binding order: the material's,
     /// and its destination in the second place where it reads one.
     ///
@@ -700,12 +711,10 @@ impl BatchDraw {
         self.filter.pack_into(&mut out);
         // The tint blend's code, and above it the draw's own mode where the
         // shader blends with the destination: the slot is full, a code is
-        // below 32 (`BlendMode::code`), and the shader takes the two apart.
-        let destination_mode = if self.destination.is_some() {
-            self.blend.code()
-        } else {
-            0.0
-        };
+        // below 32 (`BlendMode::code`), and the shader takes the two apart. A
+        // backend builds the pipeline with the mode ([`Self::shader_blend`]),
+        // and then this one is not read; it is for a shader given none.
+        let destination_mode = self.shader_blend().map_or(0.0, BlendMode::code);
         out[crate::material::layout::FILTER_PARAMS + 1] =
             self.tint_blend.code() + 32.0 * destination_mode;
         out[crate::material::layout::OPACITY] = self.opacity;

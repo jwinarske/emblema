@@ -503,7 +503,8 @@ impl Context {
     /// tiled, or read by another quality than linear and nearest. On a device without advanced blending
     /// (`Capabilities::advanced_blend`), a canvas made
     /// `with_advanced_blends_in_shader` draws an advanced mode with the
-    /// variant that has `reads_destination`, whatever the mode.
+    /// variant that has `reads_destination`. This builds that one for every
+    /// such mode, each a compile; [`Context::prepare_blend`] builds it for one.
     ///
     /// Each is a compile of its own, most of a second on some drivers, so it
     /// belongs with a step that prepares once and exits, not with every
@@ -527,8 +528,9 @@ impl Context {
     /// one at exactly `samples`, with a clip or without.
     ///
     /// Under Vulkan `prepare_variant` builds four pipelines, or two at one
-    /// sample, and this one of them; twice as many of each for a variant that
-    /// reads its destination. For preparing between frames, where the
+    /// sample, and this one of them; two for each mode for a variant that reads
+    /// its destination, where [`Context::prepare_blend`] builds the least at a
+    /// time. For preparing between frames, where the
     /// next frame waits for whatever is being built. What draws a clip's own
     /// mask is built by [`Context::prepare_pipelines`] alone.
     pub fn prepare_variant_at(
@@ -543,6 +545,30 @@ impl Context {
             Self::Vulkan(ctx) => ctx.prepare_variant_at(format, samples, clipped, shader),
             #[cfg(feature = "gles")]
             Self::Gles(ctx) => ctx.prepare_variant_at(format, samples, clipped, shader),
+        }
+    }
+
+    /// The part of [`Context::prepare_variant_at`] that one blend mode needs,
+    /// for a draw the shader blends with what is under it: what a canvas made
+    /// `with_advanced_blends_in_shader` draws by `mode` with, on a device without
+    /// advanced blending. `shader` is taken to have `reads_destination`, whatever
+    /// it says.
+    ///
+    /// A pipeline's shader holds one mode, so an application that draws with a
+    /// few of them prepares those, and [`Context::prepare_variant`] every one.
+    pub fn prepare_blend(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        clipped: bool,
+        shader: crate::ShaderVariant,
+        mode: crate::BlendMode,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => ctx.prepare_blend(format, samples, clipped, shader, mode),
+            #[cfg(feature = "gles")]
+            Self::Gles(ctx) => ctx.prepare_blend(format, samples, clipped, shader, mode),
         }
     }
 

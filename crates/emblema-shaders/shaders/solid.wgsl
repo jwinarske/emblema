@@ -147,6 +147,15 @@ override DST_READ: bool = true;
 // the pixel, for a device whose fetch is wrong (`Destination::Sampled`). Off
 // in the whole shader, as on every device but that one.
 override DST_SAMPLED: bool = false;
+// With `DST_READ`: the mode, by `BlendMode::code`. A constant and not a value
+// the draw brings, because V3D runs both sides of nearly every branch: with
+// every mode to choose from, one color blended so was 816 instructions a pixel
+// on a Raspberry Pi 5, and 106 with `SoftLight` alone. The build step gives it
+// a number that is no mode, and a backend puts the draw's own in its place
+// when it builds a pipeline (`SolidVariant::spirv_blending`), so the modes
+// need no translations of their own. Where none was put, as here in the whole
+// shader, the mode is the one the draw brings (`mode_of`).
+override DST_MODE: i32 = 32;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -1508,6 +1517,19 @@ fn blend_tint(mode: i32, src: vec4<f32>, dst: vec4<f32>, under_share: f32) -> ve
     return vec4<f32>(covered + through * cb, sa + through);
 }
 
+/// The mode a draw blends with its destination by: `given`, the one its pipeline
+/// was built with, or where that is no mode the one in the paint's slot.
+///
+/// A function of its own so that the build step cannot settle the choice while
+/// `given` is the number that stands for a mode to come. A driver can, since a
+/// constant is passed, and drops the side and the modes not taken.
+fn mode_of(given: i32, packed_modes: i32) -> i32 {
+    if (given > 31) {
+        return (packed_modes >> 5u) & 31;
+    }
+    return given;
+}
+
 /// An eight-by-eight ordered dither, in (-63/128, +63/128).
 ///
 /// The matrix upstream Impeller uses, which took it from Skia, transcribed
@@ -1765,7 +1787,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             under = textureLoad(destination_texture, vec2<i32>(in.position.xy - corner), 0);
         }
-        tinted = blend_tint((packed_modes >> 5u) & 31, tinted, under, f32(packed_modes >> 10u));
+        let mode = mode_of(DST_MODE, packed_modes);
+        tinted = blend_tint(mode, tinted, under, f32(packed_modes >> 10u));
     }
     // Through a `var` too, though nothing measured failed this way, so that
     // no argument here is a member of `in`.

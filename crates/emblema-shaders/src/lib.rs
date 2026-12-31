@@ -12,19 +12,49 @@
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
+use std::borrow::Cow;
+
 mod variant;
-pub use variant::{Destination, SolidKinds, SolidVariant};
+pub use variant::{Destination, SolidKinds, SolidVariant, NO_MODE};
 
 impl SolidVariant {
-    /// This variant's SPIR-V, both stages.
+    /// This variant's SPIR-V, both stages. One that reads its destination
+    /// blends by the mode each draw brings, and holds every one of them:
+    /// [`Self::spirv_blending`] is the one to draw with.
     pub fn spirv(self) -> &'static [u32] {
         SOLID_VARIANT_SPV[self.index()]
     }
 
+    /// [`Self::spirv`] blending with what is under the draw by the mode `code`
+    /// is of (`BlendMode::code`) and no other, which for a variant that reads
+    /// no destination is the same.
+    pub fn spirv_blending(self, code: u32) -> Cow<'static, [u32]> {
+        let words = self.spirv();
+        if !self.destination.reads() {
+            return Cow::Borrowed(words);
+        }
+        // The one constant that is `NO_MODE`, which the build step checked
+        // there is: a module's other words are far below it.
+        let mode = |word: &u32| if *word == NO_MODE { code } else { *word };
+        Cow::Owned(words.iter().map(mode).collect())
+    }
+
     /// This variant's fragment stage in GLSL ES 300. The vertex stage is
-    /// [`SOLID_VS_GLSL`] for every variant.
+    /// [`SOLID_VS_GLSL`] for every variant. One that reads its destination
+    /// holds every mode, as [`Self::spirv`] says:
+    /// [`Self::fragment_glsl_blending`] holds one.
     pub fn fragment_glsl(self) -> &'static str {
         SOLID_VARIANT_FS_GLSL[self.index()]
+    }
+
+    /// [`Self::fragment_glsl`], as [`Self::spirv_blending`] is to
+    /// [`Self::spirv`].
+    pub fn fragment_glsl_blending(self, code: u32) -> Cow<'static, str> {
+        let source = self.fragment_glsl();
+        if !self.destination.reads() {
+            return Cow::Borrowed(source);
+        }
+        Cow::Owned(source.replace(&NO_MODE.to_string(), &code.to_string()))
     }
 }
 
@@ -187,6 +217,33 @@ mod tests {
                  in solid.wgsl fetches.",
                 fetches(variant.spirv()),
             );
+        }
+    }
+
+    /// A variant that reads its destination blends by the mode it was asked
+    /// for and carries no other, and every other variant is as it was built.
+    ///
+    /// One left with [`super::NO_MODE`] would draw the same and cost what
+    /// holding every mode does, with nothing to say so.
+    #[test]
+    fn a_variant_that_blends_is_given_its_mode() {
+        for variant in super::SolidVariant::every() {
+            let (words, source) = (variant.spirv(), variant.fragment_glsl());
+            let given = variant.spirv_blending(22);
+            let changed: Vec<_> = (0..words.len())
+                .filter(|i| words[*i] != given[*i])
+                .collect();
+            let given_source = variant.fragment_glsl_blending(22);
+            assert_eq!(given.len(), words.len());
+            if variant.destination.reads() {
+                assert_eq!(changed.len(), 1, "{variant:?}");
+                assert_eq!(given[changed[0]], 22, "{variant:?}");
+                assert!(given_source.contains("const int DST_MODE = 22;"));
+                assert!(!given_source.contains(&super::NO_MODE.to_string()));
+            } else {
+                assert!(changed.is_empty(), "{variant:?}");
+                assert_eq!(given_source, source);
+            }
         }
     }
 

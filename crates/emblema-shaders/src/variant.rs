@@ -96,6 +96,16 @@ impl Destination {
     }
 }
 
+/// What stands for the blend mode in the translations of a variant that reads
+/// its destination, until a backend puts one there
+/// (`SolidVariant::spirv_blending`): no mode's code, and no number anything
+/// else in a module is. ("MODE", in ASCII.) A shader left with it blends by the
+/// mode each draw brings, and holds them all.
+///
+/// Put there afterwards rather than translated fifteen times over, which would
+/// be eight times as many translations of the shader as there are.
+pub const NO_MODE: u32 = 0x4d4f_4445;
+
 /// One translation of the built-in shader, with only the parts a draw needs.
 ///
 /// Each part left out is code a driver does not compile. The whole shader

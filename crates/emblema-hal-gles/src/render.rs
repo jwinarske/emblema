@@ -90,17 +90,37 @@ const EFFECT_BLOCK_PREFIX: &str = "Effect_block_";
 /// Bytes one draw's paint occupies, before the padding alignment adds.
 const MATERIAL_BYTES: usize = emblema_hal::MATERIAL_FLOATS * 4;
 
+/// Which of the built-in shader's programs a draw needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BuiltIn {
+    variant: SolidVariant,
+    /// The mode it blends by, for a draw it blends with what is under it
+    /// (`BatchDraw::shader_blend`).
+    shader_blend: Option<BlendMode>,
+    /// Whether an advanced equation may blend it; see `with_advanced_blend`
+    /// for why that is a second object rather than the only one.
+    advanced: bool,
+}
+
+impl BuiltIn {
+    /// Its fragment stage, holding the one mode it blends by where it blends
+    /// in the shader.
+    fn source(self) -> std::borrow::Cow<'static, str> {
+        match self.shader_blend {
+            Some(mode) => self.variant.fragment_glsl_blending(mode.code() as u32),
+            None => self.variant.fragment_glsl().into(),
+        }
+    }
+}
+
 /// The built-in shader's programs and the vertex state they draw with.
 pub(crate) struct SolidProgram {
-    /// One program per shader variant and form, linked by the first draw that
-    /// needs it. The form is whether an advanced equation may blend it; see
-    /// `with_advanced_blend` for why that is a second object rather than the
-    /// only one.
+    /// Each linked by the first draw that needs it.
     ///
     /// Per variant because linking the whole shader cost about five seconds on
     /// an RK3566's Mali-G52 with the shader cache empty, and the core variant
     /// about one.
-    pub(crate) programs: HashMap<(SolidVariant, bool), glow::Program>,
+    pub(crate) programs: HashMap<BuiltIn, glow::Program>,
     pub(crate) vao: glow::VertexArray,
     pub(crate) vertices: glow::Buffer,
     pub(crate) indices: glow::Buffer,
@@ -306,10 +326,11 @@ impl GlesContext {
         self.ensure_program()?;
         for draw in batch.draws() {
             if draw.material.program().is_none() {
-                self.ensure_variant(
-                    solid_variant(draw.shader_variant(), self.keep_block_arrays_live),
-                    draw.unit_blend().needs_advanced_equation() && !draw.onto_opaque,
-                )?;
+                self.ensure_built_in(BuiltIn {
+                    variant: solid_variant(draw.shader_variant(), self.keep_block_arrays_live),
+                    shader_blend: draw.shader_blend(),
+                    advanced: draw.unit_blend().needs_advanced_equation() && !draw.onto_opaque,
+                })?;
             }
         }
         // Read before the context is borrowed for the draw loop below.
@@ -501,7 +522,7 @@ impl GlesContext {
             // Relinking the programs did too, and linking leaves none bound,
             // which fits. Why the driver needs it is not known.
             gl.use_program(None);
-            let mut bound_program: Option<(Option<u32>, SolidVariant, bool)> = None;
+            let mut bound_program: Option<(Option<u32>, BuiltIn)> = None;
             let mut stencil_state: Option<ClipState> = None;
             let mut bound_texture: Option<[Option<u32>; emblema_hal::MAX_EFFECT_TEXTURES]> = None;
             // Unknown at the start, so the first draw states it either way
@@ -621,8 +642,12 @@ impl GlesContext {
                 // of its two forms. An advanced equation needs the qualified
                 // form; everything else needs the plain one, which is not the
                 // same picture on this driver.
-                let variant = solid_variant(draw.shader_variant(), keeps_arrays);
-                let wanted = (draw.material.program(), variant, by_equation);
+                let built_in = BuiltIn {
+                    variant: solid_variant(draw.shader_variant(), keeps_arrays),
+                    shader_blend: draw.shader_blend(),
+                    advanced: by_equation,
+                };
+                let wanted = (draw.material.program(), built_in);
                 if bound_program != Some(wanted) {
                     let object = match wanted.0 {
                         Some(id) => {
@@ -631,7 +656,7 @@ impl GlesContext {
                                     "a draw names a runtime program that was never registered",
                                 ),
                             )?;
-                            if wanted.2 {
+                            if by_equation {
                                 // Reached only when the capability is on, which
                                 // is what built the second form; submission
                                 // refused the batch otherwise.
@@ -642,10 +667,7 @@ impl GlesContext {
                                 pair.0
                             }
                         }
-                        None => *program
-                            .programs
-                            .get(&(wanted.1, wanted.2))
-                            .expect("ensured above"),
+                        None => *program.programs.get(&built_in).expect("ensured above"),
                     };
                     gl.use_program(Some(object));
                     bound_program = Some(wanted);
@@ -1072,19 +1094,13 @@ impl GlesContext {
     /// backend.
     pub fn prepare_pipelines(&mut self, _format: PixelFormat, _samples: u32) -> Result<()> {
         self.ensure_program()?;
-        self.ensure_variant(
-            solid_variant(ShaderVariant::ONE_COLOR, self.keep_block_arrays_live),
-            false,
-        )?;
-        self.ensure_variant(
-            solid_variant(ShaderVariant::CORE, self.keep_block_arrays_live),
-            false,
-        )?;
+        self.ensure_variant(ShaderVariant::ONE_COLOR)?;
+        self.ensure_variant(ShaderVariant::CORE)?;
         let gradient = ShaderVariant {
             material: MaterialVariant::Gradient,
             ..ShaderVariant::CORE
         };
-        self.ensure_variant(solid_variant(gradient, self.keep_block_arrays_live), false)
+        self.ensure_variant(gradient)
     }
 
     /// Link one more variant of the built-in program, in its plain form,
@@ -1093,7 +1109,10 @@ impl GlesContext {
     /// composited layers and most images, [`MaterialVariant::Image`] for
     /// images tiled, or read by another quality than linear and nearest.
     /// [`GlesContext::prepare_pipelines`] links the one-color, core and
-    /// gradient variants alone.
+    /// gradient variants alone. A variant that reads its destination is a
+    /// program for every mode a canvas has the shader blend by here
+    /// ([`ShaderVariant::blends`]), fifteen or more, and all of them are linked;
+    /// [`GlesContext::prepare_blend`] links one.
     ///
     /// The format and sample count make no difference, as there.
     /// [`MaterialVariant::Runtime`] is refused: its fragment stage is a
@@ -1110,10 +1129,10 @@ impl GlesContext {
             ));
         }
         self.ensure_program()?;
-        self.ensure_variant(solid_variant(shader, self.keep_block_arrays_live), false)
+        self.ensure_variant(shader)
     }
 
-    /// [`GlesContext::prepare_variant`], which is one program here already: the
+    /// [`GlesContext::prepare_variant`], which has no part to build apart: the
     /// sample count and the clip make no difference either.
     pub fn prepare_variant_at(
         &mut self,
@@ -1123,6 +1142,35 @@ impl GlesContext {
         shader: ShaderVariant,
     ) -> Result<()> {
         self.prepare_variant(format, samples, shader)
+    }
+
+    /// Link the program a draw of `shader`'s material needs where the shader
+    /// blends it by `mode` with what is under it: `shader` is taken to read its
+    /// destination, whatever it says. The format, the sample count and the clip
+    /// make no difference, as for [`GlesContext::prepare_variant_at`].
+    pub fn prepare_blend(
+        &mut self,
+        _format: PixelFormat,
+        _samples: u32,
+        _clipped: bool,
+        shader: ShaderVariant,
+        mode: BlendMode,
+    ) -> Result<()> {
+        if shader.material == MaterialVariant::Runtime {
+            return Err(Error::Unsupported(
+                "a runtime program is built by the draw that names it",
+            ));
+        }
+        self.ensure_program()?;
+        let shader = ShaderVariant {
+            reads_destination: true,
+            ..shader
+        };
+        self.ensure_built_in(BuiltIn {
+            variant: solid_variant(shader, self.keep_block_arrays_live),
+            shader_blend: Some(mode),
+            advanced: false,
+        })
     }
 
     /// The buffers and vertex state every built-in program draws with.
@@ -1135,29 +1183,42 @@ impl GlesContext {
         Ok(())
     }
 
-    /// One variant of the built-in program, in the form `advanced` names.
-    fn ensure_variant(&mut self, variant: SolidVariant, advanced: bool) -> Result<()> {
-        let key = (variant, advanced);
+    /// The plain programs of one variant: one, or one of each mode
+    /// for a variant that reads its destination.
+    fn ensure_variant(&mut self, shader: ShaderVariant) -> Result<()> {
+        let variant = solid_variant(shader, self.keep_block_arrays_live);
+        for shader_blend in shader.blends(self.capabilities()) {
+            self.ensure_built_in(BuiltIn {
+                variant,
+                shader_blend,
+                advanced: false,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// One of the built-in programs.
+    fn ensure_built_in(&mut self, wanted: BuiltIn) -> Result<()> {
         if self
             .program()
             .expect("ensured before any variant")
             .programs
-            .contains_key(&key)
+            .contains_key(&wanted)
         {
             return Ok(());
         }
         // Where the driver orders overlapping pieces itself there is nothing to
         // leave out, and a `discard` costs some GPUs their early tests.
-        let form = match (advanced, self.blend_barrier().is_some()) {
+        let form = match (wanted.advanced, self.blend_barrier().is_some()) {
             (false, _) => Form::Plain,
             (true, false) => Form::Advanced,
             (true, true) => Form::AdvancedLeavingOut,
         };
-        let linked = build_solid_program(self.raw_gl(), variant, form)?;
+        let linked = build_solid_program(self.raw_gl(), wanted, form)?;
         self.program_mut()
             .expect("ensured before any variant")
             .programs
-            .insert(key, linked);
+            .insert(wanted, linked);
         Ok(())
     }
 }
@@ -1639,14 +1700,11 @@ fn leaving_out_nothing(source: &str) -> Result<String> {
 }
 
 /// One variant of the built-in program, in one of its forms.
-fn build_solid_program(
-    gl: &glow::Context,
-    variant: SolidVariant,
-    form: Form,
-) -> Result<glow::Program> {
+fn build_solid_program(gl: &glow::Context, wanted: BuiltIn, form: Form) -> Result<glow::Program> {
+    let source = wanted.source();
     let source = match form {
-        Form::AdvancedLeavingOut => leaving_out_nothing(variant.fragment_glsl())?.into(),
-        Form::Plain | Form::Advanced => std::borrow::Cow::Borrowed(variant.fragment_glsl()),
+        Form::AdvancedLeavingOut => leaving_out_nothing(&source)?.into(),
+        Form::Plain | Form::Advanced => source,
     };
     // A failure here means the translated source is wrong, which is a
     // build-time problem surfacing at runtime; the log is the only way to tell
@@ -2018,6 +2076,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// A program that blends with what is under it holds its own mode: with
+    /// none it would draw the same, and run every mode for each pixel.
+    #[test]
+    fn a_blending_program_holds_its_own_mode() {
+        for &mode in BlendMode::ALL {
+            let shader = ShaderVariant {
+                reads_destination: true,
+                ..ShaderVariant::ONE_COLOR
+            };
+            let program = BuiltIn {
+                variant: solid_variant(shader, false),
+                shader_blend: Some(mode),
+                advanced: false,
+            };
+            let holds = format!("const int DST_MODE = {};", mode.code());
+            assert!(program.source().contains(&holds), "{mode}");
+        }
+    }
 
     /// Every fragment stage the translator writes can have its transparent
     /// pixels left out, so a change to how it ends one fails here and not where
