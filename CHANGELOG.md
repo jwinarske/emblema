@@ -20,6 +20,14 @@ it took 43.4, and one of fewer 6.0 where it took 7.6. The picture is the same, b
 fill of the whole target behind such a clip: it is now seen to be one, and a `Multiply`
 over it is then blended by the device, which can be a level off.
 
+**What is hidden whole is not drawn.** An advanced blend that the shader does ends the pass
+and starts another, which begins by drawing all there was again. Where the blend covers the
+whole target, as a wash of light over a picture does, that is no longer drawn: the blend
+has read it already and writes the finished color. Images and shapes with a shader of their
+own that lie wholly under an opaque rectangle on the axes are left out as well, where only
+colors and gradients were. A Rive animation with such a wash takes 23.8 ms of GPU
+time a frame on a Raspberry Pi 5 at 1280x720 where it took 25.0.
+
 **Gradients of two colors cost less to draw.** The shader for the commonest gradients drew
 two to four colors, and a GPU that runs both ways of a choice paid for four whatever a
 gradient had. One of two now has a pipeline or program without the rest. On a

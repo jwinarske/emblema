@@ -3000,7 +3000,8 @@ impl Canvas {
     /// The redraw is the cost, one full-target copy, and it is not avoidable
     /// without the machinery the rule exists for the absence of. It is a
     /// `Src` blit covering the whole target, so it reproduces what was cut
-    /// exactly rather than compositing with it.
+    /// exactly rather than compositing with it. Where the draw the cut was for
+    /// covers the whole target as well, `Batch::cull_occluded` takes it out.
     ///
     /// Nor by going on in the same target and copying only what is read,
     /// which the first pass's samples stand in the way of: a pass is
@@ -3030,8 +3031,8 @@ impl Canvas {
         };
         // The clear belongs to the half that starts from nothing. A layer's
         // target clears to transparent and the frame's to its background; after
-        // the cut neither clears again, since the redraw below covers every
-        // pixel with `Src`.
+        // the cut neither clears again, since the redraw below, or what it is
+        // left out for, covers every pixel with `Src`.
         let clear = if self.in_layer() {
             Some([0.0; 4])
         } else {
@@ -7360,6 +7361,10 @@ impl Canvas {
     /// `None` where there is no geometry, and where any vertex sits at or past
     /// the vanishing line -- the first has nothing to bound, and the second has
     /// no finite bound to give.
+    ///
+    /// Every vertex, those of draws culled too: a pass that reads a copy of its
+    /// target is not to be narrowed, and the redraw that keeps it whole may
+    /// have been hidden.
     fn covered(batch: &Batch, target: Target) -> Option<Rect> {
         let (w, h) = (target.extent.width as f32, target.extent.height as f32);
         let (mut left, mut top) = (f32::INFINITY, f32::INFINITY);
@@ -9935,7 +9940,8 @@ mod tests {
     }
 
     /// What a cut pass held is drawn back a texel to a pixel. Filtered, each
-    /// cut of a frame would add what the device's filter is off by.
+    /// cut of a frame would add what the device's filter is off by. Short of the
+    /// target's edges, since over all of it nothing is drawn back.
     #[test]
     fn what_a_cut_pass_held_is_drawn_back_at_the_nearest_texel() {
         let mut canvas = canvas().with_advanced_blends_in_shader(true);
@@ -9945,7 +9951,7 @@ mod tests {
                 .with_blend(BlendMode::Overlay)
                 .with_anti_alias(false);
             canvas
-                .draw_rect(Rect::new(0.0, 0.0, 128.0, 128.0), &paint)
+                .draw_rect(Rect::new(1.0, 1.0, 127.0, 127.0), &paint)
                 .expect("a rect");
         }
         let recording = canvas.finish();

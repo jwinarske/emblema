@@ -1413,7 +1413,8 @@ Those conditions are not arbitrary -- each excludes a way alpha can arrive below
 after the fact, and the analytic materials are the case it exists for, since
 `RoundedRect`, `Ellipse` and `RoundedRectBlur` compute coverage in the shader and blend
 it, so an opaque *color* still leaves a soft edge that a depth write would hide the
-background behind.
+background behind. It has since come to admit one other kind: a draw that the shader
+blends with a copy of what is under it, and that is written in place.
 
 Run over both bench frames, it first admitted **nothing at all**: every rectangle in
 the stacked frame -- the bar, the sidebar, the panel and all eight rows, each a plain

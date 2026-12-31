@@ -304,58 +304,6 @@ pub struct BatchDraw {
 }
 
 impl BatchDraw {
-    /// Whether this draw may be moved ahead of earlier draws it covers.
-    ///
-    /// A draw that answers yes replaces every sample it touches, so nothing
-    /// underneath it can show through and the painter's-order guarantee this
-    /// batch otherwise relies on does not apply to it. That is what makes an
-    /// opaque reordering possible: `docs/non-parity.md` 21 has the measurement,
-    /// and on both boards here the covered part of a frame's background is
-    /// around forty per cent of the frame.
-    ///
-    /// **Conservative on purpose, and every condition below is load-bearing.** A
-    /// wrong yes is not a slow frame, it is a wrong picture -- a background
-    /// showing through where it should not, or showing when it should not -- so
-    /// each test is for a property that can be read off the draw rather than
-    /// reasoned about, and anything this cannot prove answers no.
-    ///
-    /// - **`Material::Solid` with an opaque alpha, and nothing else.** A solid
-    ///   fill takes its coverage from the rasterizer, so a sample is either
-    ///   inside the geometry or outside it and there is no partial result. The
-    ///   analytic materials are the case this exists to exclude:
-    ///   `RoundedRect`, `Ellipse` and `RoundedRectBlur` compute coverage in the
-    ///   shader and blend it, so an *opaque* color still leaves a soft edge, and
-    ///   writing depth there would hide the background behind a half-covered
-    ///   pixel. Gradients and images could be opaque and are refused anyway:
-    ///   proving it means reading every stop or every texel.
-    /// - **Alpha at or above one.** Premultiplied and straight color agree
-    ///   there, so the form the material carries does not have to be known.
-    /// - **`Src` or `SrcOver`.** Both put an opaque source through unchanged.
-    ///   Every other mode reads the destination, which is the thing being
-    ///   reordered away.
-    /// - **No color filter.** A matrix or a blend filter can take alpha below
-    ///   one after the material produced it.
-    /// - **`Modulate` tinting.** Its alpha is the product of the material's
-    ///   and the vertices'; another mode is a second color this cannot see.
-    /// - **Every vertex opaque.** A vertex color multiplies the material, so a
-    ///   translucent one makes a translucent draw out of an opaque material
-    ///   -- and `Material::Solid` is exactly the pairing `draw_vertices`
-    ///   produces for a caller's mesh, and a plain fill's own color is on its
-    ///   vertices too ([`Batch::push_mesh_tinted`]). This is why the vertex
-    ///   buffer is a parameter: the material cannot answer it, and the draw
-    ///   does not hold it.
-    /// - **Unclipped.** A `Narrow` or `Widen` draw writes the stencil rather
-    ///   than color and is sequencing, not content. A clipped `Content` draw
-    ///   writes color but depends on stencil state that the draws around it
-    ///   establish, so moving it past them would change what it is clipped to.
-    ///
-    /// Antialiasing does not appear here, and that is the point rather than an
-    /// omission. It is multisampling in this renderer -- `Canvas::pass_samples`
-    /// raises the whole pass's sample count and no draw blends its own coverage
-    /// -- so an opaque solid fill is binary at every sample whether the pass is
-    /// multisampled or not, which is exactly the case a depth test is built for.
-    /// A renderer that antialiased by blending coverage could not use this
-    /// predicate at all.
     /// The whole pixels this draw certainly covers, where that is knowable exactly.
     ///
     /// `None` unless the geometry is a quad standing on its own bounding box: four
@@ -535,20 +483,92 @@ impl BatchDraw {
         }
     }
 
+    /// Whether this draw may be moved ahead of earlier draws it covers.
+    ///
+    /// A draw that answers yes replaces every sample it touches, so nothing
+    /// underneath it can show through and the painter's-order guarantee this
+    /// batch otherwise relies on does not apply to it. That is what makes an
+    /// opaque reordering possible: `docs/non-parity.md` 21 has the measurement,
+    /// and on both boards here the covered part of a frame's background is
+    /// around forty per cent of the frame.
+    ///
+    /// **Conservative on purpose, and every condition below is load-bearing.** A
+    /// wrong yes is not a slow frame, it is a wrong picture -- a background
+    /// showing through where it should not, or showing when it should not -- so
+    /// each test is for a property that can be read off the draw rather than
+    /// reasoned about, and anything this cannot prove answers no.
+    ///
+    /// Two kinds are admitted, both unclipped. One is an opaque fill, by the
+    /// tests that follow; the other comes after them.
+    ///
+    /// - **`Material::Solid` with an opaque alpha, and nothing else.** A solid
+    ///   fill takes its coverage from the rasterizer, so a sample is either
+    ///   inside the geometry or outside it and there is no partial result. The
+    ///   analytic materials are the case this exists to exclude:
+    ///   `RoundedRect`, `Ellipse` and `RoundedRectBlur` compute coverage in the
+    ///   shader and blend it, so an *opaque* color still leaves a soft edge, and
+    ///   writing depth there would hide the background behind a half-covered
+    ///   pixel. Gradients and images could be opaque and are refused anyway:
+    ///   proving it means reading every stop or every texel.
+    /// - **Alpha at or above one.** Premultiplied and straight color agree
+    ///   there, so the form the material carries does not have to be known.
+    /// - **`Src` or `SrcOver`.** Both put an opaque source through unchanged.
+    ///   Every other mode reads the destination, which is the thing being
+    ///   reordered away.
+    /// - **No color filter.** A matrix or a blend filter can take alpha below
+    ///   one after the material produced it.
+    /// - **`Modulate` tinting.** Its alpha is the product of the material's
+    ///   and the vertices'; another mode is a second color this cannot see.
+    /// - **Every vertex opaque.** A vertex color multiplies the material, so a
+    ///   translucent one makes a translucent draw out of an opaque material
+    ///   -- and `Material::Solid` is exactly the pairing `draw_vertices`
+    ///   produces for a caller's mesh, and a plain fill's own color is on its
+    ///   vertices too ([`Batch::push_mesh_tinted`]). This is why the vertex
+    ///   buffer is a parameter: the material cannot answer it, and the draw
+    ///   does not hold it.
+    ///
+    /// The other kind is one the shader blends and the blend unit writes in
+    /// place (`replaces`), whatever its material, color or mode. What is under
+    /// it has its part in the result already, by the copy the shader read, and
+    /// every pixel the geometry covers is written with that result, a shape's
+    /// empty corners too.
+    ///
+    /// - **Unclipped, both.** A `Narrow` or `Widen` draw writes the stencil rather
+    ///   than color and is sequencing, not content. A clipped `Content` draw
+    ///   writes color but depends on stencil state that the draws around it
+    ///   establish, so moving it past them would change what it is clipped to.
+    ///
+    /// Antialiasing does not appear here, and that is the point rather than an
+    /// omission. It is multisampling in this renderer -- `Canvas::pass_samples`
+    /// raises the whole pass's sample count and no draw blends its own coverage
+    /// -- so an opaque solid fill is binary at every sample whether the pass is
+    /// multisampled or not, which is exactly the case a depth test is built for.
+    /// A renderer that antialiased by blending coverage could not use this
+    /// predicate at all.
     pub fn occludes(&self, vertices: &[Vertex], indices: &[u32]) -> bool {
         // Last, because it is the only test here that reads a buffer.
-        self.may_occlude() && self.vertices_are_opaque(vertices, indices)
+        self.may_occlude() && (self.replaces() || self.vertices_are_opaque(vertices, indices))
+    }
+
+    /// Whether the shader blends this draw with a copy of what is under it and
+    /// what it writes replaces each pixel it covers, whatever the alpha.
+    ///
+    /// Not where the blend unit adds what shows through ([`Self::pieces`]), nor
+    /// for a caller's program, which can discard a pixel.
+    fn replaces(&self) -> bool {
+        self.shader_blend().is_some() && self.unit_blend() == BlendMode::Src
     }
 
     /// [`Self::occludes`] but for the vertices' colors.
     fn may_occlude(&self) -> bool {
         self.stencil == ClipState::UNCLIPPED
-            && matches!(self.blend, BlendMode::Src | BlendMode::SrcOver)
-            && self.filter == ColorFilter::None
-            && self.tint_blend == BlendMode::Modulate
-            && self.opacity >= 1.0
-            && !self.paint_at_texture_coords
-            && matches!(self.material, Material::Solid(color) if color[3] >= 1.0)
+            && (self.replaces()
+                || matches!(self.blend, BlendMode::Src | BlendMode::SrcOver)
+                    && self.filter == ColorFilter::None
+                    && self.tint_blend == BlendMode::Modulate
+                    && self.opacity >= 1.0
+                    && !self.paint_at_texture_coords
+                    && matches!(self.material, Material::Solid(color) if color[3] >= 1.0))
     }
 
     /// Whether every vertex this draw names is opaque, so that an opaque
@@ -1948,6 +1968,42 @@ impl Batch {
         }
     }
 
+    /// The pixels a draw's geometry can reach, as a rectangle around them,
+    /// or `None` where that is not known: all of the target, as far as a
+    /// caller can tell.
+    ///
+    /// For [`Self::cull_occluded`], which once took every draw to reach the
+    /// whole target and cut it around occluders nowhere near it (#525: a
+    /// hundred opaque squares apart, each its own color, were 1762 draws).
+    ///
+    /// The pixels its vertices lie in and no wider. A triangle covers no
+    /// sample outside the box of its corners, and a pixel's samples are
+    /// inside the pixel; no shader here moves a vertex, a caller's program
+    /// being a fragment stage alone. Two pixels
+    /// of margin were tried and were only slack: they made rectangles that
+    /// share an edge be cut around each other.
+    ///
+    /// Not known with perspective, where a vertex's place on the target is
+    /// not its clip position, or where a position is not a number.
+    pub fn reach_of(&self, draw: usize, extent: Extent2D) -> Option<Scissor> {
+        let [left, low, right, high] = (*self.reaches.get(draw)?)?;
+        // As `BatchDraw::covered` maps them: clip space runs bottom to top
+        // against the target.
+        let (w, h) = (extent.width as f32, extent.height as f32);
+        let across = |v: f32| (v + 1.0) * 0.5 * w;
+        let down = |v: f32| (1.0 - v) * 0.5 * h;
+        let left = across(left).floor().clamp(0.0, w);
+        let right = across(right).ceil().clamp(0.0, w);
+        let top = down(high).floor().clamp(0.0, h);
+        let bottom = down(low).ceil().clamp(0.0, h);
+        Some(Scissor::new(
+            left as u32,
+            top as u32,
+            (right - left) as u32,
+            (bottom - top) as u32,
+        ))
+    }
+
     /// Stop each draw writing pixels a later opaque draw will overwrite.
     ///
     /// Returns how many draws were narrowed or dropped, which is what a test asserts
@@ -1974,50 +2030,19 @@ impl Batch {
     /// Only the occluder needs known coverage. The draw being narrowed needs nothing at
     /// all, because a scissor restricts any geometry -- which is what makes this worth
     /// doing, since the thing being saved is usually a gradient or an image and neither
-    /// is a shape this could reason about.
+    /// is a shape this could reason about. One whose shader reads derivatives, as an
+    /// image's does, is not narrowed but goes where all of it is hidden.
+    ///
+    /// A draw the shader blends and that is written in place hides as an opaque one
+    /// does, but nothing is narrowed for it: what lies whole in the largest such box,
+    /// if that is a quarter of the target or more, goes, as the redraw a pass begins with after a cut does under a blend over the
+    /// whole target.
     ///
     /// Two caps keep the work bounded on a batch that is nothing like a frame of
     /// interface. `MAX_BLOCKERS` is how many occluders are carried at once, and
     /// [`crate::occlusion::MAX_PIECES`] is how many rectangles a remainder may need before the
     /// draw is left alone. Both failures are safe: drawing more than necessary is slow,
     /// never wrong.
-    /// The pixels a draw's geometry can reach, as a rectangle around them,
-    /// or `None` where that is not known: all of the target, as far as a
-    /// caller can tell.
-    ///
-    /// For [`Self::cull_occluded`], which once took every draw to reach the
-    /// whole target and cut it around occluders nowhere near it (#525: a
-    /// hundred opaque squares apart, each its own color, were 1762 draws).
-    ///
-    /// The pixels its vertices lie in and no wider. A triangle covers no
-    /// sample outside the box of its corners, and a pixel's samples are
-    /// inside the pixel; nothing that is narrowed by culling is moved or
-    /// widened by its shader, since what is has
-    /// [`Material::needs_screen_derivatives`] and is left whole. Two pixels
-    /// of margin were tried and were only slack: they made rectangles that
-    /// share an edge be cut around each other.
-    ///
-    /// Not known with perspective, where a vertex's place on the target is
-    /// not its clip position, or where a position is not a number.
-    pub fn reach_of(&self, draw: usize, extent: Extent2D) -> Option<Scissor> {
-        let [left, low, right, high] = (*self.reaches.get(draw)?)?;
-        // As `BatchDraw::covered` maps them: clip space runs bottom to top
-        // against the target.
-        let (w, h) = (extent.width as f32, extent.height as f32);
-        let across = |v: f32| (v + 1.0) * 0.5 * w;
-        let down = |v: f32| (1.0 - v) * 0.5 * h;
-        let left = across(left).floor().clamp(0.0, w);
-        let right = across(right).ceil().clamp(0.0, w);
-        let top = down(high).floor().clamp(0.0, h);
-        let bottom = down(low).ceil().clamp(0.0, h);
-        Some(Scissor::new(
-            left as u32,
-            top as u32,
-            (right - left) as u32,
-            (bottom - top) as u32,
-        ))
-    }
-
     pub fn cull_occluded(&mut self, extent: Extent2D) -> usize {
         /// Occluders carried while walking back through the draws.
         ///
@@ -2033,11 +2058,17 @@ impl Batch {
         // What a draw covers, where it hides what is under it. Asked of every
         // draw, so what reads its buffers comes last, and what reads all of
         // its vertices after what tells a rectangle by its length.
+        //
+        // One the shader blends counts from a quarter of the target up. Smaller
+        // it hides next to nothing, and a frame of many such had every draw
+        // walked for it.
+        let area_of = |s: &Scissor| u64::from(s.width) * u64::from(s.height);
         let hides = |batch: &Self, draw: &BatchDraw| {
             if !draw.may_occlude() {
                 return None;
             }
             draw.covered(&batch.vertices, &batch.indices, extent)
+                .filter(|area| !draw.replaces() || area_of(area) >= extent.area() / 4)
                 .filter(|_| draw.occludes(&batch.vertices, &batch.indices))
         };
         // Most often none does, and then there is nothing to rewrite.
@@ -2050,6 +2081,11 @@ impl Batch {
 
         let mut blockers: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
         let mut near: Vec<Scissor> = Vec::with_capacity(MAX_BLOCKERS);
+        // The largest box a draw the shader blends replaces. Apart from the
+        // others, and only for what lies in it whole: such draws are often
+        // small and many, and as blockers they took the places of the opaque
+        // ones and cut a background into pieces for next to no pixels.
+        let mut replaced = Scissor::new(0, 0, 0, 0);
         let mut rewritten = 0usize;
         // Built back to front and reversed once, rather than inserted into.
         let mut out: Vec<BatchDraw> = Vec::with_capacity(self.draws.len());
@@ -2060,24 +2096,24 @@ impl Batch {
             let draw = self.draws[index].clone();
             let covered = hides(self, &draw);
 
+            let own = draw.clip.unwrap_or(whole);
+            let replaces = draw.replaces();
             // A draw that writes the stencil is sequencing rather than content: its
             // effect is not confined to the pixels it colors, so narrowing its scissor
             // would change which pixels a *later* clipped draw is clipped to. Left
             // alone, and it cannot be an occluder either -- `occludes` already refuses
             // anything but `UNCLIPPED`.
-            // A draw whose shading reads screen-space derivatives cannot be split by
-            // scissor without changing its edge -- see
-            // `Material::needs_screen_derivatives`, which has the measurement. This is
-            // where the pass stops being free, and it is why the prize survives anyway:
-            // the gradient that costs the frame is derivative-free and the analytic
-            // shapes that are not are cheap.
-            if blockers.is_empty()
-                || draw.stencil.role.writes_stencil()
-                || draw.material.needs_screen_derivatives()
-            {
+            if draw.stencil.role.writes_stencil() {
+                out.push(draw);
+            } else if area_of(&replaced) > 0 && {
+                let shown = self.reach_of(index, extent).unwrap_or(whole);
+                let shown = shown.intersect(own);
+                shown.intersect(replaced) == shown
+            } {
+                rewritten += 1;
+            } else if blockers.is_empty() {
                 out.push(draw);
             } else {
-                let own = draw.clip.unwrap_or(whole);
                 // Only the occluders that lie over where the draw's geometry
                 // can reach, and of what is left around them only the pieces
                 // it can reach. A draw was once cut around every occluder on
@@ -2104,6 +2140,12 @@ impl Batch {
                     // it was, clip included. A draw that was never clipped keeps saying
                     // so, which is a distinction `BatchDraw::clip` documents.
                     Some(pieces) if pieces.len() == 1 && pieces[0] == own => out.push(draw),
+                    // A draw whose shading reads screen-space derivatives cannot be
+                    // split by scissor without changing its edge -- see
+                    // `Material::needs_screen_derivatives`, which has the measurement --
+                    // so it goes whole, above, or stays whole. An image is one, and the
+                    // redraw of all that was drawn before a cut is an image.
+                    Some(_) if draw.material.needs_screen_derivatives() => out.push(draw),
                     // More than one piece means overlapping writes on a driver that
                     // does not honor a scissor exactly, so the draw has to survive
                     // being written twice. One piece cannot overlap anything.
@@ -2131,7 +2173,11 @@ impl Batch {
             out_reaches.resize(out.len(), self.reaches.get(index).copied().flatten());
 
             if let Some(area) = covered {
-                if !area.is_empty() && blockers.len() < MAX_BLOCKERS {
+                if replaces {
+                    if area_of(&area) > area_of(&replaced) {
+                        replaced = area;
+                    }
+                } else if !area.is_empty() && blockers.len() < MAX_BLOCKERS {
                     blockers.push(area);
                 }
             }
@@ -3970,6 +4016,215 @@ mod occlusion {
         assert_eq!(batch.cull_occluded(TARGET), 0);
         assert_eq!(batch.draws().len(), 2);
         assert_eq!(batch.draws()[0].clip, None);
+    }
+
+    /// A rectangle over the whole target that the shader blends hides the
+    /// redraw a pass begins with after a cut, faint as its color is. Not one of
+    /// pieces, which the blend unit adds to what is there, nor a clipped one,
+    /// nor one the blend unit blends.
+    #[test]
+    fn a_blend_written_in_place_hides_what_is_under_it() {
+        const FULL: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        const QUAD: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let size = Extent2D::new(64, 64);
+        let left = |change: &dyn Fn(&mut BatchDraw)| {
+            let mut batch = Batch::new();
+            let under = Material::solid([0.2, 0.4, 0.6, 1.0]);
+            batch.push(&FULL, &QUAD, under, BlendMode::Src).unwrap();
+            batch.read_destination_from(0);
+            let faint = Material::solid([0.9, 0.5, 0.1, 0.25]);
+            let mode = BlendMode::SoftLight;
+            batch.push(&FULL, &QUAD, faint, mode).unwrap();
+            batch.draws[1].destination = Some(0);
+            change(&mut batch.draws[1]);
+            batch.cull_occluded(size);
+            batch.draw_count()
+        };
+        assert_eq!(left(&|_| {}), 1);
+        assert_eq!(
+            left(&|draw| draw.tint_blend = BlendMode::Src),
+            1,
+            "tinted before it"
+        );
+        assert_eq!(left(&|draw| draw.opacity = 0.5), 1, "faded before it");
+        assert_eq!(left(&|draw| draw.pieces = true), 2, "pieces");
+        assert_eq!(left(&|draw| draw.stencil = ClipState::content(1)), 2);
+        assert_eq!(left(&|draw| draw.destination = None), 2, "no copy");
+        let program = Material::Runtime {
+            program: 0,
+            uniforms: Vec::new(),
+            to_local: [0.0; 12],
+            textures: [None; crate::MAX_EFFECT_TEXTURES],
+            sampling: crate::Sampling::Linear,
+        };
+        assert_eq!(left(&|draw| draw.material = program.clone()), 2, "discards");
+        let half = Scissor {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 64,
+        };
+        let mut batch = Batch::new();
+        let under = Material::solid([0.2, 0.4, 0.6, 1.0]);
+        batch.push(&FULL, &QUAD, under, BlendMode::Src).unwrap();
+        batch.note_copy(0);
+        batch.read_destination_from(0);
+        let faint = Material::solid([0.9, 0.5, 0.1, 0.25]);
+        batch
+            .push_clipped(&FULL, &QUAD, faint, BlendMode::Overlay, Some(half))
+            .unwrap();
+        assert_eq!(batch.draws()[1].destination, Some(0));
+        // In part under it is not cut around it.
+        assert_eq!(batch.cull_occluded(size), 0);
+        assert_eq!(batch.draws()[0].clip, None);
+        // And goes where the part that is shown is all under it.
+        batch.draws[0].clip = Some(Scissor { width: 20, ..half });
+        assert_eq!(batch.clone().cull_occluded(size), 1);
+        batch.draws[0].clip = Some(Scissor { width: 33, ..half });
+        assert_eq!(batch.clone().cull_occluded(size), 0);
+        // A clip's draw stays wherever it lies: draws elsewhere need it.
+        batch.draws[0].clip = Some(half);
+        assert_eq!(batch.clone().cull_occluded(size), 1);
+        batch.draws[0].stencil = ClipState::widen(1);
+        assert_eq!(batch.clone().cull_occluded(size), 0);
+
+        // As faint by the colors of its corners.
+        for v in &mut batch.vertices[4..] {
+            v.color = [0.25; 4];
+        }
+        let faint = &batch.draws()[1];
+        assert!(faint.occludes(&batch.vertices, &batch.indices));
+    }
+
+    /// Many small ones take nothing from an opaque rectangle under them, which
+    /// hides the ground as it did; and any number of draws over a blend of the
+    /// whole target leave it hiding what it does.
+    #[test]
+    fn small_blends_leave_the_opaque_rectangles_their_places() {
+        const QUAD: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let quad = |x: f32, y: f32, side: f32| {
+            [[x, y], [x + side, y], [x + side, y + side], [x, y + side]]
+        };
+        let size = Extent2D::new(64, 64);
+        let ground = Material::solid([0.2, 0.4, 0.6, 1.0]);
+        let faint = Material::solid([0.9, 0.5, 0.1, 0.25]);
+        let small = |i: usize| quad(-1.0 + 0.25 * (i % 8) as f32, 0.25 * (i / 8) as f32, 0.125);
+        let src = BlendMode::Src;
+
+        let mut batch = Batch::new();
+        batch
+            .push(&quad(-1.0, -1.0, 2.0), &QUAD, ground.clone(), src)
+            .unwrap();
+        let card = Material::solid([0.5, 0.5, 0.5, 1.0]);
+        batch
+            .push(&quad(-1.0, -1.0, 2.0), &QUAD, card, BlendMode::SrcOver)
+            .unwrap();
+        for i in 0..20 {
+            batch.note_copy(0);
+            batch.read_destination_from(0);
+            batch
+                .push(&small(i), &QUAD, faint.clone(), BlendMode::Overlay)
+                .unwrap();
+        }
+        let before = batch.draw_count();
+        batch.cull_occluded(size);
+        assert_eq!(batch.draw_count(), before - 1, "the ground alone goes");
+        assert!(
+            batch.draws().iter().all(|d| d.clip.is_none()),
+            "none is cut"
+        );
+
+        let mut batch = Batch::new();
+        batch
+            .push(&quad(-1.0, -1.0, 2.0), &QUAD, ground, src)
+            .unwrap();
+        batch.note_copy(0);
+        batch.read_destination_from(0);
+        batch
+            .push(&quad(-1.0, -1.0, 2.0), &QUAD, faint, BlendMode::Overlay)
+            .unwrap();
+        for i in 0..20 {
+            // Each a color of its own, so that none joins another, and opaque:
+            // more than are carried as occluders at once.
+            let color = Material::solid([0.04 * i as f32, 0.5, 0.5, 1.0]);
+            batch
+                .push(&small(i), &QUAD, color, BlendMode::SrcOver)
+                .unwrap();
+        }
+        batch.cull_occluded(size);
+        assert_eq!(
+            batch.draws()[0].blend,
+            BlendMode::Overlay,
+            "the ground goes"
+        );
+    }
+
+    /// Of the boxes blends replace the largest counts, whichever comes first,
+    /// for a draw that reaches no further, and none under a quarter of the
+    /// target does.
+    #[test]
+    fn the_largest_blend_hides_what_lies_in_it() {
+        const QUAD: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        // The left `share` of the target.
+        let left = |share: f32| {
+            let right = -1.0 + 2.0 * share;
+            [[-1.0, -1.0], [right, -1.0], [right, 1.0], [-1.0, 1.0]]
+        };
+        // What is left of a draw over `under` below blends over `blends`.
+        let hidden = |under: f32, blends: &[f32]| {
+            let mut batch = Batch::new();
+            let ground = Material::solid([0.2, 0.4, 0.6, 1.0]);
+            batch
+                .push(&left(under), &QUAD, ground, BlendMode::Src)
+                .unwrap();
+            for (slot, &share) in (0..).zip(blends) {
+                // A copy of its own each, or two would be one draw of pieces.
+                batch.read_destination_from(slot);
+                let faint = Material::solid([0.9, 0.5, 0.1, 0.25]);
+                batch
+                    .push(&left(share), &QUAD, faint, BlendMode::Overlay)
+                    .unwrap();
+            }
+            assert_eq!(batch.draw_count(), 1 + blends.len());
+            batch.cull_occluded(Extent2D::new(64, 64));
+            batch.draws()[0].blend != BlendMode::Src
+        };
+        assert!(hidden(1.0, &[0.5, 1.0]), "the larger is met first");
+        assert!(hidden(1.0, &[1.0, 0.5]), "the larger is met last");
+        assert!(hidden(0.5, &[0.5]), "it reaches as far");
+        assert!(!hidden(0.75, &[0.5]), "it reaches further");
+        assert!(hidden(0.125, &[0.25]), "a quarter");
+        assert!(!hidden(0.125, &[0.125]), "less");
+    }
+
+    /// What reads derivatives, as an image does, goes where it is wholly under
+    /// an opaque rectangle, and is drawn whole where it shows in part.
+    #[test]
+    fn what_reads_derivatives_is_left_out_whole_or_not_at_all() {
+        const FULL: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        const QUAD: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let left = |clip: Option<Scissor>| {
+            let mut batch = Batch::new();
+            let under = Material::solid([0.2, 0.4, 0.6, 1.0]);
+            batch.push(&FULL, &QUAD, under, BlendMode::Src).unwrap();
+            batch.draws[0].material = Material::Morphology {
+                to_local: [0.0; 12],
+                slot: 0,
+                step: [0.0; 2],
+                radius: 1.0,
+                dilate: false,
+            };
+            let over = Material::solid([0.5, 0.5, 0.5, 1.0]);
+            batch
+                .push_clipped(&FULL, &QUAD, over, BlendMode::SrcOver, clip)
+                .unwrap();
+            assert!(batch.draws[0].material.needs_screen_derivatives());
+            batch.cull_occluded(Extent2D::new(64, 64));
+            (batch.draw_count(), batch.draws()[0].clip)
+        };
+        let half = Scissor::new(0, 0, 32, 64);
+        assert_eq!(left(None).0, 1);
+        assert_eq!(left(Some(half)), (2, None));
     }
 
     /// An opaque solid fill is what the predicate exists to admit.
