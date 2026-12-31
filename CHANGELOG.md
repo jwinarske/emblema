@@ -9,6 +9,17 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A clip that changes nothing is not drawn.** `clip_path` recorded a draw into the
+stencil for any path, and `restore` another that undoes it. Outside a layer, neither is
+recorded now for a rectangle around the whole target, or around the scissor in force,
+which is how an animation clips to its artboard. A clip that is made again right after
+it was left, by the same path under the same transform and scissor, takes back the draw
+that undid it, so shapes drawn one by one behind one mask draw the mask once. A Rive
+animation of many masked shapes takes 34.5 ms of GPU time a frame on a Raspberry Pi 5 where
+it took 43.4, and one of fewer 6.0 where it took 7.6. The picture is the same, but for an opaque
+fill of the whole target behind such a clip: it is now seen to be one, and a `Multiply`
+over it is then blended by the device, which can be a level off.
+
 **Memory the GPU may be using is not freed after a wait that failed.** On Vulkan a
 wait for a submission can fail for want of memory, which says nothing of whether
 the GPU is done. Waiting submissions, retiring a deferred one, recording a lost

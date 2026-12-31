@@ -24,7 +24,9 @@ use emblema_geometry::transform::{
     invert_to_local, max_scale, preserves_axis_alignment, to_local_columns, transformed_bounds,
     unbounded, viewport_projection, Transform2D,
 };
-use emblema_geometry::{FillRule, Path, PathBuilder, Rect as GeometryRect, TessellationCache};
+use emblema_geometry::{
+    FillRule, Path, PathBuilder, Rect as GeometryRect, TessellationCache, Verb,
+};
 use emblema_hal::{
     Batch, BlendMode, ClipState, ColorFilter, DestinationRegion, Error, Extent2D, Material,
     PassDescriptor, PassViewport, Replay, Result, Sampling, Scissor, Stop, TileMode, Vertex,
@@ -576,6 +578,34 @@ const PARTS_MOST: Replay = Replay {
     fill: 24.0,
 };
 
+/// The corners of the rectangle that `path` is, one after another around it,
+/// or `None` if it is not plainly one with sides along the axes.
+///
+/// One contour of straight lines through four corners, which may come back to
+/// the first by a line of its own. Such a one is filled whole by either rule.
+fn rectangle(path: &Path) -> Option<[Vec2; 4]> {
+    let mut verbs = path.verbs();
+    if let [rest @ .., Verb::Close] = verbs {
+        verbs = rest;
+    }
+    let [Verb::MoveTo, lines @ ..] = verbs else {
+        return None;
+    };
+    if lines.iter().any(|verb| *verb != Verb::LineTo) {
+        return None;
+    }
+    let corners = match *path.points() {
+        [a, b, c, d] => [a, b, c, d],
+        [a, b, c, d, e] if e == a => [a, b, c, d],
+        _ => return None,
+    };
+    let [a, b, c, d] = corners;
+    // Each side along one axis, and the next along the other.
+    let across = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let down = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    (across || down).then_some(corners)
+}
+
 /// How far past the box of a clip's narrowing draw the draw undoing it
 /// reaches, in pixels: room for what reading a vertex back from clip space
 /// loses.
@@ -611,6 +641,22 @@ struct StencilClip {
     /// came out more than the margin apart, which left pixels at the level
     /// the clip was left from.
     drawn: Option<(Vec2, Vec2)>,
+}
+
+/// A stencil clip just left, and the draw that undid it.
+///
+/// Kept only while that draw is the last one recorded: the same clip made
+/// again then takes it back, and the stencil is as it was. An animation with
+/// many shapes behind one mask states the mask for each of them, between a
+/// save and a restore, and drew it that many times and undid it as often.
+#[derive(Debug)]
+struct UndoneClip {
+    clip: StencilClip,
+    /// How deep the clips were with this one in force.
+    depth: u32,
+    /// The vertices and indices recorded before the draw, and after it.
+    before: [usize; 2],
+    after: [usize; 2],
 }
 
 /// Transform and clip, saved together.
@@ -1292,6 +1338,8 @@ pub struct Canvas {
     depth: u32,
     /// Those clips, in the order they were built. See [`StencilClip`].
     clips: Vec<StencilClip>,
+    /// The clips left since anything else was recorded, the outermost last.
+    undone: Vec<UndoneClip>,
     stack: Vec<SavedState>,
     /// What the batch being recorded samples, in slot order.
     sources: Vec<TextureSource>,
@@ -1444,6 +1492,7 @@ impl Canvas {
             clip_bounds: Rect::new(0.0, 0.0, extent.width as f32, extent.height as f32),
             depth: 0,
             clips: Vec::new(),
+            undone: Vec::new(),
             stack: Vec::new(),
             sources: Vec::new(),
             finished: Vec::new(),
@@ -2456,24 +2505,7 @@ impl Canvas {
         }
         builder.close();
 
-        let paint = RenderPaint {
-            material: Material::solid([1.0, 1.0, 1.0, 1.0]),
-            filter: ColorFilter::None,
-            blend: BlendMode::Src,
-            clip: self.clip,
-            stencil: ClipState::narrow(self.depth),
-        };
-        let path = builder.build();
-        let before = self.batch.vertices().len();
-        self.renderer
-            .fill_into(&mut self.batch, &path, Affine2::IDENTITY, &paint)?;
-        self.depth += 1;
-        self.clips.push(StencilClip {
-            path,
-            transform: Transform2D::IDENTITY,
-            scissor: paint.clip,
-            drawn: self.drawn_since(before),
-        });
+        self.narrow_to(&builder.build(), Transform2D::IDENTITY)?;
         // The tracked bounds are left alone, and that is not an oversight.
         // Removing a rectangle from the middle of a region leaves its bounding
         // box exactly where it was, and removing one from the edge leaves a box
@@ -2487,7 +2519,10 @@ impl Canvas {
     /// Intersects with the clip already in force, like [`Self::clip_rect`], and
     /// like it the path travels through the current transform. The shape is
     /// recorded into the batch as a draw that writes only the stencil, so it
-    /// costs one draw where a rectangular clip costs none.
+    /// costs one draw where a rectangular clip costs none, and `restore` a
+    /// second one that undoes it. Outside a layer, neither is recorded for a
+    /// rectangle around everything that can be drawn on, nor for a clip that was
+    /// just left and is made again before anything else is drawn.
     ///
     /// The path is filled by the same tessellator that fills a drawn shape, so
     /// it obeys the same fill rule and produces the same edges. That matters
@@ -2500,26 +2535,9 @@ impl Canvas {
             // the draw would be dropped anyway.
             return Ok(self);
         }
-        let paint = RenderPaint {
-            // Masked off entirely by a clip draw, but a material is still
-            // needed to build one. White says plainly that nothing here is a
-            // color decision.
-            material: Material::solid([1.0, 1.0, 1.0, 1.0]),
-            filter: ColorFilter::None,
-            blend: BlendMode::Src,
-            clip: self.clip,
-            stencil: ClipState::narrow(self.depth),
-        };
-        let before = self.batch.vertices().len();
-        self.renderer
-            .fill_into(&mut self.batch, path, self.transform, &paint)?;
-        self.depth += 1;
-        self.clips.push(StencilClip {
-            path: path.clone(),
-            transform: self.transform,
-            scissor: paint.clip,
-            drawn: self.drawn_since(before),
-        });
+        if !self.admits_everything(path) {
+            self.narrow_to(path, self.transform)?;
+        }
         // A path clip narrows what may be drawn without touching the scissor,
         // so the tracked rectangle is the only place it is accounted for. Its
         // bounding box rather than the path: this rectangle is a promise about
@@ -2533,6 +2551,97 @@ impl Canvas {
             self.narrow_bounds(min, max);
         }
         Ok(self)
+    }
+
+    /// Whether a clip to `path` leaves out nothing the clip in force admits,
+    /// so that it need not be drawn: a rectangle around the scissor, or the
+    /// frame where there is none.
+    ///
+    /// Only a path that is plainly one rectangle. An animation clips to its
+    /// artboard, which a player fits to the whole of its target.
+    ///
+    /// Not inside a layer, for the reason [`Self::misses_the_clip`] gives: a
+    /// layer is narrowed to every vertex recorded in it, a clip's too, and
+    /// where it ends shows in what a filter makes of it.
+    fn admits_everything(&self, path: &Path) -> bool {
+        let Some(corners) = rectangle(path) else {
+            return false;
+        };
+        // A clip with a point past this is not tessellated and admits
+        // nothing, which stays so.
+        if !path.is_within_tessellation_range() || self.in_layer() {
+            return false;
+        }
+        let Some(affine) = self.transform.to_affine() else {
+            return false;
+        };
+        let at = corners.map(|corner| affine.transform_point2(corner));
+        let shown = self.clip.unwrap_or(Scissor::covering(self.target.extent));
+        // As in `makes_opaque`: no sample lies this near a pixel's edge.
+        let slack = Vec2::splat(1.0 / 32.0);
+        let low = Vec2::new(shown.x as f32, shown.y as f32) + slack;
+        let high = low + Vec2::new(shown.width as f32, shown.height as f32) - 2.0 * slack;
+        // Past each corner of what is shown, on both axes, lies one of the
+        // rectangle's: what is between the four then holds all of it, however
+        // the rectangle is turned. False for one that is not a number.
+        let past = |x: fn(f32, f32) -> bool, y: fn(f32, f32) -> bool, corner: Vec2| {
+            at.iter()
+                .any(|at| at.is_finite() && x(at.x, corner.x) && y(at.y, corner.y))
+        };
+        let (under, over) = (|a, b| a <= b, |a, b| a >= b);
+        past(under, under, low)
+            && past(over, over, high)
+            && past(over, under, Vec2::new(high.x, low.y))
+            && past(under, over, Vec2::new(low.x, high.y))
+    }
+
+    /// Narrow the stencil to `path` under `transform`, by a draw, or by taking
+    /// back the draw that has just undone the same clip.
+    fn narrow_to(&mut self, path: &Path, transform: Transform2D) -> Result<()> {
+        let recorded = self.recorded();
+        // The scissor as well: a clip made under another one is another clip.
+        let again = self.undone.pop().filter(|undone| {
+            undone.after == recorded
+                && undone.depth == self.depth + 1
+                && undone.clip.scissor == self.clip
+                && undone.clip.transform == transform
+                && undone.clip.path == *path
+        });
+        if let Some(undone) = again {
+            let [vertices, indices] = undone.before;
+            if self.batch.take_back_clip_draw(vertices, indices) {
+                self.depth += 1;
+                self.clips.push(undone.clip);
+                return Ok(());
+            }
+        }
+        self.undone.clear();
+        let paint = RenderPaint {
+            // Masked off entirely by a clip draw, but a material is still
+            // needed to build one. White says plainly that nothing here is a
+            // color decision.
+            material: Material::solid([1.0, 1.0, 1.0, 1.0]),
+            filter: ColorFilter::None,
+            blend: BlendMode::Src,
+            clip: self.clip,
+            stencil: ClipState::narrow(self.depth),
+        };
+        let before = self.batch.vertices().len();
+        self.renderer
+            .fill_into(&mut self.batch, path, transform, &paint)?;
+        self.depth += 1;
+        self.clips.push(StencilClip {
+            path: path.clone(),
+            transform,
+            scissor: paint.clip,
+            drawn: self.drawn_since(before),
+        });
+        Ok(())
+    }
+
+    /// How many vertices and indices the pass being recorded holds.
+    fn recorded(&self) -> [usize; 2] {
+        [self.batch.vertices().len(), self.batch.indices().len()]
     }
 
     /// Save the transform and clip so a later `restore` can return to them.
@@ -2909,6 +3018,7 @@ impl Canvas {
         // What is in them names slots of the table given away below.
         self.shared_parts.clear();
         let target = self.target;
+        self.undone.clear();
         let next = self.next_batch();
         let mut batch = std::mem::replace(&mut self.batch, next);
         let sources = std::mem::take(&mut self.sources);
@@ -3105,6 +3215,7 @@ impl Canvas {
     }
 
     fn push_layer_frame(&mut self, layer: Layer, filter: Option<ImageFilter>) {
+        self.undone.clear();
         self.shared_parts.clear();
         let next = self.next_batch();
         self.stack.push(SavedState {
@@ -3588,13 +3699,20 @@ impl Canvas {
             // Whether the list is as deep as the stencil, which is what lets
             // a depth name its clip. Asked once, before either is stepped.
             let listed = self.clips.len() == self.depth as usize;
+            let in_layer = self.in_layer();
             while self.depth > previous.depth {
                 // Stated in device pixels, so it goes through the identity
                 // rather than whatever transform happens to be in force.
-                let Some(over) = self.stepped_back_over(listed) else {
+                let over = self.stepped_back_over(listed);
+                let clip = if listed { self.clips.pop() } else { None };
+                let Some(over) = over else {
                     self.depth -= 1;
                     continue;
                 };
+                let before = self.recorded();
+                if self.undone.last().is_some_and(|last| last.after != before) {
+                    self.undone.clear();
+                }
                 let paint = RenderPaint {
                     material: Material::solid([1.0, 1.0, 1.0, 1.0]),
                     filter: ColorFilter::None,
@@ -3605,6 +3723,15 @@ impl Canvas {
                 let _ = self
                     .renderer
                     .fill_into(&mut self.batch, &over, Affine2::IDENTITY, &paint);
+                // Not inside a layer; see `admits_everything`.
+                if let Some(clip) = clip.filter(|_| !in_layer) {
+                    self.undone.push(UndoneClip {
+                        clip,
+                        depth: self.depth,
+                        before,
+                        after: self.recorded(),
+                    });
+                }
                 self.depth -= 1;
             }
         }
