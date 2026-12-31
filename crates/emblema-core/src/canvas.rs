@@ -1386,6 +1386,8 @@ pub struct Canvas {
     /// Cut the pass for every read of what is under a draw, whether or not
     /// the last cut's copy would serve; see [`Canvas::cut_for_every_read`].
     cut_for_every_read: bool,
+    /// See [`Canvas::keep_passes_whole`].
+    keep_passes_whole: bool,
     /// Whether a draw has been blended with the background as it was, so that
     /// another set now would be under everything but that.
     background_drawn_over: bool,
@@ -1505,6 +1507,7 @@ impl Canvas {
             keep_draws_apart: false,
             colors_in_materials: false,
             cut_for_every_read: false,
+            keep_passes_whole: false,
             parts: Replay::default(),
             strips: 0,
             shared_parts: Vec::new(),
@@ -3001,7 +3004,9 @@ impl Canvas {
     /// without the machinery the rule exists for the absence of. It is a
     /// `Src` blit covering the whole target, so it reproduces what was cut
     /// exactly rather than compositing with it. Where the draw the cut was for
-    /// covers the whole target as well, `Batch::cull_occluded` takes it out.
+    /// covers the whole target as well, `Batch::cull_occluded` takes it out,
+    /// and where what follows changes a small part of the target,
+    /// [`Self::finish`] keeps the pass to that part (`draw_in_part`).
     ///
     /// Nor by going on in the same target and copying only what is read,
     /// which the first pass's samples stand in the way of: a pass is
@@ -3072,6 +3077,8 @@ impl Canvas {
         self.anti_alias = false;
         let index = self.finished.len() - 1;
         self.draw_whole_pass(index, target, target, BlendMode::Src, None);
+        let slot = self.slot_for(TextureSource::Layer(index));
+        self.batch.note_redraw(slot);
         self.seeded_by_redraw = true;
         self.rebuild_stencil_clips();
         // From here: the redraw and the clips put back what the pass that was
@@ -8340,6 +8347,22 @@ impl Canvas {
         self
     }
 
+    /// Draw every pass that follows a cut over the whole target, however
+    /// little of it changes there.
+    ///
+    /// For a caller that runs a recording's passes itself, rather than by
+    /// `execute` and the calls beside it, and does not copy a pass kept to a
+    /// part to where it belongs ([`emblema_hal::Batch::lands`]); and for a
+    /// backend without [`emblema_hal::HalContext::record_copy_into`]. The
+    /// picture is the same but for rounding, and takes longer to draw.
+    ///
+    /// A recording drawn into this canvas is as its own canvas made it, which
+    /// has to be told as well.
+    pub fn keep_passes_whole(&mut self) -> &mut Self {
+        self.keep_passes_whole = true;
+        self
+    }
+
     /// An empty batch for the pass that follows this one.
     fn next_batch(&self) -> Batch {
         let mut batch = Batch::new();
@@ -8401,6 +8424,9 @@ impl Canvas {
         };
         let mut passes = self.finished;
         passes.push(root);
+        if !self.keep_passes_whole {
+            draw_in_part(&mut passes);
+        }
         if let Some(cache) = &self.tessellation_cache {
             // A recording may be kept, and one of a few draws is not to keep
             // the room a whole frame was expected to need.
@@ -8418,6 +8444,178 @@ impl Canvas {
             extent: self.extent,
             ramps: self.ramps,
         }
+    }
+}
+
+/// What a pass kept to a part of its target has to leave alone for that to be
+/// worth a copy, in pixels.
+const LEAST_SPARED: u64 = 128 * 1024;
+
+/// The sides of such a part are whole multiples of this, but where the target
+/// ends or a tile is in the way ([`place_part`]). The buffers of a multisampled
+/// pass are kept by size: a part that follows an animation would else ask for
+/// new ones with every frame.
+const PART_STEP: u32 = 128;
+
+/// How many sizes of part a canvas asks for at most, for the same buffers: the
+/// Vulkan backend submits and waits once what is recorded needs too many
+/// (`SIZES_RECORDED` in its `recorded.rs`, which counts these in). Recordings
+/// drawn into one another have chosen theirs already, and theirs add up.
+const PART_SIZES: usize = 2;
+
+/// Where a part of `size` begins to hold the pixels `from` up to `to` of a
+/// target of `extent`; `None` where it cannot.
+///
+/// On no corner of a tile but the target's own, where a driver may not take a
+/// copy (`Workaround::RefuseCopiesOntoTiles`): a pixel before it.
+fn place_part(from: [u32; 2], to: [u32; 2], size: Extent2D, extent: Extent2D) -> Option<[u32; 2]> {
+    let last = [
+        extent.width.checked_sub(size.width)?,
+        extent.height.checked_sub(size.height)?,
+    ];
+    let size = [size.width, size.height];
+    let first = [0, 1].map(|axis| from[axis].min(last[axis]));
+    [[0, 0], [1, 0], [0, 1]].into_iter().find_map(|back| {
+        let at = [
+            first[0].checked_sub(back[0])?,
+            first[1].checked_sub(back[1])?,
+        ];
+        let holds = (0..2).all(|axis| to[axis] - at[axis] <= size[axis]);
+        let on_a_tile = at.iter().all(|at| at % 8 == 0) && at != [0, 0];
+        (holds && !on_a_tile).then_some(at)
+    })
+}
+
+/// Keep each pass that begins by drawing an earlier one again to the part of
+/// it that it changes.
+///
+/// What a cut costs is that redraw, of the whole target, however little is
+/// drawn after it ([`Canvas::cut_pass`]). Where that lies in a box of at most
+/// half the target, the pass draws into a texture the size of the box, by the
+/// viewport that crops a narrowed layer, and the box is copied into the
+/// earlier pass's own texture, which holds the rest already
+/// ([`emblema_hal::Batch::lands`]).
+///
+/// Only where nothing reads that pass afterwards, since it changes, and not for
+/// the root, whose target is the caller's and may not take a copy.
+fn draw_in_part(passes: &mut [Pass]) {
+    if passes.len() < 3 {
+        return;
+    }
+    // The last pass to read each. One that is not there is for whoever runs
+    // the recording to refuse.
+    let mut read_by = vec![0; passes.len()];
+    for (at, pass) in passes.iter().enumerate() {
+        for source in &pass.sources {
+            if let TextureSource::Layer(layer) = source {
+                if let Some(read_by) = read_by.get_mut(*layer) {
+                    *read_by = at;
+                }
+            }
+        }
+    }
+    // The sizes there are, those of a recording drawn into this one first.
+    let mut sizes: Vec<Extent2D> = Vec::new();
+    for pass in passes.iter() {
+        if pass.batch.lands().is_some() && !sizes.contains(&pass.extent) {
+            sizes.push(pass.extent);
+        }
+    }
+    struct Wanted {
+        pass: usize,
+        slot: u32,
+        from: [u32; 2],
+        to: [u32; 2],
+        size: Extent2D,
+    }
+    let mut wanted: Vec<Wanted> = Vec::new();
+    for (at, pass) in passes[..passes.len() - 1].iter().enumerate() {
+        let extent = pass.extent;
+        // One already narrowed or kept to a part, in a recording drawn into
+        // this one.
+        if pass.descriptor.viewport.is_some() || extent.area() < 2 * LEAST_SPARED {
+            continue;
+        }
+        let Some((slot, changed)) = pass.batch.changes_only(extent) else {
+            continue;
+        };
+        let Some(TextureSource::Layer(before)) = pass.sources.get(slot as usize) else {
+            continue;
+        };
+        if read_by.get(*before) != Some(&at) {
+            continue;
+        }
+        // With a pixel to spare on each side for the rounding of what a
+        // vertex's place was worked out in.
+        let from = [changed.x.saturating_sub(1), changed.y.saturating_sub(1)];
+        let to = [
+            (changed.right() + 1).min(extent.width),
+            (changed.bottom() + 1).min(extent.height),
+        ];
+        let side = |axis: usize, most: u32| {
+            (to[axis] - from[axis])
+                .next_multiple_of(PART_STEP)
+                .min(most)
+        };
+        let mut size = Extent2D::new(side(0, extent.width), side(1, extent.height));
+        if place_part(from, to, size, extent).is_none() {
+            // Up against an edge, or just as large as its box: a pixel more,
+            // to begin off the tile.
+            let wider = Extent2D::new(size.width + 1, size.height);
+            size = match place_part(from, to, wider, extent) {
+                Some(_) => wider,
+                None => Extent2D::new(size.width, size.height + 1),
+            };
+        }
+        wanted.push(Wanted {
+            pass: at,
+            slot,
+            from,
+            to,
+            size,
+        });
+    }
+    // The largest first, for the smaller to go in textures of its size.
+    wanted.sort_by_key(|part| std::cmp::Reverse(part.size.area()));
+    for Wanted {
+        pass,
+        slot,
+        from,
+        to,
+        size,
+    } in wanted
+    {
+        let pass = &mut passes[pass];
+        let extent = pass.extent;
+        // Which spares as many pixels as it takes, `extent` being twice that.
+        let small = |size: &Extent2D| size.area() <= extent.area() / 2;
+        let placed = |size: Extent2D| Some((size, place_part(from, to, size, extent)?));
+        let full = sizes.len() >= PART_SIZES;
+        // One there is, where it is not much larger or there is no room for
+        // another.
+        let there = sizes
+            .iter()
+            .filter(|there| small(there) && (full || there.area() <= 2 * size.area()))
+            .filter_map(|there| placed(*there))
+            .min_by_key(|(there, _)| there.area());
+        let own = || (!full && small(&size)).then(|| placed(size)).flatten();
+        let Some((part, [x, y])) = there.or_else(own) else {
+            continue;
+        };
+        if !sizes.contains(&part) {
+            sizes.push(part);
+        }
+        // As a layer narrowed after it was recorded: see `finish_layer`.
+        let corner = pass.batch.dither_corner();
+        pass.batch.rebase_scissors(x, y, part);
+        pass.batch
+            .set_dither_from([corner[0] + x as f32, corner[1] + y as f32]);
+        pass.batch.land_in(slot, [x, y]);
+        pass.descriptor.viewport = Some(PassViewport {
+            offset: [-(x as f32), -(y as f32)],
+            extent,
+        });
+        pass.extent = part;
     }
 }
 
@@ -10804,5 +11002,165 @@ mod tests {
         let (samples, vertices) = root_pass(canvas);
         assert_eq!(samples, 4);
         assert_eq!(vertices - rectangle, 4, "one quad from the field");
+    }
+
+    /// A frame of `size`: a ground, then for each box a blend there that cuts
+    /// the pass, then a shape at the corner so that the root is a pass more.
+    fn cut_at(size: Extent2D, boxes: &[Rect]) -> Vec<Pass> {
+        let mut canvas = Canvas::new(size).with_advanced_blends_in_shader(true);
+        canvas.keep_passes_whole();
+        canvas.clear(Color::srgb(0.3, 0.2, 0.4, 1.0));
+        let (w, h) = (size.width as f32, size.height as f32);
+        let fill = Paint::fill(Color::srgb(0.7, 0.4, 0.2, 0.6));
+        canvas
+            .draw_rect(Rect::new(3.0, 3.0, w - 3.0, h - 3.0), &fill)
+            .expect("a ground");
+        let blend = fill.with_blend(BlendMode::Overlay);
+        for at in boxes {
+            canvas.draw_rect(*at, &blend).expect("a blend");
+        }
+        canvas
+            .draw_rect(Rect::new(0.0, 0.0, w, h), &blend)
+            .expect("a blend over all");
+        canvas.finish().passes
+    }
+
+    /// The size of each pass that was kept to a part, and where it belongs.
+    fn parts_of(passes: &[Pass]) -> Vec<([u32; 2], Extent2D)> {
+        passes
+            .iter()
+            .filter_map(|pass| Some((pass.batch.lands()?.at, pass.extent)))
+            .collect()
+    }
+
+    /// A part holds what its pass changes, is of few sizes, and begins on no
+    /// corner of a tile but the target's own.
+    #[test]
+    fn a_part_holds_what_its_pass_changes_and_begins_off_the_tiles() {
+        const SIZE: Extent2D = Extent2D::new(1280, 720);
+        let places = [
+            (0.0, 0.0),
+            (1.0, 129.0),
+            (0.0, 129.0),
+            (129.0, 0.0),
+            (257.0, 65.0),
+            (300.0, 211.0),
+            (1080.0, 520.0),
+            (1080.0, 0.0),
+            (0.0, 520.0),
+        ];
+        for (x, y) in places {
+            let changed = Rect::new(x, y, x + 200.0, y + 200.0);
+            let mut passes = cut_at(SIZE, &[changed]);
+            assert_eq!(parts_of(&passes), []);
+            draw_in_part(&mut passes);
+            let parts = parts_of(&passes);
+            let [([left, top], part)] = parts[..] else {
+                panic!("{changed:?}: {parts:?}");
+            };
+            let (right, bottom) = (left + part.width, top + part.height);
+            assert!(right <= SIZE.width && bottom <= SIZE.height, "{parts:?}");
+            assert!(
+                left as f32 <= x && top as f32 <= y,
+                "{changed:?}: {parts:?}"
+            );
+            assert!(right as f32 >= changed.right, "{changed:?}: {parts:?}");
+            assert!(bottom as f32 >= changed.bottom, "{changed:?}: {parts:?}");
+            assert!(
+                part.width <= 257 && part.height <= 257,
+                "{changed:?}: {parts:?}"
+            );
+            let on_a_tile = left % 8 == 0 && top % 8 == 0;
+            assert!(
+                !on_a_tile || (left, top) == (0, 0),
+                "{changed:?}: {parts:?}"
+            );
+            // Where it was recorded, only moved.
+            let kept = passes.iter().find(|pass| pass.batch.lands().is_some());
+            let viewport = kept.and_then(|pass| pass.descriptor.viewport);
+            assert_eq!(
+                viewport,
+                Some(PassViewport {
+                    offset: [-(left as f32), -(top as f32)],
+                    extent: SIZE,
+                })
+            );
+        }
+    }
+
+    /// Passes that have to be drawn whole are.
+    #[test]
+    fn a_pass_is_drawn_whole_where_a_part_would_not_do() {
+        const SIZE: Extent2D = Extent2D::new(1280, 720);
+        let small = Rect::new(300.0, 200.0, 500.0, 400.0);
+        let parted = |mut passes: Vec<Pass>| {
+            draw_in_part(&mut passes);
+            parts_of(&passes).len()
+        };
+        assert_eq!(parted(cut_at(SIZE, &[small])), 1);
+        let far = Rect::new(900.0, 100.0, 1100.0, 300.0);
+        // The last two are one pass, nothing lying under the second of them
+        // since the cut the first made.
+        assert_eq!(parted(cut_at(SIZE, &[small, small, far])), 2);
+
+        // More than half the target, and too little to be worth it.
+        let wide = Rect::new(20.0, 20.0, 1200.0, 500.0);
+        assert_eq!(parted(cut_at(SIZE, &[wide])), 0);
+        let low = Extent2D::new(400, 400);
+        assert_eq!(
+            parted(cut_at(low, &[Rect::new(20.0, 20.0, 180.0, 180.0)])),
+            0
+        );
+
+        // One size for boxes much alike, and no more sizes than there may be:
+        // what fits none is drawn whole.
+        let sized = |boxes: &[Rect]| {
+            let mut passes = cut_at(SIZE, boxes);
+            draw_in_part(&mut passes);
+            let parts = parts_of(&passes);
+            let mut sizes: Vec<_> = parts.iter().map(|(_, s)| (s.width, s.height)).collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            (parts.len(), sizes)
+        };
+        // Each over the one before, so that each is a cut.
+        let grown = |w: f32, h: f32| Rect::new(300.0, 200.0, 300.0 + w, 200.0 + h);
+        let (alike, wide, tall) = (
+            grown(250.0, 180.0),
+            grown(700.0, 200.0),
+            grown(200.0, 500.0),
+        );
+        assert_eq!(sized(&[grown(200.0, 200.0), alike]), (2, vec![(256, 256)]));
+        // The smaller in a texture as large as the larger's.
+        let (large, less) = (grown(350.0, 250.0), grown(200.0, 200.0));
+        assert_eq!(sized(&[large, less]), (2, vec![(384, 256)]));
+        let two = vec![(256, 512), (768, 256)];
+        // The largest two of three.
+        let large = vec![(512, 384), (768, 256)];
+        assert_eq!(sized(&[wide, tall, wide]), (3, two));
+        assert_eq!(sized(&[wide, tall, grown(400.0, 300.0)]), (2, large));
+
+        // A source that is not there is not looked up.
+        let mut passes = cut_at(SIZE, &[small]);
+        passes[1].sources.push(TextureSource::Layer(99));
+        assert_eq!(parted(passes), 1);
+
+        // The pass before is read again later, and so has to stay as it is.
+        let mut passes = cut_at(SIZE, &[small]);
+        let root = passes.len() - 1;
+        passes[root].sources.push(TextureSource::Layer(0));
+        assert_eq!(parted(passes), 0);
+
+        // Something else in the pass reads the one before, wherever it likes:
+        // the first draw again, which is the redraw.
+        let mut passes = cut_at(SIZE, &[small]);
+        let again = passes[1].batch.clone();
+        passes[1].batch.append(&again);
+        assert_eq!(parted(passes), 0);
+
+        // The root is the caller's.
+        let mut passes = cut_at(SIZE, &[small]);
+        passes.truncate(2);
+        assert_eq!(parted(passes), 0);
     }
 }

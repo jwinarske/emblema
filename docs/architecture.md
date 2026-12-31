@@ -1413,6 +1413,15 @@ passes and one full-target copy per filter, which is the honest price of not
 having the machinery to sample an attachment being written — and it is paid only
 by a layer that asks.
 
+Where the pass after the cut changes a box of at most half its target, only that
+box is drawn: into a texture of its size, by the viewport that crops a narrowed
+layer, with the earlier picture read at its place in it. The box is then copied into
+the earlier pass's own texture, which already holds the rest, and that texture is the
+pass's result (`Batch::lands`). `Canvas::finish` decides it, for a pass whose
+picture before the cut nothing later reads, and never for the root, whose target is
+the caller's. The box begins on no corner of a tile, since V3DV wipes what lies
+beside a copy that does; see `refuse-copies-onto-tiles`.
+
 **A cut is not made where the last one's copy still serves** (#516). The copy
 holds what is under a later read wherever nothing has been drawn since it was
 made, so the batch notes where its draws land after a cut
@@ -2228,7 +2237,7 @@ A pass's multisample color buffer and its stencil buffer are the exception:
 transient in what they hold, and **kept between submissions** in what they are.
 A context keeps one of each by extent, format and sample count, shared by
 every submission using it, and keeps what a frame used for the next, up to
-nine of each. Making one of a new size frees the least recently used where
+eleven of each. Making one of a new size frees the least recently used where
 more than two are idle, and one that 60 submissions have finished without over
 at least a second is freed; `VulkanContext::release_pass_buffers`
 gives them all back, those in use when their fences retire. Those of a size the

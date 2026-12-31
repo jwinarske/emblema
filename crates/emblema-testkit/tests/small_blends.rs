@@ -182,7 +182,7 @@ fn ground_of(size: Extent2D, cut: bool, mixed: bool) -> Canvas {
         .with_advanced_blends_in_shader(true)
         .with_mixed_blend_factors(mixed);
     if cut {
-        canvas.cut_for_every_read();
+        canvas.cut_for_every_read().keep_passes_whole();
     }
     canvas.clear(Color::srgb(0.85, 0.8, 0.7, 1.0));
     canvas
@@ -652,6 +652,8 @@ fn strips_on_gles() {
 /// The passes of a frame of `size` after `draw`, by their extents.
 fn extents(size: Extent2D, draw: impl Fn(&mut Canvas)) -> Vec<Extent2D> {
     let mut canvas = ground_of(size, false, true);
+    // A pass kept to what it changes can be of a strip's size as well.
+    canvas.keep_passes_whole();
     let black = Paint::fill(Color::BLACK);
     canvas
         .draw_rect(Rect::new(0.0, 0.0, 20.0, 20.0), &black)

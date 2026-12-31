@@ -27,6 +27,13 @@ impl Extent2D {
     pub const fn is_empty(self) -> bool {
         self.width == 0 || self.height == 0
     }
+
+    /// Whether one of this size lies inside one of `other`'s with its first
+    /// pixel at `at` there.
+    pub const fn fits_in(self, other: Self, at: [u32; 2]) -> bool {
+        at[0] as u64 + self.width as u64 <= other.width as u64
+            && at[1] as u64 + self.height as u64 <= other.height as u64
+    }
 }
 
 /// Pixel formats the renderer can target.

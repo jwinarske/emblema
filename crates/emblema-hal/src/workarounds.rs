@@ -89,6 +89,11 @@ pub enum Workaround {
     /// **Set off on a driver that needs it, the driver crashes the process or
     /// leaves pixels clipped that should not be.**
     ShadeStencilMasks,
+    /// Refuse to copy a texture into a part of another
+    /// ([`HalContext::record_copy_into`](crate::HalContext::record_copy_into))
+    /// that begins on a corner of the GPU's tiles, but for the first. A canvas
+    /// begins none there. Vulkan.
+    RefuseCopiesOntoTiles,
 }
 
 impl Workaround {
@@ -105,6 +110,7 @@ impl Workaround {
         Self::KeepUniformArrays,
         Self::AvoidMixedBlendFactors,
         Self::ShadeStencilMasks,
+        Self::RefuseCopiesOntoTiles,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -121,6 +127,7 @@ impl Workaround {
             Self::KeepUniformArrays => "keep-uniform-arrays",
             Self::AvoidMixedBlendFactors => "avoid-mixed-blend-factors",
             Self::ShadeStencilMasks => "shade-stencil-masks",
+            Self::RefuseCopiesOntoTiles => "refuse-copies-onto-tiles",
         }
     }
 

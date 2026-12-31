@@ -846,6 +846,55 @@ impl VulkanContext {
                 ),
             });
         }
+        self.record_copy_at(source, target, [0, 0])
+    }
+
+    /// Copy all of `source` into `target` from its pixel `at` on, and keep the
+    /// rest of it, on the terms of [`Self::record_copy_texture`]. The two are
+    /// of one format, and `source` lies inside `target` there.
+    pub fn record_copy_into(
+        &mut self,
+        source: &VulkanTexture,
+        target: &mut VulkanTexture,
+        at: [u32; 2],
+    ) -> Result<()> {
+        self.alive()?;
+        self.owns(source)?;
+        self.owns(&*target)?;
+        source.check_not_lent()?;
+        target.check_not_lent()?;
+        if !source.extent.fits_in(target.extent, at) || source.format != target.format {
+            return Err(Error::Backend {
+                backend: "vulkan",
+                detail: format!(
+                    "a copy from a {}x{} {:?} texture to {at:?} of a {}x{} {:?} one",
+                    source.extent.width,
+                    source.extent.height,
+                    source.format,
+                    target.extent.width,
+                    target.extent.height,
+                    target.format
+                ),
+            });
+        }
+        // Of the smallest tile there is, which every larger begins on.
+        let on_a_tile = at.iter().all(|at| at % 8 == 0) && at != [0, 0];
+        if on_a_tile && self.refuses_copies_onto_tiles {
+            return Err(Error::Unsupported(
+                "copying to a corner of the GPU's tiles, which this driver gets wrong: begin \
+                 the part a pixel before it",
+            ));
+        }
+        self.record_copy_at(source, target, at)
+    }
+
+    /// The copy itself, of two textures the callers above have checked.
+    fn record_copy_at(
+        &mut self,
+        source: &VulkanTexture,
+        target: &mut VulkanTexture,
+        at: [u32; 2],
+    ) -> Result<()> {
         if source.multisampled || target.multisampled {
             return Err(Error::Unsupported(
                 "copying to or from a multisampled texture",
@@ -875,6 +924,11 @@ impl VulkanContext {
             let region = vk::ImageCopy::default()
                 .src_subresource(level)
                 .dst_subresource(level)
+                .dst_offset(vk::Offset3D {
+                    x: at[0] as i32,
+                    y: at[1] as i32,
+                    z: 0,
+                })
                 .extent(vk::Extent3D {
                     width: source.extent.width,
                     height: source.extent.height,

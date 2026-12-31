@@ -108,6 +108,15 @@ impl HalContext for GlesContext {
         GlesContext::copy_texture(self, source, target)
     }
 
+    fn record_copy_into(
+        &mut self,
+        source: &GlesTexture,
+        target: &mut GlesTexture,
+        at: [u32; 2],
+    ) -> Result<()> {
+        GlesContext::copy_into(self, source, target, at)
+    }
+
     fn write_texture_region(
         &mut self,
         texture: &mut GlesTexture,

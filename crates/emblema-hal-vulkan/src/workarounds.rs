@@ -62,6 +62,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::RefuseDrawsIntoImports,
     Workaround::AvoidMixedBlendFactors,
     Workaround::ShadeStencilMasks,
+    Workaround::RefuseCopiesOntoTiles,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -128,6 +129,26 @@ const RULES: &[Rule<Driver>] = &[
     // missing, the picture is wrong.
     Rule {
         workaround: Workaround::RepeatPendingBarriers,
+        driver: "Mesa's V3DV",
+        applies: |d| d.vendor == BROADCOM,
+        versions: Versions::All,
+    },
+    // Whether a copy into a part of an image wipes what lies beside the part.
+    //
+    // Mesa's V3DV, measured on a Raspberry Pi 5 with 26.2.2 and on a Pi 4: a
+    // 128x128 image copied to (1728, 832) of a 1920x1080 one also changed the
+    // 64 rows above the part, over its whole width. The driver draws such a
+    // copy as a pass, and leaves out loading what the target holds where the
+    // part begins on a tile. The hardware draws whole supertiles, though, at
+    // most 256 to a frame, so of several tiles each where the part reaches far
+    // into a large image, and those of the tiles outside the part are stored
+    // with nothing loaded. The code is the same in Mesa's main branch of
+    // 2026-12-26 (`can_skip_tlb_load` in v3dv_meta_copy.c). Off a tile's
+    // corner it loads them, and the copy is right.
+    //
+    // Named by vendor and not by version, there being none that is right.
+    Rule {
+        workaround: Workaround::RefuseCopiesOntoTiles,
         driver: "Mesa's V3DV",
         applies: |d| d.vendor == BROADCOM,
         versions: Versions::All,
@@ -406,7 +427,7 @@ mod tests {
                 mesa,
                 [99, 0, 0]
             ),
-            [RepeatPendingBarriers]
+            [RepeatPendingBarriers, RefuseCopiesOntoTiles]
         );
 
         let cpu = vk::PhysicalDeviceType::CPU;

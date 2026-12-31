@@ -25,8 +25,9 @@ use emblema_hal::{Extent2D, Result};
 /// Four sizes of layer and the root are one submission together with the four
 /// the canvas draws parts of a target again in (`Canvas::read_part_under`),
 /// which are small: 512 pixels a side is 4 MiB at four samples, and a strip
-/// across a 1920x1080 frame just under that.
-pub(crate) const SIZES_RECORDED: usize = 9;
+/// across a 1920x1080 frame just under that. And the two sizes it keeps passes
+/// after a cut to (`PART_SIZES` in its `canvas.rs`), of half a target at most.
+pub(crate) const SIZES_RECORDED: usize = 11;
 
 /// How much memory of textures destroyed while something recorded uses them is
 /// held for it, before destroying one more submits and waits instead.

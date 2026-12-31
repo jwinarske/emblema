@@ -23,7 +23,11 @@ use emblema_hal::{
 /// the root pass itself would otherwise be handed two lists and trusted to
 /// keep them together.
 pub struct Transient<H: Hal> {
-    /// One per non-root pass, in pass order.
+    /// One per non-root pass, in pass order: what later passes read by that
+    /// pass's place. Where a pass was kept to a part of its target
+    /// ([`emblema_hal::Batch::lands`]), its place has the whole picture, and
+    /// that of the pass it goes on from, which nothing reads any more, the
+    /// part.
     pub layers: Vec<H::Texture>,
     /// One per entry in [`Recording::ramps`], in that order.
     pub ramps: Vec<H::Texture>,
@@ -196,10 +200,29 @@ where
             Ok((target, result))
         });
         match outcome {
-            Ok((target, result)) => {
+            Ok((target, mut result)) => {
+                // A pass that drew only the part of an earlier picture it
+                // changes: that picture, with the part put in, is what this
+                // pass made. Nothing reads it as it was after this, so the
+                // two change places.
+                let mut held = None;
+                if let (Ok(()), Some(landing)) = (&result, pass.batch.lands()) {
+                    held = match pass.sources.get(landing.slot as usize) {
+                        Some(TextureSource::Layer(layer)) => Some(*layer),
+                        _ => None,
+                    };
+                    result = match held.and_then(|at| transient.layers.get_mut(at)) {
+                        Some(picture) => ctx.record_copy_into(&target, picture, landing.at),
+                        None => Err(Error::Unsupported("a part of a picture not drawn before")),
+                    };
+                }
                 // The target joins the list whether or not the draw succeeded,
                 // so a failure releases it with the rest rather than leaking.
                 transient.layers.push(target);
+                if let (Ok(()), Some(held)) = (&result, held) {
+                    let last = transient.layers.len() - 1;
+                    transient.layers.swap(held, last);
+                }
                 if let Err(e) = result {
                     transient.destroy(ctx);
                     return Err(e);

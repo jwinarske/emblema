@@ -18,6 +18,18 @@ an application that prepared `Rgba8Unorm` for those too can leave that out. A te
 still has `Rgba8Unorm` layers, to be prepared for by themselves. A caller of
 `execute_layers` gets this from `PixelFormat::intermediate`.
 
+**A pass after a cut is drawn as the part of the target it changes.** A blend the shader does,
+or a backdrop filter, ends the pass under it, and the next one began by drawing the whole
+picture again however little followed. Where what follows lies in a box of at most half the
+target, that box is now drawn by itself and copied into the picture. One Rive animation takes
+17.4 ms of a Raspberry Pi 5's GPU a frame, from 19.1, and 60.4 of a Pi 4's, from 69.5. The
+picture is the same but for a level of rounding here and there and a few samples on edges.
+`Recording::passes` can therefore hold a pass smaller than the picture it makes: a caller who
+runs the passes itself, rather than by `execute` and the calls beside it, has to look at
+`Batch::lands`, or to ask for whole passes with `Canvas::keep_passes_whole`. New: `HalContext::record_copy_into`, which a backend from elsewhere has to have
+for such a recording, and the workaround `refuse-copies-onto-tiles`, on for the Raspberry Pi's
+Vulkan driver, which can wipe what lies beside a copy that begins on a tile.
+
 **A draw under a path clip covers little more than the clip.** The stencil refuses what a
 draw covers outside its clip, and each pixel refused costs the GPU something. A draw is now
 kept by scissors to where the clip's shape lies, in bands of rows where that is worth the
