@@ -678,6 +678,22 @@ per level being left. Those draws are deliberately unscissored: a step back
 lands exactly where its matching narrowing landed, because that is where the
 stencil holds the value being tested, so making it agree with a scissor that has
 already been restored to something else would only be a way to get it wrong.
+They are recorded as a box around the clip, and drawn as the clip's own
+triangles, under the scissor those had, where that is enough fewer pixels to be
+worth the corners.
+
+**What a clip refuses is refused before it is made into pixels.** The stencil
+test is right wherever it is made, and not free: under a long thin clip on a
+slant a draw covers many times what it shows. So when a pass is finished
+`Batch::confine_to_clips` gives a draw under a stencil clip a scissor around
+the clip's shape, or one for each band of 128 rows, as wide as the shape is
+there. The scissors hold every pixel the shape touches and share none, so the
+stencil decides the same samples and the picture is the same. A band draws all
+of the draw's vertices again, so bands are taken only where the pixels saved
+are worth more than that; the weights came from two animations on a Raspberry
+Pi 4 and 5, one of a few large shapes under many clips and one of thousands of
+small ones under a single clip. Shading that reads derivatives may change at a
+scissor's edge, so it gets the one scissor, whose edge the stencil hides.
 
 The two mechanisms are independent and both apply. That is what keeps the
 scissor from being a stepping stone: an axis-aligned clip stays on it even

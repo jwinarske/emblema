@@ -6,6 +6,7 @@
 //! Vulkan backend binds pipelines only where they change, and a record-and-
 //! replay backend can inspect the whole batch before touching any state.
 
+use crate::clip_bands::{self, pixels, Shape};
 use crate::material::ColorFilter;
 use crate::{BlendMode, Error, Extent2D, Material, Result, Scissor};
 
@@ -2190,6 +2191,238 @@ impl Batch {
         self.reaches = out_reaches;
         rewritten
     }
+
+    /// Keep each draw under a clip to where the clip's shape lies, and undo a clip by
+    /// its own shape rather than the box around it. How many draws changed.
+    ///
+    /// The picture is the same. The stencil refuses what a draw covers outside the
+    /// clip it is under, sample by sample, and this only leaves out pixels where it
+    /// refuses them all: a scissor around the shape, or one for each band of rows it
+    /// lies in, holds every pixel the shape touches, and no pixel is in two. The
+    /// samples to step back are those the narrowing draw stepped forward, so the same
+    /// triangles cover them, once each.
+    ///
+    /// A pixel refused is not free. In one animation 71 clipped draws covered eleven
+    /// screens and showed in a quarter of one, for a fifth of the frame on a Raspberry
+    /// Pi 5. Neither is a draw or a vertex, and a band is all of the draw's again, so
+    /// bands are taken only where the pixels they save are worth more. A drawing of
+    /// thousands of small shapes under one large clip is left as it is.
+    ///
+    /// A draw whose shading reads screen-space derivatives, which a scissor's edge may
+    /// change ([`crate::Material::needs_screen_derivatives`]), is kept to the one box,
+    /// whose edge does not show. Left alone are draws that read what is under them, those
+    /// under a clip whose place on the target is not known, and everything after one not
+    /// known to be undone whole, as one in perspective is not.
+    ///
+    /// For a finished pass, with the `extent` its geometry was recorded against, and
+    /// after [`Self::join_draws`], which cannot join draws under different scissors. Not for
+    /// one whose draws have been moved since, by [`Self::place`] or [`Self::append`]: the
+    /// scissors are of the target the vertices are in clip space for.
+    pub fn confine_to_clips(&mut self, extent: Extent2D) -> usize {
+        if !self
+            .draws
+            .iter()
+            .any(|draw| draw.stencil.role == ClipRole::Narrow)
+        {
+            return 0;
+        }
+
+        /// A clip in force: the triangles that made it, the scissor they were under,
+        /// and the box they lie in, if that is known.
+        struct Made {
+            draw: BatchDraw,
+            within: Option<Scissor>,
+            /// Whether a scissor may be made of that: no corner is far off.
+            near: bool,
+            /// Taken when first asked for, a walk over every triangle.
+            shape: Option<Option<Shape>>,
+        }
+        let whole = Scissor::covering(extent);
+        let all = std::mem::take(&mut self.draws);
+        let shape_of = |made: &BatchDraw| clip_bands::shape(self.triangles(made), extent);
+        let mut open: Vec<Made> = Vec::new();
+        let mut draws = Vec::with_capacity(all.len());
+        let mut reaches = Vec::with_capacity(all.len());
+        let mut changed = 0;
+        let mut taken: Vec<Scissor> = Vec::new();
+        // Whether the stencil holds the clips in `open` and nothing else.
+        let mut known = true;
+        for (index, mut draw) in all.into_iter().enumerate() {
+            let reach = self.reaches.get(index).copied().flatten();
+            // Where the draw may put a pixel, as far as its box and scissor say.
+            let own = draw.clip.unwrap_or(whole);
+            let over = self.reach_of(index, extent).unwrap_or(whole).intersect(own);
+            // The clips in force where it is drawn, the one it undoes among them.
+            let depth = draw.stencil.reference as usize;
+            if known && open.len() > depth {
+                // One that touched nothing is left without a draw to undo it. Any
+                // other is still in the stencil, at a level taken to be free.
+                let nothing = |made: &Made| made.within.is_some_and(|area| area.is_empty());
+                known = open.drain(depth..).all(|made| nothing(&made));
+            }
+            // Nothing has reached a level past the last, so what is drawn there, or
+            // from there, is drawn nowhere and changes nothing.
+            if known && open.len() == depth {
+                match draw.stencil.role {
+                    ClipRole::Narrow => {
+                        let near = |at: &[f32; 4]| at.iter().all(|v| v.abs() <= clip_bands::FAR);
+                        open.push(Made {
+                            draw: draw.clone(),
+                            within: self.reach_of(index, extent),
+                            near: reach.as_ref().is_some_and(near),
+                            shape: None,
+                        });
+                    }
+                    ClipRole::Widen => {
+                        let Some(mut made) = open.pop() else {
+                            draws.push(draw);
+                            reaches.push(reach);
+                            continue;
+                        };
+                        let undone = draw.covered(&self.vertices, &self.indices, extent);
+                        let undone = undone.unwrap_or(Scissor::EMPTY).intersect(own);
+                        let holds = |area: Scissor| undone.intersect(area) == area;
+                        // Else some of it is left, under whatever comes next. The box
+                        // may be more than was touched, for what lies beside the target.
+                        known = holds(made.within.unwrap_or(whole))
+                            || made
+                                .shape
+                                .get_or_insert_with(|| shape_of(&made.draw))
+                                .as_ref()
+                                .is_some_and(|shape| holds(shape.touched));
+                        // A pixel of the stencil alone is a fraction of one shaded, so a
+                        // corner is worth many more of them than in `worth`.
+                        const A_CORNER: u64 = 128;
+                        let least = pixels(over);
+                        let count = u64::from(made.draw.index_count) * A_CORNER;
+                        if known && count < least {
+                            let shape = made.shape.get_or_insert_with(|| shape_of(&made.draw));
+                            let area = shape.as_ref().map_or(u64::MAX, |shape| shape.area);
+                            if area.saturating_add(count) < least {
+                                draw.first_index = made.draw.first_index;
+                                draw.index_count = made.draw.index_count;
+                                draw.clip = made.draw.clip;
+                                changed += 1;
+                            }
+                        }
+                    }
+                    ClipRole::Content
+                        if draw.destination.is_none() && !draw.blend.needs_advanced_equation() =>
+                    {
+                        let Some(made) = open.last_mut() else {
+                            draws.push(draw);
+                            reaches.push(reach);
+                            continue;
+                        };
+                        let around = made
+                            .within
+                            .filter(|_| made.near)
+                            .map_or(whole, |area| clip_bands::around(area, extent));
+                        let boxed = pixels(over.intersect(around));
+                        taken.clear();
+                        // Bands are looked at where they could be worth the walk over the
+                        // clip's triangles: not in one band, nor for a few pixels a corner.
+                        // And not for shading that reads the pixels beside it, which may
+                        // change at the edge of a scissor. The box's edge is a pixel or
+                        // more from all that shows, and a band's crosses it.
+                        let walk = match made.shape {
+                            Some(_) => 0,
+                            None => u64::from(made.draw.index_count) * 16,
+                        };
+                        let least = worth(draw.index_count, 1).saturating_add(walk);
+                        if boxed > least
+                            && !clip_bands::in_one_band(around)
+                            && !draw.material.needs_screen_derivatives()
+                        {
+                            let shape = made.shape.get_or_insert_with(|| shape_of(&made.draw));
+                            let bands = shape.as_ref().map_or(&[][..], |shape| &shape.bands);
+                            let shown = bands.iter().map(|area| area.intersect(over));
+                            let shown = shown.filter(|area| !area.is_empty());
+                            let (seen, times) = shown.fold((0, 0), |(seen, times), area| {
+                                (seen + pixels(area), times + 1)
+                            });
+                            let more = worth(draw.index_count, usize::max(times, 1) - 1);
+                            let saved = boxed.saturating_sub(seen);
+                            // The walk over its triangles only where it may matter.
+                            if times > 0
+                                && saved > more
+                                && saved as f64 * self.filled(&draw, reach) > more as f64
+                            {
+                                let bands = bands.iter().copied();
+                                taken.extend(bands.filter(|area| !area.intersect(over).is_empty()));
+                            }
+                        }
+                        if taken.is_empty() && boxed < pixels(over) {
+                            taken.push(around);
+                        }
+                        if !taken.is_empty() {
+                            changed += 1;
+                            // To where the clip is, not to where the draw reaches, whose
+                            // own edge is one that shows. Nothing at all where the two
+                            // do not meet.
+                            let areas = taken.iter().map(|area| area.intersect(own));
+                            draws.extend(areas.filter(|area| !area.is_empty()).map(|area| {
+                                BatchDraw {
+                                    clip: Some(area),
+                                    ..draw.clone()
+                                }
+                            }));
+                            reaches.resize(draws.len(), reach);
+                            continue;
+                        }
+                    }
+                    ClipRole::Content => {}
+                }
+            }
+            draws.push(draw);
+            reaches.push(reach);
+        }
+        self.draws = draws;
+        self.reaches = reaches;
+        self.last_color = None;
+        changed
+    }
+
+    /// How much of the box a draw lies in its triangles fill, one being all of it.
+    fn filled(&self, draw: &BatchDraw, reach: Option<[f32; 4]>) -> f64 {
+        let Some([left, low, right, high]) = reach.map(|at| at.map(f64::from)) else {
+            return 1.0;
+        };
+        let filled = clip_bands::area(self.triangles(draw)) / ((right - left) * (high - low));
+        // Neither of these is a number where the box is a line.
+        if filled < 1.0 {
+            filled
+        } else {
+            1.0
+        }
+    }
+
+    /// The corners of each of a draw's triangles, in clip space. One that names a
+    /// vertex that is not there has none for a place.
+    fn triangles(&self, draw: &BatchDraw) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
+        let first = draw.first_index as usize;
+        let range = first..first.saturating_add(draw.index_count as usize);
+        let named = self.indices.get(range).unwrap_or(&[]);
+        named.chunks_exact(3).map(|corners| {
+            [corners[0], corners[1], corners[2]].map(|index| {
+                let vertex = self.vertices.get(index as usize);
+                vertex.map_or([f32::NAN; 3], |vertex| vertex.position)
+            })
+        })
+    }
+}
+
+/// What `times` draws of `indices` are taken to cost, in pixels the stencil refuses.
+///
+/// For [`Batch::confine_to_clips`], measured with it. Taken for nothing, an animation of
+/// thousands of shapes with many corners took 13.5 ms of GPU time a frame on a Raspberry
+/// Pi 5 where it takes 12.0, and 34.6 on a Pi 4 where it takes 31.1. From four pixels an
+/// index to sixteen neither was slower for it, and one of long clips on a slant had all
+/// there was to gain, 23.8 to 19.0 ms on the Pi 5; at 64 it had lost a quarter of that.
+fn worth(indices: u32, times: usize) -> u64 {
+    const AN_INDEX: u64 = 8;
+    const A_DRAW: u64 = 256;
+    (u64::from(indices) * AN_INDEX + A_DRAW) * times as u64
 }
 
 #[cfg(test)]
@@ -4347,6 +4580,225 @@ mod occlusion {
                 !draw.occludes(&white_tri(), &WHITE_TRI_INDICES),
                 "{stencil:?} either writes the stencil or depends on it"
             );
+        }
+    }
+
+    /// A target of several bands.
+    const TALL: Extent2D = Extent2D::new(800, 700);
+
+    /// The four corners of a strip from the low left of the target to the high right,
+    /// and the triangles between them.
+    const SLANTED: [[f32; 2]; 4] = [[-1.0, -1.0], [-0.9, -1.0], [1.0, 1.0], [0.9, 1.0]];
+    const FOUR: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+    fn over(batch: &mut Batch, at: &[[f32; 2]; 4], material: Material, stencil: ClipState) {
+        let blend = BlendMode::SrcOver;
+        batch
+            .push_with(at, &FOUR, material, ColorFilter::None, blend, None, stencil)
+            .expect("push");
+    }
+
+    const FULL: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    const HALF: Material = Material::Solid([0.2, 0.2, 0.2, 0.5]);
+
+    /// `content` under a clip to the slanted strip, and the clip undone by its box.
+    fn clipped(content: impl FnOnce(&mut Batch)) -> Batch {
+        let mut batch = Batch::new();
+        over(&mut batch, &SLANTED, HALF, ClipState::narrow(0));
+        content(&mut batch);
+        over(&mut batch, &FULL, HALF, ClipState::widen(1));
+        batch
+    }
+
+    #[test]
+    fn a_draw_under_a_slanted_clip_is_kept_to_it() {
+        let mut batch = clipped(|b| over(b, &FULL, HALF, ClipState::content(1)));
+        assert_eq!(batch.confine_to_clips(TALL), 2);
+        let (narrow, rest) = batch.draws().split_first().expect("draws");
+        let (widen, content) = rest.split_last().expect("draws");
+        assert_eq!(narrow.clip, None);
+        assert_eq!(widen.clip, None);
+        assert_eq!(content.len(), 6);
+        let mut shown = 0;
+        for (at, draw) in content.iter().enumerate() {
+            assert_eq!(draw.stencil, ClipState::content(1));
+            assert_eq!((draw.first_index, draw.index_count), (6, 6));
+            let area = draw.clip.expect("a scissor");
+            assert_eq!(area.y / 128, at as u32, "each in rows of its own");
+            assert!(area.bottom() <= (at as u32 + 1) * 128);
+            shown += pixels(area);
+        }
+        assert!(shown < TALL.area() / 3, "{shown} pixels");
+        // Undone by the triangles that made it.
+        assert_eq!(widen.stencil, ClipState::widen(1));
+        assert_eq!(widen.first_index, narrow.first_index);
+        assert_eq!(widen.index_count, narrow.index_count);
+        assert_eq!(batch.reaches.len(), batch.draws().len());
+    }
+
+    /// A scissor the draw had stays in force, and a clip nested in another is its own.
+    #[test]
+    fn a_scissor_and_an_outer_clip_stay_in_force() {
+        let scissor = Scissor::new(0, 300, 800, 100);
+        let mut batch = clipped(|b| {
+            over(b, &FULL, HALF, ClipState::content(1));
+            b.draws.last_mut().expect("it").clip = Some(scissor);
+            over(
+                b,
+                &SLANTED.map(|[x, y]| [-x, y]),
+                HALF,
+                ClipState::narrow(1),
+            );
+            over(b, &FULL, HALF, ClipState::content(2));
+            over(b, &FULL, HALF, ClipState::widen(2));
+            over(b, &FULL, HALF, ClipState::content(1));
+        });
+        assert_eq!(batch.confine_to_clips(TALL), 5);
+        let under = |depth, first| {
+            let draws = batch.draws().iter();
+            let of = move |d: &&BatchDraw| {
+                d.stencil == ClipState::content(depth) && d.first_index == first
+            };
+            draws.filter(of).filter_map(|d| d.clip).collect::<Vec<_>>()
+        };
+        let first = under(1, 6);
+        assert!(!first.is_empty());
+        assert!(first.iter().all(|area| area.intersect(scissor) == *area));
+        // The strip goes up to the right, and the one within it to the left.
+        let (outer, inner) = (under(1, 30), under(2, 18));
+        assert!(outer[0].x > 400 && outer[5].x < 100, "{outer:?}");
+        assert!(inner[0].x < 100 && inner[5].x > 400, "{inner:?}");
+    }
+
+    /// A clip made under a scissor is undone under it, whatever is in force by then.
+    #[test]
+    fn a_clip_is_undone_under_the_scissor_it_was_made_under() {
+        let mut batch = clipped(|b| over(b, &FULL, HALF, ClipState::content(1)));
+        let scissor = Scissor::new(0, 300, 800, 100);
+        batch.draws[0].clip = Some(scissor);
+        batch.confine_to_clips(TALL);
+        let last = batch.draws().last().expect("draws");
+        assert_eq!(last.stencil, ClipState::widen(1));
+        assert_eq!(last.first_index, 0);
+        assert_eq!(last.clip, Some(scissor));
+    }
+
+    /// What is worth less than the draws it takes is left as it was.
+    #[test]
+    fn small_draws_of_many_corners_are_left_whole() {
+        let many: Vec<u32> = FOUR.iter().copied().cycle().take(6000).collect();
+        let small = FULL.map(|at| at.map(|v| v * 0.3));
+        let mut batch = clipped(|b| {
+            let blend = BlendMode::SrcOver;
+            let stencil = ClipState::content(1);
+            b.push_with(&small, &many, HALF, ColorFilter::None, blend, None, stencil)
+                .expect("push");
+        });
+        // The clip is still undone by its shape.
+        assert_eq!(batch.confine_to_clips(TALL), 1);
+        assert_eq!(batch.draws()[1].clip, None);
+        assert_eq!(batch.draws().len(), 3);
+        // With few corners the same draw is cut.
+        let mut few = clipped(|b| over(b, &small, HALF, ClipState::content(1)));
+        assert_eq!(few.confine_to_clips(TALL), 2);
+        assert!(few.draws().len() > 3);
+        // And with nothing clipped there is nothing to look for.
+        let mut plain = Batch::new();
+        over(&mut plain, &FULL, HALF, ClipState::UNCLIPPED);
+        assert_eq!(plain.confine_to_clips(TALL), 0);
+    }
+
+    /// A draw that reads what is under it is left whole, and one that a scissor's edge
+    /// may change is kept to the box alone, whatever else it was kept to.
+    #[test]
+    fn what_a_scissor_may_change_is_not_put_in_bands() {
+        let content = ClipState::content(1);
+        let changes: [&dyn Fn(&mut BatchDraw); 2] = [&|draw| draw.destination = Some(0), &|draw| {
+            draw.blend = BlendMode::SoftLight
+        }];
+        for change in changes {
+            let mut batch = clipped(|b| over(b, &FULL, HALF, content));
+            change(&mut batch.draws[1]);
+            let was = format!("{:?}", batch.draws[1]);
+            assert_eq!(batch.confine_to_clips(TALL), 1, "the clip alone");
+            assert_eq!(batch.draws().len(), 3);
+            assert_eq!(format!("{:?}", batch.draws()[1]), was);
+        }
+
+        // Half the strip, so that the box is less than the target.
+        let half = SLANTED.map(|at| at.map(|v| v * 0.5));
+        let mut batch = Batch::new();
+        over(&mut batch, &half, HALF, ClipState::narrow(0));
+        let small = FULL.map(|at| at.map(|v| v * 0.75));
+        over(&mut batch, &small, HALF, content);
+        batch.draws[1].material = Material::Ellipse {
+            color: [0.5; 4],
+            half_size: [0.5; 2],
+            to_local: ToLocal::default(),
+            stroke: 0.0,
+        };
+        batch.draws[1].clip = Some(Scissor::new(0, 0, 800, 400));
+        assert_eq!(batch.confine_to_clips(TALL), 1);
+        assert_eq!(batch.draws().len(), 2);
+        let area = batch.draws()[1].clip.expect("a scissor");
+        assert_eq!(area, Scissor::new(199, 174, 402, 226));
+    }
+
+    /// Where the stencil may hold more than the last shape drawn into it.
+    #[test]
+    fn a_clip_that_is_not_one_known_shape_is_left_alone() {
+        let content = |b: &mut Batch| over(b, &FULL, HALF, ClipState::content(1));
+        let steep = SLANTED.map(|[x, y]| [-x, y]);
+        // Two shapes at one level, a draw between them: with none they are one draw,
+        // and one shape.
+        let mut two = clipped(|b| {
+            content(b);
+            over(b, &steep, HALF, ClipState::narrow(0));
+            content(b);
+        });
+        // One undone in part, before another.
+        let mut part = clipped(content);
+        let corner = FULL.map(|at| at.map(|v| v * 0.5));
+        part.draws.pop();
+        part.reaches.pop();
+        over(&mut part, &corner, HALF, ClipState::widen(1));
+        over(&mut part, &steep, HALF, ClipState::narrow(0));
+        content(&mut part);
+        // One in perspective, one undone under a scissor, and one never made.
+        let mut far = clipped(content);
+        far.vertices[1].position[2] = 0.5;
+        let mut held = clipped(|_| {});
+        held.draws[1].clip = Some(Scissor::new(0, 0, 400, 700));
+        over(&mut held, &steep, HALF, ClipState::narrow(0));
+        content(&mut held);
+        // One begun again from the outer level, the inner one still in the stencil.
+        let mut stale = Batch::new();
+        for at in [&SLANTED, &steep] {
+            over(&mut stale, at, HALF, ClipState::narrow(0));
+            over(&mut stale, at, HALF, ClipState::narrow(1));
+        }
+        over(&mut stale, &FULL, HALF, ClipState::content(2));
+        let mut none = Batch::new();
+        over(&mut none, &SLANTED, HALF, ClipState::narrow(1));
+        over(&mut none, &FULL, HALF, ClipState::content(2));
+        for (name, batch, changed) in [
+            // The draw before, under a clip that was known.
+            ("two", &mut two, 1),
+            ("part", &mut part, 1),
+            ("far", &mut far, 0),
+            ("held", &mut held, 0),
+            ("stale", &mut stale, 0),
+            ("none", &mut none, 0),
+        ] {
+            let last = batch
+                .draws()
+                .iter()
+                .rposition(|d| d.stencil.role == ClipRole::Content);
+            let was = format!("{:?}", batch.draws()[last.expect("content")]);
+            assert_eq!(batch.confine_to_clips(TALL), changed, "{name}");
+            let mut left = batch.draws().iter().map(|draw| format!("{draw:?}"));
+            assert!(left.any(|draw| draw == was), "{name}");
+            assert_eq!(batch.reaches.len(), batch.draws().len());
         }
     }
 }

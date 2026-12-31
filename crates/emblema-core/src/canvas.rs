@@ -3051,6 +3051,9 @@ impl Canvas {
         if !self.keep_draws_apart {
             batch.join_draws();
         }
+        if !self.keep_hidden_draws {
+            batch.confine_to_clips(target.extent);
+        }
         batch.set_dither_from(target.origin.to_array());
         self.finished.push(Pass {
             batch,
@@ -3695,7 +3698,8 @@ impl Canvas {
         // the narrowing landed inside its shape, so nothing outside the
         // shape's box is at the level being left. A hundred clipped draws in
         // a 1920x1080 frame were a hundred fills of the whole stencil, 25.8
-        // ms of the frame on RADV (#526).
+        // ms of the frame on RADV (#526). `Batch::confine_to_clips` draws the
+        // clip's own triangles in its place where that is less to draw.
         if self.depth > previous.depth {
             // Whether the list is as deep as the stencil, which is what lets
             // a depth name its clip. Asked once, before either is stepped.
@@ -3790,13 +3794,14 @@ impl Canvas {
         let Some((min, max)) = clip.and_then(|clip| clip.drawn) else {
             return Some(whole.path());
         };
-        let left = (min.x.floor() - CLIP_BOX_MARGIN).max(whole.origin.x);
-        let top = (min.y.floor() - CLIP_BOX_MARGIN).max(whole.origin.y);
-        let right =
-            (max.x.ceil() + CLIP_BOX_MARGIN).min(whole.origin.x + whole.extent.width as f32);
-        let bottom =
-            (max.y.ceil() + CLIP_BOX_MARGIN).min(whole.origin.y + whole.extent.height as f32);
-        (right > left && bottom > top).then(|| Rect::new(left, top, right, bottom).to_path())
+        // By the margin past the target's own edges as well, where an edge read back
+        // from clip space may fall short of them.
+        let past = Vec2::splat(CLIP_BOX_MARGIN);
+        let end = whole.origin + Vec2::new(whole.extent.width as f32, whole.extent.height as f32);
+        let from = (min.floor() - past).max(whole.origin - past);
+        let to = (max.ceil() + past).min(end + past);
+        let on = from.cmplt(end).all() && to.cmpgt(whole.origin).all();
+        on.then(|| Rect::new(from.x, from.y, to.x, to.y).to_path())
     }
 
     /// How many saves are outstanding, for a caller checking its own balance.
@@ -7576,6 +7581,15 @@ impl Canvas {
             return;
         }
         let narrowed = self.narrowed(&batch, filter.as_ref(), paint, frame.blur_basis, opened);
+        // After the narrowing is worked out, which reads each draw's own bounds,
+        // and before the scissors move to it: these are in the pixels of the
+        // target the geometry was recorded against.
+        if !self.keep_draws_apart {
+            batch.join_draws();
+        }
+        if !self.keep_hidden_draws {
+            batch.confine_to_clips(opened.extent);
+        }
         let layer = match narrowed {
             Some(narrowed) => {
                 let (dx, dy) = (
@@ -7597,10 +7611,6 @@ impl Canvas {
             .map(|v| -v),
             extent: opened.extent,
         });
-        // After the narrowing, which reads each draw's own bounds.
-        if !self.keep_draws_apart {
-            batch.join_draws();
-        }
         batch.set_dither_from(layer.origin.to_array());
         self.aim_at(frame.parent);
 
@@ -8296,6 +8306,8 @@ impl Canvas {
     /// claim like that is to render the same recording with it and without it and
     /// compare the results, which needs a way to turn it off.
     ///
+    /// `Batch::confine_to_clips` claims the same, and is turned off with it.
+    ///
     /// Hidden because it is not a choice a caller should make: it asks for the same
     /// picture at more cost. Alongside `Tessellator::fill_general`, which exists for the
     /// same reason.
@@ -8368,6 +8380,9 @@ impl Canvas {
         }
         if !self.keep_draws_apart {
             self.batch.join_draws();
+        }
+        if !self.keep_hidden_draws {
+            self.batch.confine_to_clips(self.extent);
         }
         let root = Pass {
             batch: self.batch,
