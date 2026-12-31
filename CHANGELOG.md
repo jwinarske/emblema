@@ -9,6 +9,16 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A draw under a path clip covers little more than the clip.** The stencil refuses what a
+draw covers outside its clip, and each pixel refused costs the GPU something. A draw is now
+kept by scissors to where the clip's shape lies, in bands of rows where that is worth the
+extra draws, and a clip is undone by its own shape where that is less than the box around
+it. A Rive animation of many clipped shapes takes 19.1 ms of GPU time a frame on a
+Raspberry Pi 5 at 1280x720 where it took 23.7, and 67.7 on a Pi 4 where it took 76.4, for
+0.4 and 2 ms more of recording it. One of fewer takes 6.4 where it took 6.9, and 17.5 where
+it took 18.6. The picture is the same. `Batch::confine_to_clips` does it, for a program
+that builds its own batches.
+
 **A clip that changes nothing is not drawn.** `clip_path` recorded a draw into the
 stencil for any path, and `restore` another that undoes it. Outside a layer, neither is
 recorded now for a rectangle around the whole target, or around the scissor in force,

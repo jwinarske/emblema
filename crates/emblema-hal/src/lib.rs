@@ -40,6 +40,7 @@
 pub mod batch;
 pub mod blend;
 pub mod capabilities;
+mod clip_bands;
 pub mod error;
 pub mod format;
 pub mod material;

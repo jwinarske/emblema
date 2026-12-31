@@ -18903,7 +18903,9 @@ fn an_antialiased_draw_after_a_backdrop_filter_renders() {
 fn culling_hidden_pixels_changes_no_pixel() {
     let Some(mut ctx) = context() else { return };
 
-    /// Draws in a recording, and how many of them carry a scissor.
+    /// Draws in a recording, and how many of those under no clip carry a scissor. One
+    /// under a clip is given one around the clip (`Batch::confine_to_clips`), which is
+    /// not culling.
     ///
     /// Compared between the two renders so that a pass which quietly stopped culling
     /// cannot satisfy this test by doing nothing -- which is exactly how a mutation of
@@ -18916,7 +18918,10 @@ fn culling_hidden_pixels_changes_no_pixel() {
             .collect();
         (
             draws.len(),
-            draws.iter().filter(|d| d.clip.is_some()).count(),
+            draws
+                .iter()
+                .filter(|d| d.clip.is_some() && d.stencil.reference == 0)
+                .count(),
         )
     }
 
