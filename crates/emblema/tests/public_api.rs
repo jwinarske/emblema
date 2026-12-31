@@ -1904,6 +1904,11 @@ fn an_intermediate_is_never_given_an_srgb_format() {
         );
     }
 
+    // Either order of channels is kept, or a layer would need pipelines of its own.
+    for root in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm] {
+        assert_eq!(root.intermediate(), root);
+    }
+
     // And a float root still keeps its float layers, or the wide-gamut path
     // loses its range at the first layer it meets.
     assert_eq!(
