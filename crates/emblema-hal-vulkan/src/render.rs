@@ -75,6 +75,9 @@ pub(crate) struct PipelineKey {
     /// a program of its own asks for the same one whatever its paint, since
     /// only the vertex stage is taken from it.
     pub(crate) shader: ShaderVariant,
+    /// The mode that shader blends by, for a draw it blends with what is
+    /// under it (`BatchDraw::shader_blend`).
+    pub(crate) shader_blend: Option<BlendMode>,
 }
 
 /// The variant a draw's pipeline is kept by: `shader`, but for a draw that
@@ -141,6 +144,21 @@ pub(crate) fn solid_variant(
             (true, true) => Destination::Sampled,
         },
     }
+}
+
+/// The module of a built-in draw's fragment stage, holding the one mode it
+/// blends by where it blends in the shader; `None` where it has no such stage.
+fn built_in_words(
+    key: PipelineKey,
+    shades_masks: bool,
+    samples_destination: bool,
+) -> Option<std::borrow::Cow<'static, [u32]>> {
+    let shader = built_in_stage(key.role, key.shader, shades_masks)?;
+    let variant = solid_variant(shader, samples_destination);
+    Some(match key.shader_blend {
+        Some(mode) => variant.spirv_blending(mode.code() as u32),
+        None => variant.spirv().into(),
+    })
 }
 
 /// Cached pipeline objects, built on demand and held for the context's life.
@@ -246,7 +264,10 @@ impl VulkanContext {
     /// `samples`, with no stencil and with one. A variant that reads its
     /// destination blends in the shader and gets `Src` ones as well: paths
     /// use those, and glyphs, sprites, circles and the like the source-over
-    /// ones (`BatchDraw::pieces`), whatever their advanced mode.
+    /// ones (`BatchDraw::pieces`). It gets both for every mode a canvas has the
+    /// shader blend by here ([`ShaderVariant::blends`]), fifteen or more, since a
+    /// pipeline's shader holds one: several times what one mode takes, which is
+    /// [`VulkanContext::prepare_blend`]'s to build.
     ///
     /// [`VulkanContext::prepare_pipelines`] builds the one-color, core and
     /// gradient variants alone, which are what nearly every frame needs. What else an
@@ -277,12 +298,14 @@ impl VulkanContext {
     }
 
     /// Build one pipeline of [`VulkanContext::prepare_variant`]'s, or the two
-    /// of a variant that reads its destination: what is for a pass at exactly
-    /// `samples`, with a stencil where the pass is `clipped` and without where
-    /// it is not.
+    /// for each mode of a variant that reads its destination: what is
+    /// for a pass at exactly `samples`, with a stencil where the pass is
+    /// `clipped` and without where it is not.
     ///
     /// For a caller that prepares between frames, which a compile holds up for
-    /// as long as it takes: this is the least there is to do at a time. A
+    /// as long as it takes: this is the least there is to do at a time, and
+    /// for a variant that reads its destination
+    /// [`VulkanContext::prepare_blend`] is. A
     /// multisampled frame can have passes at one sample too, so one prepared at
     /// `samples` alone may still leave a draw to build its own. The two a
     /// clip's mask is drawn with are [`VulkanContext::prepare_pipelines`]'s
@@ -301,12 +324,42 @@ impl VulkanContext {
             ));
         }
         self.check_prepared_samples(samples)?;
-        self.prepare_at(format, samples, clipped, shader, false)
+        let blends = shader.blends(self.capabilities());
+        self.prepare_at(format, samples, clipped, shader, &blends, false)
+    }
+
+    /// Build the two pipelines a draw of `shader`'s material needs where the
+    /// shader blends it by `mode` with what is under it, as
+    /// [`VulkanContext::prepare_variant_at`] builds them for every mode:
+    /// `shader` is taken to read its destination, whatever it says.
+    ///
+    /// For an application that knows which modes it draws with, and for one
+    /// that prepares between frames.
+    pub fn prepare_blend(
+        &mut self,
+        format: PixelFormat,
+        samples: u32,
+        clipped: bool,
+        shader: ShaderVariant,
+        mode: BlendMode,
+    ) -> Result<()> {
+        self.alive()?;
+        if shader.material == MaterialVariant::Runtime {
+            return Err(Error::Unsupported(
+                "a runtime program is built by the draw that names it",
+            ));
+        }
+        self.check_prepared_samples(samples)?;
+        let shader = ShaderVariant {
+            reads_destination: true,
+            ..shader
+        };
+        self.prepare_at(format, samples, clipped, shader, &[Some(mode)], false)
     }
 
     /// `shader`'s source-over pipelines (and `Src` ones for one that reads
-    /// its destination) at one sample and at `samples`, with and without a
-    /// stencil; with `masks`, the two a clip's mask is drawn with as well.
+    /// its destination, for each mode it blends by) at one sample and at
+    /// `samples`, with and without a stencil; with `masks`, the two a clip's mask is drawn with as well.
     fn prepare(
         &mut self,
         format: PixelFormat,
@@ -317,10 +370,11 @@ impl VulkanContext {
         self.check_prepared_samples(samples)?;
         // Refused before anything is built.
         crate::stencil::stencil_format(self)?;
+        let blends = shader.blends(self.capabilities());
         let counts: &[u32] = if samples > 1 { &[1, samples] } else { &[1] };
         for &samples in counts {
             for clipped in [false, true] {
-                self.prepare_at(format, samples, clipped, shader, masks)?;
+                self.prepare_at(format, samples, clipped, shader, &blends, masks)?;
             }
         }
         Ok(())
@@ -343,6 +397,7 @@ impl VulkanContext {
         samples: u32,
         clipped: bool,
         mut shader: ShaderVariant,
+        blends: &[Option<BlendMode>],
         masks: bool,
     ) -> Result<()> {
         // As a draw has it, whose variant the pipeline is looked up by.
@@ -378,20 +433,23 @@ impl VulkanContext {
             wanted.push((ClipRole::Narrow, BlendMode::Src));
             wanted.push((ClipRole::Widen, BlendMode::Src));
         }
-        for (role, blend) in wanted {
-            self.ensure_pipeline(
-                PipelineKey {
-                    format,
-                    blend,
-                    onto_opaque: false,
-                    samples,
-                    stencil,
-                    program: None,
-                    role,
-                    shader: shader_of(role, shader),
-                },
-                render_pass,
-            )?;
+        for shader_blend in blends {
+            for &(role, blend) in &wanted {
+                self.ensure_pipeline(
+                    PipelineKey {
+                        format,
+                        blend,
+                        onto_opaque: false,
+                        samples,
+                        stencil,
+                        program: None,
+                        role,
+                        shader: shader_of(role, shader),
+                        shader_blend: shader_blend.filter(|_| role.writes_color()),
+                    },
+                    render_pass,
+                )?;
+            }
         }
         Ok(())
     }
@@ -892,6 +950,9 @@ impl VulkanContext {
                 blend: draw.unit_blend(),
                 onto_opaque: draw.onto_opaque,
                 shader: shader_of(draw.stencil.role, draw.shader_variant()),
+                shader_blend: draw
+                    .shader_blend()
+                    .filter(|_| draw.stencil.role.writes_color()),
                 samples: pass.samples,
                 stencil: stencil_format,
                 role: draw.stencil.role,
@@ -1140,8 +1201,7 @@ impl VulkanContext {
             Some(id) => Some(self.runtime_program(id)?.to_vec()),
             None => None,
         };
-        let built_in = built_in_stage(key.role, key.shader, self.shades_masks)
-            .map(|shader| solid_variant(shader, self.samples_destination).spirv());
+        let built_in = built_in_words(key, self.shades_masks, self.samples_destination);
         let cache = self.driver_cache()?;
         // A 32-bit float target the device cannot blend is written instead,
         // as `Capabilities::writes_without_blending` says for both backends.
@@ -1159,7 +1219,7 @@ impl VulkanContext {
             layout,
             // A caller's program shapes what it draws by what it discards, a
             // mask as well.
-            fragment.as_deref().or(built_in),
+            fragment.as_deref().or(built_in.as_deref()),
             blends,
         )?;
         self.pipeline_cache_mut().pipelines.insert(key, pipeline);
@@ -2142,6 +2202,35 @@ pub(crate) fn cast_bytes<T>(slice: &[T]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline that blends with what is under it holds its own mode: with
+    /// none it would draw the same, and run every mode for each pixel.
+    #[test]
+    fn a_blending_pipeline_holds_its_own_mode() {
+        for &mode in BlendMode::ALL {
+            for samples_destination in [false, true] {
+                let shader = ShaderVariant {
+                    reads_destination: true,
+                    ..ShaderVariant::ONE_COLOR
+                };
+                let key = PipelineKey {
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    blend: BlendMode::Src,
+                    onto_opaque: false,
+                    samples: 1,
+                    stencil: None,
+                    program: None,
+                    role: ClipRole::Content,
+                    shader,
+                    shader_blend: Some(mode),
+                };
+                let words = built_in_words(key, false, samples_destination).expect("a stage");
+                let variant = solid_variant(shader, samples_destination);
+                assert_eq!(words, variant.spirv_blending(mode.code() as u32), "{mode}");
+                assert!(!words.contains(&emblema_shaders::NO_MODE), "{mode}");
+            }
+        }
+    }
 
     /// A draw that writes color has its variant's stage. A mask has none, and
     /// under the workaround the core's: the one-color stage crashes the driver

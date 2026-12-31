@@ -318,8 +318,10 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, reads)
         .expect("prepare the variant");
     // The variant's `Src` and source-over at one and four samples, with a
-    // stencil and without: eight more.
-    assert_eq!(ctx.pipeline_count(), 24);
+    // stencil and without: eight more for each advanced mode, whose shaders
+    // hold that mode alone.
+    let prepared = 16 + 8 * reads.blends(ctx.capabilities()).len();
+    assert_eq!(ctx.pipeline_count(), prepared);
     let mut under = ctx
         .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
         .expect("texture");
@@ -328,8 +330,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
         &vec![128; (SIZE.width * SIZE.height * 4) as usize],
     )
     .expect("write");
-    // Two advanced modes: the mode is the shader's to apply, not the
-    // pipeline's, so both draw with the one pipeline.
+    // Two advanced modes, each with a pipeline of its own.
     for blend in [BlendMode::Multiply, BlendMode::ColorBurn] {
         for samples in [1, 4] {
             let mut plain = Batch::new();
@@ -356,9 +357,72 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     assert_clean_of_errors(&ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        24,
+        prepared,
         "a destination read's first draw built a pipeline prepare_variant should have"
     );
+}
+
+/// One mode prepared is two pipelines, and a draw in it then builds none:
+/// where the device gets mixed factors wrong as well, whose modes
+/// `prepare_variant` builds there too.
+#[test]
+fn a_prepared_blend_builds_nothing_for_its_first_draw() {
+    use emblema_hal::workarounds::{Setting, Workaround, Workarounds};
+    let Ok(mut ctx) = VulkanContext::with_config(ContextConfig {
+        device: DevicePreference::Auto,
+        validation: true,
+        workarounds: Workarounds::default().set(Workaround::AvoidMixedBlendFactors, Setting::On),
+        ..Default::default()
+    }) else {
+        eprintln!("skipping: no Vulkan context");
+        return;
+    };
+    let format = PixelFormat::Rgba8Unorm;
+    let modes = [BlendMode::Overlay, BlendMode::Xor];
+    // Reading the destination is what the call is for: not asked for here.
+    for mode in modes.into_iter().chain(modes) {
+        ctx.prepare_blend(format, 1, false, ShaderVariant::ONE_COLOR, mode)
+            .expect("prepare a mode");
+    }
+    assert_eq!(ctx.pipeline_count(), 4);
+    let under = ctx
+        .create_texture(&TextureDescriptor::offscreen(SIZE, format))
+        .expect("texture");
+    let draw = |ctx: &mut VulkanContext| {
+        for mode in modes {
+            let mut batch = Batch::new();
+            batch.read_destination_from(0);
+            batch
+                .push(&INNER, &QUAD, Material::solid(HALF_RED), mode)
+                .expect("push");
+            let mut target = ctx
+                .create_texture(&TextureDescriptor::offscreen(SIZE, format))
+                .expect("texture");
+            ctx.submit_batch_textured(
+                &mut target,
+                &batch,
+                PassDescriptor::clear([0.0; 4]),
+                &[&under],
+            )
+            .expect("submit");
+            ctx.destroy_texture(target);
+        }
+    };
+    draw(&mut ctx);
+    assert_eq!(ctx.pipeline_count(), 4, "a prepared mode's draw built one");
+    let reads = ShaderVariant {
+        reads_destination: true,
+        ..ShaderVariant::ONE_COLOR
+    };
+    ctx.prepare_variant_at(format, 1, false, reads)
+        .expect("prepare them all");
+    let decided = !ctx.capabilities().mixed_blend_factors;
+    if decided {
+        assert_eq!(ctx.pipeline_count(), 2 * (BlendMode::ADVANCED.len() + 3));
+    }
+    draw(&mut ctx);
+    ctx.destroy_texture(under);
+    assert_clean_of_errors(&ctx);
 }
 
 /// No validation error, the context's whole life.

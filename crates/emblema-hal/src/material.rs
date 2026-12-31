@@ -2025,6 +2025,25 @@ impl ShaderVariant {
         reads_destination: false,
         places_dither: false,
     };
+
+    /// The modes a canvas has the shader blend a draw of this variant by on a
+    /// device with `capabilities`, each a pipeline of its own
+    /// (`BatchDraw::shader_blend`): for a variant that reads its destination
+    /// the advanced ones, and with them those that mix blend factors where the
+    /// device gets them wrong ([`crate::Capabilities::mixed_blend_factors`]);
+    /// for every other, `None` alone. For a backend that prepares pipelines
+    /// ahead of a draw.
+    pub fn blends(self, capabilities: &crate::Capabilities) -> Vec<Option<crate::BlendMode>> {
+        use crate::BlendMode;
+        if !self.reads_destination {
+            return vec![None];
+        }
+        let mixing = BlendMode::PORTER_DUFF
+            .iter()
+            .filter(|mode| !capabilities.mixed_blend_factors && mode.mixes_factors());
+        let modes = BlendMode::ADVANCED.iter().chain(mixing);
+        modes.copied().map(Some).collect()
+    }
 }
 
 #[cfg(test)]

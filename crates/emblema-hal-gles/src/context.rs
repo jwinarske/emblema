@@ -1357,6 +1357,52 @@ mod tests {
     use super::*;
     use emblema_hal::workarounds::{Setting, ENVIRONMENT};
 
+    /// A variant that reads its destination is a program for each mode the
+    /// shader blends by, those of mixed factors with them where the device gets
+    /// them wrong, and one mode is one program. Prepared again, or by the other
+    /// call, nothing is.
+    #[test]
+    fn a_prepared_blend_is_one_program_a_mode() {
+        use emblema_hal::{BlendMode, PixelFormat, ShaderVariant};
+        let format = PixelFormat::Rgba8Unorm;
+        for (setting, mixing) in [(Setting::Off, 0), (Setting::On, 3)] {
+            let config = GlesConfig {
+                target: DisplayTarget::Surfaceless,
+                workarounds: Workarounds::default()
+                    .set(Workaround::AvoidMixedBlendFactors, setting),
+                ..Default::default()
+            };
+            let Ok(mut ctx) = GlesContext::with_config(config) else {
+                eprintln!("skipping: no GLES context");
+                return;
+            };
+            if ctx.capabilities.mixed_blend_factors != (mixing == 0) {
+                eprintln!("skipping: {ENVIRONMENT} decides it");
+                return;
+            }
+            let programs = |ctx: &GlesContext| ctx.program().map_or(0, |all| all.programs.len());
+            let shader = ShaderVariant::ONE_COLOR;
+            for mode in [BlendMode::Overlay, BlendMode::Overlay, BlendMode::SoftLight] {
+                ctx.prepare_blend(format, 4, true, shader, mode)
+                    .expect("prepare a mode");
+            }
+            assert_eq!(programs(&ctx), 2);
+            let reads = ShaderVariant {
+                reads_destination: true,
+                ..shader
+            };
+            ctx.prepare_variant(format, 4, reads).expect("prepare");
+            assert_eq!(programs(&ctx), BlendMode::ADVANCED.len() + mixing);
+            let runtime = ShaderVariant {
+                material: emblema_hal::MaterialVariant::Runtime,
+                ..shader
+            };
+            assert!(ctx
+                .prepare_blend(format, 4, true, runtime, BlendMode::Overlay)
+                .is_err());
+        }
+    }
+
     /// Each workaround changes what it is for, on and off: what is decided is
     /// what the context does.
     #[test]

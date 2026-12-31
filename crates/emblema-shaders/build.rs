@@ -250,9 +250,25 @@ fn emit_variants(
             .overrides()
             .iter()
             .map(|(name, on)| (name.to_string(), if *on { 1.0 } else { 0.0 }))
+            .chain(
+                variant
+                    .destination
+                    .reads()
+                    .then(|| ("DST_MODE".to_string(), f64::from(NO_MODE))),
+            )
             .collect();
         let (pruned, pruned_info) = resolve(module, info, &constants, true, path);
         let words = spirv(&pruned, &pruned_info, path);
+        // What `spirv_blending` replaces: one constant, `OpConstant` of a
+        // type, a result and the value, in a variant that blends and in no
+        // other.
+        let modes = usize::from(variant.destination.reads());
+        let at: Vec<usize> = (0..words.len()).filter(|i| words[*i] == NO_MODE).collect();
+        assert!(
+            at.len() == modes && at.iter().all(|i| words[i - 3] == (4 << 16 | 43)),
+            "{}: {variant:?} has its mode at {at:?} of its SPIR-V",
+            path.display()
+        );
         let label = variant_label(variant);
         spirvs.push_str(&format!(
             "    // {label}\n    &{},\n",
@@ -268,6 +284,12 @@ fn emit_variants(
             ),
             path,
             naga::ShaderStage::Fragment,
+        );
+        assert_eq!(
+            glsl.matches(&NO_MODE.to_string()).count(),
+            modes,
+            "{}: the times {variant:?} names its mode in GLSL",
+            path.display()
         );
         fragments.push_str(&format!("    // {label}\n    r####\"{glsl}\"####,\n"));
     }
@@ -375,6 +397,7 @@ fn resolve(
     let (resolved, _) = naga::back::pipeline_constants::process_overrides(module, info, constants)
         .unwrap_or_else(|e| panic!("resolving overrides in {}: {e}", path.display()));
     let mut resolved = resolved.into_owned();
+    let blends = constants.contains_key("DST_MODE");
     if prune {
         let constants = resolved.constants.clone();
         let globals = resolved.global_expressions.clone();
@@ -399,13 +422,23 @@ fn resolve(
         // An override that guards nothing would make two variants the same
         // shader under different names, which is a source that changed without
         // the variants changing with it.
+        // `DST_MODE` is a value and guards no branch.
+        let guards = module.overrides.len() - 1;
         assert!(
-            taken >= module.overrides.len(),
-            "{}: {taken} branches on overrides for {} overrides",
+            taken >= guards,
+            "{}: {taken} branches on overrides for {guards} overrides that guard one",
             path.display(),
-            module.overrides.len()
         );
         drop_unreached_functions(&mut resolved);
+        // Compaction keeps every constant that has a name, and a variant that
+        // blends nothing here has no use for its mode.
+        if !blends {
+            for (_, constant) in resolved.constants.iter_mut() {
+                if constant.name.as_deref() == Some("DST_MODE") {
+                    constant.name = None;
+                }
+            }
+        }
         naga::compact::compact(&mut resolved);
     }
     let mut validator = naga::valid::Validator::new(

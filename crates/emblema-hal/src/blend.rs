@@ -283,7 +283,8 @@ impl BlendMode {
     /// The number a shader reads to identify this mode.
     ///
     /// Spelled out rather than cast from the discriminant, because this number
-    /// is written into a uniform buffer that a shader decodes, and the two
+    /// is written into a uniform buffer that a shader decodes, or into the
+    /// shader itself (`SolidVariant::spirv_blending`), and the two
     /// must agree where only one of them is visible from the shader. It is
     /// emblema's own numbering and predates the upstream discriminants: it
     /// still counts `Multiply` as 14, which moving the variant did not change

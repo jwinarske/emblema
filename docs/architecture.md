@@ -2308,6 +2308,20 @@ functions only they reached, so a driver compiles what a pipeline can run and
 nothing else. The GLES backend links a program per variant the same way, on
 first use, and a second form of one for an advanced blend.
 
+A variant that reads what is under it blends by one mode, and its pipeline is kept
+by that mode too (`BatchDraw::shader_blend`). The translations are not
+multiplied by fifteen for it: they hold a number that is no mode
+(`NO_MODE`), and a backend puts the draw's in its place as it builds the pipeline
+(`SolidVariant::spirv_blending`), after which the driver drops the other modes.
+A shader given none reads the draw's from its paint, as every one did before
+0.10.1, so crates of the two versions draw right together. V3D runs both sides of
+nearly every branch, so a Raspberry Pi 5 ran 816 instructions a pixel to blend one
+color by `SoftLight`, and runs 106 with that mode alone. A shader with every
+mode took it 33 ms to compile for one color and 170 ms with the core, and with
+one mode about 8 and 71. So the first draw in a mode waits for less than the first
+in any did, and an application that draws with many waits for more in all, a
+mode at a time.
+
 That first use is a frame, and on some drivers it is where the shader is
 compiled. Until 2026-11-13 every pipeline compiled the whole shader, and a
 Raspberry Pi 5's V3D, with Mesa's cache empty, took 1.8 seconds a sample count
@@ -2330,11 +2344,13 @@ What else a first screen draws with is its application's to know, and
 source-over pipelines the same way: the shape variant for rounded rectangles
 and shadows, the plain image variant for composited layers and images. A Flutter
 counter's first frame, hover and click draw with both. A variant that reads its
-destination gets `Src` pipelines as well. Each is a compile of
+destination gets `Src` pipelines as well, and both for each mode the shader
+blends by there; `prepare_blend` builds them for one. Each is a compile of
 its own, so it goes with a step that prepares once and keeps what the driver
 compiled, not with every start. `prepare_variant_at` builds one of those
 pipelines, for one sample count with a clip or without, for an application that
-prepares between frames.
+prepares between frames; with a variant that reads its destination that is still
+two for each mode, and `prepare_blend` the smaller step.
 
 Building ahead moves the compile; it does not shorten it. A process that
 reaches its first frame sooner than the compile ends still waits for it, so

@@ -36,6 +36,7 @@ const bool FILTERS = true;
 const bool TINT_BLENDS = true;
 const bool DST_READ = true;
 const bool DST_SAMPLED = false;
+const int DST_MODE = 32;
 
 layout(std140) uniform EffectMapping_block_0Vertex { EffectMapping _group_1_binding_0_vs; };
 
@@ -411,6 +412,13 @@ vec4 blend_tint(int mode_2, vec4 src, vec4 dst, float under_share) {
     vec3 _e131 = cb_3;
     float _e134 = sa;
     return vec4((covered_1 + (through * _e131)), (_e134 + through));
+}
+
+int mode_of(int given, int packed_modes) {
+    if ((given > 31)) {
+        return ((packed_modes >> 5u) & 31);
+    }
+    return given;
 }
 
 float ordered_dither(vec2 frag) {
