@@ -105,6 +105,10 @@ impl PixelFormat {
     /// opacity -- a value that gets composited -- rather than a scanout channel
     /// nothing reads back.
     ///
+    /// For `Rgba8Unorm` and `Bgra8Unorm` that is the format itself, so that what is
+    /// drawn in a layer and what is drawn on the frame are the same pipelines. For a
+    /// ten-bit frame they are not, its layers being `Rgba8Unorm`.
+    ///
     /// Never an sRGB format, whatever the root is. The pipeline carries encoded
     /// components, so a target that encodes on write would encode them a second
     /// time and a layer would come back paler than the same content drawn
@@ -123,6 +127,9 @@ impl PixelFormat {
             // one's are four channels wide, because a layer is composited and
             // compositing needs alpha.
             Self::Rgba32Float | Self::R32Float => Self::Rgba32Float,
+            // The order of the channels is the frame's. A pipeline is made for one,
+            // so layers in the other had every shader built a second time.
+            Self::Bgra8Unorm => Self::Bgra8Unorm,
             // Never the sRGB sibling of an eight-bit format, even when the
             // frame it composites into is one. The pipeline holds encoded
             // components, so a target that encodes on write would encode them a

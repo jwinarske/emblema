@@ -2809,8 +2809,8 @@ canvas.restore();
   layer's corner. A layer's draws are now told where on the frame it starts
   (`Batch::set_dither_from`), so a gradient in it, or in a layer within it, has
   the pattern it has in the whole frame.
-- On a target of ten bits a channel the repainted part has eight. A layer is
-  `Rgba8Unorm` for every target that is not a float one
+- On a target of ten bits a channel the repainted part has eight. A layer has
+  eight bits a channel for every target that is not a float one
   (`PixelFormat::intermediate`), while a whole frame is drawn into the image
   itself. On a Raspberry Pi 5, whose display target is `Rgb10A2Unorm`, the
   repainted parts of three applications were mostly 1 to 3 steps of 1023 from
