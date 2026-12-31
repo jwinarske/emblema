@@ -644,6 +644,25 @@ impl BatchDraw {
             .then_some(self.blend)
     }
 
+    /// Whether this is a gradient of two stops that the gradient variant
+    /// ([`crate::MaterialVariant::Gradient`]) draws, which most gradients are.
+    ///
+    /// A backend keys its pipeline by it beside [`Self::shader_variant`], and
+    /// builds the pipeline for two stops alone: a Raspberry Pi 5 ran what a
+    /// third and a fourth need for every pixel, a third of what it ran. Not for
+    /// one the shader blends with what is under it, whose pipelines are one for
+    /// each mode already.
+    pub fn draws_two_stops(&self) -> bool {
+        self.destination.is_none()
+            && !self.paint_at_texture_coords
+            && self.material.variant() == crate::MaterialVariant::Gradient
+            && matches!(
+                &self.material,
+                Material::LinearGradient { stops, .. } | Material::RadialGradient { stops, .. }
+                    if stops.len() == 2
+            )
+    }
+
     /// Every texture slot this draw samples, in binding order: the material's,
     /// and its destination in the second place where it reads one.
     ///
@@ -1717,13 +1736,21 @@ impl Batch {
 
     /// How many times a pipeline will be bound when this batch is recorded.
     ///
-    /// Consecutive draws sharing a blend mode, a shader variant and a program
-    /// reuse the bound pipeline, so this counts transitions rather than draws.
+    /// Consecutive draws sharing a blend mode, a shader variant, what that
+    /// shader is built for ([`BatchDraw::shader_blend`],
+    /// [`BatchDraw::draws_two_stops`]) and a program reuse the bound pipeline,
+    /// so this counts transitions rather than draws.
     pub fn pipeline_binds(&self) -> usize {
         let mut binds = 0;
         let mut current = None;
         for draw in &self.draws {
-            let wanted = (draw.blend, draw.shader_variant(), draw.material.program());
+            let wanted = (
+                draw.blend,
+                draw.shader_variant(),
+                draw.shader_blend(),
+                draw.draws_two_stops(),
+                draw.material.program(),
+            );
             if current != Some(wanted) {
                 binds += 1;
                 current = Some(wanted);
@@ -2877,6 +2904,62 @@ mod tests {
         let at = crate::material::layout::RUNTIME_TO_LOCAL;
         assert_eq!(&packed[..at], &uniforms[..], "the caller's floats");
         assert_eq!(&packed[at..], &to_local[..], "the mapping");
+    }
+
+    /// Two stops, and the gradient shader's: nothing else gets the pipeline
+    /// that draws two alone, which would leave a third color out.
+    #[test]
+    fn only_a_simple_gradient_of_two_stops_is_drawn_as_one() {
+        let stop = |at: f32| crate::Stop::new([at, 0.5, 0.2, 0.7], at);
+        let to_local = [0.0; 12];
+        let with = |radial: bool, count: usize, tile: crate::TileMode, ramp: Option<u32>| {
+            let stops = (0..count).map(|at| stop(at as f32 / 8.0)).collect();
+            draw_of(match radial {
+                true => Material::RadialGradient {
+                    to_local,
+                    stops,
+                    ramp,
+                    tile,
+                },
+                false => Material::LinearGradient {
+                    axis: [1.0, 0.0],
+                    to_local,
+                    stops,
+                    ramp,
+                    tile,
+                },
+            })
+        };
+        use crate::TileMode::{Clamp, Repeat};
+        for radial in [false, true] {
+            for count in 0..=6 {
+                let draw = with(radial, count, Clamp, None);
+                assert_eq!(draw.draws_two_stops(), count == 2, "{count}");
+            }
+            assert!(!with(radial, 2, Repeat, None).draws_two_stops());
+            assert!(!with(radial, 2, Clamp, Some(0)).draws_two_stops());
+            let mut at_coordinates = with(radial, 2, Clamp, None);
+            at_coordinates.paint_at_texture_coords = true;
+            assert!(!at_coordinates.draws_two_stops());
+            let mut blended = with(radial, 2, Clamp, None);
+            blended.destination = Some(0);
+            assert!(!blended.draws_two_stops());
+        }
+        assert!(!draw_of(Material::Solid([1.0; 4])).draws_two_stops());
+    }
+
+    /// A gradient of two stops and one of three are drawn by two pipelines.
+    #[test]
+    fn gradients_of_two_stops_and_of_three_are_bound_apart() {
+        let mut three = wash();
+        if let Material::LinearGradient { stops, .. } = &mut three {
+            stops.push(crate::Stop::new([1.0; 4], 1.0));
+        }
+        let mut batch = Batch::new();
+        for material in [wash(), wash(), three.clone(), three, wash()] {
+            batch.draws.push(draw_of(material));
+        }
+        assert_eq!(batch.pipeline_binds(), 3);
     }
 
     /// A gradient read at a mesh's coordinates is the core's: the gradient

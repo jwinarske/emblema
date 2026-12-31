@@ -46,6 +46,17 @@ fn plain() -> Batch {
     batch
 }
 
+/// [`gradient`] of so many stops.
+fn gradient_of(count: usize) -> Material {
+    let mut material = gradient();
+    if let Material::LinearGradient { stops, .. } = &mut material {
+        *stops = (0..count)
+            .map(|at| Stop::new([at as f32 * 0.25, 0.5, 0.1, 0.8], at as f32 / 3.0))
+            .collect();
+    }
+    material
+}
+
 /// A clip narrowed, filled through with `material`, and widened back: every
 /// stencil role, the mask drawn with `Src` as a canvas draws it.
 fn clipped_with(material: Material) -> Batch {
@@ -122,12 +133,15 @@ fn frames(ctx: &mut VulkanContext) -> Vec<Vec<u8>> {
     for samples in [1, 4] {
         out.push(render(ctx, &plain(), samples));
         out.push(render(ctx, &clipped(), samples));
-        out.push(render(ctx, &clipped_with(gradient()), samples));
-        let mut plain = Batch::new();
-        plain
-            .push(&INNER, &QUAD, gradient(), BlendMode::SrcOver)
-            .expect("push");
-        out.push(render(ctx, &plain, samples));
+        for count in 2..=4 {
+            let gradient = gradient_of(count);
+            out.push(render(ctx, &clipped_with(gradient.clone()), samples));
+            let mut plain = Batch::new();
+            plain
+                .push(&INNER, &QUAD, gradient, BlendMode::SrcOver)
+                .expect("push");
+            out.push(render(ctx, &plain, samples));
+        }
     }
     out
 }
@@ -143,13 +157,13 @@ fn a_prepared_context_builds_nothing_for_a_first_frame() {
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 4)
         .expect("prepare");
     // Source-over at one and four samples for one color, the core and the
-    // gradients, with no stencil and with one, and the two a clip's mask is
-    // drawn with.
-    assert_eq!(ctx.pipeline_count(), 16);
+    // gradients, those of two stops and the others, with no stencil and with
+    // one, and the two a clip's mask is drawn with.
+    assert_eq!(ctx.pipeline_count(), 20);
     frames(&mut ctx);
     assert_eq!(
         ctx.pipeline_count(),
-        16,
+        20,
         "a first frame built a pipeline prepare_pipelines should have"
     );
 }
@@ -171,10 +185,10 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
         .expect("prepare the variant");
     // The variant's source-over at one and four samples, with a stencil and
     // without: four more. A mask has no variant, and was built above.
-    assert_eq!(ctx.pipeline_count(), 20);
+    assert_eq!(ctx.pipeline_count(), 24);
     ctx.prepare_variant(PixelFormat::Rgba8Unorm, 4, shape)
         .expect("prepare it again");
-    assert_eq!(ctx.pipeline_count(), 20);
+    assert_eq!(ctx.pipeline_count(), 24);
     for samples in [1, 4] {
         let mut plain = Batch::new();
         plain
@@ -185,7 +199,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     }
     assert_eq!(
         ctx.pipeline_count(),
-        20,
+        24,
         "a shape's first draw built a pipeline prepare_variant should have"
     );
 
@@ -197,7 +211,7 @@ fn a_prepared_variant_builds_nothing_for_its_first_draw() {
     assert!(ctx
         .prepare_variant(PixelFormat::Rgba8Unorm, 4, runtime)
         .is_err());
-    assert_eq!(ctx.pipeline_count(), 20);
+    assert_eq!(ctx.pipeline_count(), 24);
 }
 
 /// One pipeline at a time, and each the one its draw wants.
@@ -320,7 +334,7 @@ fn a_prepared_destination_read_builds_nothing_for_its_first_draw() {
     // The variant's `Src` and source-over at one and four samples, with a
     // stencil and without: eight more for each advanced mode, whose shaders
     // hold that mode alone.
-    let prepared = 16 + 8 * reads.blends(ctx.capabilities()).len();
+    let prepared = 20 + 8 * reads.blends(ctx.capabilities()).len();
     assert_eq!(ctx.pipeline_count(), prepared);
     let mut under = ctx
         .create_texture(&TextureDescriptor::offscreen(SIZE, PixelFormat::Rgba8Unorm))
@@ -448,16 +462,32 @@ fn a_prepared_context_draws_what_an_unprepared_one_does() {
     assert_eq!(frames(&mut warm), frames(&mut cold));
 }
 
+/// A gradient of two stops is drawn by a pipeline of its own, and those of
+/// three and four by one: with a single one for all, each pixel of the first
+/// would pay for the others, and the picture would not say so.
+#[test]
+fn a_gradient_of_two_stops_has_its_own_pipeline() {
+    let Some(mut ctx) = context() else { return };
+    for (count, wanted) in [(2, 1), (3, 2), (4, 2), (2, 2)] {
+        let mut batch = Batch::new();
+        batch
+            .push(&INNER, &QUAD, gradient_of(count), BlendMode::SrcOver)
+            .expect("push");
+        render(&mut ctx, &batch, 1);
+        assert_eq!(ctx.pipeline_count(), wanted, "{count} stops");
+    }
+}
+
 #[test]
 fn preparing_again_builds_nothing_more() {
     let Some(mut ctx) = context() else { return };
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare");
-    // One sample only: three with no stencil, and five with.
-    assert_eq!(ctx.pipeline_count(), 8);
+    // One sample only: four with no stencil, and six with.
+    assert_eq!(ctx.pipeline_count(), 10);
     ctx.prepare_pipelines(PixelFormat::Rgba8Unorm, 1)
         .expect("prepare again");
-    assert_eq!(ctx.pipeline_count(), 8);
+    assert_eq!(ctx.pipeline_count(), 10);
 }
 
 #[test]

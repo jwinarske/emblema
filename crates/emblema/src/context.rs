@@ -528,7 +528,8 @@ impl Context {
     /// one at exactly `samples`, with a clip or without.
     ///
     /// Under Vulkan `prepare_variant` builds four pipelines, or two at one
-    /// sample, and this one of them; two for each mode for a variant that reads
+    /// sample, and this one of them; twice that for the gradients, two stops
+    /// having a pipeline of their own; two for each mode for a variant that reads
     /// its destination, where [`Context::prepare_blend`] builds the least at a
     /// time. For preparing between frames, where the
     /// next frame waits for whatever is being built. What draws a clip's own

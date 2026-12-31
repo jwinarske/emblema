@@ -15,46 +15,62 @@ include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 use std::borrow::Cow;
 
 mod variant;
-pub use variant::{Destination, SolidKinds, SolidVariant, NO_MODE};
+pub use variant::{Destination, SolidKinds, SolidVariant, ANY_STOPS, NO_MODE};
 
 impl SolidVariant {
     /// This variant's SPIR-V, both stages. One that reads its destination
     /// blends by the mode each draw brings, and holds every one of them:
-    /// [`Self::spirv_blending`] is the one to draw with.
+    /// [`Self::spirv_with`] is the one to draw with.
     pub fn spirv(self) -> &'static [u32] {
         SOLID_VARIANT_SPV[self.index()]
     }
 
-    /// [`Self::spirv`] blending with what is under the draw by the mode `code`
-    /// is of (`BlendMode::code`) and no other, which for a variant that reads
-    /// no destination is the same.
-    pub fn spirv_blending(self, code: u32) -> Cow<'static, [u32]> {
+    /// [`Self::spirv`] for fewer draws, which cost less for it: with a `mode`
+    /// (`BlendMode::code`), those that blend by it with what is under them, and
+    /// with `two_stops`, gradients of two stops. Either is nothing to a variant
+    /// that does no such thing.
+    pub fn spirv_with(self, mode: Option<u32>, two_stops: bool) -> Cow<'static, [u32]> {
         let words = self.spirv();
-        if !self.destination.reads() {
+        let given = self.given(mode, two_stops);
+        if given.is_empty() {
             return Cow::Borrowed(words);
         }
-        // The one constant that is `NO_MODE`, which the build step checked
-        // there is: a module's other words are far below it.
-        let mode = |word: &u32| if *word == NO_MODE { code } else { *word };
-        Cow::Owned(words.iter().map(mode).collect())
+        // Each the one constant of its value, which the build step checked
+        // there is: a module's other words are far below them.
+        let put = |word: &u32| {
+            let of = given.iter().find(|(stands, _)| stands == word);
+            of.map_or(*word, |(_, value)| *value)
+        };
+        Cow::Owned(words.iter().map(put).collect())
+    }
+
+    /// The numbers to put in this variant, each with the one it replaces.
+    fn given(self, mode: Option<u32>, two_stops: bool) -> Vec<(u32, u32)> {
+        let mode = mode.filter(|_| self.destination.reads());
+        let stops = (two_stops && self.draws_gradients_alone()).then_some(2);
+        let given = [(NO_MODE, mode), (ANY_STOPS, stops)];
+        given
+            .into_iter()
+            .filter_map(|(stands, value)| value.map(|value| (stands, value)))
+            .collect()
     }
 
     /// This variant's fragment stage in GLSL ES 300. The vertex stage is
     /// [`SOLID_VS_GLSL`] for every variant. One that reads its destination
     /// holds every mode, as [`Self::spirv`] says:
-    /// [`Self::fragment_glsl_blending`] holds one.
+    /// [`Self::fragment_glsl_with`] holds one.
     pub fn fragment_glsl(self) -> &'static str {
         SOLID_VARIANT_FS_GLSL[self.index()]
     }
 
-    /// [`Self::fragment_glsl`], as [`Self::spirv_blending`] is to
+    /// [`Self::fragment_glsl`], as [`Self::spirv_with`] is to
     /// [`Self::spirv`].
-    pub fn fragment_glsl_blending(self, code: u32) -> Cow<'static, str> {
-        let source = self.fragment_glsl();
-        if !self.destination.reads() {
-            return Cow::Borrowed(source);
+    pub fn fragment_glsl_with(self, mode: Option<u32>, two_stops: bool) -> Cow<'static, str> {
+        let mut source = Cow::Borrowed(self.fragment_glsl());
+        for (stands, value) in self.given(mode, two_stops) {
+            source = Cow::Owned(source.replace(&stands.to_string(), &value.to_string()));
         }
-        Cow::Owned(source.replace(&NO_MODE.to_string(), &code.to_string()))
+        source
     }
 }
 
@@ -229,11 +245,11 @@ mod tests {
     fn a_variant_that_blends_is_given_its_mode() {
         for variant in super::SolidVariant::every() {
             let (words, source) = (variant.spirv(), variant.fragment_glsl());
-            let given = variant.spirv_blending(22);
+            let given = variant.spirv_with(Some(22), false);
             let changed: Vec<_> = (0..words.len())
                 .filter(|i| words[*i] != given[*i])
                 .collect();
-            let given_source = variant.fragment_glsl_blending(22);
+            let given_source = variant.fragment_glsl_with(Some(22), false);
             assert_eq!(given.len(), words.len());
             if variant.destination.reads() {
                 assert_eq!(changed.len(), 1, "{variant:?}");
@@ -244,6 +260,34 @@ mod tests {
                 assert!(changed.is_empty(), "{variant:?}");
                 assert_eq!(given_source, source);
             }
+        }
+    }
+
+    /// The same for two stops, which a variant that draws gradients alone can
+    /// be given, and beside a mode.
+    #[test]
+    fn a_gradient_variant_can_be_given_two_stops() {
+        for variant in super::SolidVariant::every() {
+            let source = variant.fragment_glsl();
+            let words = variant.spirv();
+            let gradients = variant.draws_gradients_alone();
+            let any = super::ANY_STOPS;
+            assert_eq!(words.contains(&any), gradients, "{variant:?}");
+            assert_eq!(variant.spirv_with(None, false), words, "{variant:?}");
+            assert_eq!(variant.fragment_glsl_with(None, false), source);
+
+            let two = variant.spirv_with(None, true);
+            let changed: Vec<_> = (0..words.len()).filter(|i| words[*i] != two[*i]).collect();
+            assert_eq!(changed.len(), usize::from(gradients), "{variant:?}");
+            assert!(changed.iter().all(|i| two[*i] == 2), "{variant:?}");
+            let two_source = variant.fragment_glsl_with(None, true);
+            assert_eq!(two_source.contains("const int STOPS = 2;"), gradients);
+
+            let both = variant.spirv_with(Some(22), true);
+            assert!(!both.contains(&any) && !both.contains(&super::NO_MODE));
+            let both = variant.fragment_glsl_with(Some(22), true);
+            assert!(!both.contains(&any.to_string()));
+            assert!(!both.contains(&super::NO_MODE.to_string()));
         }
     }
 

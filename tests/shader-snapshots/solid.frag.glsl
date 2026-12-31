@@ -37,6 +37,7 @@ const bool TINT_BLENDS = true;
 const bool DST_READ = true;
 const bool DST_SAMPLED = false;
 const int DST_MODE = 32;
+const int STOPS = 4;
 
 layout(std140) uniform Paint_block_0Fragment { Paint _group_1_binding_0_fs; };
 
@@ -961,6 +962,10 @@ vec4 plain_image(vec3 clip_8) {
     return ((texel_3 * vec4((tint_5.xyz * tint_5.w), tint_5.w)) * _e35);
 }
 
+bool has_more_than_two(int given_1) {
+    return (given_1 != 2);
+}
+
 vec4 simple_gradient(vec3 clip_9) {
     vec4 lower = vec4(0.0);
     vec4 upper = vec4(0.0);
@@ -979,25 +984,27 @@ vec4 simple_gradient(vec3 clip_9) {
     lower = first_stop;
     upper = second_stop;
     ends = offsets.xy;
-    float _e48 = _group_1_binding_0_fs.params.x;
-    if (((_e48 > 2.5) && (t_6 >= offsets.y))) {
+    bool _e46 = has_more_than_two(STOPS);
+    float _e50 = _group_1_binding_0_fs.params.x;
+    if (((_e46 && (_e50 > 2.5)) && (t_6 >= offsets.y))) {
         lower = second_stop;
         upper = third_stop;
         ends = offsets.yz;
     }
-    float _e58 = _group_1_binding_0_fs.params.x;
-    if (((_e58 > 3.5) && (t_6 >= offsets.z))) {
+    bool _e59 = has_more_than_two(STOPS);
+    float _e63 = _group_1_binding_0_fs.params.x;
+    if (((_e59 && (_e63 > 3.5)) && (t_6 >= offsets.z))) {
         lower = third_stop;
         upper = fourth_stop;
         ends = offsets.zw;
     }
-    float _e66 = ends.x;
-    float _e69 = ends.y;
-    float _e71 = ends.x;
-    float local_1 = clamp(((t_6 - _e66) / max((_e69 - _e71), 1e-6)), 0.0, 1.0);
-    vec4 _e79 = lower;
-    vec4 _e80 = upper;
-    vec4 color_5 = mix(_e79, _e80, local_1);
+    float _e72 = ends.x;
+    float _e75 = ends.y;
+    float _e77 = ends.x;
+    float local_1 = clamp(((t_6 - _e72) / max((_e75 - _e77), 1e-6)), 0.0, 1.0);
+    vec4 _e85 = lower;
+    vec4 _e86 = upper;
+    vec4 color_5 = mix(_e85, _e86, local_1);
     return vec4((color_5.xyz * color_5.w), color_5.w);
 }
 

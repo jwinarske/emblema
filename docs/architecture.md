@@ -2272,7 +2272,9 @@ covers that case at one sample and at four.
 
 Pipelines are compiled **lazily, on first use**, not at context creation: each
 submission walks its draws and ensures a pipeline for every distinct
-`(format, program, blend, samples, stencil, role, shader variant)`, and they are
+`(format, program, blend, samples, stencil, role, shader variant)`, with what the
+shader is built for (the mode it blends by, two stops alone) and whether the blend
+unit takes an opaque target's factors, and they are
 kept in a `HashMap` for the life of the context.
 
 Every one is built through a `VkPipelineCache` the context makes at its first use
@@ -2312,7 +2314,7 @@ A variant that reads what is under it blends by one mode, and its pipeline is ke
 by that mode too (`BatchDraw::shader_blend`). The translations are not
 multiplied by fifteen for it: they hold a number that is no mode
 (`NO_MODE`), and a backend puts the draw's in its place as it builds the pipeline
-(`SolidVariant::spirv_blending`), after which the driver drops the other modes.
+(`SolidVariant::spirv_with`), after which the driver drops the other modes.
 A shader given none reads the draw's from its paint, as every one did before
 0.10.1, so crates of the two versions draw right together. V3D runs both sides of
 nearly every branch, so a Raspberry Pi 5 ran 816 instructions a pixel to blend one
@@ -2321,6 +2323,12 @@ mode took it 33 ms to compile for one color and 170 ms with the core, and with
 one mode about 8 and 71. So the first draw in a mode waits for less than the first
 in any did, and an application that draws with many waits for more in all, a
 mode at a time.
+
+A pipeline for the commonest gradients is told the same way whether they have two
+stops (`BatchDraw::draws_two_stops`, `ANY_STOPS`), as most have. Without what a
+third and a fourth need it is 79 instructions a pixel there where it was 122. Not
+on GLES under `keep-uniform-arrays`, for a program that reads two stops reads a
+part of an array, nor for a gradient the shader blends with what is under it.
 
 That first use is a frame, and on some drivers it is where the shader is
 compiled. Until 2026-11-13 every pipeline compiled the whole shader, and a
@@ -2331,13 +2339,13 @@ at one and four, and on the RK3566 0.27 s and 0.5 to 0.58 s through Vulkan and
 0.33 s through GLES; a variant a frame
 never draws with is never compiled. `prepare_pipelines(format, samples)` builds
 the source-over pipeline with the one-color variant, the core one and the
-gradient one, each at one sample and at `samples`, with no stencil and with one, and the two a clip's mask is drawn with, before
+gradient one, that one for two stops and for any, each at one sample and at `samples`, with no stencil and with one, and the two a clip's mask is drawn with, before
 any frame. A mask's are built with `Src`, the blend a canvas draws one with:
 until 2026-11-19 they were built source-over, which no canvas asked for, and
 its first clip built its own two. Building every key instead would cost
 lavapipe, which compiles each pipeline afresh at about 26 ms, seconds a context
 for keys most frames never use. The GLES backend links the programs
-of those three variants.
+of those three variants, two for the gradients.
 
 What else a first screen draws with is its application's to know, and
 `prepare_variant(format, samples, variant)` builds one more variant's
