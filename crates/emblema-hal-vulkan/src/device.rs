@@ -915,6 +915,8 @@ pub struct VulkanContext {
     /// Whether a clip's mask has a fragment stage all the same; see
     /// [`Workaround::ShadeStencilMasks`].
     pub(crate) shades_masks: bool,
+    /// See [`Workaround::RefuseCopiesOntoTiles`].
+    pub(crate) refuses_copies_onto_tiles: bool,
     /// Recorded and not submitted: the next submission takes them. See
     /// `crate::recorded`. In a cell because some submissions have the context
     /// shared.
@@ -1476,6 +1478,7 @@ impl VulkanContext {
             vertex_reads_render_targets: !on(Workaround::RefuseVertexReadsOfTargets),
             samples_destination: on(Workaround::SampleDestination),
             shades_masks: on(Workaround::ShadeStencilMasks),
+            refuses_copies_onto_tiles: on(Workaround::RefuseCopiesOntoTiles),
             pending: Default::default(),
             untold: Default::default(),
             submitted: Default::default(),
@@ -2163,7 +2166,7 @@ impl VulkanContext {
     /// How many submissions this context has made to its queue.
     ///
     /// For a caller counting what a frame costs: one with layers is one, unless
-    /// they are multisampled or clipped and of more than nine sizes.
+    /// they are multisampled or clipped and of more than eleven sizes.
     pub fn submissions(&self) -> u64 {
         self.submitted.get()
     }
@@ -2965,7 +2968,7 @@ impl VulkanContext {
     /// Free the multisample and stencil buffers and the upload and readback
     /// buffers kept between submissions, and the descriptor pools.
     ///
-    /// A context keeps those the last frame used, up to nine of each, since a
+    /// A context keeps those the last frame used, up to eleven of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60
     /// submissions have finished without over at least a second, unless it is
     /// held ([`Self::hold_pass_buffers`]). Where the device has no lazily allocated memory for them they are the largest
@@ -3738,6 +3741,9 @@ mod tests {
         let each: &[(Workaround, Done)] = &[
             (Workaround::SampleDestination, |c| c.samples_destination),
             (Workaround::ShadeStencilMasks, |c| c.shades_masks),
+            (Workaround::RefuseCopiesOntoTiles, |c| {
+                c.refuses_copies_onto_tiles
+            }),
             (Workaround::AvoidMixedBlendFactors, |c| {
                 !c.capabilities().mixed_blend_factors
             }),

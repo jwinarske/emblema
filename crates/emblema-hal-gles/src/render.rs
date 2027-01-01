@@ -827,6 +827,43 @@ impl GlesContext {
                 ),
             });
         }
+        self.copy_at(source, target, [0, 0])
+    }
+
+    /// Copy all of `source` into `target` from its pixel `at` on, and keep the
+    /// rest of it. The two are of one format, and `source` lies inside
+    /// `target` there. As with [`Self::copy_texture`], the smaller levels of
+    /// `target`, where it has any, are made again.
+    pub fn copy_into(
+        &mut self,
+        source: &GlesTexture,
+        target: &mut GlesTexture,
+        at: [u32; 2],
+    ) -> Result<()> {
+        if !source.extent.fits_in(target.extent, at) || source.format != target.format {
+            return Err(Error::Backend {
+                backend: "gles",
+                detail: format!(
+                    "a copy from a {}x{} {:?} texture to {at:?} of a {}x{} {:?} one",
+                    source.extent.width,
+                    source.extent.height,
+                    source.format,
+                    target.extent.width,
+                    target.extent.height,
+                    target.format
+                ),
+            });
+        }
+        self.copy_at(source, target, at)
+    }
+
+    /// The copy itself, of what the callers above have checked.
+    fn copy_at(
+        &mut self,
+        source: &GlesTexture,
+        target: &mut GlesTexture,
+        at: [u32; 2],
+    ) -> Result<()> {
         if source.extent.area() == 0 {
             return Ok(());
         }
@@ -847,8 +884,8 @@ impl GlesContext {
             gl.copy_tex_sub_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                0,
-                0,
+                at[0] as i32,
+                at[1] as i32,
                 0,
                 0,
                 source.extent.width as i32,

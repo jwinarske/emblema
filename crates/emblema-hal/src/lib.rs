@@ -69,8 +69,8 @@ compile_error!(
 );
 
 pub use batch::{
-    Batch, BatchDraw, ClipRole, ClipState, DestinationRegion, EffectBlock, Replay, SampledTexture,
-    Vertex,
+    Batch, BatchDraw, ClipRole, ClipState, DestinationRegion, EffectBlock, Landing, Replay,
+    SampledTexture, Vertex,
 };
 pub use blend::{BlendFactor, BlendFactors, BlendMode};
 pub use capabilities::{
@@ -294,6 +294,29 @@ pub trait HalContext {
         target: &mut <Self::Hal as Hal>::Texture,
     ) -> Result<()> {
         self.copy_texture(source, target)
+    }
+
+    /// Copy all of `source` into a part of `target`, whose first pixel there
+    /// is `at`, on the terms of [`Self::record_copy_texture`]. The rest of
+    /// `target` is kept.
+    ///
+    /// The two are of one format, and `source` lies inside `target` there. A
+    /// backend may refuse an `at` other than the first pixel where both of its
+    /// coordinates are multiples of eight, which a driver may get wrong
+    /// ([`workarounds::Workaround::RefuseCopiesOntoTiles`]).
+    ///
+    /// What puts back a pass that drew only the part of a picture it changes
+    /// ([`Batch::lands`]).
+    ///
+    /// The default refuses, there being nothing else here to do it with.
+    fn record_copy_into(
+        &mut self,
+        source: &<Self::Hal as Hal>::Texture,
+        target: &mut <Self::Hal as Hal>::Texture,
+        at: [u32; 2],
+    ) -> Result<()> {
+        let _ = (source, target, at);
+        Err(Error::Unsupported("copying into a part of a texture"))
     }
 
     /// Submit whatever is recorded and wait for it. Needed only where nothing

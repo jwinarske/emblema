@@ -937,6 +937,21 @@ pub struct Batch {
     last_color: Option<[f32; 4]>,
     /// See [`Self::keep_colors_in_materials`].
     colors_in_materials: bool,
+    /// See [`Self::note_redraw`].
+    redraws: Option<u32>,
+    /// See [`Self::lands`].
+    lands: Option<Landing>,
+}
+
+/// Where what a pass drew belongs, which drew only a part of a picture: see
+/// [`Batch::lands`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Landing {
+    /// The texture slot of the pass that holds the picture.
+    pub slot: u32,
+    /// The picture's pixel at this pass's first.
+    pub at: [u32; 2],
 }
 
 /// What [`Batch::within`] takes, or may.
@@ -1270,6 +1285,85 @@ impl Batch {
     pub fn note_copy(&mut self, mark: usize) {
         self.forget_destination();
         self.since_copy = Some(SinceCopy::new(Some(mark)));
+    }
+
+    /// Say that the first draw puts back the whole of the picture in texture
+    /// slot `slot`, pixel for pixel, for the draws after it to go on from.
+    pub fn note_redraw(&mut self, slot: u32) {
+        self.redraws = Some(slot);
+    }
+
+    /// The slot [`Self::note_redraw`] was told of, and the box, in pixels of
+    /// a target of `extent`, outside which the finished pass leaves that
+    /// picture as it was.
+    ///
+    /// `None` where there is no such draw, where culling has narrowed it or
+    /// taken it out, where the place of another draw is not known, where one
+    /// reads the picture anywhere but under itself, which a texture holding
+    /// only the box would not serve, or where one runs a caller's program,
+    /// which may ask for its pixel's place in the target.
+    pub fn changes_only(&self, extent: Extent2D) -> Option<(u32, Scissor)> {
+        let slot = self.redraws?;
+        let (first, rest) = self.draws.split_first()?;
+        let whole = first.clip.is_none()
+            && first.stencil == ClipState::UNCLIPPED
+            && first.blend == BlendMode::Src
+            && first.material.texture_slots()[0] == Some(slot);
+        if !whole {
+            return None;
+        }
+        let all = Scissor::covering(extent);
+        // The box of each clip in force, by its level.
+        let mut open: Vec<Scissor> = Vec::new();
+        let mut changed: Option<Scissor> = None;
+        for (index, draw) in rest.iter().enumerate() {
+            let runs = matches!(draw.material, Material::Runtime { .. });
+            if runs || draw.material.texture_slots().contains(&Some(slot)) {
+                return None;
+            }
+            let own = draw.clip.unwrap_or(all);
+            let level = draw.stencil.reference as usize;
+            if draw.stencil.role == ClipRole::Narrow {
+                let over = self.reach_of(index + 1, extent).unwrap_or(all);
+                open.truncate(level);
+                open.push(over.intersect(own));
+                continue;
+            }
+            if !draw.stencil.role.writes_color() {
+                continue;
+            }
+            let mut over = self.reach_of(index + 1, extent)?.intersect(own);
+            for clip in open.iter().take(level) {
+                over = over.intersect(*clip);
+            }
+            if over.is_empty() {
+                continue;
+            }
+            changed = Some(changed.map_or(over, |b| {
+                let (x, y) = (b.x.min(over.x), b.y.min(over.y));
+                let right = b.right().max(over.right());
+                let bottom = b.bottom().max(over.bottom());
+                Scissor::new(x, y, right - x, bottom - y)
+            }));
+        }
+        Some((slot, changed?))
+    }
+
+    /// Say that the pass's target holds only a part of the picture in texture
+    /// slot `slot`, from its pixel `at` on; see [`Self::lands`].
+    pub fn land_in(&mut self, slot: u32, at: [u32; 2]) {
+        self.lands = Some(Landing { slot, at });
+    }
+
+    /// Where what this pass drew belongs, if its target is only a part of a
+    /// picture an earlier pass finished.
+    ///
+    /// Whoever runs the pass then copies its target into that picture there
+    /// ([`crate::HalContext::record_copy_into`]), and the result is what
+    /// later passes read by this pass's place among them. Nothing reads the
+    /// earlier picture after that.
+    pub fn lands(&self) -> Option<Landing> {
+        self.lands
     }
 
     /// The mark of the copy [`Self::note_copy`] was told of, where it still
@@ -1645,6 +1739,8 @@ impl Batch {
         self.onto_opaque = false;
         self.forget_destination();
         self.since_copy = None;
+        self.redraws = None;
+        self.lands = None;
     }
 
     /// Stop handing out the slot [`Self::read_destination_from`] named: what
@@ -1823,6 +1919,13 @@ impl Batch {
         for draw in &mut self.draws {
             draw.dither_from = from;
         }
+    }
+
+    /// What [`Self::set_dither_from`] was last given, past a multiple of eight.
+    pub fn dither_corner(&self) -> [f32; 2] {
+        self.draws
+            .first()
+            .map_or([0.0; 2], |draw| draw.dither_from.map(f32::from))
     }
 
     /// Confine every draw to `into`, a box of the target's pixels, where the
@@ -2430,6 +2533,120 @@ mod tests {
     use super::*;
 
     const TRI: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+
+    /// What a pass changes is where its draws after the redraw land, and is
+    /// not told where the picture would not do as a part.
+    #[test]
+    fn what_a_pass_changes_is_told_only_where_a_part_would_serve() {
+        use crate::material::{Sampling, TileMode};
+        const SIZE: Extent2D = Extent2D::new(64, 64);
+        let picture = |slot| Material::Image {
+            to_local: [0.0; 12],
+            slot,
+            alpha: 1.0,
+            tile: [TileMode::Clamp; 2],
+            sampling: Sampling::Linear,
+            source: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0; 4],
+        };
+        let push = |batch: &mut Batch, at, side, material, blend, clip| {
+            let none = ColorFilter::None;
+            batch
+                .push_with(
+                    &square(at, side),
+                    &[0, 1, 2],
+                    material,
+                    none,
+                    blend,
+                    clip,
+                    ClipState::UNCLIPPED,
+                )
+                .expect("push");
+        };
+        let begun = |clip| {
+            let mut batch = Batch::new();
+            push(
+                &mut batch,
+                [-1.0, -1.0],
+                2.0,
+                picture(3),
+                BlendMode::Src,
+                clip,
+            );
+            batch.note_redraw(3);
+            batch
+        };
+        let over = BlendMode::SrcOver;
+        let small = |batch: &mut Batch, material| {
+            push(batch, [0.0, 0.0], 0.5, material, over, None);
+        };
+
+        let mut batch = begun(None);
+        assert_eq!(batch.changes_only(SIZE), None, "nothing after it");
+        small(&mut batch, picture(2));
+        let changed = Scissor::new(32, 16, 16, 16);
+        assert_eq!(batch.changes_only(SIZE), Some((3, changed)));
+
+        // The picture itself, read by a draw that may look anywhere in it.
+        let mut batch = begun(None);
+        small(&mut batch, picture(3));
+        assert_eq!(batch.changes_only(SIZE), None, "read again");
+
+        // A redraw of a part, as culling leaves one.
+        let mut batch = begun(Some(Scissor::new(0, 0, 64, 40)));
+        small(&mut batch, picture(2));
+        assert_eq!(batch.changes_only(SIZE), None, "a redraw narrowed");
+
+        // A caller's program, which may ask where its pixel is.
+        let mut batch = begun(None);
+        let program = Material::Runtime {
+            program: 0,
+            uniforms: Vec::new(),
+            to_local: [0.0; 12],
+            textures: [None; crate::MAX_EFFECT_TEXTURES],
+            sampling: Sampling::Linear,
+        };
+        small(&mut batch, program);
+        assert_eq!(batch.changes_only(SIZE), None, "a program");
+
+        // Under clips: each draw by those in force where it stands, an undone
+        // one no longer counting.
+        let at = |role, reference| ClipState { role, reference };
+        let step = |batch: &mut Batch, corner: [f32; 2], side, state| {
+            let none = ColorFilter::None;
+            batch
+                .push_with(
+                    &square(corner, side),
+                    &[0, 1, 2],
+                    picture(2),
+                    none,
+                    over,
+                    None,
+                    state,
+                )
+                .expect("push");
+        };
+        let all = ([-1.0, -1.0], 2.0);
+        let mut batch = begun(None);
+        step(&mut batch, [-1.0, 0.5], 0.5, at(ClipRole::Narrow, 0));
+        step(&mut batch, all.0, all.1, at(ClipRole::Content, 1));
+        let first = Scissor::new(0, 0, 16, 16);
+        assert_eq!(batch.changes_only(SIZE), Some((3, first)));
+        step(&mut batch, [-1.0, 0.5], 0.5, at(ClipRole::Widen, 1));
+        step(&mut batch, [0.0, 0.5], 0.5, at(ClipRole::Narrow, 0));
+        step(&mut batch, [0.0, 0.75], 0.25, at(ClipRole::Narrow, 1));
+        step(&mut batch, all.0, all.1, at(ClipRole::Content, 2));
+        let both = Scissor::new(0, 0, 40, 16);
+        assert_eq!(batch.changes_only(SIZE), Some((3, both)));
+
+        // A draw whose place is not known.
+        let mut batch = begun(None);
+        small(&mut batch, picture(2));
+        small(&mut batch, picture(1));
+        assert_eq!(batch.changes_only(SIZE), Some((3, changed)));
+        batch.reaches[1] = None;
+        assert_eq!(batch.changes_only(SIZE), None, "a draw anywhere");
+    }
 
     /// A square of `side` in clip space with its low corner at `at`.
     fn square(at: [f32; 2], side: f32) -> [[f32; 2]; 3] {
