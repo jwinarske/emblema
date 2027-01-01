@@ -20349,11 +20349,14 @@ fn a_context_holds_memory_blocks_where_its_backend_places_memory() {
             // What it has is what it holds, and the most it has had (#562).
             assert_eq!(ctx.memory_blocks(), Some(asked));
             assert_eq!(ctx.memory_blocks_peak(), Some(asked));
+            // And nothing is in any of it.
+            assert_eq!(ctx.memory_blocks_used_peak(), Some(HeldBlocks::default()));
         }
         None => {
             assert_eq!(ctx.backend(), emblema::Backend::Gles);
             assert_eq!(ctx.memory_blocks(), None);
             assert_eq!(ctx.memory_blocks_peak(), None);
+            assert_eq!(ctx.memory_blocks_used_peak(), None);
         }
     }
     // Nothing is kept of uploads yet, and giving that back is no error on

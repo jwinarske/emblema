@@ -434,7 +434,7 @@ fn a_block_beyond_those_held_is_given_back() {
     assert_eq!(ctx.hold_memory_blocks(asked).expect("held"), asked);
     let held = ctx.memory_reserved();
     assert_eq!(held, 16 * MIB);
-    // 3 MiB each: two to a block beside the pin, so six take three blocks.
+    // 3 MiB each: two to a block, so six take three blocks.
     let desc = TextureDescriptor::offscreen(Extent2D::new(1024, 768), PixelFormat::Rgba8Unorm);
     let textures: Vec<_> = (0..6)
         .map(|_| ctx.create_texture(&desc).expect("texture"))
@@ -484,8 +484,7 @@ fn held_blocks_are_bounded_and_survive_a_recovery() {
 }
 
 /// Held on a context with textures live: as many blocks are held as asked,
-/// one of them perhaps a block the textures are in, and they stay when the
-/// textures go.
+/// those the textures are in among them, and they stay when the textures go.
 #[test]
 fn blocks_are_held_on_a_context_already_in_use() {
     use emblema_hal::HeldBlocks;
@@ -511,10 +510,11 @@ fn blocks_are_held_on_a_context_already_in_use() {
     let kept = ctx.create_texture(&small).expect("texture");
 
     let three = HeldBlocks { device: 3, host: 1 };
+    let peak = ctx.memory_reserved_peak();
     assert_eq!(ctx.hold_memory_blocks(three).expect("held"), three);
     let reserved = ctx.memory_reserved();
-    // The call may have taken more while it ran than it ended with.
-    assert!(ctx.memory_reserved_peak() >= reserved);
+    // And the call took no more while it ran than it ended with.
+    assert_eq!(ctx.memory_reserved_peak(), peak.max(reserved));
     ctx.destroy_texture(kept);
     // Four held blocks at least, and nothing given back that was held.
     assert!(ctx.memory_reserved() >= 4 * 8 * MIB, "{reserved}");

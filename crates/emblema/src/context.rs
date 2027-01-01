@@ -127,14 +127,29 @@ impl Context {
 
     /// The most memory blocks of each kind the context has had at once since
     /// it was made or last recovered, held ones among them and memory an
-    /// image or a buffer has to itself not: what to pass to
-    /// [`Self::hold_memory_blocks`] on a later run, which may then say one
-    /// more, a held block having a little less room. `None` on a backend
-    /// whose driver places memory itself.
+    /// image or a buffer has to itself not. What to hold on a later run is
+    /// [`Self::memory_blocks_used_peak`]: this one never says fewer than are
+    /// held. `None` on a backend whose driver places memory itself.
     pub fn memory_blocks_peak(&self) -> Option<HeldBlocks> {
         match self {
             #[cfg(feature = "vulkan")]
             Self::Vulkan(ctx) => Some(ctx.memory_blocks_peak()),
+            #[cfg(feature = "gles")]
+            Self::Gles(_) => None,
+        }
+    }
+
+    /// The most memory blocks of each kind that have had something in them
+    /// at once since the context was made or last recovered: what to pass to
+    /// [`Self::hold_memory_blocks`] on a later run. Held ones nothing was
+    /// placed in are not among them, so a run that needed fewer than it held
+    /// says fewer. Where textures and uploads share one kind of memory, `host`
+    /// is what the two together needed beyond `device`. `None` on a backend
+    /// whose driver places memory itself.
+    pub fn memory_blocks_used_peak(&self) -> Option<HeldBlocks> {
+        match self {
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(ctx) => Some(ctx.memory_blocks_used_peak()),
             #[cfg(feature = "gles")]
             Self::Gles(_) => None,
         }
@@ -183,16 +198,20 @@ impl Context {
         }
     }
 
-    /// Hold this many memory blocks of each kind, made now and kept while
-    /// nothing is in them, so that no frame is the one that makes them;
-    /// returns what is held after. For once the context is made, with what
-    /// [`Self::memory_blocks_peak`] said at the end of an earlier run. `None` on a backend whose driver
-    /// places memory itself, where there is nothing to hold.
+    /// Have at least this many memory blocks of each kind, those in use among
+    /// them: the missing ones are made now and kept while nothing is in them,
+    /// so that no frame is the one that makes them. Returns what is held
+    /// after. For once the context is made, with what
+    /// [`Self::memory_blocks_used_peak`] said at the end of an earlier run.
+    /// `None` on a backend whose driver places memory itself, where there is
+    /// nothing to hold.
     ///
     /// `emblema_hal_vulkan::VulkanContext::hold_memory_blocks` has the rest:
     /// what still takes memory in a frame, that fewer are held where the
-    /// driver has no memory for more, that a count is held to 64, and that a
-    /// held block counts as reserved.
+    /// driver has no memory for more, that a count is held to 64 and
+    /// the blocks of one heap to half of it, that a
+    /// held block counts as reserved, and that one with nothing in it goes
+    /// back where the driver is out of memory for something else.
     pub fn hold_memory_blocks(&mut self, blocks: HeldBlocks) -> Result<Option<HeldBlocks>> {
         match self {
             #[cfg(feature = "vulkan")]

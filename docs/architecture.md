@@ -2281,6 +2281,16 @@ in place of the driver's `vkAllocateMemory` and `vkFreeMemory` (`emptied.rs`):
 the block it frees is set aside there, and is what it gets when it next asks
 for one of that size and type. What goes where in a block is as it was.
 
+Blocks an application holds (`hold_memory_blocks`) wait in the same place. Each
+missing one is a block made there ahead of need, and as many of those the
+allocator frees are kept as leave the device with the count asked for. They used
+to be kept by a small allocation in each, which took 64 KiB of it, and which the
+allocator could place in a block other than the one just made, so that raising
+the count by one could make two. Where a heap is out of memory those with
+nothing in them go one by one until there is room. `memory_blocks_used_peak` is
+what a later run is to hold: the most blocks that had something in them, which
+holding more does not change.
+
 A pass's descriptor pools are kept as well, with their sets, as many as were
 lately in use at once: making one takes Qualcomm's driver on a Snapdragon X 125
 microseconds, and a frame of 14 passes made 15. Every binding of a set is

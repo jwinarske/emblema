@@ -41,6 +41,21 @@ refused there: one texel or block by itself in the last corner of a large textur
 begins on a tile, and between compressed textures a part that takes in a block cut short by the
 edge, which the driver left out. The workaround is `split-copies-onto-tiles`, on for that driver.
 
+**How many memory blocks a run used can be told from how many it held.**
+`memory_blocks_peak` counts a held block whether or not anything was ever in it, so a
+program that held what its last run said held it for good. `memory_blocks_used_peak`, on
+`Context` and `VulkanContext`, leaves those out and is what to pass to `hold_memory_blocks`
+on a later run; `VulkanContext::memory_blocks_used` is how many there are now.
+
+**Holding memory blocks costs one allocation for each.** `hold_memory_blocks` on a context
+in use could make two blocks to hold one more, or make one and hold none. It now has at
+least as many as asked, those in use among them, and makes only what is missing, so a
+program can also raise the count by one between frames. A held block had 64 KiB nothing
+else could use, and now has none. Where the driver has no memory for something else, an
+image too large for a block perhaps, held blocks with nothing in them are given back one by
+one until it has; `VulkanContext::release_empty_blocks` gives them all back. Held blocks
+take no more than half of a heap.
+
 **A memory block that empties is kept for the next frame.** A block was given back to the
 driver as soon as nothing was in it, unless it was the last of its kind, so a frame whose
 textures took one block more than what lives between frames had one made and freed every

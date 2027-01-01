@@ -325,8 +325,10 @@ impl PassBufferWatch {
 }
 
 /// How many blocks of each of [`MemoryBlocks`]' two kinds a backend is asked
-/// to hold, or holds: made at once and not given back when nothing is in
-/// them, so that no frame is the one that has to make them.
+/// to hold, or holds: at least that many in all, the missing ones made at
+/// once and none given back when nothing is in them, so that no frame is the
+/// one that has to make them. Only where there is no memory left for something
+/// else do they go back.
 ///
 /// A held block is taken from the driver whether anything uses it or not,
 /// and counts in what the backend reports as reserved.

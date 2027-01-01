@@ -1,4 +1,5 @@
-//! Memory blocks with nothing in them, kept for the next frame.
+//! Memory blocks with nothing in them, kept for the next frame, or held for
+//! as long as the application asks (`held.rs`).
 //!
 //! The allocator gives a block back to the driver once nothing is in it,
 //! unless it is the last of its memory type. Where a frame's textures need
@@ -11,6 +12,11 @@
 //! and is what it gets when it next asks for one of that type. To the
 //! allocator it is a new block, so what goes where in one is as it was. It
 //! has unmapped the memory by then, and maps it again.
+//!
+//! Blocks to hold are the same: made here ahead of need, they wait until the
+//! allocator asks, and as many are kept when it frees them as leaves the
+//! device with what it is to have. Where the driver is out of memory they go
+//! one by one, until it has enough.
 //!
 //! The driver's functions are told no more than the device, so what is kept
 //! is found by that, in a table of the process. Its lock is held for a look
@@ -26,9 +32,6 @@ use ash::vk;
 /// animation that needs one more than the last, comes back within seconds.
 pub(crate) const EMPTIED_TIME: Duration = Duration::from_secs(10);
 
-/// What a block is made with, and so which request it can answer.
-type Made = (u64, u32);
-
 /// The devices contexts are using, each with one allocator.
 static DEVICES: Mutex<Option<HashMap<vk::Device, Blocks>>> = Mutex::new(None);
 
@@ -36,21 +39,81 @@ fn devices() -> MutexGuard<'static, Option<HashMap<vk::Device, Blocks>>> {
     DEVICES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A memory type, and the blocks there are of it.
+#[derive(Default)]
+pub(crate) struct Type {
+    /// The size the allocator makes blocks in.
+    block: u64,
+    /// The heap its memory is from, and how large that is.
+    heap: u32,
+    heap_size: u64,
+    /// How many there are, those the allocator has among them.
+    there: u32,
+    /// How many there are to be at least.
+    wanted: u32,
+    /// The ones the allocator does not have: what it gave back, the last of
+    /// them last, and what was made ahead. No more than one beyond what is
+    /// wanted.
+    kept: Vec<vk::DeviceMemory>,
+    /// When there last came to be one beyond what is wanted.
+    since: Option<Instant>,
+}
+
+impl Type {
+    /// One the allocator makes blocks of `block` bytes of, from heap `heap`
+    /// of `heap_size` bytes.
+    pub(crate) fn new(block: u64, heap: u32, heap_size: u64) -> Self {
+        Self {
+            block,
+            heap,
+            heap_size,
+            ..Self::default()
+        }
+    }
+
+    /// How many blocks are kept beyond what is wanted.
+    fn beyond(&self) -> u32 {
+        let kept = self.kept.len() as u32;
+        kept.saturating_sub(self.wanted.saturating_sub(self.there - kept))
+    }
+
+    /// Takes a block that is kept out, to give it back to the driver.
+    fn give_up(&mut self) -> Option<vk::DeviceMemory> {
+        let memory = self.kept.pop()?;
+        self.there -= 1;
+        Some(memory)
+    }
+}
+
 /// What is known of one device's blocks.
 struct Blocks {
     allocate: vk::PFN_vkAllocateMemory,
     free: vk::PFN_vkFreeMemory,
-    /// The size the allocator makes blocks in, by memory type.
-    sizes: [u64; vk::MAX_MEMORY_TYPES],
-    /// Every block it has or that is kept.
-    made: HashMap<vk::DeviceMemory, Made>,
-    /// The ones it gave back, no two of a memory type.
-    kept: Vec<(vk::DeviceMemory, Made, Instant)>,
-    /// Whether more are to be kept.
+    /// By the number of the memory type, as many as the device has.
+    types: Vec<Type>,
+    /// The type of every block there is.
+    made: HashMap<vk::DeviceMemory, u32>,
+    /// Whether any are to be kept.
     keeping: bool,
     /// How often the driver was asked for one.
     #[cfg(test)]
     asked: u32,
+}
+
+impl Blocks {
+    /// What a block is called with, and so which request one can answer: of a
+    /// block's size, and nothing chained, which is memory for one image or
+    /// with an address.
+    fn of_a_block(&mut self, asked: &vk::MemoryAllocateInfo<'_>) -> Option<&mut Type> {
+        let of = self.types.get_mut(asked.memory_type_index as usize)?;
+        (asked.p_next.is_null() && asked.allocation_size == of.block).then_some(of)
+    }
+}
+
+fn with<T>(device: vk::Device, body: impl FnOnce(&mut Blocks) -> T) -> Option<T> {
+    let mut devices = devices();
+    let blocks = devices.as_mut().and_then(|all| all.get_mut(&device));
+    blocks.map(body)
 }
 
 unsafe extern "system" fn allocate_memory(
@@ -61,51 +124,46 @@ unsafe extern "system" fn allocate_memory(
 ) -> vk::Result {
     // SAFETY: the caller's structure, valid for the call.
     let asked = unsafe { &*info };
-    let made = (asked.allocation_size, asked.memory_type_index);
-    let allocate = {
-        let mut devices = devices();
-        let Some(blocks) = devices.as_mut().and_then(|all| all.get_mut(&device)) else {
-            // Only an allocator of a device in the table calls this.
-            return vk::Result::ERROR_UNKNOWN;
-        };
-        // What is chained is memory for one image, or with an address.
-        if asked.p_next.is_null() {
-            if let Some(at) = blocks.kept.iter().position(|kept| kept.1 == made) {
-                let (kept, ..) = blocks.kept.swap_remove(at);
-                // SAFETY: the caller's, to be written on success.
-                unsafe { memory.write(kept) };
-                return vk::Result::SUCCESS;
-            }
+    let found = with(device, |blocks| {
+        if let Some(kept) = blocks.of_a_block(asked).and_then(|of| of.kept.pop()) {
+            return Err(kept);
         }
         #[cfg(test)]
         {
             blocks.asked += 1;
         }
-        blocks.allocate
+        Ok(blocks.allocate)
+    });
+    let allocate = match found {
+        Some(Ok(allocate)) => allocate,
+        Some(Err(kept)) => {
+            // SAFETY: the caller's, to be written on success.
+            unsafe { memory.write(kept) };
+            return vk::Result::SUCCESS;
+        }
+        // Only an allocator of a device in the table calls this.
+        None => return vk::Result::ERROR_UNKNOWN,
     };
     // Not under the lock: a driver takes milliseconds over it, and another
     // context's allocator may be asking.
     // SAFETY: as this was called.
     let mut result = unsafe { allocate(device, info, callbacks, memory) };
-    // What is kept goes first. The context does the same once the allocator
-    // has failed, but for memory the host writes that one tries a slower type
-    // before it does.
-    if matches!(
-        result,
-        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
-    ) && give_back(device, |_| true)
-    {
+    // What is kept goes first, held or not: what was asked for had no use for
+    // it. The context gives back more once the allocator has failed, but for
+    // memory the host writes that one tries a slower type before it does.
+    while is_short(result) && make_way(device, asked.memory_type_index, asked.allocation_size) {
         // SAFETY: as this was called.
         result = unsafe { allocate(device, info, callbacks, memory) };
     }
-    if result == vk::Result::SUCCESS && asked.p_next.is_null() {
-        if let Some(blocks) = devices().as_mut().and_then(|all| all.get_mut(&device)) {
-            // Not memory for one thing larger than a block.
-            if blocks.sizes.get(made.1 as usize) == Some(&made.0) {
+    if result == vk::Result::SUCCESS {
+        with(device, |blocks| {
+            if let Some(of) = blocks.of_a_block(asked) {
+                of.there += 1;
                 // SAFETY: the driver has just written it.
-                blocks.made.insert(unsafe { memory.read() }, made);
+                let memory = unsafe { memory.read() };
+                blocks.made.insert(memory, asked.memory_type_index);
             }
-        }
+        });
     }
     result
 }
@@ -115,45 +173,71 @@ unsafe extern "system" fn free_memory(
     memory: vk::DeviceMemory,
     callbacks: *const vk::AllocationCallbacks<'_>,
 ) {
-    let free = {
-        let mut devices = devices();
-        let Some(blocks) = devices.as_mut().and_then(|all| all.get_mut(&device)) else {
-            return;
-        };
-        if let Some(made) = blocks.made.get(&memory).copied() {
-            if blocks.keeping && !blocks.kept.iter().any(|kept| kept.1 .1 == made.1) {
-                blocks.kept.push((memory, made, Instant::now()));
-                return;
+    let free = with(device, |blocks| {
+        let kind = blocks.made.get(&memory).copied();
+        if let Some(of) = kind.and_then(|kind| blocks.types.get_mut(kind as usize)) {
+            let before = of.beyond();
+            of.kept.push(memory);
+            if blocks.keeping && of.beyond() <= 1 {
+                // The time of the one beyond counts from when it was last of
+                // use, and not from when a block was last left.
+                if of.beyond() > before {
+                    of.since = Some(Instant::now());
+                }
+                return None;
             }
+            of.give_up();
             blocks.made.remove(&memory);
         }
-        blocks.free
-    };
-    // SAFETY: as this was called.
-    unsafe { free(device, memory, callbacks) };
+        Some(blocks.free)
+    });
+    if let Some(free) = free.flatten() {
+        // SAFETY: as this was called.
+        unsafe { free(device, memory, callbacks) };
+    }
 }
 
-/// Gives back to the driver what is kept of `device` and `which` picks by
-/// when it was. Whether there was any.
-fn give_back(device: vk::Device, which: impl Fn(Instant) -> bool) -> bool {
-    let (free, gone) = {
-        let mut devices = devices();
-        let Some(blocks) = devices.as_mut().and_then(|all| all.get_mut(&device)) else {
-            return false;
-        };
-        let (gone, kept): (Vec<_>, Vec<_>) = blocks.kept.drain(..).partition(|kept| which(kept.2));
-        blocks.kept = kept;
-        for (memory, ..) in &gone {
-            blocks.made.remove(memory);
-        }
-        (blocks.free, gone)
+/// Whether an answer of the driver's is that it has too little memory.
+pub(crate) fn is_short(answer: vk::Result) -> bool {
+    matches!(
+        answer,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
+/// Gives one kept block back of the heap memory type `kind` is of, for `size`
+/// bytes the driver had no room for: one beyond what is wanted if there is
+/// one, or one that is held. Whether there was one, and it may help: nothing
+/// makes room for more than the heap has.
+fn make_way(device: vk::Device, kind: u32, size: u64) -> bool {
+    give_back(device, |blocks| {
+        let heap = blocks.types.get(kind as usize)?;
+        let (heap, fits) = (heap.heap, size <= heap.heap_size);
+        let of = blocks.types.iter_mut();
+        of.filter(|of| fits && of.heap == heap && !of.kept.is_empty())
+            .max_by_key(|of| of.beyond())?
+            .give_up()
+    })
+}
+
+/// Gives back to the driver every kept block `next` takes out. Whether there
+/// was any; [`make_way`] asks for one.
+fn give_back(
+    device: vk::Device,
+    next: impl FnOnce(&mut Blocks) -> Option<vk::DeviceMemory>,
+) -> bool {
+    let gone = with(device, |blocks| {
+        let memory = next(blocks)?;
+        blocks.made.remove(&memory);
+        Some((blocks.free, memory))
+    });
+    let Some((free, memory)) = gone.flatten() else {
+        return false;
     };
-    for (memory, ..) in &gone {
-        // SAFETY: the device's own, which its allocator gave up, and the
-        // device is destroyed after the table forgets it.
-        unsafe { free(device, *memory, std::ptr::null()) };
-    }
-    !gone.is_empty()
+    // SAFETY: the device's own, which its allocator gave up or never had, and
+    // the device is destroyed after the table forgets it.
+    unsafe { free(device, memory, std::ptr::null()) };
+    true
 }
 
 /// The blocks of one context's allocator that are kept. Dropped after that
@@ -163,19 +247,15 @@ pub(crate) struct Emptied {
 }
 
 impl Emptied {
-    /// Starts keeping the blocks of `device`, which are of these `sizes` by
-    /// memory type, and returns the device for its allocator to use.
-    pub(crate) fn new(
-        device: &ash::Device,
-        sizes: [u64; vk::MAX_MEMORY_TYPES],
-    ) -> (Self, ash::Device) {
+    /// Starts keeping the blocks of `device`, which are of these `types`,
+    /// and returns the device for its allocator to use.
+    pub(crate) fn new(device: &ash::Device, types: Vec<Type>) -> (Self, ash::Device) {
         let mut first = device.fp_v1_0().clone();
         let blocks = Blocks {
             allocate: first.allocate_memory,
             free: first.free_memory,
-            sizes,
+            types,
             made: HashMap::new(),
-            kept: Vec::new(),
             keeping: true,
             #[cfg(test)]
             asked: 0,
@@ -198,38 +278,165 @@ impl Emptied {
         (emptied, through)
     }
 
-    /// What is kept, in bytes.
-    pub(crate) fn bytes(&self) -> u64 {
-        let devices = devices();
-        let blocks = devices.as_ref().and_then(|all| all.get(&self.device));
-        blocks.map_or(0, |blocks| blocks.kept.iter().map(|kept| kept.1 .0).sum())
+    fn with<T>(&self, body: impl FnOnce(&mut Blocks) -> T) -> Option<T> {
+        with(self.device, body)
     }
 
-    /// Gives back what has been kept for its time by `now`.
+    /// Gives back, one after another, a block of each type `goes` holds for.
+    /// Whether there was any.
+    fn give_back_where(&self, goes: impl Fn(&Type) -> bool) -> bool {
+        let next = |blocks: &mut Blocks| {
+            let of = blocks.types.iter_mut().find(|of| goes(of))?;
+            of.give_up()
+        };
+        let mut any = false;
+        while give_back(self.device, next) {
+            any = true;
+        }
+        any
+    }
+
+    /// How often the driver was asked for memory.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> u32 {
+        self.with(|blocks| blocks.asked).unwrap_or(0)
+    }
+
+    /// What is kept, in bytes.
+    pub(crate) fn bytes(&self) -> u64 {
+        let of = |of: &Type| of.kept.len() as u64 * of.block;
+        self.with(|blocks| blocks.types.iter().map(of).sum())
+            .unwrap_or(0)
+    }
+
+    /// Gives back what has been kept beyond what is wanted for its time by
+    /// `now`.
     pub(crate) fn age(&self, now: Instant) {
-        give_back(self.device, |since| {
-            now.saturating_duration_since(since) >= EMPTIED_TIME
+        self.give_back_where(|of| {
+            let since = of.since.unwrap_or(now);
+            of.beyond() > 0 && now.saturating_duration_since(since) >= EMPTIED_TIME
         });
     }
 
-    /// Gives all of it back. Whether there was any.
+    /// Gives back what is kept beyond what is wanted. Whether there was any.
     pub(crate) fn release(&self) -> bool {
-        give_back(self.device, |_| true)
+        self.give_back_where(|of| of.beyond() > 0)
+    }
+
+    /// Gives back what is wanted as well. That is not made again, but blocks
+    /// made later are kept in its place.
+    pub(crate) fn release_all(&self) -> bool {
+        self.give_back_where(|of| !of.kept.is_empty())
+    }
+
+    /// [`make_way`], for memory the context asks the driver for itself.
+    #[cfg(feature = "dma-buf")]
+    pub(crate) fn make_way(&self, kind: u32, size: u64) -> bool {
+        make_way(self.device, kind, size)
     }
 
     /// Gives all of it back, and from now on each block as it empties: for a
     /// device nothing more is drawn with.
     pub(crate) fn stop(&self) {
-        if let Some(blocks) = devices().as_mut().and_then(|all| all.get_mut(&self.device)) {
-            blocks.keeping = false;
+        self.with(|blocks| blocks.keeping = false);
+        self.release_all();
+    }
+
+    /// From now on, how many blocks of each type there are to be at least.
+    /// Makes none. Of a type fewer are wanted of than before, what is kept
+    /// beyond that goes back.
+    ///
+    /// Of the types of one heap no more than half of it holds: a count saved
+    /// by a run on another device, or damaged since, is not to take all there
+    /// is.
+    pub(crate) fn want(&self, wanted: impl Fn(u32) -> u32) {
+        let mut fewer = Vec::new();
+        let mut left = HashMap::new();
+        self.with(|blocks| {
+            for (kind, of) in (0..).zip(&mut blocks.types) {
+                let left = left.entry(of.heap).or_insert(of.heap_size / 2);
+                let wanted = u64::from(wanted(kind)).min(*left / of.block.max(1)) as u32;
+                *left -= u64::from(wanted) * of.block;
+                let before = std::mem::replace(&mut of.wanted, wanted);
+                fewer.extend((wanted < before).then_some(kind));
+            }
+        });
+        for kind in fewer {
+            let next = |blocks: &mut Blocks| {
+                let of = blocks.types.get_mut(kind as usize)?;
+                (of.beyond() > 0).then(|| of.give_up())?
+            };
+            while give_back(self.device, next) {}
         }
-        self.release();
+    }
+
+    /// The memory types fewer blocks are of than are wanted, and by how many.
+    pub(crate) fn missing(&self) -> Vec<(u32, u32)> {
+        let missing = |blocks: &mut Blocks| {
+            let of = (0..).zip(&blocks.types);
+            of.map(|(kind, of)| (kind, of.wanted.saturating_sub(of.there)))
+                .filter(|(_, count)| *count > 0)
+                .collect()
+        };
+        self.with(missing).unwrap_or_default()
+    }
+
+    /// How many blocks of a type there are, in use or kept.
+    pub(crate) fn there(&self, kind: u32) -> u32 {
+        let there = |blocks: &mut Blocks| blocks.types.get(kind as usize).map(|of| of.there);
+        self.with(there).flatten().unwrap_or(0)
+    }
+
+    /// How many blocks of a type there are to be at least.
+    pub(crate) fn wanted(&self, kind: u32) -> u32 {
+        let wanted = |blocks: &mut Blocks| blocks.types.get(kind as usize).map(|of| of.wanted);
+        self.with(wanted).flatten().unwrap_or(0)
+    }
+
+    /// The memory type `memory` is a block of, if it is one.
+    pub(crate) fn type_of(&self, memory: vk::DeviceMemory) -> Option<u32> {
+        self.with(|blocks| blocks.made.get(&memory).copied())
+            .flatten()
+    }
+
+    /// Makes a block of a type, to be kept until the allocator asks for one.
+    /// Whether the driver had the memory; on a lost device it is not asked.
+    pub(crate) fn make(&self, kind: u32) -> bool {
+        let of = |blocks: &mut Blocks| {
+            let of = blocks.types.get(kind as usize)?;
+            blocks.keeping.then_some((blocks.allocate, of.block))
+        };
+        let Some((allocate, block)) = self.with(of).flatten() else {
+            return false;
+        };
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(block)
+            .memory_type_index(kind);
+        let mut memory = vk::DeviceMemory::null();
+        // SAFETY: the device is live, and `info` is as the allocator makes it
+        // for a block of this type.
+        let made = unsafe { allocate(self.device, &info, std::ptr::null(), &mut memory) };
+        if made != vk::Result::SUCCESS {
+            return false;
+        }
+        self.with(|blocks| {
+            blocks.made.insert(memory, kind);
+            let of = &mut blocks.types[kind as usize];
+            of.there += 1;
+            // First: what the allocator left last is what it has next.
+            of.kept.insert(0, memory);
+            #[cfg(test)]
+            {
+                blocks.asked += 1;
+            }
+        });
+        true
     }
 }
 
 impl Drop for Emptied {
     fn drop(&mut self) {
-        self.release();
+        self.release_all();
         if let Some(all) = devices().as_mut() {
             all.remove(&self.device);
         }
@@ -257,14 +464,16 @@ mod tests {
     }
 
     fn kept(ctx: &Validated) -> usize {
-        of(ctx, |blocks| blocks.kept.len())
+        of(ctx, |blocks| {
+            blocks.types.iter().map(|of| of.kept.len()).sum()
+        })
     }
 
     /// As if what is kept had been for so long.
     fn later(ctx: &Validated, by: Duration) {
         of(ctx, |blocks| {
-            for kept in &mut blocks.kept {
-                kept.2 = kept.2.checked_sub(by).expect("a clock that old");
+            for since in blocks.types.iter_mut().filter_map(|of| of.since.as_mut()) {
+                *since = since.checked_sub(by).expect("a clock that old");
             }
         });
     }
@@ -495,6 +704,8 @@ mod tests {
     struct Driver {
         next: u64,
         room: u64,
+        /// What it answers, if not by what room there is.
+        fails: vk::Result,
         live: HashMap<vk::DeviceMemory, u64>,
     }
 
@@ -511,6 +722,9 @@ mod tests {
         DRIVER.with_borrow_mut(|driver| {
             // SAFETY: the test's own, as is `memory`.
             let size = unsafe { (*info).allocation_size };
+            if driver.fails != vk::Result::SUCCESS {
+                return driver.fails;
+            }
             if driver.live.values().sum::<u64>() + size > driver.room {
                 return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
             }
@@ -531,12 +745,18 @@ mod tests {
         assert!(was.is_some(), "freed once, and made by it");
     }
 
-    /// A device of that driver, in the table. Type 0 has blocks of 8, others
-    /// of 4. Each has a number no other test uses.
+    /// A device of that driver, in the table. Type 0 has blocks of 8, the
+    /// others of 4; type 1 shares its heap, and type 2 has another. Each has a
+    /// number no other test uses.
     fn stand_in(number: u64, room: u64) -> Emptied {
         let device = vk::Device::from_raw(number);
-        let mut sizes = [4; vk::MAX_MEMORY_TYPES];
-        sizes[0] = 8;
+        let of = |block, heap| Type {
+            block,
+            heap,
+            heap_size: 1000,
+            ..Type::default()
+        };
+        let types = vec![of(8, 0), of(4, 0), of(4, 1)];
         DRIVER.set(Driver {
             room,
             ..Driver::default()
@@ -544,9 +764,8 @@ mod tests {
         let blocks = Blocks {
             allocate: driver_allocates,
             free: driver_frees,
-            sizes,
+            types,
             made: HashMap::new(),
-            kept: Vec::new(),
             keeping: true,
             asked: 0,
         };
@@ -646,6 +865,156 @@ mod tests {
         let none = emptied.take(8, 0, false);
         assert_eq!(none, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
         emptied.leave(other);
+        assert_eq!(live(), 0);
+    }
+
+    /// Room is made in the heap that lacks it, a block at a time until there
+    /// is enough: first what is beyond what is wanted, then what is held.
+    #[test]
+    fn room_is_made_in_the_heap_that_lacks_it() {
+        let emptied = stand_in(4, 32);
+        emptied.want(|kind| [2, 1, 1][kind as usize]);
+        assert_eq!(emptied.missing(), [(0, 2), (1, 1), (2, 1)]);
+        assert!(emptied.make(0) && emptied.make(0) && emptied.make(1) && emptied.make(2));
+        assert!(emptied.missing().is_empty());
+        let there = || [0, 1, 2].map(|kind| emptied.there(kind));
+        // One more of the second type than is wanted, and it is full.
+        let two = [(); 2].map(|()| emptied.take(4, 1, false).expect("a block"));
+        for block in two {
+            emptied.leave(block);
+        }
+        assert_eq!((live(), there()), (28, [2, 2, 1]));
+        let image = emptied.take(8, 0, true).expect("its room");
+        assert_eq!((live(), there()), (32, [2, 1, 1]), "the one beyond");
+        let other = emptied.take(8, 0, true).expect("its room");
+        // Four bytes were not enough, and the other heap's would not help.
+        assert_eq!((live(), there()), (28, [1, 0, 1]));
+        // What no heap has room for costs nothing that is held.
+        let before = there();
+        for size in [1001, 1 << 50] {
+            let none = emptied.take(size, 0, true);
+            assert_eq!(none, Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+        }
+        assert_eq!(there(), before);
+        emptied.leave(image);
+        emptied.leave(other);
+    }
+
+    /// What is wanted stays whatever time passes. One beyond it has its time,
+    /// counted from when it was last of use, though every frame leaves others.
+    #[test]
+    fn what_is_wanted_does_not_age() {
+        let emptied = stand_in(5, 1000);
+        let want = |count| emptied.want(|kind| if kind == 0 { count } else { 0 });
+        let frame = |count: usize| {
+            let taken: Vec<_> = (0..count)
+                .map(|_| emptied.take(8, 0, false).expect("a block"))
+                .collect();
+            let last = taken.last().copied();
+            taken.into_iter().for_each(|block| emptied.leave(block));
+            last
+        };
+        let earlier = |by| {
+            emptied.with(|blocks| {
+                let since = blocks.types[0].since.as_mut().expect("one beyond");
+                *since = since.checked_sub(by).expect("a clock that old");
+            });
+        };
+        want(2);
+        assert!(emptied.make(0) && emptied.make(0));
+        emptied.age(Instant::now() + 2 * EMPTIED_TIME);
+        assert!(!emptied.release());
+        assert_eq!(live(), 16, "held, and none beyond");
+        let last = frame(3);
+        assert_eq!(live(), 24, "two, and one for a while");
+        let next = emptied.take(8, 0, false).ok();
+        assert_eq!(next, last, "the one left last is the next");
+        emptied.leave(next.expect("a block"));
+        // Frames that need two do not renew it, and one that needs three does.
+        earlier(EMPTIED_TIME / 2);
+        frame(2);
+        emptied.age(Instant::now() + EMPTIED_TIME / 4);
+        assert_eq!(live(), 24, "too soon");
+        frame(3);
+        emptied.age(Instant::now() + EMPTIED_TIME * 3 / 4);
+        assert_eq!(live(), 24, "of use since");
+        earlier(EMPTIED_TIME / 2);
+        frame(2);
+        emptied.age(Instant::now() + EMPTIED_TIME / 2);
+        assert_eq!((live(), emptied.there(0)), (16, 2));
+        // Asked for again, or for more, nothing that is kept goes.
+        frame(3);
+        want(2);
+        assert_eq!(live(), 24);
+        want(3);
+        want(1);
+        assert_eq!(live(), 8, "fewer");
+    }
+
+    /// A block made ahead waits behind the one left last, and a failure that
+    /// is not for want of memory costs neither.
+    #[test]
+    fn a_block_made_ahead_is_not_the_next() {
+        let emptied = stand_in(7, 1000);
+        emptied.want(|kind| [2, 0, 0][kind as usize]);
+        let first = emptied.take(8, 0, false).expect("a block");
+        emptied.leave(first);
+        assert!(emptied.make(0));
+        for fails in [
+            vk::Result::ERROR_DEVICE_LOST,
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+        ] {
+            DRIVER.with_borrow_mut(|driver| driver.fails = fails);
+            assert_eq!(emptied.take(4, 1, false), Err(fails));
+        }
+        assert_eq!((live(), emptied.there(0)), (16, 2));
+        assert_eq!(emptied.take(8, 0, false), Ok(first));
+        emptied.leave(first);
+    }
+
+    /// What is said to be held is what stays once nothing is in it, though
+    /// more are in use and more were asked for.
+    #[test]
+    fn no_more_is_said_to_be_held_than_stays() {
+        let Ok(mut ctx) = Validated::new(DevicePreference::Auto) else {
+            return;
+        };
+        let mut live = Vec::new();
+        while ctx.memory_blocks_used().device < 3 {
+            live.push(texture(&mut ctx, 1024, 1024));
+        }
+        of(&ctx, |blocks| {
+            for of in &mut blocks.types {
+                of.heap_size = 4 * of.block;
+            }
+        });
+        let many = emblema_hal::HeldBlocks {
+            device: 64,
+            host: 0,
+        };
+        let held = ctx.hold_memory_blocks(many).expect("held");
+        assert_eq!((held.device, held.host), (2, 0));
+        for texture in live {
+            ctx.destroy_texture(texture);
+        }
+        ctx.release_pass_buffers();
+        assert_eq!(ctx.held_memory_blocks(), held);
+        assert_eq!(ctx.memory_reserved(), 2 * ctx.image_block);
+    }
+
+    /// No count takes more than half of a heap, and a block is made only on a
+    /// device that is not lost.
+    #[test]
+    fn a_count_is_held_to_half_of_the_heap() {
+        let emptied = stand_in(6, 10_000);
+        emptied.want(|_| u32::MAX);
+        // 496 and 4 of the one heap, and half of the other.
+        assert_eq!(emptied.missing(), [(0, 62), (1, 1), (2, 125)]);
+        emptied.with(|blocks| blocks.types[0].heap_size = 15);
+        emptied.want(|_| 1);
+        assert_eq!(emptied.missing(), [(1, 1), (2, 1)]);
+        emptied.stop();
+        assert!(!emptied.make(1));
         assert_eq!(live(), 0);
     }
 
