@@ -676,71 +676,38 @@ mod tests {
         }
     }
 
-    /// Contexts on threads of their own keep their own.
+    /// Contexts keep their own. They take turns on one thread: Android's
+    /// emulator often fails, and sometimes hangs, when devices are made and
+    /// used from several threads at once, and has failed when they were only
+    /// used so, with none of this crate in the program. Threads are for
+    /// `devices_used_at_once_keep_their_own`.
     #[test]
     fn contexts_do_not_share_what_is_kept() {
-        use std::io::Write as _;
-
-        let (steps, told) = std::sync::mpsc::channel();
-        let all = std::thread::spawn(move || {
-            // Made one at a time, and used at once. Making several at once is
-            // not tested here: this test did, and hung once in an emulator,
-            // and why is not known.
-            let mut contexts = Vec::new();
-            for n in 0..3 {
-                let _ = steps.send((3, format!("making context {n}")));
-                let context = a_block_and_more();
-                if n == 0 && context.is_none() {
-                    return;
-                }
-                contexts.push(context.expect("another context like the first"));
+        let mut contexts = Vec::new();
+        for n in 0..3 {
+            let context = a_block_and_more();
+            if n == 0 && context.is_none() {
+                return;
             }
-            let together = std::sync::Arc::new(std::sync::Barrier::new(3));
-            let users = contexts.into_iter().enumerate().map(|(n, context)| {
-                let (steps, together) = (steps.clone(), together.clone());
-                std::thread::spawn(move || {
-                    let (mut ctx, mut live) = context;
-                    let (two, count) = (ctx.memory_reserved(), asked(&ctx));
-                    together.wait();
-                    for frame in 0..20 {
-                        let _ = steps.send((n, format!("frame {frame}")));
-                        ctx.destroy_texture(live.pop().expect("the second block's"));
-                        live.push(texture(&mut ctx, 1024, 1024));
-                    }
-                    assert_eq!((ctx.memory_reserved(), asked(&ctx)), (two, count));
-                    let _ = steps.send((n, "done".into()));
-                    (ctx, live)
-                })
-            });
-            let users: Vec<_> = users.collect();
-            for (n, user) in users.into_iter().enumerate() {
-                let (mut ctx, live) = user.join().expect("its textures");
-                let _ = steps.send((3, format!("dropping context {n}")));
-                for texture in live {
-                    ctx.destroy_texture(texture);
-                }
-                drop(ctx);
+            let (ctx, live) = context.expect("another context like the first");
+            let before = (ctx.memory_reserved(), asked(&ctx));
+            contexts.push((ctx, live, before));
+        }
+        for _ in 0..20 {
+            for (ctx, live, _) in &mut contexts {
+                ctx.destroy_texture(live.pop().expect("the second block's"));
             }
-        });
-        // A test that hangs is stopped with the rest of its program, and says
-        // nothing of where it was.
-        let limit = Duration::from_secs(120);
-        // The last step of each context, and of the thread that has them all.
-        let mut last = [const { String::new() }; 4];
-        loop {
-            match told.recv_timeout(limit) {
-                Ok((whose, step)) => last[whose] = step,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Written at once: what a failed test prints is held until
-                    // every test has run, and the next may hang on this one.
-                    let stuck = format!("no step for {limit:?} after {last:?}");
-                    let _ = writeln!(std::io::stderr(), "{stuck}");
-                    panic!("{stuck}")
-                }
+            // The last to leave a block is the first to ask for one.
+            for (ctx, live, _) in contexts.iter_mut().rev() {
+                live.push(texture(ctx, 1024, 1024));
             }
         }
-        all.join().expect("every context kept its own");
+        for (mut ctx, live, before) in contexts {
+            assert_eq!((ctx.memory_reserved(), asked(&ctx)), before);
+            for texture in live {
+                ctx.destroy_texture(texture);
+            }
+        }
     }
 
     /// What a stand-in for a driver was asked and has to give.
@@ -874,6 +841,35 @@ mod tests {
         drop(emptied);
         assert_eq!(live(), 0);
         assert!(!devices().as_ref().expect("a table").contains_key(&device));
+    }
+
+    /// Devices used from threads of their own at once keep their own, and the
+    /// table has them come and go meanwhile. Each thread has its own driver,
+    /// which stops the tests if it is given what another made.
+    #[test]
+    fn devices_used_at_once_keep_their_own() {
+        let together = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let together = &together;
+                scope.spawn(move || {
+                    together.wait();
+                    for _ in 0..50 {
+                        let emptied = stand_in(8 + thread, 1000);
+                        DRIVER.with_borrow_mut(|driver| driver.next = thread << 32);
+                        let first = emptied.take(8, 0, false).expect("a block");
+                        for _ in 0..100 {
+                            emptied.leave(first);
+                            assert_eq!((live(), emptied.bytes()), (8, 8));
+                            assert_eq!(emptied.take(8, 0, false), Ok(first));
+                        }
+                        emptied.leave(first);
+                        drop(emptied);
+                        assert_eq!(live(), 0);
+                    }
+                });
+            }
+        });
     }
 
     /// What was given back is known no more: its handle may be another's next.
