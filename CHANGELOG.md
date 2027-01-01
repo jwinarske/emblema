@@ -41,6 +41,15 @@ refused there: one texel or block by itself in the last corner of a large textur
 begins on a tile, and between compressed textures a part that takes in a block cut short by the
 edge, which the driver left out. The workaround is `split-copies-onto-tiles`, on for that driver.
 
+**A memory block that empties is kept for the next frame.** A block was given back to the
+driver as soon as nothing was in it, unless it was the last of its kind, so a frame whose
+textures took one block more than what lives between frames had one made and freed every
+time. One emptied block of each memory type is now kept, until work finishes ten seconds or
+more later. A Rive animation that did so at 1280x720 takes 21.7 ms a frame on a Mali-G610
+where it took 23.9, with no more memory taken at the most. It counts in `memory_reserved`,
+and `release_idle_buffers`, `release_upload_buffers`, `release_pass_buffers` and an
+allocation that finds no memory give it back at once.
+
 **A draw under a path clip covers little more than the clip.** The stencil refuses what a
 draw covers outside its clip, and each pixel refused costs the GPU something. A draw is now
 kept by scissors to where the clip's shape lies, in bands of rows where that is worth the

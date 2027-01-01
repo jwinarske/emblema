@@ -2270,6 +2270,17 @@ they are given it: an allocation of their own, outside the blocks and the
 context's memory figures, which a tiling GPU that never writes them out of
 the tile does not back.
 
+The memory block a texture or buffer leaves empty is kept too, one of each
+memory type and for ten seconds, counted as the upload buffers' time is, by
+submissions that finish. The allocator gives a block back once nothing is in it,
+unless it is the last of its memory type, and a frame that needs one more than
+what lives between frames then had a block from the driver every time: 1.8 ms
+to take and 0.7 to give back on a Mali-G610, 5 and 3 on a Raspberry Pi 5. The
+allocator cannot be told to keep it, so it is given functions of the context's
+in place of the driver's `vkAllocateMemory` and `vkFreeMemory` (`emptied.rs`):
+the block it frees is set aside there, and is what it gets when it next asks
+for one of that size and type. What goes where in a block is as it was.
+
 A pass's descriptor pools are kept as well, with their sets, as many as were
 lately in use at once: making one takes Qualcomm's driver on a Snapdragon X 125
 microseconds, and a frame of 14 passes made 15. Every binding of a set is

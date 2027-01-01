@@ -417,8 +417,9 @@ fn held_blocks_are_made_at_once_and_kept_while_empty() {
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
 }
 
-/// A block beyond those held is made when it is needed and given back when
-/// it empties, as before, and the held ones stay.
+/// A block beyond those held is made when it is needed, and given back once
+/// nothing is in it: one of them with what else is kept for a while, the rest
+/// at once. The held ones stay.
 #[test]
 fn a_block_beyond_those_held_is_given_back() {
     use emblema_hal::HeldBlocks;
@@ -442,6 +443,8 @@ fn a_block_beyond_those_held_is_given_back() {
     for texture in textures {
         ctx.destroy_texture(texture);
     }
+    assert_eq!(ctx.memory_reserved(), held + 8 * MIB);
+    assert_eq!(ctx.release_idle_buffers(), None);
     assert_eq!(ctx.memory_reserved(), held);
     assert!(ctx.memory_reserved_peak() > held);
     assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
