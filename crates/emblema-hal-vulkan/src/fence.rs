@@ -283,8 +283,8 @@ mod tests {
         static UNENDED: Cell<u32> = const { Cell::new(0) };
         /// How many fences are still not to be made.
         static UNFENCED: Cell<u32> = const { Cell::new(0) };
-        /// Whether a fence that is asked, and not waited for, says it has not
-        /// signaled yet: a device slower than any here.
+        /// Whether a fence that is asked, by its status or by a wait of no
+        /// time, says it has not signaled yet: a device slower than any here.
         static SLOW: Cell<bool> = const { Cell::new(false) };
     }
 
@@ -357,6 +357,9 @@ mod tests {
         all: vk::Bool32,
         timeout: u64,
     ) -> vk::Result {
+        if SLOW.get() && timeout == 0 {
+            return vk::Result::TIMEOUT;
+        }
         if fails() {
             return ANSWER.get();
         }
