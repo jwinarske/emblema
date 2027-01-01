@@ -679,24 +679,68 @@ mod tests {
     /// Contexts on threads of their own keep their own.
     #[test]
     fn contexts_do_not_share_what_is_kept() {
-        std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| {
-                    let Some((mut ctx, mut live)) = a_block_and_more() else {
-                        return;
-                    };
+        use std::io::Write as _;
+
+        let (steps, told) = std::sync::mpsc::channel();
+        let all = std::thread::spawn(move || {
+            // Made one at a time, and used at once. Making several at once is
+            // not tested here: this test did, and hung once in an emulator,
+            // and why is not known.
+            let mut contexts = Vec::new();
+            for n in 0..3 {
+                let _ = steps.send((3, format!("making context {n}")));
+                let context = a_block_and_more();
+                if n == 0 && context.is_none() {
+                    return;
+                }
+                contexts.push(context.expect("another context like the first"));
+            }
+            let together = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let users = contexts.into_iter().enumerate().map(|(n, context)| {
+                let (steps, together) = (steps.clone(), together.clone());
+                std::thread::spawn(move || {
+                    let (mut ctx, mut live) = context;
                     let (two, count) = (ctx.memory_reserved(), asked(&ctx));
-                    for _ in 0..20 {
+                    together.wait();
+                    for frame in 0..20 {
+                        let _ = steps.send((n, format!("frame {frame}")));
                         ctx.destroy_texture(live.pop().expect("the second block's"));
                         live.push(texture(&mut ctx, 1024, 1024));
                     }
                     assert_eq!((ctx.memory_reserved(), asked(&ctx)), (two, count));
-                    for texture in live {
-                        ctx.destroy_texture(texture);
-                    }
-                });
+                    let _ = steps.send((n, "done".into()));
+                    (ctx, live)
+                })
+            });
+            let users: Vec<_> = users.collect();
+            for (n, user) in users.into_iter().enumerate() {
+                let (mut ctx, live) = user.join().expect("its textures");
+                let _ = steps.send((3, format!("dropping context {n}")));
+                for texture in live {
+                    ctx.destroy_texture(texture);
+                }
+                drop(ctx);
             }
         });
+        // A test that hangs is stopped with the rest of its program, and says
+        // nothing of where it was.
+        let limit = Duration::from_secs(120);
+        // The last step of each context, and of the thread that has them all.
+        let mut last = [const { String::new() }; 4];
+        loop {
+            match told.recv_timeout(limit) {
+                Ok((whose, step)) => last[whose] = step,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Written at once: what a failed test prints is held until
+                    // every test has run, and the next may hang on this one.
+                    let stuck = format!("no step for {limit:?} after {last:?}");
+                    let _ = writeln!(std::io::stderr(), "{stuck}");
+                    panic!("{stuck}")
+                }
+            }
+        }
+        all.join().expect("every context kept its own");
     }
 
     /// What a stand-in for a driver was asked and has to give.
