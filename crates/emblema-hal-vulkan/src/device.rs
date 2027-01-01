@@ -915,8 +915,8 @@ pub struct VulkanContext {
     /// Whether a clip's mask has a fragment stage all the same; see
     /// [`Workaround::ShadeStencilMasks`].
     pub(crate) shades_masks: bool,
-    /// See [`Workaround::RefuseCopiesOntoTiles`].
-    pub(crate) refuses_copies_onto_tiles: bool,
+    /// See [`Workaround::SplitCopiesOntoTiles`].
+    pub(crate) splits_copies_onto_tiles: bool,
     /// Recorded and not submitted: the next submission takes them. See
     /// `crate::recorded`. In a cell because some submissions have the context
     /// shared.
@@ -1478,7 +1478,7 @@ impl VulkanContext {
             vertex_reads_render_targets: !on(Workaround::RefuseVertexReadsOfTargets),
             samples_destination: on(Workaround::SampleDestination),
             shades_masks: on(Workaround::ShadeStencilMasks),
-            refuses_copies_onto_tiles: on(Workaround::RefuseCopiesOntoTiles),
+            splits_copies_onto_tiles: on(Workaround::SplitCopiesOntoTiles),
             pending: Default::default(),
             untold: Default::default(),
             submitted: Default::default(),
@@ -3741,8 +3741,8 @@ mod tests {
         let each: &[(Workaround, Done)] = &[
             (Workaround::SampleDestination, |c| c.samples_destination),
             (Workaround::ShadeStencilMasks, |c| c.shades_masks),
-            (Workaround::RefuseCopiesOntoTiles, |c| {
-                c.refuses_copies_onto_tiles
+            (Workaround::SplitCopiesOntoTiles, |c| {
+                c.splits_copies_onto_tiles
             }),
             (Workaround::AvoidMixedBlendFactors, |c| {
                 !c.capabilities().mixed_blend_factors

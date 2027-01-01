@@ -5,7 +5,9 @@ use ash::vk;
 use emblema_hal::{Error, Result};
 
 use super::pass::rest_layout;
-use super::{Buffer, Encoder, Texture};
+use super::{Buffer, Encoder, PixelFormat, Texture};
+use crate::resource::{extent_of, offset_of};
+use crate::split::{Landing, Piece};
 use crate::VulkanContext;
 
 /// A rectangle of one level of one slice of a texture.
@@ -89,6 +91,25 @@ impl Texture {
             ))
     }
 
+    /// `region` of this texture as the place a copy goes to, from a buffer or
+    /// from a region of another texture.
+    fn landing(&self, region: &TextureRegion, from: Option<&TextureRegion>) -> Landing {
+        let (width, height) = self.desc.level_extent(region.level);
+        let format = self.desc.format;
+        Landing {
+            at: [region.x, region.y],
+            size: [region.width, region.height],
+            level: [width, height],
+            base: [self.desc.width, self.desc.height],
+            mip: region.level,
+            block: format.block_dimension(),
+            // Depth and stencil together have no one size, and are drawn as
+            // a color of four bytes.
+            bytes: format.bytes_per_block().unwrap_or(4),
+            from: from.map(|from| [from.x, from.y]),
+        }
+    }
+
     /// The Vulkan form of `region` as one side of a copy.
     fn layers(&self, region: &TextureRegion) -> vk::ImageSubresourceLayers {
         vk::ImageSubresourceLayers {
@@ -101,20 +122,16 @@ impl Texture {
 }
 
 fn offset(region: &TextureRegion) -> vk::Offset3D {
-    // Inside a level, whose sides are at most the device's largest texture.
-    vk::Offset3D {
-        x: region.x as i32,
-        y: region.y as i32,
-        z: 0,
-    }
+    offset_of([region.x, region.y])
+}
+
+/// Where `piece` of a copy of `region` lies.
+fn piece_offset(region: &TextureRegion, piece: &Piece) -> vk::Offset3D {
+    offset_of([region.x + piece.at[0], region.y + piece.at[1]])
 }
 
 fn extent(region: &TextureRegion) -> vk::Extent3D {
-    vk::Extent3D {
-        width: region.width,
-        height: region.height,
-        depth: 1,
-    }
+    extent_of([region.width, region.height])
 }
 
 impl VulkanContext {
@@ -165,6 +182,10 @@ impl VulkanContext {
     /// a compressed texture the region is whole blocks or the whole level:
     /// a block cut short by the level's edge is written with its level, not
     /// on its own.
+    ///
+    /// Refused as well is a single texel or block for the last corner of a
+    /// large level, on a driver that gets that wrong
+    /// ([`emblema_hal::workarounds::Workaround::SplitCopiesOntoTiles`]).
     pub fn gpu_copy_buffer_to_texture(
         &mut self,
         encoder: &mut Encoder,
@@ -197,27 +218,42 @@ impl VulkanContext {
             ));
         }
         self.check_copy_buffer(encoder, buffer, offset, size, texture)?;
+        let landing = texture.landing(&region, None);
+        let pieces = match texture.descriptor().format {
+            // Vulkan has the bytes of a stencil begin on a multiple of four,
+            // which those of a second piece may not. V3DV has no such format.
+            PixelFormat::S8Uint => vec![landing.whole()],
+            _ => self.split_copy(landing)?,
+        };
         encoder.touch(&self.gpu, texture);
         buffer
             .uses
             .mark(&self.gpu, encoder.serial(), offset, offset + size);
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let copy = vk::BufferImageCopy::default()
-            .buffer_offset(offset)
-            .image_subresource(texture.layers(&region))
-            .image_offset(self::offset(&region))
-            .image_extent(extent(&region));
-        // SAFETY: the bytes are inside the buffer and the region inside the
-        // level, both checked, and the image is in the layout named.
-        unsafe {
-            self.raw_device().cmd_copy_buffer_to_image(
-                cmd,
-                buffer.buffer,
-                texture.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[copy],
-            );
+        let across = region.width.div_ceil(block);
+        for piece in &pieces {
+            let blocks =
+                u64::from(piece.at[1] / block) * u64::from(across) + u64::from(piece.at[0] / block);
+            let bytes = u64::from(texture.descriptor().format.bytes_per_block().unwrap_or(1));
+            let copy = vk::BufferImageCopy::default()
+                .buffer_offset(offset + blocks * bytes)
+                .image_subresource(texture.layers(&region))
+                .image_offset(piece_offset(&region, piece))
+                .image_extent(extent_of(piece.size));
+            // SAFETY: the bytes are inside the buffer and the region inside
+            // the level, both checked, the piece is of whole rows of the
+            // region's blocks or within its only one, and the image is in
+            // the layout named.
+            unsafe {
+                self.raw_device().cmd_copy_buffer_to_image(
+                    cmd,
+                    buffer.buffer,
+                    texture.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                );
+            }
         }
         self.gpu_transition(cmd, texture, rest_layout(texture));
         texture.layout.mark_written(region.level, region.slice);
@@ -331,6 +367,12 @@ impl VulkanContext {
     /// texture, the two differ in size or the textures in format, they are
     /// one texture, or nothing has written or drawn the source region's
     /// level and slice.
+    ///
+    /// Refused as well, on a driver that gets them wrong, is a single texel or
+    /// block for the last corner of a large level, and a copy between
+    /// compressed textures that takes in a block cut short by a level's edge,
+    /// but for the whole level from the source's first block
+    /// ([`emblema_hal::workarounds::Workaround::SplitCopiesOntoTiles`]).
     pub fn gpu_copy_texture_to_texture(
         &mut self,
         encoder: &mut Encoder,
@@ -369,28 +411,33 @@ impl VulkanContext {
                 "copying from a level or slice nothing has written; its contents are undefined",
             ));
         }
+        let pieces =
+            self.split_copy(destination.landing(&destination_region, Some(&source_region)))?;
         encoder.touch(&self.gpu, source);
         encoder.touch(&self.gpu, destination);
         let cmd = encoder.cmd();
         self.gpu_transition(cmd, source, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.gpu_transition(cmd, destination, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-        let copy = vk::ImageCopy::default()
-            .src_subresource(source.layers(&source_region))
-            .src_offset(offset(&source_region))
-            .dst_subresource(destination.layers(&destination_region))
-            .dst_offset(offset(&destination_region))
-            .extent(extent(&source_region));
-        // SAFETY: both regions are inside their levels, the formats are the
-        // same, and each image is in the layout named.
-        unsafe {
-            self.raw_device().cmd_copy_image(
-                cmd,
-                source.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                destination.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[copy],
-            );
+        for piece in &pieces {
+            let copy = vk::ImageCopy::default()
+                .src_subresource(source.layers(&source_region))
+                .src_offset(piece_offset(&source_region, piece))
+                .dst_subresource(destination.layers(&destination_region))
+                .dst_offset(piece_offset(&destination_region, piece))
+                .extent(extent_of(piece.size));
+            // SAFETY: both regions are inside their levels and the piece
+            // inside both, the formats are the same, and each image is in
+            // the layout named.
+            unsafe {
+                self.raw_device().cmd_copy_image(
+                    cmd,
+                    source.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    destination.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                );
+            }
         }
         self.gpu_transition(cmd, source, rest_layout(source));
         self.gpu_transition(cmd, destination, rest_layout(destination));

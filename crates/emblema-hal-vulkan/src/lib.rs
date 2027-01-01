@@ -31,6 +31,7 @@ pub mod render;
 pub mod resource;
 pub mod sampling;
 pub(crate) mod sets;
+mod split;
 pub(crate) mod staged;
 pub mod stencil;
 pub(crate) mod tracked;

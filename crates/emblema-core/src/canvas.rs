@@ -8466,8 +8466,8 @@ const PART_SIZES: usize = 2;
 /// Where a part of `size` begins to hold the pixels `from` up to `to` of a
 /// target of `extent`; `None` where it cannot.
 ///
-/// On no corner of a tile but the target's own, where a driver may not take a
-/// copy (`Workaround::RefuseCopiesOntoTiles`): a pixel before it.
+/// On no corner of a tile but the target's own, where a driver may need a
+/// second copy (`Workaround::SplitCopiesOntoTiles`): a pixel before it.
 fn place_part(from: [u32; 2], to: [u32; 2], size: Extent2D, extent: Extent2D) -> Option<[u32; 2]> {
     let last = [
         extent.width.checked_sub(size.width)?,

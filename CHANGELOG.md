@@ -27,8 +27,19 @@ picture is the same but for a level of rounding here and there and a few samples
 `Recording::passes` can therefore hold a pass smaller than the picture it makes: a caller who
 runs the passes itself, rather than by `execute` and the calls beside it, has to look at
 `Batch::lands`, or to ask for whole passes with `Canvas::keep_passes_whole`. New: `HalContext::record_copy_into`, which a backend from elsewhere has to have
-for such a recording, and the workaround `refuse-copies-onto-tiles`, on for the Raspberry Pi's
-Vulkan driver, which can wipe what lies beside a copy that begins on a tile.
+for such a recording.
+
+**Pixels written into a part of a texture no longer wipe what lies beside it on a Raspberry
+Pi.** Its Vulkan driver, V3DV, could lose pixels next to a copy made of whole tiles of the GPU's,
+far into a large texture: 64x64 pixels written at (1856, 1856) of a 2048x2048 texture took
+12,288 others with them. `write_texture_region` and the `gpu` module's copies into a texture
+now make such a copy in two. A write of 64x64 takes 0.07 ms more on a Pi 5 and 0.17 on a Pi 4,
+and one of 512x512 0.2 and 0.5. Nor does a copy between compressed textures of the `gpu` module
+write past its region there, as it did where a side was no power of two in blocks; it is made in
+a copy for each, from three for 256 texels to some hundred for 4092. What can't be had so is
+refused there: one texel or block by itself in the last corner of a large texture, where that
+begins on a tile, and between compressed textures a part that takes in a block cut short by the
+edge, which the driver left out. The workaround is `split-copies-onto-tiles`, on for that driver.
 
 **A draw under a path clip covers little more than the clip.** The stencil refuses what a
 draw covers outside its clip, and each pixel refused costs the GPU something. A draw is now

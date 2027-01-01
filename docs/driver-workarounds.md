@@ -65,7 +65,7 @@ application. A name that does not exist is an error, not ignored.
 | `keep-uniform-arrays` | keeps every array in a runtime program's uniform block in use; refuses a program whose source it can't rewrite, such as one using names that begin `emblema_`; and draws one color with the core shader | GLES | Vivante's drivers |
 | `avoid-mixed-blend-factors` | reports that `SrcATop`, `DstATop`, `Xor`, and `Multiply` over an opaque target, are not for the blend unit; a canvas made `with_mixed_blend_factors(false)` blends them in the shader | both | Vulkan on Mesa's PanVK on a Mali-G52 |
 | `shade-stencil-masks` | gives the draw of a clip's mask a fragment stage it has no use for | Vulkan | VeriSilicon's drivers, Mesa's KosmicKrisp |
-| `refuse-copies-onto-tiles` | refuses a copy into a part of a texture that begins on a corner of the GPU's tiles, but for the first; a canvas asks for none | Vulkan | Mesa's V3DV |
+| `split-copies-onto-tiles` | records a copy into a part of a large texture in two where the part is made of whole tiles of the GPU's, and one between compressed textures in parts whose sides are powers of two; refuses a single texel or block for a texture's last corner that begins on a tile, and between compressed textures a part with a block that the edge cuts short | Vulkan | Mesa's V3DV |
 
 `avoid-mixed-blend-factors` needs the application's help, since a canvas does not
 know its device. Give it what the device reports:

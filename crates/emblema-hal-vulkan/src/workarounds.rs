@@ -62,7 +62,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::RefuseDrawsIntoImports,
     Workaround::AvoidMixedBlendFactors,
     Workaround::ShadeStencilMasks,
-    Workaround::RefuseCopiesOntoTiles,
+    Workaround::SplitCopiesOntoTiles,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -143,12 +143,18 @@ const RULES: &[Rule<Driver>] = &[
     // most 256 to a frame, so of several tiles each where the part reaches far
     // into a large image, and those of the tiles outside the part are stored
     // with nothing loaded. The code is the same in Mesa's main branch of
-    // 2026-12-26 (`can_skip_tlb_load` in v3dv_meta_copy.c). Off a tile's
-    // corner it loads them, and the copy is right.
+    // 2026-12-26 (`can_skip_tlb_load` in v3dv_meta_copy.c). Pixels written
+    // from a buffer go the same way: 64x64 of them at (1856, 1856) of a
+    // 2048x2048 image wiped the other three tiles of their supertile. A copy
+    // that begins off a tile, or ends off one short of the image's edge, has
+    // them loaded and is right, and so is each of the two this makes.
+    //
+    // A copy between compressed images is rounded up besides, to powers of two
+    // in blocks (`copy_image_blit`), and writes that much of them.
     //
     // Named by vendor and not by version, there being none that is right.
     Rule {
-        workaround: Workaround::RefuseCopiesOntoTiles,
+        workaround: Workaround::SplitCopiesOntoTiles,
         driver: "Mesa's V3DV",
         applies: |d| d.vendor == BROADCOM,
         versions: Versions::All,
@@ -427,7 +433,7 @@ mod tests {
                 mesa,
                 [99, 0, 0]
             ),
-            [RepeatPendingBarriers, RefuseCopiesOntoTiles]
+            [RepeatPendingBarriers, SplitCopiesOntoTiles]
         );
 
         let cpu = vk::PhysicalDeviceType::CPU;

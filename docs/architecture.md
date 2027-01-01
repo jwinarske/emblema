@@ -1419,8 +1419,8 @@ layer, with the earlier picture read at its place in it. The box is then copied 
 the earlier pass's own texture, which already holds the rest, and that texture is the
 pass's result (`Batch::lands`). `Canvas::finish` decides it, for a pass whose
 picture before the cut nothing later reads, and never for the root, whose target is
-the caller's. The box begins on no corner of a tile, since V3DV wipes what lies
-beside a copy that does; see `refuse-copies-onto-tiles`.
+the caller's. The box begins on no corner of a tile, where V3DV may need the
+copy made in two; see `split-copies-onto-tiles`.
 
 **A cut is not made where the last one's copy still serves** (#516). The copy
 holds what is under a later read wherever nothing has been drawn since it was
