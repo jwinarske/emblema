@@ -1350,7 +1350,7 @@ property of its own.
 The cliff is gone with it. Reported as lyon issue 959 and fixed in pull request
 961, which clamps the subdivision count to sixteen and does the same at the
 round cap, a second site the report had not found. The workspace requires
-`lyon_tessellation` 1.0.21 or later, which is what makes the sentence above
+`lyon_tessellation` 1.0.23 or later, which is what makes the sentence above
 something the build enforces rather than something true of one machine.
 
 Removed rather than re-justified, and the reason is parity. `dart:ui` states no
@@ -1360,7 +1360,7 @@ renderer's own would be a limit nobody else has, and once the crash it was built
 for was fixed there was nothing left to weigh against that. Measured before
 removing it: with the guard out, the four-thousand-case hostile suite passes at
 every width including `f32::MAX`, and non-finite widths produce no geometry
-rather than malformed geometry, lyon's same release having added those guards
+rather than malformed geometry, lyon 1.0.21 having added those guards
 too.
 
 What a caller gets instead is the ordinary float limit, and it is worth knowing
