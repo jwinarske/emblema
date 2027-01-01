@@ -441,7 +441,8 @@ mod found_by_generation {
     /// Reported as <https://github.com/nical/lyon/issues/959> and fixed in
     /// <https://github.com/nical/lyon/pull/961>, which clamps the count to
     /// sixteen subdivisions and does the same at the round cap -- a second site
-    /// the report had not found. The workspace requires 1.0.21 or later.
+    /// the report had not found. It is in 1.0.21, and the workspace
+    /// requires a later one.
     ///
     /// So this no longer asserts a refusal. It asserts that the widths that
     /// used to abort now tessellate, and that the ones with no geometry in them
@@ -586,5 +587,106 @@ fn a_path_at_the_coordinate_limit_tessellates_rather_than_panicking() {
     );
     for v in &filled.vertices {
         assert!(v.is_finite(), "fill put {v:?} in the buffer");
+    }
+}
+
+/// Flat arcs that made lyon 1.0.21 index its spans with minus one.
+///
+/// An arc of no height is a line drawn back and forth. Far enough from the
+/// origin that its points are rounded, lyon found its sorted edges in an order
+/// they could not have, which it recovers from, and then gave a vertex to the
+/// span before the first. That is an index out of bounds and no assertion, so
+/// a release build panicked as well.
+///
+/// The first was found by `accepted_input_tessellates_to_finite_output`. The
+/// others were found by varying it, and say that it takes no coordinate near
+/// the limit: 16384 is a place a long page scrolls to. Of 36 million such
+/// shapes 652 panicked with 1.0.21, and none of 41 million with 1.0.23.
+#[test]
+fn a_flat_arc_far_away_tessellates_rather_than_panicking() {
+    // Center, radii, start and sweep of the arc, where the curve after it
+    // ends, and the tolerance.
+    let arcs = [
+        (
+            MAX_COORDINATE,
+            -1154.7917,
+            0.0,
+            15.99999,
+            -7.415806,
+            -1913.8998,
+            1.0234679,
+        ),
+        (
+            8388608.0, -1174.871, 0.0, -14.820539, -4.4500103, -1434.1365, 3.886102,
+        ),
+        (
+            1048576.0, 1745.3845, 0.0, 6.4342613, -4.148819, -455.22693, 2.0943172,
+        ),
+        (
+            262144.0, 1135.4575, 0.0, 0.2929821, -11.519556, -78.385376, 1.0430009,
+        ),
+        (
+            16384.0, -1911.9058, 0.0, -9.129379, -15.662216, -1442.9094, 1.6749256,
+        ),
+    ];
+    for (far, wide, high, start, sweep, end, tolerance) in arcs {
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let mut builder = PathBuilder::new().with_fill_rule(rule);
+            builder.arc(Vec2::new(0.0, -far), Vec2::new(wide, high), start, sweep);
+            builder.close();
+            builder.conic_to(Vec2::ZERO, Vec2::ZERO, 0.0);
+            builder.cubic_to(Vec2::ZERO, Vec2::ZERO, Vec2::new(0.0, end));
+            builder.cubic_to(Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
+            let path = builder.build();
+            assert!(path.is_within_tessellation_range());
+            let mut tess = Tessellator::new();
+            let filled = tess.fill(&path, tolerance);
+            assert!(filled.is_well_formed(), "{far} {rule:?}");
+            assert!(
+                filled.vertices.iter().all(|v| v.is_finite()),
+                "{far} {rule:?}"
+            );
+        }
+    }
+}
+
+/// A stroke keeps within half its width of the line it is of, where the line's
+/// segments are shorter than that as well. Up to 1.0.22 lyon put the inside of
+/// such a corner where the two edges would have met, had they been longer, and
+/// that is outside of the stroke: of 40,000 lines like these, 6,348 had one.
+#[test]
+fn a_stroke_wider_than_its_segments_stays_within_its_width() {
+    let lines: [&[[f32; 2]]; 3] = [
+        &[[69.0, -155.0], [71.0, -158.0], [74.0, -158.0]],
+        &[[5.0, 0.0], [0.0, 0.0], [-3.5, 3.5]],
+        &[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [8.0, 4.0]],
+    ];
+    let width = 100.0;
+    for line in lines {
+        let line: Vec<Vec2> = line.iter().copied().map(Vec2::from).collect();
+        for (join, cap) in [
+            (LineJoin::Round, LineCap::Round),
+            (LineJoin::Bevel, LineCap::Butt),
+        ] {
+            let mut builder = PathBuilder::new();
+            builder.move_to(line[0]);
+            for &to in &line[1..] {
+                builder.line_to(to);
+            }
+            let mut style = StrokeStyle::new(width);
+            (style.join, style.cap) = (join, cap);
+            let mut tess = Tessellator::new();
+            let stroked = tess.stroke(&builder.build(), &style, 0.05);
+            assert!(!stroked.is_empty());
+            for &v in &stroked.vertices {
+                let to_segment = |ends: &[Vec2]| {
+                    let along = ends[1] - ends[0];
+                    let t = (v - ends[0]).dot(along) / along.length_squared();
+                    v.distance(ends[0] + along * t.clamp(0.0, 1.0))
+                };
+                let away = line.windows(2).map(to_segment).fold(f32::MAX, f32::min);
+                assert!(away <= width / 2.0 + 0.01, "{v:?} is {away} from {line:?}");
+            }
+        }
     }
 }

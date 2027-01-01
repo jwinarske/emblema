@@ -9,6 +9,20 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**Filling a path far from the origin no longer panics.** With an arc of no height in it, from
+coordinates of about 16,000 on, or as a plain polygon from about two million, a path could
+index lyon's spans out of bounds, in a release build as well. Rarely: about one in 55,000
+shapes made to do it. `lyon_tessellation` 1.0.23 is required now, with which none of them does.
+Other fills have the triangles they had, but for a few as far away, where lyon's own errors
+were handled differently.
+
+**Strokes wider than their segments have fewer spikes.** Where a line's segments are shorter
+than its width, the inside of a corner could stick out of the stroke, by over 3 pixels at a
+width of 20 and by more with a miter join. Between straight segments it no longer does; some
+curves still do it. Such strokes look different for it, a few with a miter join cover a little
+less than they did, and a translucent one can be darker at such a corner, where more of it is
+drawn twice. All of it comes with the same version of lyon.
+
 **Layers on a `Bgra8Unorm` frame are `Bgra8Unorm`.** They were `Rgba8Unorm`, and since a
 pipeline is made for one format, whatever a layer held was built a second time for the order
 of the channels alone. On an i.MX 8M Plus, where one takes 0.3 s, the first partly repainted

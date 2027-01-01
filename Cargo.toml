@@ -79,7 +79,7 @@ raw-window-handle = "0.6"
 ash-window = "0.13"
 
 # --- core ---
-lyon_tessellation = "1.0.21"
+lyon_tessellation = "1.0.23"
 # Ear clipping, for the single-contour fast path in `emblema-geometry`'s
 # tessellator. ISC, which `deny.toml` already allows. Chosen over a general
 # tessellator because its output is cheap to *verify*: see `ear_fill`.
@@ -143,11 +143,11 @@ codegen-units = 1
 
 # lyon's own debug assertions are not run, and this is a decision rather than a
 # convenience. Its fill tessellator has an assertion in the path it takes to
-# recover from an internal error, and that assertion fires on input this
+# recover from an internal error, and that assertion fired on input this
 # renderer accepts on purpose -- a path whose coordinates reach
 # `MAX_COORDINATE`, which `Path::is_within_tessellation_range` admits for
-# reasons written out beside it. In a release build lyon recovers and returns a
-# tessellation; in a debug build it panics, so the same input drew a shape in
+# reasons written out beside it. In a release build lyon recovered and returned a
+# tessellation; in a debug build it panicked, so the same input drew a shape in
 # release and took the process down under test.
 #
 # Turning them off for this one package makes the two agree, which is what a
@@ -162,6 +162,9 @@ codegen-units = 1
 # pinned there as a test of its own, and nical/lyon#963 for the report -- which
 # carries a seven-point reproduction rather than that one, shrunk from it by
 # deleting points while the panic held.
+#
+# That one is fixed in the version required now, and no other is known. This
+# stays for the next, since what it says of a test suite holds all the same.
 [profile.dev.package.lyon_tessellation]
 debug-assertions = false
 
