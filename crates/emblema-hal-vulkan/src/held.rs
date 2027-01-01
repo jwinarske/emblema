@@ -70,8 +70,8 @@ impl VulkanContext {
     /// Call it once the context is made, with what
     /// [`Self::memory_blocks_peak`] said at the end of an earlier run.
     /// Asking for fewer than are held lets the rest go, each when it is next
-    /// empty; asking for none holds nothing, and the allocator still keeps
-    /// the last block of a memory type, as it always has.
+    /// empty; asking for none holds nothing. The last block of a memory type
+    /// is kept all the same, and for a while one more with nothing in it.
     ///
     /// A device block is one a texture is placed in and a host block one an
     /// upload's staging and a frame's buffers are. On a device with one kind
@@ -94,7 +94,8 @@ impl VulkanContext {
     /// A held block is memory taken from the driver whether or not anything
     /// is in it: [`Self::memory_reserved`] counts it, and
     /// [`Self::memory_used`] does not count the 64 KiB that keeps it. Blocks
-    /// beyond the count are made and given back as before. Each count is
+    /// beyond the count are made when they are needed and not kept for long
+    /// once they empty. Each count is
     /// held to [`MOST_HELD`]. Where the driver has no memory for a block, the
     /// buffers kept for later draws are given back, as for any allocation;
     /// where that is not enough fewer are held, which is what is returned. It
@@ -158,8 +159,8 @@ impl VulkanContext {
     /// - a block only readbacks are in, on a device that places what the
     ///   host reads in memory of another kind than what it writes (RADV
     ///   does);
-    /// - a block the allocator keeps with nothing in it, the last of a
-    ///   memory type, unless it is held.
+    /// - a block kept with nothing in it, the last of a memory type or one
+    ///   more for a while, unless it is held.
     ///
     /// A block is of the kind of the first thing placed in it. On a device
     /// with one kind of memory textures and buffers share blocks, and each

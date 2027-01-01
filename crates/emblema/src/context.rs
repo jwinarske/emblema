@@ -152,7 +152,8 @@ impl Context {
     }
 
     /// Give back the upload buffers a backend keeps between submissions, and
-    /// the one it keeps for the next [`Self::read_image`], for an application
+    /// the one it keeps for the next [`Self::read_image`], with the memory
+    /// blocks it keeps though nothing is in them, for an application
     /// that has stopped drawing for a while. Nothing is kept
     /// on a backend whose driver places memory itself, and nothing is done.
     pub fn release_upload_buffers(&mut self) {

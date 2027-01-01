@@ -240,7 +240,8 @@ pub struct BufferDescriptor {
 ///
 /// The default is 32 MiB for both. What a context holds is what it uses
 /// rounded up to whole blocks, and the last block of a memory type is kept
-/// when it empties, so the larger the block the more sits unused: with
+/// when it empties, as is one more of each for some seconds, so the larger
+/// the block the more sits unused: with
 /// 256 MiB blocks a Flutter application using 290 to 335 MiB on a Mali-G57
 /// held 768, and with 16 to 32 MiB blocks 323 to 399. The other cost of a
 /// large block is a driver that backs it with pages when it is made: on a

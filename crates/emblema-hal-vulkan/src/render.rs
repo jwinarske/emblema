@@ -1363,16 +1363,18 @@ impl VulkanContext {
         self.mark_held_buffers();
         let (color, stencil) = (self.kept_color.tick(now), self.kept_stencil.tick(now));
         self.destroy_pass_buffers(color, stencil);
+        self.age_emptied_blocks(now);
     }
 
     /// Give back the upload buffers kept between submissions and the buffer
-    /// kept for the next readback, and nothing else: the kept multisample and
+    /// kept for the next readback, with the memory blocks kept though nothing
+    /// is in them, and nothing else: the kept multisample and
     /// stencil buffers and descriptor pools stay, which
     /// [`Self::release_pass_buffers`] frees as well.
     ///
-    /// The kept buffers are aged by finished submissions only, so a caller
+    /// The kept are aged by finished submissions only, so a caller
     /// that uploaded or read back a large image and then stopped drawing holds
-    /// them, up to 32 MiB of each and the blocks they are in, until it calls
+    /// the buffers, up to 32 MiB of each and the blocks they are in, until it calls
     /// this or [`Self::release_idle_buffers`]. The next upload or readback
     /// allocates its own again. One a deferred submission still uses is not
     /// among the kept, and is kept or freed when that submission's fence
@@ -1414,6 +1416,7 @@ impl VulkanContext {
         if let Some(old) = old {
             self.destroy_staged(old);
         }
+        self.release_emptied_blocks();
         // Its buffer is kept once it is over, and is then to be freed too.
         if self.reads.is_empty() {
             return left;
@@ -1421,7 +1424,8 @@ impl VulkanContext {
         left.or(Some(crate::staged::READBACK_TIME))
     }
 
-    /// Destroys every kept upload buffer, and the readback one.
+    /// Destroys every kept upload buffer, and the readback one, and gives back
+    /// the blocks kept with nothing in them.
     pub(crate) fn release_staged(&mut self) {
         for old in self.staged.drain() {
             self.destroy_staged(old);
@@ -1429,6 +1433,7 @@ impl VulkanContext {
         if let Some(old) = self.readback.drain() {
             self.destroy_staged(old);
         }
+        self.release_emptied_blocks();
     }
 
     pub(crate) fn destroy_staged(&mut self, staged: StagedBuffer) {

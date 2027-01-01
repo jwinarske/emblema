@@ -797,6 +797,8 @@ pub struct VulkanContext {
     // The allocator must release its memory before the device goes away, which
     // is why it is an Option -- Drop takes it and drops it explicitly first.
     pub(crate) allocator: Option<gpu_allocator::vulkan::Allocator>,
+    /// The blocks it gave back that are kept for a while.
+    pub(crate) emptied: Option<crate::emptied::Emptied>,
     memory_used: emblema_hal::MemoryUse,
     memory_peak: emblema_hal::MemoryUse,
     /// The most [`Self::memory_reserved`] has been.
@@ -1379,10 +1381,24 @@ impl VulkanContext {
 
         let host_block = allocator_block(blocks.host);
 
+        // Before the allocator, to be dropped after it.
+        // SAFETY: the instance and the physical device are live.
+        let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let sizes = memory.memory_types.map(|kind| {
+            if kind
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            {
+                host_block
+            } else {
+                allocator_block(blocks.device)
+            }
+        });
+        let (emptied, through) = crate::emptied::Emptied::new(&device, sizes);
         let allocator =
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: instance.clone(),
-                device: device.clone(),
+                device: through,
                 physical_device,
                 debug_settings: Default::default(),
                 buffer_device_address: false,
@@ -1418,6 +1434,7 @@ impl VulkanContext {
             validation_log,
             sync_validation,
             allocator: Some(allocator),
+            emptied: Some(emptied),
             memory_used: emblema_hal::MemoryUse::default(),
             memory_peak: emblema_hal::MemoryUse::default(),
             reserved_peak: 0,
@@ -1559,6 +1576,15 @@ impl VulkanContext {
         // result is ignored: a loss is what is being recorded, and a device
         // that answers with one has nothing running.
         let _ = unsafe { crate::fence::idle(&self.device) };
+        self.stop_keeping_blocks();
+    }
+
+    /// Gives back the blocks kept with nothing in them, and every later one
+    /// as it empties: the device is lost, and its next frame is another's.
+    fn stop_keeping_blocks(&self) {
+        if let Some(emptied) = &self.emptied {
+            emptied.stop();
+        }
     }
 
     /// [`Self::mark_lost`], where the driver has said so itself. Nothing will
@@ -1567,6 +1593,7 @@ impl VulkanContext {
         if !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
             // SAFETY: as in `mark_lost`.
             let _ = unsafe { self.device.device_wait_idle() };
+            self.stop_keeping_blocks();
         }
     }
 
@@ -2059,11 +2086,34 @@ impl VulkanContext {
     /// not in it: a transient image's lazily allocated memory, and what an
     /// image was imported or exported with.
     ///
+    /// A block with nothing in it is among them while it is kept for what
+    /// comes next: the last of each memory type, and for ten seconds one more
+    /// of each. What finishes a submission after that gives it back, and
+    /// [`Self::release_idle_buffers`], [`Self::release_upload_buffers`] and
+    /// [`Self::release_pass_buffers`] do at once.
+    ///
     /// A sum over the blocks, so cheap enough to ask every frame.
     pub fn memory_reserved(&self) -> u64 {
-        self.allocator
+        let blocks = self
+            .allocator
             .as_ref()
-            .map_or(0, gpu_allocator::vulkan::Allocator::capacity)
+            .map_or(0, gpu_allocator::vulkan::Allocator::capacity);
+        blocks + self.emptied.as_ref().map_or(0, |emptied| emptied.bytes())
+    }
+
+    /// Gives back the blocks kept with nothing in them, of which there are
+    /// more where something was freed just before. Whether there were any.
+    pub(crate) fn release_emptied_blocks(&self) -> bool {
+        self.emptied
+            .as_ref()
+            .is_some_and(|emptied| emptied.release())
+    }
+
+    /// Gives back those that have been kept for their time by `now`.
+    pub(crate) fn age_emptied_blocks(&self, now: std::time::Instant) {
+        if let Some(emptied) = &self.emptied {
+            emptied.age(now);
+        }
     }
 
     /// The most [`Self::memory_reserved`] has been since the context was
@@ -2265,7 +2315,8 @@ impl VulkanContext {
     }
 
     /// Frees the upload, readback, multisample and stencil buffers kept,
-    /// held or not, that no submission is using, after an allocation failed
+    /// held or not, that no submission is using, and the blocks kept with
+    /// nothing in them, after an allocation failed
     /// for want of memory. Whether there was anything to free.
     pub(crate) fn give_back_idle(&mut self) -> bool {
         // What has been waited for is released first, since its buffers are
@@ -2280,9 +2331,12 @@ impl VulkanContext {
             && self.readback.bytes() == 0
             && color.is_empty()
             && stencil.is_empty());
+        let mut emptied = self.release_emptied_blocks();
         self.release_staged();
         self.destroy_pass_buffers(color, stencil);
-        finished || idle
+        // After all that was in them.
+        emptied |= self.release_emptied_blocks();
+        finished || idle || emptied
     }
 
     /// Gives an allocation back. `location` is the one it was made with.
@@ -2966,9 +3020,10 @@ impl VulkanContext {
     }
 
     /// Free the multisample and stencil buffers and the upload and readback
-    /// buffers kept between submissions, and the descriptor pools.
+    /// buffers kept between submissions, the descriptor pools, and the memory
+    /// blocks kept though nothing is in them.
     ///
-    /// A context keeps those the last frame used, up to eleven of each, since a
+    /// A context keeps the buffers the last frame used, up to eleven of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60
     /// submissions have finished without over at least a second, unless it is
     /// held ([`Self::hold_pass_buffers`]). Where the device has no lazily allocated memory for them they are the largest
@@ -3042,6 +3097,7 @@ impl Drop for VulkanContext {
         }
         self.release_held_blocks();
         drop(self.allocator.take());
+        drop(self.emptied.take());
         // SAFETY: every submission this context made has finished, waited on
         // by the call that made it or by the caller, whose fence it was. Objects are
         // destroyed inside-out: the pool here, then the device and the

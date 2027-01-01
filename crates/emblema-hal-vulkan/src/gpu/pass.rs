@@ -1869,6 +1869,7 @@ impl VulkanContext {
             }
         }
         self.gpu_finish(work.serial);
+        self.age_emptied_blocks(std::time::Instant::now());
     }
 
     /// Clean up after recordings and submissions that were dropped, and
