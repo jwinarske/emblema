@@ -1368,8 +1368,8 @@ impl VulkanContext {
 
     /// Give back the upload buffers kept between submissions and the buffer
     /// kept for the next readback, with the memory blocks kept though nothing
-    /// is in them, and nothing else: the kept multisample and
-    /// stencil buffers and descriptor pools stay, which
+    /// is in them and they are not held, and nothing else: the kept multisample
+    /// and stencil buffers and descriptor pools stay, which
     /// [`Self::release_pass_buffers`] frees as well.
     ///
     /// The kept are aged by finished submissions only, so a caller

@@ -809,7 +809,7 @@ pub struct VulkanContext {
     pub(crate) image_block: u64,
     /// The size of the block an upload's staging is placed in.
     pub(crate) host_block: u64,
-    /// What keeps the held blocks from being given back; see `held`.
+    /// How many blocks are held and how many are in use; see `held`.
     pub(crate) held: crate::held::Held,
     /// How many allocations of their own are live, and how many there may be.
     dedicated: Dedicated,
@@ -1384,17 +1384,19 @@ impl VulkanContext {
         // Before the allocator, to be dropped after it.
         // SAFETY: the instance and the physical device are live.
         let memory = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        let sizes = memory.memory_types.map(|kind| {
-            if kind
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-            {
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE;
+        // Only as many as the device has: a driver leaves the rest as it was.
+        let types = memory.memory_types_as_slice().iter().map(|of| {
+            let heap = memory.memory_heaps_as_slice().get(of.heap_index as usize);
+            let block = if of.property_flags.contains(host) {
                 host_block
             } else {
                 allocator_block(blocks.device)
-            }
+            };
+            crate::emptied::Type::new(block, of.heap_index, heap.map_or(0, |heap| heap.size))
         });
-        let (emptied, through) = crate::emptied::Emptied::new(&device, sizes);
+        let types = types.collect();
+        let (emptied, through) = crate::emptied::Emptied::new(&device, types);
         let allocator =
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: instance.clone(),
@@ -1760,7 +1762,6 @@ impl VulkanContext {
     fn release_held(&mut self) {
         self.drain_reads();
         self.discard_recorded();
-        self.release_held_blocks();
         if let Some(texture) = self.placeholder.take() {
             self.destroy_texture(texture);
         }
@@ -2109,6 +2110,18 @@ impl VulkanContext {
             .is_some_and(|emptied| emptied.release())
     }
 
+    /// Give back every memory block with nothing in it, those held
+    /// ([`Self::hold_memory_blocks`]) among them, for memory something other
+    /// than this context is to have: a display's images, or another process.
+    /// An allocation of the context's own that finds too little does as much
+    /// itself. What is held is not made again until it is needed or asked for
+    /// again. The last block of a memory type stays, as always.
+    pub fn release_empty_blocks(&mut self) {
+        if let Some(emptied) = &self.emptied {
+            emptied.release_all();
+        }
+    }
+
     /// Gives back those that have been kept for their time by `now`.
     pub(crate) fn age_emptied_blocks(&self, now: std::time::Instant) {
         if let Some(emptied) = &self.emptied {
@@ -2294,30 +2307,44 @@ impl VulkanContext {
     ) -> std::result::Result<vk::DeviceMemory, vk::Result> {
         // SAFETY: the caller's structure, valid through both calls. A failed
         // import leaves its descriptor the caller's, so it can be tried again.
-        self.again_with_room(|device| unsafe { device.allocate_memory(info, None) })
+        let (of, size) = (info.memory_type_index, info.allocation_size);
+        self.again_with_room(of, size, |device| unsafe {
+            device.allocate_memory(info, None)
+        })
     }
 
-    /// `attempt`, and once more where it found too little memory and there
-    /// was some to give back.
+    /// `attempt`, and again where it found too little memory for `size` bytes
+    /// of memory type `of`: once what is kept for later draws is given back,
+    /// and then for each block of that heap with nothing in it, held or not.
     #[cfg(feature = "dma-buf")]
-    fn again_with_room<T>(
+    pub(crate) fn again_with_room<T>(
         &mut self,
+        of: u32,
+        size: u64,
         attempt: impl Fn(&ash::Device) -> std::result::Result<T, vk::Result>,
     ) -> std::result::Result<T, vk::Result> {
-        match attempt(&self.device) {
-            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY)
-                if self.give_back_idle() =>
-            {
-                attempt(&self.device)
-            }
-            answer => answer,
+        use crate::emptied::is_short;
+        let short = |answer: &std::result::Result<T, vk::Result>| {
+            answer.as_ref().is_err_and(|e| is_short(*e))
+        };
+        let mut answer = attempt(&self.device);
+        if short(&answer) && self.give_back_idle() {
+            answer = attempt(&self.device);
         }
+        let way = |emptied: &crate::emptied::Emptied| emptied.make_way(of, size);
+        while short(&answer) && self.emptied.as_ref().is_some_and(way) {
+            answer = attempt(&self.device);
+        }
+        answer
     }
 
     /// Frees the upload, readback, multisample and stencil buffers kept,
     /// held or not, that no submission is using, and the blocks kept with
-    /// nothing in them, after an allocation failed
-    /// for want of memory. Whether there was anything to free.
+    /// nothing in them that are not held, after an allocation failed for want
+    /// of memory. Whether there was anything to free.
+    ///
+    /// The held ones have gone by then where that could help, as many as it
+    /// took: see `emptied::make_way`.
     pub(crate) fn give_back_idle(&mut self) -> bool {
         // What has been waited for is released first, since its buffers are
         // not idle until then. A read still under way may hold textures
@@ -2334,7 +2361,6 @@ impl VulkanContext {
         let mut emptied = self.release_emptied_blocks();
         self.release_staged();
         self.destroy_pass_buffers(color, stencil);
-        // After all that was in them.
         emptied |= self.release_emptied_blocks();
         finished || idle || emptied
     }
@@ -3021,7 +3047,7 @@ impl VulkanContext {
 
     /// Free the multisample and stencil buffers and the upload and readback
     /// buffers kept between submissions, the descriptor pools, and the memory
-    /// blocks kept though nothing is in them.
+    /// blocks kept though nothing is in them, but for those held.
     ///
     /// A context keeps the buffers the last frame used, up to eleven of each, since a
     /// frame loop asks for the same ones every frame, and frees one that 60
@@ -3095,7 +3121,6 @@ impl Drop for VulkanContext {
                 self.device.destroy_descriptor_set_layout(layout, None);
             }
         }
-        self.release_held_blocks();
         drop(self.allocator.take());
         drop(self.emptied.take());
         // SAFETY: every submission this context made has finished, waited on
@@ -3742,13 +3767,13 @@ mod tests {
         );
         // Another failure is not for want of memory, and costs nothing.
         let other = vk::Result::ERROR_INVALID_EXTERNAL_HANDLE;
-        assert_eq!(ctx.again_with_room(short(1, other)), Err(other));
+        assert_eq!(ctx.again_with_room(0, 1, short(1, other)), Err(other));
         assert_eq!((tries.get(), ctx.pass_buffers_kept()), (1, 1));
 
-        assert_eq!(ctx.again_with_room(short(1, device)), Ok(()));
+        assert_eq!(ctx.again_with_room(0, 1, short(1, device)), Ok(()));
         assert_eq!((tries.get(), ctx.pass_buffers_kept()), (2, 0));
         // With nothing left to give back there is no use in trying again.
-        assert_eq!(ctx.again_with_room(short(1, host)), Err(host));
+        assert_eq!(ctx.again_with_room(0, 1, short(1, host)), Err(host));
         assert_eq!(tries.get(), 1);
         ctx.submit_batch(&mut texture, &batch, pass).expect("draw");
         ctx.destroy_texture(texture);

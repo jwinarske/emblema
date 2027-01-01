@@ -781,6 +781,7 @@ impl SwapchainTarget {
         let created = match created {
             Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY) => {
                 ctx.release_pass_buffers();
+                ctx.release_empty_blocks();
                 info.old_swapchain = vk::SwapchainKHR::null();
                 // SAFETY: as above, with no old one to name.
                 let again = unsafe { self.loader.create_swapchain(&info, None) };

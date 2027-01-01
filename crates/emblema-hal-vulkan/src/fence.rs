@@ -1403,7 +1403,8 @@ mod tests {
         unsafe { ctx.raw_device().device_wait_idle() }.expect("idle");
         ANSWER.set(vk::Result::ERROR_DEVICE_LOST);
         ctx.held.refuse = 1;
-        let asked = emblema_hal::HeldBlocks { device: 0, host: 1 };
+        // More than the texture and its read have made.
+        let asked = emblema_hal::HeldBlocks { device: 0, host: 3 };
         let held = failing(1, || ctx.hold_memory_blocks(asked));
         assert!(matches!(held, Err(Error::DeviceLost)), "{held:?}");
         assert!(ctx.is_lost());
