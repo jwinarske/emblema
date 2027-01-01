@@ -300,10 +300,10 @@ pub trait HalContext {
     /// is `at`, on the terms of [`Self::record_copy_texture`]. The rest of
     /// `target` is kept.
     ///
-    /// The two are of one format, and `source` lies inside `target` there. A
-    /// backend may refuse an `at` other than the first pixel where both of its
-    /// coordinates are multiples of eight, which a driver may get wrong
-    /// ([`workarounds::Workaround::RefuseCopiesOntoTiles`]).
+    /// The two are of one format, and `source` lies inside `target` there. One
+    /// made of whole tiles of the GPU's may cost a second copy, and a single
+    /// texel for the last corner of a large `target` may be refused
+    /// ([`workarounds::Workaround::SplitCopiesOntoTiles`]).
     ///
     /// What puts back a pass that drew only the part of a picture it changes
     /// ([`Batch::lands`]).

@@ -89,11 +89,18 @@ pub enum Workaround {
     /// **Set off on a driver that needs it, the driver crashes the process or
     /// leaves pixels clipped that should not be.**
     ShadeStencilMasks,
-    /// Refuse to copy a texture into a part of another
-    /// ([`HalContext::record_copy_into`](crate::HalContext::record_copy_into))
-    /// that begins on a corner of the GPU's tiles, but for the first. A canvas
-    /// begins none there. Vulkan.
-    RefuseCopiesOntoTiles,
+    /// Record a copy into a part of a large texture, of pixels or of another
+    /// texture, in two where the part is made of whole tiles of the GPU's.
+    /// Costs a second copy. One between compressed textures is recorded in
+    /// parts whose sides are powers of two, in blocks: a few for sides that
+    /// are nearly one, and some hundred at the most. Refused is a single texel
+    /// or block for the last corner of a texture, where that begins on a tile,
+    /// and a part of a compressed texture, from another, that takes in a block
+    /// its edge cuts short. Vulkan.
+    ///
+    /// **Set off on a driver that needs it, such a copy can wipe or write over
+    /// what lies beside it.**
+    SplitCopiesOntoTiles,
 }
 
 impl Workaround {
@@ -110,7 +117,7 @@ impl Workaround {
         Self::KeepUniformArrays,
         Self::AvoidMixedBlendFactors,
         Self::ShadeStencilMasks,
-        Self::RefuseCopiesOntoTiles,
+        Self::SplitCopiesOntoTiles,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -127,7 +134,7 @@ impl Workaround {
             Self::KeepUniformArrays => "keep-uniform-arrays",
             Self::AvoidMixedBlendFactors => "avoid-mixed-blend-factors",
             Self::ShadeStencilMasks => "shade-stencil-masks",
-            Self::RefuseCopiesOntoTiles => "refuse-copies-onto-tiles",
+            Self::SplitCopiesOntoTiles => "split-copies-onto-tiles",
         }
     }
 

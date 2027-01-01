@@ -7,6 +7,7 @@
 
 use crate::device::VulkanContext;
 use crate::recorded::Recorded;
+use crate::split::{Landing, Piece};
 use crate::tracked::{Tracked, Used};
 use ash::vk;
 use emblema_hal::{Error, Extent2D, PixelFormat, Result, TextureDescriptor, TextureUsage};
@@ -249,6 +250,24 @@ pub(crate) fn vk_format(format: PixelFormat) -> vk::Format {
         PixelFormat::R8Unorm => vk::Format::R8_UNORM,
         PixelFormat::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         PixelFormat::R32Float => vk::Format::R32_SFLOAT,
+    }
+}
+
+/// A place in an image as Vulkan takes it. Inside one, whose sides are at most
+/// the device's largest texture, so that it fits.
+pub(crate) fn offset_of(at: [u32; 2]) -> vk::Offset3D {
+    vk::Offset3D {
+        x: at[0] as i32,
+        y: at[1] as i32,
+        z: 0,
+    }
+}
+
+pub(crate) fn extent_of(size: [u32; 2]) -> vk::Extent3D {
+    vk::Extent3D {
+        width: size[0],
+        height: size[1],
+        depth: 1,
     }
 }
 
@@ -641,8 +660,12 @@ impl VulkanContext {
     /// An image shared as a dma-buf is refused here as well.
     ///
     /// A rectangle with no area writes nothing, and one that reaches
-    /// outside the texture is refused. Mip levels, where the texture has
+    /// outside the texture is refused. So is a single texel for the last
+    /// corner of a large one on a driver that gets that wrong
+    /// ([`Workaround::SplitCopiesOntoTiles`]). Mip levels, where the texture has
     /// them, are all made again from the first.
+    ///
+    /// [`Workaround::SplitCopiesOntoTiles`]: emblema_hal::workarounds::Workaround::SplitCopiesOntoTiles
     pub fn write_texture_region(
         &mut self,
         texture: &mut VulkanTexture,
@@ -722,6 +745,36 @@ impl VulkanContext {
         self.record_write(texture, [0, 0], extent, pixels)
     }
 
+    /// A copy of `size` to `at` of `texture`, as this driver gets it right.
+    fn pieces(
+        &self,
+        at: [u32; 2],
+        size: Extent2D,
+        texture: &VulkanTexture,
+        from: Option<[u32; 2]>,
+    ) -> Result<Vec<Piece>> {
+        let extent = [texture.extent.width, texture.extent.height];
+        self.split_copy(Landing {
+            at,
+            size: [size.width, size.height],
+            level: extent,
+            base: extent,
+            mip: 0,
+            block: 1,
+            bytes: texture.format.bytes_per_pixel(),
+            from,
+        })
+    }
+
+    /// `copy` in the pieces to record it in: one, but where this driver gets
+    /// that wrong. See [`Landing::split`].
+    pub(crate) fn split_copy(&self, copy: Landing) -> Result<Vec<Piece>> {
+        if self.splits_copies_onto_tiles {
+            return copy.split();
+        }
+        Ok(vec![copy.whole()])
+    }
+
     /// Record the copy of `pixels` into a rectangle of `texture` that the
     /// caller has checked lies inside it and matches them in size.
     fn record_write(
@@ -731,6 +784,7 @@ impl VulkanContext {
         extent: Extent2D,
         pixels: &[u8],
     ) -> Result<()> {
+        let pieces = self.pieces(origin, extent, texture, None)?;
         let device = self.raw_device().clone();
         let mut recorded = Recorded::default();
         let staged = self.upload(pixels, vk::BufferUsageFlags::TRANSFER_SRC)?;
@@ -747,33 +801,34 @@ impl VulkanContext {
             } else {
                 transition_texture(&device, cmd, texture, to);
             }
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_offset(vk::Offset3D {
-                    x: origin[0] as i32,
-                    y: origin[1] as i32,
-                    z: 0,
-                })
-                .image_extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                });
-            // SAFETY: the command buffer is recording, the buffer holds the
-            // staged pixels, the rectangle lies inside the image, and the
-            // image is in the layout named here.
-            unsafe {
-                device.cmd_copy_buffer_to_image(
-                    cmd,
-                    buffer,
-                    texture.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
+            for piece in &pieces {
+                let first =
+                    u64::from(piece.at[1]) * u64::from(extent.width) + u64::from(piece.at[0]);
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(first * texture.format.bytes_per_pixel() as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_offset(offset_of([
+                        origin[0] + piece.at[0],
+                        origin[1] + piece.at[1],
+                    ]))
+                    .image_extent(extent_of(piece.size));
+                // SAFETY: the command buffer is recording, the buffer holds
+                // the staged pixels, whose rows are the piece's or are one, the
+                // piece lies inside the rectangle and that inside the image,
+                // and the image is in the layout named here.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        buffer,
+                        texture.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
             }
             texture.set_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // In the same submission as the copy that fed it, so the chain is
@@ -877,14 +932,6 @@ impl VulkanContext {
                 ),
             });
         }
-        // Of the smallest tile there is, which every larger begins on.
-        let on_a_tile = at.iter().all(|at| at % 8 == 0) && at != [0, 0];
-        if on_a_tile && self.refuses_copies_onto_tiles {
-            return Err(Error::Unsupported(
-                "copying to a corner of the GPU's tiles, which this driver gets wrong: begin \
-                 the part a pixel before it",
-            ));
-        }
         self.record_copy_at(source, target, at)
     }
 
@@ -909,6 +956,7 @@ impl VulkanContext {
         if source.extent.area() == 0 {
             return Ok(());
         }
+        let pieces = self.pieces(at, source.extent, target, Some([0, 0]))?;
         let device = self.raw_device().clone();
         let mut recorded = Recorded::default();
         let outcome = (|| {
@@ -921,32 +969,28 @@ impl VulkanContext {
             let level = vk::ImageSubresourceLayers::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .layer_count(1);
-            let region = vk::ImageCopy::default()
-                .src_subresource(level)
-                .dst_subresource(level)
-                .dst_offset(vk::Offset3D {
-                    x: at[0] as i32,
-                    y: at[1] as i32,
-                    z: 0,
-                })
-                .extent(vk::Extent3D {
-                    width: source.extent.width,
-                    height: source.extent.height,
-                    depth: 1,
-                });
-            // SAFETY: the command buffer is recording, both images are this
-            // device's and of one size and format, each is in the layout
-            // named here, and they are two images, since one is borrowed
-            // shared and the other uniquely.
-            unsafe {
-                device.cmd_copy_image(
-                    cmd,
-                    source.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    target.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
+            for piece in &pieces {
+                let region = vk::ImageCopy::default()
+                    .src_subresource(level)
+                    .src_offset(offset_of(piece.at))
+                    .dst_subresource(level)
+                    .dst_offset(offset_of([at[0] + piece.at[0], at[1] + piece.at[1]]))
+                    .extent(extent_of(piece.size));
+                // SAFETY: the command buffer is recording, both images are
+                // this device's and of one format, the source lies inside
+                // the target there and the piece inside the source, each is
+                // in the layout named here, and they are two images, since
+                // one is borrowed shared and the other uniquely.
+                unsafe {
+                    device.cmd_copy_image(
+                        cmd,
+                        source.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        target.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
             }
             target.set_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
             // As a write does: the chain in the submission that fed it.
