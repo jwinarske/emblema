@@ -9,6 +9,7 @@
 //! the fast path on a driver that cannot support it.
 
 use crate::owner::{DeviceOwner, InstanceOwner};
+use crate::recorded::Unsubmitted;
 use crate::render::PipelineCache;
 use crate::resource::backend_err;
 use crate::validation::{self, ValidationLog, ValidationMessage, VALIDATION_LAYER};
@@ -919,6 +920,8 @@ pub struct VulkanContext {
     pub(crate) shades_masks: bool,
     /// See [`Workaround::SplitCopiesOntoTiles`].
     pub(crate) splits_copies_onto_tiles: bool,
+    /// See [`Workaround::SplitLongSubmissions`].
+    pub(crate) splits_long_submissions: bool,
     /// Recorded and not submitted: the next submission takes them. See
     /// `crate::recorded`. In a cell because some submissions have the context
     /// shared.
@@ -1498,6 +1501,7 @@ impl VulkanContext {
             samples_destination: on(Workaround::SampleDestination),
             shades_masks: on(Workaround::ShadeStencilMasks),
             splits_copies_onto_tiles: on(Workaround::SplitCopiesOntoTiles),
+            splits_long_submissions: on(Workaround::SplitLongSubmissions),
             pending: Default::default(),
             untold: Default::default(),
             submitted: Default::default(),
@@ -2229,7 +2233,8 @@ impl VulkanContext {
     /// How many submissions this context has made to its queue.
     ///
     /// For a caller counting what a frame costs: one with layers is one, unless
-    /// they are multisampled or clipped and of more than eleven sizes.
+    /// they are multisampled or clipped and of more than eleven sizes. One that
+    /// [`Workaround::SplitLongSubmissions`] hands over in parts counts as one.
     pub fn submissions(&self) -> u64 {
         self.submitted.get()
     }
@@ -2582,9 +2587,9 @@ impl VulkanContext {
                 self.generation.clone(),
                 self.owner.lost.clone(),
             )),
-            Err(e) => {
-                self.give_up_recorded(recorded);
-                Err(e)
+            Err(Unsubmitted { ran, error }) => {
+                self.give_up_after(ran, recorded);
+                Err(error)
             }
         }
     }
@@ -2597,11 +2602,14 @@ impl VulkanContext {
         recorded: &[crate::recorded::Recorded],
         cmd: vk::CommandBuffer,
         sync: FrameSync<'_>,
-    ) -> Result<(
-        vk::Fence,
-        Option<vk::Semaphore>,
-        Option<ash::khr::external_semaphore_fd::Device>,
-    )> {
+    ) -> std::result::Result<
+        (
+            vk::Fence,
+            Option<vk::Semaphore>,
+            Option<ash::khr::external_semaphore_fd::Device>,
+        ),
+        Unsubmitted,
+    > {
         self.tell_untold()?;
         // The fence is plain: it is what decides when this submission's
         // resources may be released, and exporting would reset it.
@@ -2624,7 +2632,7 @@ impl VulkanContext {
                 Ok(semaphore) => Some(semaphore),
                 Err(e) => {
                     unsafe { self.device.destroy_fence(fence, None) };
-                    return Err(backend_err("create_semaphore", e));
+                    return Err(backend_err("create_semaphore", e).into());
                 }
             }
         } else {
@@ -2651,28 +2659,29 @@ impl VulkanContext {
             .wait_semaphores(sync.wait)
             .wait_dst_stage_mask(&wait_stages)
             .signal_semaphores(&signals);
-        // What was recorded before goes first, in the same call and under the
-        // same fence, as a batch of its own: the semaphores are about the last
-        // pass's image, and layers should not wait for one to be acquired.
-        let before: Vec<vk::CommandBuffer> = recorded[..recorded.len() - 1]
-            .iter()
-            .map(|r| r.cmd)
-            .collect();
-        let both = [vk::SubmitInfo::default().command_buffers(&before), submit];
-        let submits = if before.is_empty() {
-            &both[1..]
-        } else {
-            &both[..]
-        };
-        self.count_submission();
-        if let Err(e) = unsafe { self.device.queue_submit(self.queue, submits, fence) } {
+        // What was recorded before goes first, under the same fence and, but
+        // for what goes ahead in parts, in the same call, as a batch of its
+        // own: the semaphores are about the last pass's image, and layers
+        // should not wait for one to be acquired.
+        let all: Vec<vk::CommandBuffer> = recorded.iter().map(|r| r.cmd).collect();
+        let submitted = self.submit_in_parts(&all, |rest| {
+            let before = &rest[..rest.len() - 1];
+            let both = [vk::SubmitInfo::default().command_buffers(before), submit];
+            let submits = if before.is_empty() {
+                &both[1..]
+            } else {
+                &both[..]
+            };
+            unsafe { self.device.queue_submit(self.queue, submits, fence) }
+        });
+        if let Err(e) = submitted {
             unsafe {
                 if let Some(semaphore) = semaphore {
                     self.device.destroy_semaphore(semaphore, None);
                 }
                 self.device.destroy_fence(fence, None);
             }
-            return Err(self.driver_err("queue_submit", e));
+            return Err(e);
         }
 
         // Loaded once: it is an entry point looked up by name for each, and
@@ -3824,6 +3833,9 @@ mod tests {
             (Workaround::ShadeStencilMasks, |c| c.shades_masks),
             (Workaround::SplitCopiesOntoTiles, |c| {
                 c.splits_copies_onto_tiles
+            }),
+            (Workaround::SplitLongSubmissions, |c| {
+                c.splits_long_submissions
             }),
             (Workaround::AvoidMixedBlendFactors, |c| {
                 !c.capabilities().mixed_blend_factors

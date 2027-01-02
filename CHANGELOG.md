@@ -9,6 +9,15 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A frame of many passes is drawn whole on Mesa's driver for PowerVR.** On a BeaglePlay a frame
+of 33 passes or more, as one with many large advanced blends has, came out with parts missing
+about one time in three: the kernel's driver drops commands that do not fit its queue, and the
+GPU is reset. There emblema now hands such a frame over in several submissions of at most 16
+passes. That driver waits in each for the one before, so submitting a long frame takes until
+all but its last part is drawn. The workaround is `split-long-submissions`, on for that driver.
+What the `gpu` module submits is not split. `VulkanContext::submissions` counts a frame handed
+over in parts as one.
+
 **A frame that uploads more than 32 MiB no longer allocates it again every time.** On Vulkan
 the upload buffers kept between submissions were held to 32 MiB, so a frame that used a little
 more had one freed and made again each time: on a Raspberry Pi 5, 9 ms for one of 24 MiB.

@@ -101,6 +101,16 @@ pub enum Workaround {
     /// **Set off on a driver that needs it, such a copy can wipe or write over
     /// what lies beside it.**
     SplitCopiesOntoTiles,
+    /// Hand what goes to the GPU together over in several submissions, each of
+    /// a few passes, where it is more than that. Costs a submission for each,
+    /// which the count of them leaves out, and where the driver waits in one
+    /// for the one before, as Mesa's for PowerVR does, the caller waits for all
+    /// but the last. Where one of them is refused those before it have been
+    /// drawn. What the `gpu` module submits stays whole. Vulkan.
+    ///
+    /// **Set off on a driver that needs it, the GPU can be reset in the middle
+    /// of a frame of many passes, and parts of the picture be missing.**
+    SplitLongSubmissions,
 }
 
 impl Workaround {
@@ -118,6 +128,7 @@ impl Workaround {
         Self::AvoidMixedBlendFactors,
         Self::ShadeStencilMasks,
         Self::SplitCopiesOntoTiles,
+        Self::SplitLongSubmissions,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -135,6 +146,7 @@ impl Workaround {
             Self::AvoidMixedBlendFactors => "avoid-mixed-blend-factors",
             Self::ShadeStencilMasks => "shade-stencil-masks",
             Self::SplitCopiesOntoTiles => "split-copies-onto-tiles",
+            Self::SplitLongSubmissions => "split-long-submissions",
         }
     }
 

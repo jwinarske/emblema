@@ -46,6 +46,14 @@ fn gc7000ul(d: &Driver) -> bool {
     d.vendor == VERISILICON && d.device == 0x7000_6204
 }
 
+/// Mesa's driver for PowerVR, or a driver for it that cannot say whose it is.
+fn mesa_powervr(d: &Driver) -> bool {
+    match d.id {
+        Some(id) => id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA,
+        None => d.name.contains("PowerVR"),
+    }
+}
+
 const GC7000UL: &str = "VeriSilicon's driver on a GC7000UL";
 
 /// The workarounds this backend has. All of them, whatever it was built with, so
@@ -63,6 +71,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::AvoidMixedBlendFactors,
     Workaround::ShadeStencilMasks,
     Workaround::SplitCopiesOntoTiles,
+    Workaround::SplitLongSubmissions,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -107,10 +116,35 @@ const RULES: &[Rule<Driver>] = &[
     Rule {
         workaround: Workaround::RefuseSubresourceLoads,
         driver: "Mesa's driver for PowerVR",
-        applies: |d| match d.id {
-            Some(id) => id == vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA,
-            None => d.name.contains("PowerVR"),
-        },
+        applies: mesa_powervr,
+        versions: Versions::All,
+    },
+    // Whether a submission of many passes loses some of them.
+    //
+    // Mesa's `pvr` on Linux's `powervr` (measured on a BeaglePlay's AXE-1-16M,
+    // Linux 6.18.66, with Mesa 26.3.3 and a build of its main branch, #673): up
+    // to 29 passes in one submission are always drawn, and from 33 on commands
+    // are dropped, the GPU is reset, and about one picture in three has parts
+    // missing. The kernel has a queue of 32 KiB for each context, and a command
+    // that does not fit it then is left out (`pvr_cccb_write_command_with_header`
+    // in pvr_cccb.c, which warns of it). Why what should hold it back until it
+    // fits does not, is not known. In submissions of 16 none of 97 passes was
+    // dropped, nor of four frames of 65 one after another.
+    //
+    // That rests on Mesa as well: its `vkQueueSubmit` begins by waiting for what
+    // the submission before it gave the GPU (`pvr_clear_last_submits_syncs` in
+    // pvr_arch_queue.c), so the queue is empty for each. Several batches in one
+    // call are no help, and made as many wrong: Mesa joins them
+    // (`vk_queue_submits_merge`). Should it stop waiting, `long_frames` in the
+    // testkit says whether this is still enough.
+    //
+    // The fault is the kernel's, whose version cannot be asked here, and the
+    // code is the same in 7.4. So every version, and not Imagination's own
+    // driver, which has a kernel driver of its own.
+    Rule {
+        workaround: Workaround::SplitLongSubmissions,
+        driver: "Mesa's driver for PowerVR",
+        applies: mesa_powervr,
         versions: Versions::All,
     },
     // Whether this driver loses a barrier still pending when a submission ends,
@@ -470,9 +504,10 @@ mod tests {
         let powervr = |id| needs((0x1010, 1), INTEGRATED, "PowerVR A-Series", id, [26, 0, 8]);
         let open = vk::DriverId::IMAGINATION_OPEN_SOURCE_MESA;
         let closed = vk::DriverId::IMAGINATION_PROPRIETARY;
-        assert_eq!(powervr(Some(open)), [RefuseSubresourceLoads]);
+        let faults = [RefuseSubresourceLoads, SplitLongSubmissions];
+        assert_eq!(powervr(Some(open)), faults);
         assert_eq!(powervr(Some(closed)), []);
-        assert_eq!(powervr(None), [RefuseSubresourceLoads]);
+        assert_eq!(powervr(None), faults);
     }
 
     #[test]
