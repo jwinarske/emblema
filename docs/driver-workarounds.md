@@ -67,6 +67,7 @@ application. A name that does not exist is an error, not ignored.
 | `shade-stencil-masks` | gives the draw of a clip's mask a fragment stage it has no use for | Vulkan | VeriSilicon's drivers, Mesa's KosmicKrisp |
 | `split-copies-onto-tiles` | records a copy into a part of a large texture in two where the part is made of whole tiles of the GPU's, and one between compressed textures in parts whose sides are powers of two; refuses a single texel or block for a texture's last corner that begins on a tile, and between compressed textures a part with a block that the edge cuts short | Vulkan | Mesa's V3DV |
 | `split-long-submissions` | hands what goes to the GPU together over in several submissions of a few passes each; what the `gpu` module submits stays whole | Vulkan | Mesa's driver for PowerVR |
+| `ignore-surface-size-limit` | takes the largest swapchain a window may have from the device and not from what the window system's surface reports, where the surface leaves the size to the swapchain | Vulkan | VeriSilicon's drivers |
 
 `avoid-mixed-blend-factors` needs the application's help, since a canvas does not
 know its device. Give it what the device reports:
@@ -89,6 +90,13 @@ submission: on a BeaglePlay with Linux 6.18.66 up to 29 were always drawn, and f
 Nor does it cover the GLES backend where Mesa runs OpenGL ES over that driver, through
 zink, as its 26.3.3 does there. Frames of many passes lose some in the same way, and
 `LIBGL_ALWAYS_SOFTWARE=1` draws them right, on the CPU.
+
+With `ignore-surface-size-limit` the validation layer reports
+`VUID-VkSwapchainCreateInfoKHR-pNext-07781` for each swapchain larger than the last
+one made, in the same window or another, since it goes by what the driver told it.
+An application that makes its swapchains itself gets the size from
+`emblema_present_vk::swapchain_extent`, `emblema::wsi::swapchain_extent` from the
+facade.
 
 With either of the two about stencil write masks off, emblema does not take the
 fault for granted, and still measures the device the first time a draw needs the

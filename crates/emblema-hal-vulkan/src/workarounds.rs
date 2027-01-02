@@ -72,6 +72,7 @@ const KNOWN: &[Workaround] = &[
     Workaround::ShadeStencilMasks,
     Workaround::SplitCopiesOntoTiles,
     Workaround::SplitLongSubmissions,
+    Workaround::IgnoreSurfaceSizeLimit,
 ];
 
 const RULES: &[Rule<Driver>] = &[
@@ -284,6 +285,27 @@ const RULES: &[Rule<Driver>] = &[
         applies: |d| d.id == Some(KOSMICKRISP),
         versions: Versions::All,
     },
+    // Whether the largest swapchain a surface is said to allow is only the size
+    // of the last one made.
+    //
+    // VeriSilicon's own, measured on an i.MX 8M Plus's GC7000UL, driver
+    // 6.4.11.p4.1190909, in windows on Wayland: once the process has made a
+    // swapchain, `maxImageExtent` is that one's size, for every surface, a new
+    // one too, while `currentExtent` says the swapchain decides. Before the
+    // first it is `u32::MAX`. Kept to, a window can shrink and never grow.
+    // Swapchains made larger than it were whole, to their far corners.
+    //
+    // Every device of theirs and every version, though one was measured: it is
+    // the window system's side of the driver, and a limit that is right is the
+    // device's own or near it, which is what this goes by instead. The
+    // validation layer objects to such a swapchain
+    // (VUID-VkSwapchainCreateInfoKHR-pNext-07781), going by what it was told.
+    Rule {
+        workaround: Workaround::IgnoreSurfaceSizeLimit,
+        driver: "VeriSilicon's driver",
+        applies: |d| d.vendor == VERISILICON,
+        versions: Versions::All,
+    },
     // Whether what this driver draws into an imported dma-buf never reaches the
     // buffer's memory.
     //
@@ -444,11 +466,13 @@ mod tests {
             SampleDestination,
             RefuseDrawsIntoImports,
             ShadeStencilMasks,
+            IgnoreSurfaceSizeLimit,
         ];
+        let any = [ShadeStencilMasks, IgnoreSurfaceSizeLimit];
         assert_eq!(vsi(0x7000_6204, [6, 4, 11]), faults);
         assert_eq!(vsi(0x7000_6204, [6, 4, 3]), faults);
-        assert_eq!(vsi(0x7000_6204, [6, 4, 12]), [ShadeStencilMasks]);
-        assert_eq!(vsi(0x8000_6204, [6, 4, 11]), [ShadeStencilMasks]);
+        assert_eq!(vsi(0x7000_6204, [6, 4, 12]), any);
+        assert_eq!(vsi(0x8000_6204, [6, 4, 11]), any);
 
         let adreno = |device, version| {
             let id = Some(vk::DriverId::QUALCOMM_PROPRIETARY);

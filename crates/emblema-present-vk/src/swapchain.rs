@@ -34,6 +34,7 @@
 //! a wait on a payload that has already been consumed.
 
 use ash::vk;
+use emblema_hal::workarounds::{is_active, Workaround};
 use emblema_hal::{Error, Extent2D, HalFence, PixelFormat, Result, FRAME_WAIT_TIMEOUT};
 use emblema_hal_vulkan::{DeviceToken, VulkanContext, VulkanFence, VulkanHal, VulkanTexture};
 use emblema_present::{completed_through, BufferAges, FrameSerial, PresentTarget};
@@ -137,6 +138,9 @@ pub struct SwapchainTarget {
     /// driver that fails to make one retires the old one all the same.
     #[cfg(test)]
     refuse: u32,
+    /// Whether the surface is said to allow no more than the last swapchain.
+    #[cfg(test)]
+    last_is_the_limit: bool,
     /// Whether each swapchain asked for was to be clipped, and whether it was
     /// to follow a turned display.
     #[cfg(test)]
@@ -315,6 +319,8 @@ impl SwapchainTarget {
             wanted: None,
             #[cfg(test)]
             refuse: 0,
+            #[cfg(test)]
+            last_is_the_limit: false,
             #[cfg(test)]
             asked: Vec::new(),
             device: ctx.device_token(),
@@ -647,11 +653,9 @@ impl SwapchainTarget {
     /// does — ignores the request, which is why the extent is read back
     /// afterwards rather than assumed.
     fn rebuild(&mut self, ctx: &mut VulkanContext, requested: Option<Extent2D>) -> Result<()> {
-        let capabilities = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
-        }
-        .map_err(|e| driver_err(ctx, "get_physical_device_surface_capabilities", e))?;
+        let capabilities = self
+            .capabilities(ctx)
+            .map_err(|e| driver_err(ctx, "get_physical_device_surface_capabilities", e))?;
 
         let formats = unsafe {
             self.surface_loader
@@ -828,6 +832,22 @@ impl SwapchainTarget {
         Ok(())
     }
 
+    /// What the surface allows now, as far as its driver is to be believed.
+    fn capabilities(
+        &self,
+        ctx: &VulkanContext,
+    ) -> std::result::Result<vk::SurfaceCapabilitiesKHR, vk::Result> {
+        // SAFETY: the surface and physical device are the ones this
+        // swapchain was made for.
+        let capabilities = unsafe {
+            self.surface_loader
+                .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
+        }?;
+        #[cfg(test)]
+        let capabilities = self.said(capabilities);
+        Ok(believed(ctx, &capabilities))
+    }
+
     /// Whether a suboptimal acquisition or presentation calls for a rebuild.
     ///
     /// Android reports every frame suboptimal while the swapchain's transform
@@ -839,13 +859,7 @@ impl SwapchainTarget {
     /// all there is to it. Anything else rebuilds as it always did, including
     /// a surface that cannot be asked.
     fn suboptimal_needs_rebuild(&self, ctx: &VulkanContext) -> bool {
-        // SAFETY: the surface and physical device are the ones this
-        // swapchain was made for.
-        let capabilities = unsafe {
-            self.surface_loader
-                .get_physical_device_surface_capabilities(ctx.raw_physical_device(), self.surface)
-        };
-        match capabilities {
+        match self.capabilities(ctx) {
             Ok(capabilities) => !only_the_chosen_transform_differs(
                 &capabilities,
                 self.shown,
@@ -974,6 +988,18 @@ impl SwapchainTarget {
                 return Ok(());
             }
         }
+    }
+
+    /// What a driver says that gives the last swapchain's size as the limit.
+    #[cfg(test)]
+    fn said(&self, mut capabilities: vk::SurfaceCapabilitiesKHR) -> vk::SurfaceCapabilitiesKHR {
+        if self.last_is_the_limit && self.swapchain != vk::SwapchainKHR::null() {
+            capabilities.max_image_extent = vk::Extent2D {
+                width: self.image_extent.width,
+                height: self.image_extent.height,
+            };
+        }
+        capabilities
     }
 
     /// The new swapchain, or what a driver that could not make it leaves: an
@@ -1534,6 +1560,50 @@ fn choose_format(
     ))
 }
 
+/// The size of a swapchain for a surface of these capabilities, when the caller
+/// would have it `requested`.
+///
+/// The rule [`SwapchainTarget`] goes by, for a caller that makes its swapchains
+/// itself. A surface with a size of its own has that one. Where the surface
+/// leaves it to the swapchain, as Wayland does, it is the size requested, within
+/// what the surface allows; and where the driver is wrong about the most it
+/// allows ([`Workaround::IgnoreSurfaceSizeLimit`]), within what the device does.
+///
+/// `capabilities` are the surface's on the context's own physical device. The size
+/// is that of the surface as the user sees it: with a `preTransform` of a quarter
+/// turn the images have its sides exchanged. It has no area where the surface
+/// reports none, as a minimized window's can, and no swapchain can be made then.
+/// Where the surface leaves it to the swapchain, a request without area gets the
+/// least the surface allows, so a caller with a hidden window looks at its request.
+///
+/// [`Workaround::IgnoreSurfaceSizeLimit`]: emblema_hal::workarounds::Workaround::IgnoreSurfaceSizeLimit
+pub fn swapchain_extent(
+    ctx: &VulkanContext,
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+    requested: Extent2D,
+) -> Extent2D {
+    resolve_extent(&believed(ctx, capabilities), requested)
+}
+
+/// `capabilities` with the limit put right that this context's driver is known
+/// to be wrong about.
+fn believed(
+    ctx: &VulkanContext,
+    capabilities: &vk::SurfaceCapabilitiesKHR,
+) -> vk::SurfaceCapabilitiesKHR {
+    let mut believed = *capabilities;
+    // Not for a surface with a size of its own, on which it was not measured.
+    let decides = capabilities.current_extent.width == u32::MAX;
+    if decides && is_active(ctx.workarounds(), Workaround::IgnoreSurfaceSizeLimit) {
+        let most = ctx.capabilities().max_texture_size;
+        believed.max_image_extent = vk::Extent2D {
+            width: most,
+            height: most,
+        };
+    }
+    believed
+}
+
 /// The extent to build for, given what the surface allows.
 ///
 /// A surface reporting a current extent of `u32::MAX` is saying the swapchain
@@ -1549,14 +1619,15 @@ fn resolve_extent(capabilities: &vk::SurfaceCapabilitiesKHR, requested: Extent2D
         );
     }
     Extent2D::new(
-        requested.width.clamp(
-            capabilities.min_image_extent.width,
-            capabilities.max_image_extent.width,
-        ),
-        requested.height.clamp(
-            capabilities.min_image_extent.height,
-            capabilities.max_image_extent.height,
-        ),
+        // Not `clamp`, which panics where a driver has the two crossed.
+        requested
+            .width
+            .min(capabilities.max_image_extent.width)
+            .max(capabilities.min_image_extent.width),
+        requested
+            .height
+            .min(capabilities.max_image_extent.height)
+            .max(capabilities.min_image_extent.height),
     )
 }
 
@@ -1790,6 +1861,12 @@ mod tests {
         assert_eq!(
             resolve_extent(&capabilities, Extent2D::new(4096, 8)),
             Extent2D::new(1024, 16)
+        );
+        // No limit that makes sense is no reason to panic.
+        let crossed = caps((u32::MAX, u32::MAX), (1, 1), (0, 0));
+        assert_eq!(
+            resolve_extent(&crossed, Extent2D::new(640, 480)),
+            Extent2D::new(1, 1)
         );
     }
 
@@ -2067,6 +2144,7 @@ mod tests {
 #[cfg(test)]
 mod rebuild_tests {
     use super::*;
+    use emblema_hal::workarounds::{Setting, Workarounds};
     use emblema_hal::{Batch, PassDescriptor};
     use std::time::Duration;
 
@@ -2082,8 +2160,17 @@ mod rebuild_tests {
         options: SwapchainOptions,
         body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget),
     ) {
+        with_target_on(Workarounds::default(), options, body);
+    }
+
+    fn with_target_on(
+        workarounds: Workarounds,
+        options: SwapchainOptions,
+        body: impl FnOnce(&mut VulkanContext, &mut SwapchainTarget),
+    ) {
         let config = emblema_hal_vulkan::ContextConfig {
             validation: true,
+            workarounds,
             ..Default::default()
         };
         let Ok(mut ctx) = VulkanContext::with_config(config) else {
@@ -2130,6 +2217,66 @@ mod rebuild_tests {
             target.acquire(ctx).expect("acquire");
             draw(ctx, target);
             target.present(ctx).expect("present");
+        }
+    }
+
+    /// A surface whose driver gives the last swapchain's size as the most there
+    /// can be: a window on it grows with the workaround, and is held to what it
+    /// was without.
+    #[test]
+    fn a_window_grows_past_a_limit_that_is_only_its_last_size() {
+        let name = Workaround::IgnoreSurfaceSizeLimit;
+        for setting in [Setting::On, Setting::Off] {
+            let workarounds = Workarounds::default().set(name, setting);
+            with_target_on(workarounds, SwapchainOptions::new(), |ctx, target| {
+                let decided = ctx.workarounds().iter().find(|d| d.workaround == name);
+                let on = decided.expect("one of this backend's").active;
+                if on != (setting == Setting::On) {
+                    eprintln!("the environment decides; not run");
+                    return;
+                }
+                // SAFETY: the surface is this target's, on this context's device.
+                let said = unsafe {
+                    target
+                        .surface_loader
+                        .get_physical_device_surface_capabilities(
+                            ctx.raw_physical_device(),
+                            target.surface,
+                        )
+                }
+                .expect("capabilities");
+                if said.current_extent.width != u32::MAX {
+                    eprintln!("the surface has a size of its own; not run");
+                    return;
+                }
+                target.last_is_the_limit = true;
+                let small = Extent2D::new(SIZE.width / 2, SIZE.height / 2);
+                let large = Extent2D::new(SIZE.width * 3, SIZE.height * 2);
+                target.reconfigure(ctx, small).expect("shrink");
+                assert_eq!(target.surface_extent(), small);
+                target.reconfigure(ctx, large).expect("grow");
+                let grown = if on { large } else { small };
+                assert_eq!(target.surface_extent(), grown);
+                present_some(ctx, target);
+
+                // The same of a caller's own swapchain.
+                let mut said = target.said(said);
+                let huge = Extent2D::new(u32::MAX - 1, 1);
+                let most = ctx.capabilities().max_texture_size;
+                let widest = if on { most } else { small.width };
+                assert_eq!(swapchain_extent(ctx, &said, huge).width, widest);
+                // And with none given, as that driver has it before the first.
+                let none = vk::SurfaceCapabilitiesKHR {
+                    max_image_extent: said.current_extent,
+                    ..said
+                };
+                let widest = if on { most } else { huge.width };
+                assert_eq!(swapchain_extent(ctx, &none, huge).width, widest);
+                // One with a size of its own has it, whatever the limit.
+                said.current_extent = said.max_image_extent;
+                assert_eq!(swapchain_extent(ctx, &said, large), grown);
+                assert_eq!(believed(ctx, &said).max_image_extent, said.max_image_extent);
+            });
         }
     }
 

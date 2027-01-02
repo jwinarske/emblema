@@ -111,6 +111,12 @@ pub enum Workaround {
     /// **Set off on a driver that needs it, the GPU can be reset in the middle
     /// of a frame of many passes, and parts of the picture be missing.**
     SplitLongSubmissions,
+    /// Take the largest swapchain a surface reports to be the largest image the
+    /// device makes, where the surface leaves its size to the swapchain. The
+    /// validation layer reports a swapchain over what the surface said, and set on
+    /// for a surface that is right about it, one can be asked for that is not
+    /// allowed. Vulkan.
+    IgnoreSurfaceSizeLimit,
 }
 
 impl Workaround {
@@ -129,6 +135,7 @@ impl Workaround {
         Self::ShadeStencilMasks,
         Self::SplitCopiesOntoTiles,
         Self::SplitLongSubmissions,
+        Self::IgnoreSurfaceSizeLimit,
     ];
 
     /// The name a configuration calls it by, which does not change.
@@ -147,6 +154,7 @@ impl Workaround {
             Self::ShadeStencilMasks => "shade-stencil-masks",
             Self::SplitCopiesOntoTiles => "split-copies-onto-tiles",
             Self::SplitLongSubmissions => "split-long-submissions",
+            Self::IgnoreSurfaceSizeLimit => "ignore-surface-size-limit",
         }
     }
 

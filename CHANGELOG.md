@@ -18,6 +18,15 @@ all but its last part is drawn. The workaround is `split-long-submissions`, on f
 What the `gpu` module submits is not split. `VulkanContext::submissions` counts a frame handed
 over in parts as one.
 
+**A window on VeriSilicon's Vulkan driver can grow.** On an i.MX 8M Plus that driver gives the
+size of the last swapchain as the most any surface allows, so a window on Wayland could be made
+smaller and never larger again: what was drawn into it was cut off. The limit is now the
+device's own there. The workaround is `ignore-surface-size-limit`, on for that driver, and the
+validation layer, which believes the driver, reports
+`VUID-VkSwapchainCreateInfoKHR-pNext-07781` for each swapchain larger than the last.
+`swapchain_extent` in `emblema-present-vk` is new: the size emblema gives a swapchain, for a
+caller that makes its own.
+
 **A frame that uploads more than 32 MiB no longer allocates it again every time.** On Vulkan
 the upload buffers kept between submissions were held to 32 MiB, so a frame that used a little
 more had one freed and made again each time: on a Raspberry Pi 5, 9 ms for one of 24 MiB.
