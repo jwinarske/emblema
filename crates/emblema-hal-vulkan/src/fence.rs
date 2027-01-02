@@ -267,7 +267,7 @@ mod tests {
         Batch, BlendMode, ClipState, Error, Extent2D, Material, PassDescriptor, PixelFormat,
         TextureDescriptor, TileMode,
     };
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         /// How many waits are still to fail, and how many were asked.
@@ -279,6 +279,10 @@ mod tests {
         static REAL: Cell<Option<Real>> = const { Cell::new(None) };
         /// How many submissions are still to fail.
         static REFUSED: Cell<u32> = const { Cell::new(0) };
+        /// How many go through before those that fail.
+        static ACCEPTED: Cell<u32> = const { Cell::new(0) };
+        /// The command buffers in each submission that went through.
+        static SUBMITTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         /// How many command buffers are still to fail to end.
         static UNENDED: Cell<u32> = const { Cell::new(0) };
         /// How many fences are still not to be made.
@@ -333,11 +337,17 @@ mod tests {
         submits: *const vk::SubmitInfo<'_>,
         fence: vk::Fence,
     ) -> vk::Result {
-        let refused = REFUSED.get();
-        REFUSED.set(refused.saturating_sub(1));
-        if refused > 0 {
+        let (accepted, refused) = (ACCEPTED.get(), REFUSED.get());
+        if accepted > 0 {
+            ACCEPTED.set(accepted - 1);
+        } else if refused > 0 {
+            REFUSED.set(refused - 1);
             return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
         }
+        // SAFETY: the caller's array, of as many as it says.
+        let batches = unsafe { std::slice::from_raw_parts(submits, count as usize) };
+        let commands = batches.iter().map(|b| b.command_buffer_count).sum();
+        SUBMITTED.with_borrow_mut(|submitted| submitted.push(commands));
         let real = REAL.get().expect("the driver's");
         // SAFETY: as this was called.
         unsafe { (real.queue_submit)(queue, count, submits, fence) }
@@ -611,6 +621,149 @@ mod tests {
             ] {
                 ctx.destroy_texture(texture);
             }
+        }
+    }
+
+    /// The ways to submit, each with one command buffer of its own but the
+    /// first.
+    type Submit = fn(&mut Validated, &mut VulkanTexture) -> Result<()>;
+    const SUBMITS: [(&str, u32, Submit); 4] = [
+        ("a wait", 0, |ctx, _| ctx.finish_recorded()),
+        ("a read", 1, |ctx, other| {
+            ctx.read_texture(other).map(|_| ())
+        }),
+        ("a deferred read", 1, |ctx, other| {
+            ctx.read_texture_deferred(other)?.finish().map(|_| ())
+        }),
+        ("a frame", 1, |ctx, other| {
+            let clear = PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]);
+            let fence = ctx.submit_batch_deferred(other, &Batch::new(), clear)?;
+            ctx.retire_fence(fence);
+            Ok(())
+        }),
+    ];
+
+    /// On a driver that loses a part of a long submission it goes in parts, in
+    /// order, each pass reading what the one before it drew. On any other it
+    /// is one.
+    #[test]
+    fn a_long_submission_goes_in_parts() {
+        let Some(mut ctx) = short() else { return };
+        let most = crate::recorded::COMMANDS_TOGETHER as u32;
+        assert!(most <= 29, "more than was measured to be drawn whole");
+        let desc = TextureDescriptor::offscreen(Extent2D::new(16, 16), PixelFormat::Rgba8Unorm);
+        let mut pair = [0, 1].map(|_| ctx.create_texture(&desc).expect("texture"));
+        let mut other = ctx.create_texture(&desc).expect("texture");
+        ctx.clear_texture(&mut other, [0.0; 4]).expect("clear");
+        // A context's first draw submits by itself what it makes once.
+        let clear = PassDescriptor::clear([0.0; 4]);
+        ctx.submit_batch_textured(&mut pair[0], &an_image(), clear, &[&other])
+            .expect("draw");
+        for split in [true, false] {
+            ctx.splits_long_submissions = split;
+            for (by, own, submit) in SUBMITS {
+                for passes in [1, most - 1, most, most + 1, 2 * most + 1, 3 * most] {
+                    let by = format!("{by}, {passes} passes, split {split}");
+                    let shade = passes as u8;
+                    let first = PassDescriptor::clear([f32::from(shade) / 255.0, 0.0, 0.0, 1.0]);
+                    let over = PassDescriptor::clear([0.0, 1.0, 0.0, 1.0]);
+                    ctx.record_batch_textured(&mut pair[0], &Batch::new(), first, &[])
+                        .expect("record");
+                    for _ in 1..passes {
+                        let [from, to] = &mut pair;
+                        ctx.record_batch_textured(to, &an_image(), over, &[from])
+                            .expect("record");
+                        pair.swap(0, 1);
+                    }
+                    let before = ctx.submissions();
+                    SUBMITTED.take();
+                    submit(&mut ctx, &mut other).expect("submit");
+                    let parts = SUBMITTED.take();
+                    assert_eq!(ctx.submissions(), before + 1, "{by}");
+                    assert_eq!(parts.iter().sum::<u32>(), passes + own, "{by}");
+                    if split {
+                        let (last, ahead) = parts.split_last().expect("one at least");
+                        assert!((1..=most).contains(last), "{by}: {parts:?}");
+                        assert!(ahead.iter().all(|&part| part == most), "{by}: {parts:?}");
+                    } else {
+                        assert_eq!(parts.len(), 1, "{by}");
+                    }
+                    let bytes = ctx.read_texture(&mut pair[0]).expect("read");
+                    assert_eq!(bytes[..4], [shade, 0, 0, 255], "{by}");
+                }
+            }
+        }
+        for texture in pair.into_iter().chain([other]) {
+            ctx.destroy_texture(texture);
+        }
+    }
+
+    /// Where a later part is refused the earlier ones have run: the device is
+    /// waited for before what they use is freed, they are seen, and only what
+    /// was never submitted is undone.
+    #[test]
+    fn a_part_refused_undoes_itself_and_what_follows() {
+        let Some(mut ctx) = short() else { return };
+        ctx.splits_long_submissions = true;
+        let most = crate::recorded::COMMANDS_TOGETHER;
+        let desc = TextureDescriptor::offscreen(Extent2D::new(16, 16), PixelFormat::Rgba8Unorm);
+        let clear = PassDescriptor::clear([1.0, 0.0, 0.0, 1.0]);
+        let mut other = ctx.create_texture(&desc).expect("texture");
+        ctx.clear_texture(&mut other, [0.0; 4]).expect("clear");
+        let mut scratch = ctx.create_texture(&desc).expect("texture");
+        for (by, _, submit) in SUBMITS {
+            for accepted in 0..=2 {
+                let by = format!("{by}, {accepted} accepted");
+                let mut pictures = Vec::new();
+                for _ in 0..2 * most + 2 {
+                    let mut picture = ctx.create_texture(&desc).expect("texture");
+                    ctx.clear_texture(&mut picture, [0.0, 0.0, 1.0, 1.0])
+                        .expect("clear");
+                    // To where sampling has it, which drawing moves it from.
+                    ctx.submit_batch_textured(&mut scratch, &an_image(), clear, &[&picture])
+                        .expect("draw");
+                    pictures.push(picture);
+                }
+                for picture in &mut pictures {
+                    ctx.record_batch_textured(picture, &Batch::new(), clear, &[])
+                        .expect("record");
+                }
+                ACCEPTED.set(accepted);
+                REFUSED.set(1);
+                ASKED.set(0);
+                assert!(submit(&mut ctx, &mut other).is_err(), "{by}");
+                assert_eq!((ACCEPTED.get(), REFUSED.get()), (0, 0), "{by}");
+                assert_eq!(ASKED.get(), u32::from(accepted > 0), "{by}: waited");
+                assert!(!ctx.is_lost(), "{by}");
+                for (at, picture) in pictures.iter_mut().enumerate() {
+                    let ran = at < accepted as usize * most;
+                    let color = if ran {
+                        [255, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    };
+                    let bytes = ctx.read_texture(picture).expect("read");
+                    assert_eq!(bytes[..4], color, "{by}: picture {at}");
+                }
+                for picture in pictures {
+                    ctx.destroy_texture(picture);
+                }
+            }
+        }
+        // And a device lost meanwhile is known to be.
+        for _ in 0..=most {
+            ctx.record_batch_textured(&mut scratch, &Batch::new(), clear, &[])
+                .expect("record");
+        }
+        ACCEPTED.set(1);
+        REFUSED.set(1);
+        ANSWER.set(vk::Result::ERROR_DEVICE_LOST);
+        FAILING.set(1);
+        let lost = ctx.finish_recorded();
+        assert!(matches!(lost, Err(Error::DeviceLost)), "{lost:?}");
+        assert!(ctx.is_lost());
+        for texture in [scratch, other] {
+            ctx.destroy_texture(texture);
         }
     }
 

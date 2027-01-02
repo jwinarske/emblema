@@ -27,7 +27,7 @@ use emblema_hal::{Error, Result};
 
 use crate::device::VulkanContext;
 use crate::owner::DeviceOwner;
-use crate::recorded::Recorded;
+use crate::recorded::{Recorded, Unsubmitted};
 use crate::render::StagedBuffer;
 use crate::resource::{backend_err, VulkanTexture};
 
@@ -312,22 +312,23 @@ impl VulkanContext {
         // SAFETY: `cmd` is recording.
         let ended = unsafe { device.end_command_buffer(cmd) }
             .map_err(|e| backend_err("end_command_buffer", e));
-        let submitted = ended.and_then(|()| self.tell_untold()).and_then(|()| {
+        let submitted = ended.and_then(|()| self.tell_untold());
+        let submitted = submitted.map_err(Unsubmitted::from).and_then(|()| {
             let cmds: Vec<vk::CommandBuffer> = recorded.iter().map(|r| r.cmd).collect();
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            self.count_submission();
-            // SAFETY: each is ended and in no other submission, what they use
-            // is kept until the fence, and the queue is this thread's.
-            unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) }
-                .map_err(|e| self.driver_err("queue_submit", e))
+            self.submit_in_parts(&cmds, |rest| {
+                let submit = vk::SubmitInfo::default().command_buffers(rest);
+                // SAFETY: each is ended and in no other submission, what they
+                // use is kept until the fence, and the queue is this thread's.
+                unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) }
+            })
         });
         match submitted {
             Ok(()) => Ok((fence, recorded)),
-            Err(e) => {
-                self.give_up_recorded(recorded);
+            Err(Unsubmitted { ran, error }) => {
+                self.give_up_after(ran, recorded);
                 // SAFETY: nothing was submitted that would signal it.
                 unsafe { device.destroy_fence(fence, None) };
-                Err(e)
+                Err(error)
             }
         }
     }

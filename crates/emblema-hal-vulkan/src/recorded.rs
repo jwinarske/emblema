@@ -16,7 +16,7 @@ use crate::render::{PassBuffers, StagedBuffer};
 use crate::resource::{backend_err, VulkanTexture};
 use crate::tracked::Used;
 use ash::vk;
-use emblema_hal::{Extent2D, Result};
+use emblema_hal::{Error, Extent2D, Result};
 
 /// How many multisample buffers, and how many stencil buffers, the recorded
 /// passes may hold before another size has to wait for them.
@@ -74,6 +74,28 @@ pub(crate) fn pass_buffer_bytes(device_local_memory: u64) -> u64 {
     match device_local_memory {
         0 => PASS_BUFFER_BYTES,
         heap => (heap / 8).min(PASS_BUFFER_BYTES),
+    }
+}
+
+/// How many command buffers go in one submission on a driver that loses what
+/// there is more of ([`Workaround::SplitLongSubmissions`]). Each holds a pass at
+/// most. Half of the 33 passes measured to be too many, where 29 were not.
+///
+/// [`Workaround::SplitLongSubmissions`]: emblema_hal::workarounds::Workaround::SplitLongSubmissions
+pub(crate) const COMMANDS_TOGETHER: usize = 16;
+
+/// What was not submitted, or not all of it.
+pub(crate) struct Unsubmitted {
+    /// How many of the command buffers, from the first on, were submitted all
+    /// the same. The device is done with them.
+    pub(crate) ran: usize,
+    pub(crate) error: Error,
+}
+
+/// From before the submission was tried.
+impl From<Error> for Unsubmitted {
+    fn from(error: Error) -> Self {
+        Self { ran: 0, error }
     }
 }
 
@@ -211,7 +233,13 @@ impl VulkanContext {
     /// won't be: to be released with what has finished, and no image is where
     /// they would have left it.
     pub(crate) fn give_up_recorded(&self, recorded: Vec<Recorded>) {
-        for recorded in recorded.iter().rev() {
+        self.give_up_after(0, recorded);
+    }
+
+    /// [`Self::give_up_recorded`], where the first `ran` of them were submitted
+    /// and the device is done with them: their images are where they left them.
+    pub(crate) fn give_up_after(&self, ran: usize, recorded: Vec<Recorded>) {
+        for recorded in recorded[ran..].iter().rev() {
             recorded.put_back();
         }
         self.finished.borrow_mut().extend(recorded);
@@ -224,6 +252,55 @@ impl VulkanContext {
         self.release_recorded(recorded);
     }
 
+    /// Submit `cmds`, by `last` with a fence and whatever else the submission
+    /// has. On a driver that loses a part of a long submission only the last
+    /// [`COMMANDS_TOGETHER`] or fewer are left to `last`, and those before go
+    /// ahead in submissions of as many, which its fence and its semaphores
+    /// cover as well: each is about all that was submitted before it.
+    ///
+    /// Counted as one. Where a later part is refused the earlier ones are
+    /// waited for, since the caller is going to free what they use.
+    pub(crate) fn submit_in_parts(
+        &self,
+        cmds: &[vk::CommandBuffer],
+        last: impl FnOnce(&[vk::CommandBuffer]) -> ash::prelude::VkResult<()>,
+    ) -> std::result::Result<(), Unsubmitted> {
+        let device = self.raw_device();
+        self.count_submission();
+        let most = if self.splits_long_submissions {
+            COMMANDS_TOGETHER
+        } else {
+            usize::MAX
+        };
+        let mut ran = 0;
+        let submitted = loop {
+            let rest = &cmds[ran..];
+            if rest.len() <= most {
+                break last(rest);
+            }
+            let submit = vk::SubmitInfo::default().command_buffers(&rest[..most]);
+            // SAFETY: as for the submission these would be a part of.
+            let ahead =
+                unsafe { device.queue_submit(self.raw_queue(), &[submit], vk::Fence::null()) };
+            if ahead.is_err() {
+                break ahead;
+            }
+            ran += most;
+        };
+        submitted.map_err(|e| {
+            let mut error = self.driver_err("queue_submit", e);
+            if ran > 0 {
+                // SAFETY: the context's own device, and the queue is this
+                // thread's.
+                if let Err(e) = unsafe { crate::fence::idle(device) } {
+                    // Lost, which says more than the refusal does.
+                    error = self.driver_err("device_wait_idle", e);
+                }
+            }
+            Unsubmitted { ran, error }
+        })
+    }
+
     /// Submit what has been recorded, and `last` after it, and wait. Where
     /// that is given up `last` is as well, and stays the caller's to release.
     pub(crate) fn submit_recorded_and_wait(
@@ -232,24 +309,26 @@ impl VulkanContext {
         fence: vk::Fence,
     ) -> Result<()> {
         let taken = self.pending.take();
-        let give_up = |taken| {
+        // `last` is in the last part, so it never ran.
+        let give_up = |ran, taken| {
             if let Some(last) = last {
                 last.put_back();
             }
-            self.give_up_recorded(taken);
+            self.give_up_after(ran, taken);
         };
         if let Err(e) = self.tell_untold() {
-            give_up(taken);
+            give_up(0, taken);
             return Err(e);
         }
         let cmds: Vec<vk::CommandBuffer> = taken.iter().chain(last).map(|r| r.cmd).collect();
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         let device = self.raw_device();
-        self.count_submission();
-        let submitted = unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) };
-        if let Err(e) = submitted {
-            give_up(taken);
-            return Err(self.driver_err("queue_submit", e));
+        let submitted = self.submit_in_parts(&cmds, |rest| {
+            let submit = vk::SubmitInfo::default().command_buffers(rest);
+            unsafe { device.queue_submit(self.raw_queue(), &[submit], fence) }
+        });
+        if let Err(Unsubmitted { ran, error }) = submitted {
+            give_up(ran, taken);
+            return Err(error);
         }
         // The caller frees what this used, whatever the answer.
         let result = self
@@ -274,7 +353,7 @@ impl VulkanContext {
     /// Such memory is shared with somebody, who may take the destruction to
     /// mean that it has been read.
     ///
-    /// With the newest of them: all go in one submission and are released in
+    /// With the newest of them: all go under one fence and are released in
     /// the order they were recorded, so every view of it goes first.
     pub(crate) fn hold_for_recorded(&mut self, texture: VulkanTexture) -> Option<VulkanTexture> {
         let Some(size) = texture.pooled_size() else {

@@ -66,6 +66,7 @@ application. A name that does not exist is an error, not ignored.
 | `avoid-mixed-blend-factors` | reports that `SrcATop`, `DstATop`, `Xor`, and `Multiply` over an opaque target, are not for the blend unit; a canvas made `with_mixed_blend_factors(false)` blends them in the shader | both | Vulkan on Mesa's PanVK on a Mali-G52 |
 | `shade-stencil-masks` | gives the draw of a clip's mask a fragment stage it has no use for | Vulkan | VeriSilicon's drivers, Mesa's KosmicKrisp |
 | `split-copies-onto-tiles` | records a copy into a part of a large texture in two where the part is made of whole tiles of the GPU's, and one between compressed textures in parts whose sides are powers of two; refuses a single texel or block for a texture's last corner that begins on a tile, and between compressed textures a part with a block that the edge cuts short | Vulkan | Mesa's V3DV |
+| `split-long-submissions` | hands what goes to the GPU together over in several submissions of a few passes each; what the `gpu` module submits stays whole | Vulkan | Mesa's driver for PowerVR |
 
 `avoid-mixed-blend-factors` needs the application's help, since a canvas does not
 know its device. Give it what the device reports:
@@ -79,6 +80,15 @@ let canvas = Canvas::new(extent)
 Three of them keep a driver from going wrong in memory. **With
 `refuse-vertex-reads-of-targets`, `keep-uniform-arrays` or `shade-stencil-masks`
 off on a driver that needs it, the process can crash.** emblema does as it is told.
+
+`split-long-submissions` covers what emblema's own drawing submits. An application
+that draws with the `gpu` module decides for itself how many passes go in one
+submission: on a BeaglePlay with Linux 6.18.66 up to 29 were always drawn, and from
+33 on some were lost.
+
+Nor does it cover the GLES backend where Mesa runs OpenGL ES over that driver, through
+zink, as its 26.3.3 does there. Frames of many passes lose some in the same way, and
+`LIBGL_ALWAYS_SOFTWARE=1` draws them right, on the CPU.
 
 With either of the two about stencil write masks off, emblema does not take the
 fault for granted, and still measures the device the first time a draw needs the
