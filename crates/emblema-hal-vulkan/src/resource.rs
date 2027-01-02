@@ -1153,6 +1153,7 @@ impl VulkanContext {
             buffer,
             allocation,
             capacity,
+            what: crate::staged::For::Image,
             location,
         };
         // SAFETY: both were just made, and neither is bound or freed.
@@ -1773,6 +1774,64 @@ mod readback_tests {
 
         ctx.destroy_texture(small);
         ctx.destroy_texture(large);
+        assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
+    }
+
+    /// What frames draw with is kept past 32 MiB once its sizes repeat, and
+    /// then neither allocated nor lent to a picture; pictures' buffers are not
+    /// kept past that.
+    #[test]
+    fn a_frame_s_uploads_are_kept_though_they_are_over_32_mib() {
+        use ash::vk::BufferUsageFlags as Usage;
+        let config = ContextConfig {
+            validation: true,
+            ..Default::default()
+        };
+        let Ok(mut ctx) = VulkanContext::with_config(config) else {
+            return;
+        };
+        let before = ctx.memory_used().host;
+        let bytes = vec![0u8; 24 << 20];
+        let frame = |ctx: &mut VulkanContext, usages: [Usage; 3]| {
+            let used: Vec<_> = usages
+                .into_iter()
+                .zip([24 << 20, 8 << 20, 4 << 20])
+                .map(|(usage, size)| ctx.upload(&bytes[..size], usage).expect("upload"))
+                .collect();
+            let peak = ctx.memory_used().host;
+            for staged in used {
+                ctx.release(staged);
+            }
+            ctx.age_kept();
+            (peak, ctx.kept_upload_bytes() >> 20)
+        };
+        let drawing = [
+            Usage::VERTEX_BUFFER,
+            Usage::INDEX_BUFFER,
+            Usage::UNIFORM_BUFFER,
+        ];
+        let pictures = [Usage::TRANSFER_SRC; 3];
+        for _ in 0..4 {
+            assert!(frame(&mut ctx, pictures).1 <= 32);
+        }
+        ctx.release_upload_buffers();
+        for _ in 0..3 {
+            frame(&mut ctx, drawing);
+        }
+        let (peak, kept) = frame(&mut ctx, drawing);
+        assert_eq!(kept, 36);
+        assert_eq!(peak, ctx.memory_used().host, "nothing more was allocated");
+        // A picture's come and go beside them. Counted by what a frame's take,
+        // which a driver may make more than their sizes.
+        let taken = peak - before;
+        let (peak, kept) = frame(&mut ctx, pictures);
+        assert_eq!(peak, before + 2 * taken);
+        assert!((37..=36 + 32).contains(&kept), "{kept}");
+        frame(&mut ctx, drawing);
+        assert_eq!(ctx.memory_peak().host, peak, "still a frame's own");
+
+        ctx.release_upload_buffers();
+        assert_eq!(ctx.memory_used().host, before);
         assert!(ctx.validation_clean(), "{:?}", ctx.validation_messages());
     }
 }

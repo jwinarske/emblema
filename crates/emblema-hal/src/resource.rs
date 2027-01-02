@@ -251,8 +251,8 @@ pub struct BufferDescriptor {
 /// held from the start ([`HeldBlocks`]): the longest draw of that
 /// application went from 5 ms to 13 to 20 ms on the Mali with 16 MiB blocks,
 /// and from 15 ms to 57 to 59 ms on a Raspberry Pi 4 with 32 MiB ones. On a
-/// device with one kind of memory, an upload or a readback over 32 MiB also
-/// takes memory from the driver each time, and a smaller one no block has
+/// device with one kind of memory, an image's upload or a readback over 32 MiB
+/// also takes memory from the driver each time, and a smaller one no block has
 /// room for the first time. An embedder that knows its targets picks its own.
 ///
 /// On a device with one kind of memory (V3D, lavapipe) an upload's staging
@@ -263,7 +263,7 @@ pub struct BufferDescriptor {
 /// 120 mipmapped images of 1080x1920 on lavapipe reserved 1312 MiB uploaded
 /// one to a submission, 1664 MiB at eight and 1824 MiB at sixteen, for
 /// 1277 MiB of images (#510). A caller that records uploads bounds them by
-/// bytes: up to the 32 MiB of upload buffers a context keeps, little is
+/// bytes: up to the 32 MiB of them a context keeps, little is
 /// lost. Giving such staging memory of its own instead was measured and
 /// not taken: each burst past the kept buffers then takes fresh memory from
 /// the driver, 0.4 ms a MiB on a Raspberry Pi 5 on the thread that draws,
