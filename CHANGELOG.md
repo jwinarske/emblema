@@ -9,6 +9,14 @@ Dates are the day a version reached crates.io.
 
 ## Unreleased
 
+**A frame that uploads more than 32 MiB no longer allocates it again every time.** On Vulkan
+the upload buffers kept between submissions were held to 32 MiB, so a frame that used a little
+more had one freed and made again each time: on a Raspberry Pi 5, 9 ms for one of 24 MiB.
+Vertices, indices and materials of sizes that drawing used a few submissions before are now
+kept besides, up to 96 MiB with the rest. Images' buffers are still held to 32, and every
+buffer is still freed once 16 submissions have finished without it.
+`VulkanContext::kept_upload_bytes` can be up to 96 MiB for it.
+
 **Filling a path far from the origin no longer panics.** With an arc of no height in it, from
 coordinates of about 16,000 on, or as a plain polygon from about two million, a path could
 index lyon's spans out of bounds, in a release build as well. Rarely: about one in 55,000

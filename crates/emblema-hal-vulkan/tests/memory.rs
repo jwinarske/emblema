@@ -608,6 +608,29 @@ fn the_blocks_a_context_has_are_counted_and_a_later_run_holds_them() {
     assert_eq!(ctx.memory_blocks_peak(), had);
 }
 
+/// Different pictures often share a size, so one that repeats is no reason to
+/// keep their staging: loading photos of one size holds no more than 32 MiB.
+#[test]
+fn images_of_one_size_are_held_to_32_mib() {
+    let Some(mut ctx) = context(None) else {
+        return;
+    };
+    // 24 and 16 MiB a picture.
+    for height in [3072, 2048, 3072, 2048, 2048, 2048] {
+        let mut texture = ctx
+            .create_texture(&TextureDescriptor::offscreen(
+                Extent2D::new(2048, height),
+                PixelFormat::Rgba8Unorm,
+            ))
+            .expect("texture");
+        let pixels = vec![0x7f; 2048 * height as usize * 4];
+        ctx.write_texture(&mut texture, &pixels).expect("write");
+        ctx.destroy_texture(texture);
+        let kept = ctx.kept_upload_bytes();
+        assert!(kept > 0 && kept <= 32 * MIB, "{kept}");
+    }
+}
+
 /// The kept upload buffers can be given back on their own, by a caller that
 /// has stopped drawing and wants its other kept buffers left (#563).
 #[test]

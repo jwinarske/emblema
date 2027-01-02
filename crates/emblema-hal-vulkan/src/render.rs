@@ -8,6 +8,7 @@
 use crate::device::VulkanContext;
 use crate::recorded::Recorded;
 use crate::resource::{backend_err, transition_after, vk_format, VulkanTexture};
+use crate::staged::For;
 use crate::tracked::Used;
 use ash::vk;
 use emblema_hal::{
@@ -1243,8 +1244,9 @@ impl VulkanContext {
     /// Host-visible, so the write needs no staging copy. Every per-frame
     /// buffer comes through here, vertices, indices and materials alike, and
     /// a texture write's pixels. Its submission over, [`Self::release`] keeps
-    /// it for the next upload of its size (see [`crate::staged`]), so `usage`
-    /// only says what this use is: the buffer is made for all of them.
+    /// it for the next upload of its size (see [`crate::staged`]), so the
+    /// buffer is made for every use. `usage` says what this one is, and by that
+    /// how much may be kept: more of what is drawn with than of pixels.
     pub(crate) fn upload(
         &mut self,
         bytes: &[u8],
@@ -1253,10 +1255,16 @@ impl VulkanContext {
         // A kept buffer serves any of these and no other.
         assert!(STAGED_USAGE.contains(usage), "{usage:?}");
         let capacity = crate::staged::capacity_for(bytes.len() as u64);
-        let mut staged = match self.staged.take(capacity) {
+        let what = if usage == vk::BufferUsageFlags::TRANSFER_SRC {
+            For::Image
+        } else {
+            For::Drawing
+        };
+        let mut staged = match self.staged.take(capacity, what) {
             Some(staged) => staged,
             None => self.make_staged(capacity)?,
         };
+        staged.what = what;
         let Some(slice) = staged.allocation.mapped_slice_mut() else {
             self.destroy_staged(staged);
             return Err(Error::Backend {
@@ -1297,6 +1305,7 @@ impl VulkanContext {
             buffer,
             allocation,
             capacity,
+            what: For::Drawing,
             location: MemoryLocation::CpuToGpu,
         };
         if let Err(e) = unsafe {
@@ -1315,18 +1324,20 @@ impl VulkanContext {
     /// Gives back a buffer no submission is using any longer: kept for the
     /// next upload of its size, and what that pushes out is destroyed.
     pub(crate) fn release(&mut self, staged: StagedBuffer) {
-        let capacity = staged.capacity;
-        for old in self.staged.give(staged, capacity) {
+        let (capacity, what) = (staged.capacity, staged.what);
+        for old in self.staged.give(staged, capacity, what) {
             self.destroy_staged(old);
         }
     }
 
     /// What the upload buffers kept between submissions hold, in bytes, by
     /// the sizes they were made at: counted in [`Self::memory_used`]'s `host`,
-    /// and no submission's at the moment. At most 32 MiB, and each is freed
-    /// once 16 submissions have finished without it, or when
-    /// [`Self::release_upload_buffers`] or [`Self::release_pass_buffers`] is
-    /// called, or when an allocation fails for want of memory.
+    /// and no submission's at the moment. At most 32 MiB, and
+    /// 96 with the vertices, indices and materials of sizes that drawing used
+    /// before within 16 submissions. Each is freed once 16 submissions
+    /// have finished without it, or when [`Self::release_upload_buffers`] or
+    /// [`Self::release_pass_buffers`] is called, or when an allocation fails
+    /// for want of memory.
     pub fn kept_upload_bytes(&self) -> u64 {
         self.staged.bytes()
     }
@@ -1374,9 +1385,10 @@ impl VulkanContext {
     ///
     /// The kept are aged by finished submissions only, so a caller
     /// that uploaded or read back a large image and then stopped drawing holds
-    /// the buffers, up to 32 MiB of each and the blocks they are in, until it calls
-    /// this or [`Self::release_idle_buffers`]. The next upload or readback
-    /// allocates its own again. One a deferred submission still uses is not
+    /// the buffers, up to 32 MiB of each and the blocks they are in, or 96 MiB
+    /// of uploads where its frames used that much, until it calls this or
+    /// [`Self::release_idle_buffers`]. The next upload or readback allocates
+    /// its own again. One a deferred submission still uses is not
     /// among the kept, and is kept or freed when that submission's fence
     /// retires.
     pub fn release_upload_buffers(&mut self) {
@@ -1459,6 +1471,8 @@ pub(crate) struct StagedBuffer {
     pub(crate) allocation: Allocation,
     /// The size it was made at, which is what it is kept and found again by.
     pub(crate) capacity: u64,
+    /// What it was last handed out for; of no account for a readback's.
+    pub(crate) what: For,
     /// What its memory was asked for as, and is given back as.
     pub(crate) location: MemoryLocation,
 }

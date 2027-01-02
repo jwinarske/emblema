@@ -2227,14 +2227,18 @@ avoided for Vulkan-on-Metal drivers, KosmicKrisp and MoltenVK: geometry
 shaders, tessellation shaders, sparse residency, multi-draw-indirect-with-count
 — none are needed for 2D.
 
-Memory via `gpu-allocator`. Vertex, index and material buffers are created,
-filled and freed **per submission** — there are no ring allocators, though a
-comment in `upload` claimed there were until this was checked, and this
-paragraph claimed it too. Long-lived resources are `Arc`-tracked and retired by
-the fence waiter.
+Memory via `gpu-allocator`. Vertex, index and material buffers, and a texture
+write's pixels, are each a buffer of their own **per submission** — there are no
+ring allocators — and once it has finished the buffer is kept for the next
+upload of its size (`staged.rs`), until 16 submissions have finished without
+it. At most 32 MiB are kept, and 96 with those for drawing of sizes it used
+before within 16 submissions: a frame's own, which it would otherwise free and
+allocate every time. A texture write's are held to the 32 MiB whatever their
+sizes, since pictures loaded once share sizes too. Long-lived resources are
+`Arc`-tracked and retired by the fence waiter.
 
-A pass's multisample color buffer and its stencil buffer are the exception:
-transient in what they hold, and **kept between submissions** in what they are.
+A pass's multisample color buffer and its stencil buffer are transient in what
+they hold, and **kept between submissions** in what they are.
 A context keeps one of each by extent, format and sample count, shared by
 every submission using it, and keeps what a frame used for the next, up to
 eleven of each. Making one of a new size frees the least recently used where
